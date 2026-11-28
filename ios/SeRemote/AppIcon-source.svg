@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- SeRemote app icon source. Rendered to
+       SeRemote/Assets.xcassets/AppIcon.appiconset/AppIcon.png (1024, opaque).
+       Palette follows the desktop icon: midnight navy with warm gold. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1e2a44"/>
+      <stop offset="0.55" stop-color="#0f172a"/>
+      <stop offset="1" stop-color="#070b16"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#f2c46b" stop-opacity="0.20"/>
+      <stop offset="0.65" stop-color="#f2c46b" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#f2c46b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fbe3a1"/>
+      <stop offset="0.45" stop-color="#e2b25a"/>
+      <stop offset="1" stop-color="#b07a2c"/>
+    </linearGradient>
+    <linearGradient id="pane" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#17223b"/>
+      <stop offset="1" stop-color="#0b1222"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <rect width="1024" height="1024" fill="url(#glow)"/>
+
+  <!-- Terminal window -->
+  <rect x="196" y="250" width="632" height="524" rx="84" fill="url(#pane)"/>
+  <rect x="196" y="250" width="632" height="524" rx="84" fill="none" stroke="url(#gold)" stroke-width="40"/>
+  <line x1="216" y1="366" x2="808" y2="366" stroke="url(#gold)" stroke-width="14" stroke-opacity="0.5"/>
+  <circle cx="290" cy="310" r="17" fill="url(#gold)"/>
+  <circle cx="346" cy="310" r="17" fill="url(#gold)" fill-opacity="0.7"/>
+  <circle cx="402" cy="310" r="17" fill="url(#gold)" fill-opacity="0.45"/>
+
+  <!-- Prompt chevron and cursor -->
+  <polyline points="320,470 436,566 320,662" fill="none" stroke="url(#gold)" stroke-width="58" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="490" y="626" width="196" height="56" rx="28" fill="url(#gold)"/>
+
+  <!-- Remote signal -->
+  <circle cx="664" cy="530" r="20" fill="url(#gold)"/>
+  <path d="M664 462 A68 68 0 0 1 732 530" fill="none" stroke="url(#gold)" stroke-width="24" stroke-linecap="round"/>
+  <path d="M664 410 A120 120 0 0 1 784 530" fill="none" stroke="url(#gold)" stroke-width="24" stroke-linecap="round" stroke-opacity="0.75"/>
+</svg>
