@@ -149,11 +149,55 @@
     drawTopbar();
   }
 
+  let commanderLaunching = false;
+
   function openSession(session) {
     if (!session || !session.session_id) return;
     const full = board.find(session.session_id) || session;
     chat.enter(full);
     setPage('chat'); // inactive→active edge loads todos immediately
+  }
+
+  async function openCommander(existing) {
+    if (existing && existing.session_id) {
+      openSession(existing);
+      return;
+    }
+    if (commanderLaunching) return;
+    commanderLaunching = true;
+    board.setCommanderLaunching(true);
+    try {
+      const workingDir = projectPath || prefs.dir || null;
+      const created = await api.createSession({
+        workingDir,
+        title: 'Hub Commander',
+        role: 'hub-commander',
+        managedHeadless: true,
+        isCommander: true
+      });
+      if (disposed) return;
+      if (!created || !created.session_id) {
+        toast('启动主总控失败：未返回会话 ID');
+        return;
+      }
+      const meta = Object.assign({
+        title: 'Hub Commander',
+        working_dir: workingDir || created.working_dir || '',
+        role: 'hub-commander',
+        is_commander: true,
+        managed_headless: true,
+        is_headless: true,
+        live: true,
+        state: 'idle'
+      }, created);
+      openSession(meta);
+      void boardRefresher.trigger('manual');
+    } catch (error) {
+      if (!disposed) toast('启动主总控失败：' + QB.render.message(error));
+    } finally {
+      commanderLaunching = false;
+      if (!disposed) board.setCommanderLaunching(false);
+    }
   }
 
   function backToBoard() {
@@ -282,6 +326,7 @@
       { dirs: $('dirs'), groups: $('board-groups') },
       {
         open: openSession,
+        openCommander: (existing) => { void openCommander(existing); },
         selectDir: (dir) => { prefs.dir = dir; followProject = false; board.setView({ dir }); savePrefs(); },
         restart: () => { void restartService(); },
         retry: () => { problem = null; refreshNow(); }

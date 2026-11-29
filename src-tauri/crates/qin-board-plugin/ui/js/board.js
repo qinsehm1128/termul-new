@@ -10,10 +10,29 @@
   const isActive = (s) => !!s && ACTIVE_STATES.has(s.state);
   const lastActive = (s) => (s && Number.isFinite(s.last_active_ms) ? s.last_active_ms : 0);
   const norm = (p) => (typeof p === 'string' ? p.replace(/[\\/]+$/, '') || p.slice(0, 1) : '');
+  const isCommander = (s) => !!(s && (s.is_commander === true || s.role === 'hub-commander'));
+  const shouldKeepHeadlessOnDetach = (s) => !!(s && (isCommander(s) || s.managed_headless === true || s.is_headless === true));
+
+  /** Presence classification locked with qin-code list_board contract. */
+  function sessionPresence(s) {
+    if (!s || !s.live) return { kind: 'offline', label: '离线历史', cls: 'is-offline' };
+    const attached = Number(s.attached_clients) || 0;
+    if (attached > 0) return { kind: 'attached', label: '前端在线', cls: 'is-online' };
+    if (s.managed_headless === true || s.is_headless === true) return { kind: 'headless', label: '无头托管', cls: 'is-headless' };
+    return { kind: 'live', label: '在线', cls: 'is-online' };
+  }
 
   function byActivity(a, b) {
     const d = (isActive(b) ? 1 : 0) - (isActive(a) ? 1 : 0);
     return d || lastActive(b) - lastActive(a);
+  }
+
+  function byCommanderPriority(a, b) {
+    const liveDiff = (b.root.live ? 1 : 0) - (a.root.live ? 1 : 0);
+    if (liveDiff) return liveDiff;
+    const activeDiff = (b.active ? 1 : 0) - (a.active ? 1 : 0);
+    if (activeDiff) return activeDiff;
+    return b.latest - a.latest;
   }
 
   function haystack(s) {
@@ -23,7 +42,7 @@
 
   /**
    * sessions: BoardSession[]; opts: {filter:'active'|'all', query, dir (path|null), projectPath}
-   * → {dirs, groups, selected, totals:{active,total}, shown, empty:'none'|'filtered'|null}
+   * → {commander, dirs, groups, selected, totals:{active,total}, shown, empty:'none'|'filtered'|null}
    */
   function buildModel(sessions, opts) {
     const o = opts || {};
@@ -56,12 +75,16 @@
       const subs = descend(r.session_id, 1, []);
       const active = isActive(r) || subs.some((x) => isActive(x.session));
       const latest = Math.max(lastActive(r), ...subs.map((x) => lastActive(x.session)));
-      return { root: r, subs, active, latest, dir: norm(r.working_dir) };
+      return { root: r, subs, active, latest, dir: norm(r.working_dir), isCommander: isCommander(r) };
     });
+
+    const commanderCards = cards.filter((c) => c.isCommander).sort(byCommanderPriority);
+    const commander = commanderCards.length ? commanderCards[0] : null;
+    const regularCards = commander ? cards.filter((c) => c !== commander) : cards;
 
     const project = norm(o.projectPath);
     const dirMap = new Map();
-    cards.forEach((c) => {
+    regularCards.forEach((c) => {
       if (!dirMap.has(c.dir)) dirMap.set(c.dir, { path: c.dir, active: 0, total: 0, latest: 0, isProject: !!project && c.dir === project });
       const d = dirMap.get(c.dir);
       d.total += 1;
@@ -74,7 +97,7 @@
     const selectedDir = o.dir != null && dirMap.has(norm(o.dir)) ? norm(o.dir) : null;
     const query = String(o.query || '').trim().toLowerCase();
     const terms = query ? query.split(/\s+/) : [];
-    const visible = cards.filter((c) => {
+    const visible = regularCards.filter((c) => {
       if (selectedDir != null && c.dir !== selectedDir) return false;
       if (o.filter === 'active' && !c.active) return false;
       if (!terms.length) return true;
@@ -92,12 +115,13 @@
     const groups = Array.from(groupMap.values()).sort((a, b) => order.get(a.path) - order.get(b.path));
 
     return {
+      commander,
       dirs,
       groups,
       selected: selectedDir,
-      totals: { active: cards.filter((c) => c.active).length, total: cards.length },
+      totals: { active: regularCards.filter((c) => c.active).length, total: regularCards.length },
       shown: visible.length,
-      empty: cards.length === 0 ? 'none' : visible.length === 0 ? 'filtered' : null
+      empty: regularCards.length === 0 ? (commander ? null : 'none') : visible.length === 0 ? 'filtered' : null
     };
   }
 
@@ -118,6 +142,7 @@
     let lastModel = null;
     let view = { filter: 'all', query: '', dir: null, projectPath: null };
     let problem = null;        // {kind:'connecting'|'down'|'qin'|'upgrade'|'revoked'|'standalone', text}
+    let commanderLaunching = false;
 
     function dirButton(label, title, counts, selected, isProject, onClick) {
       return el('button', {
@@ -148,6 +173,11 @@
         el('span', { class: 'progress-text', text: done + '/' + total }));
     }
 
+    function presenceChip(s) {
+      const p = sessionPresence(s);
+      return el('span', { class: 'chip ' + p.cls, text: p.label });
+    }
+
     function subRow(item, now) {
       const s = item.session;
       const info = stateInfo(s.state);
@@ -166,24 +196,48 @@
       s.output_tail ? el('span', { class: 'tail', title: truncate(s.output_tail, 400), text: s.output_tail }) : null);
     }
 
-    function card(c, now) {
+    function card(c, now, copts) {
       const s = c.root;
+      const pinnedCommander = !!(copts && copts.pinnedCommander);
       const info = stateInfo(s.state);
       const taskAsTitle = !s.title && s.kind !== 'teammate' && !!s.current_task;
-      const title = s.title || (s.kind === 'teammate' ? (s.friendly_name || '子代理') : (s.current_task || '未命名会话'));
+      const title = s.title || (pinnedCommander ? 'Hub Commander' : (s.kind === 'teammate' ? (s.friendly_name || '子代理') : (s.current_task || '未命名会话')));
       const taskText = taskAsTitle ? '' : (s.current_task || '');
       const meta = [s.model, relTime(s.last_active_ms, now)].filter(Boolean).join(' · ');
-      return el('article', { class: 'card' + (c.active ? ' is-active' : '') },
-        el('button', { type: 'button', class: 'card-main', on: { click: () => hooks.open(s) } },
+      const onClick = pinnedCommander && hooks.openCommander ? () => hooks.openCommander(s) : () => hooks.open(s);
+      return el('article', { class: 'card' + (c.active ? ' is-active' : '') + (pinnedCommander ? ' is-commander' : '') },
+        el('button', { type: 'button', class: 'card-main', on: { click: onClick } },
           el('span', { class: 'card-head' },
             dot(info.tone, info.label),
+            pinnedCommander ? el('span', { class: 'chip is-commander', text: '主总控' }) : null,
             el('span', { class: 'card-title', text: title, title: title + '\n' + s.session_id }),
-            s.kind === 'teammate' ? el('span', { class: 'chip', text: '子代理' }) : null,
+            presenceChip(s),
+            !pinnedCommander && s.kind === 'teammate' ? el('span', { class: 'chip', text: '子代理' }) : null,
             el('span', { class: 'card-meta', text: meta })),
           (taskText || progress(s)) ? el('span', { class: 'card-task-row' },
             el('span', { class: 'card-task', text: taskText, title: taskText || null }),
             progress(s)) : null),
         c.subs.length ? el('div', { class: 'subs' }, c.subs.map((x) => subRow(x, now))) : null);
+    }
+
+    function commanderSlot(model, now) {
+      if (!hooks.openCommander) return null;
+      if (model.commander) {
+        return el('section', { class: 'commander-slot', 'aria-label': '主总控' },
+          card(model.commander, now, { pinnedCommander: true }));
+      }
+      return el('section', { class: 'commander-slot', 'aria-label': '主总控' },
+        el('div', { class: 'commander-launch' },
+          el('div', { class: 'commander-launch-title' },
+            el('span', { class: 'chip is-commander', text: '主总控' }),
+            el('span', { class: 'card-title', text: 'Hub Commander' })),
+          el('button', {
+            type: 'button',
+            class: 'btn primary',
+            disabled: commanderLaunching,
+            text: commanderLaunching ? '启动中…' : '启动总控',
+            on: { click: () => hooks.openCommander(null) }
+          })));
     }
 
     function emptyState(kind, text) {
@@ -227,6 +281,8 @@
       const nodes = [];
       // A stale board stays visible under a slim banner when the connection drops.
       if (problem && problem.kind !== 'connecting') nodes.push(el('div', { class: 'stale' }, emptyState(problem.kind, problem.text)));
+      const cmdNode = commanderSlot(model, now);
+      if (cmdNode) nodes.push(cmdNode);
       if (model.empty) nodes.push(emptyState(model.empty));
       model.groups.forEach((g) => {
         nodes.push(el('section', { class: 'group' },
@@ -242,6 +298,7 @@
       setData(reply) { data = reply; problem = null; draw(); },
       setProblem(p) { problem = p; draw(); },
       setView(next) { view = Object.assign({}, view, next); draw(); },
+      setCommanderLaunching(next) { commanderLaunching = !!next; draw(); },
       redraw: draw,
       get model() { return lastModel; },
       get data() { return data; },
@@ -250,5 +307,5 @@
     };
   }
 
-  QB.board = { buildModel, projectDir, createBoard, isActive };
+  QB.board = { buildModel, projectDir, createBoard, isActive, isCommander, sessionPresence, shouldKeepHeadlessOnDetach };
 })(typeof window !== 'undefined' ? window : globalThis);

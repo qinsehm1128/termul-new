@@ -838,8 +838,14 @@
       els.model.textContent = st.model || m.model || '';
       els.model.hidden = !els.model.textContent;
       const isSub = m.kind === 'teammate';
-      els.sub.hidden = !isSub;
-      els.sub.textContent = isSub ? ('子代理' + (m.role ? ' · ' + m.role : '')) : '';
+      const isCmd = !!(QB.board && QB.board.isCommander ? QB.board.isCommander(m) : (m.is_commander === true || m.role === 'hub-commander'));
+      const isHeadless = !!(m.managed_headless === true || m.is_headless === true);
+      const badgeText = isSub
+        ? ('子代理' + (m.role ? ' · ' + m.role : ''))
+        : (isCmd ? '主总控' : (isHeadless ? '无头托管' : ''));
+      els.sub.hidden = !badgeText;
+      els.sub.textContent = badgeText;
+      els.sub.className = 'chip' + (isCmd ? ' is-commander' : (isHeadless && !isSub ? ' is-headless' : ''));
       const parent = isSub && m.parent_session_id ? m.parent_session_id : null;
       els.parent.hidden = !parent;
       if (parent) {
@@ -1255,7 +1261,10 @@
         }).catch(() => {});
       }
       try {
-        const session = await api.openSession(id, meta.working_dir || null);
+        const keepHeadlessOnDetach = QB.board && QB.board.shouldKeepHeadlessOnDetach
+          ? QB.board.shouldKeepHeadlessOnDetach(meta)
+          : !!(meta.is_commander === true || meta.role === 'hub-commander' || meta.managed_headless === true || meta.is_headless === true);
+        const session = await api.openSession(id, meta.working_dir || null, { keepHeadlessOnDetach });
         if (my !== gen) return;
         if (session && session.title && !model.state.title) model.state.title = session.title;
         if (session && typeof session.status === 'string') model.state.busy = BUSY_STATUS.test(session.status);

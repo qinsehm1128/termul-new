@@ -98,6 +98,8 @@
 
     async function control() { await transport.openChan(CONTROL); return CONTROL; }
 
+    let nextCreateSeq = 1;
+
     return {
       request,
       fire,
@@ -119,13 +121,32 @@
         const reply = await request(chan, { req: 'peek_session', session_id: sessionId, limit: limit || 60 });
         return Array.isArray(reply.messages) ? reply.messages : [];
       },
+      /** Create a session over a dedicated channel (keeps stateless control channel unbound). */
+      async createSession(copts) {
+        const o = copts || {};
+        const chan = 'create:' + (nextCreateSeq++);
+        await transport.openChan(chan);
+        try {
+          const body = { req: 'create_session' };
+          if (o.workingDir) body.working_dir = o.workingDir;
+          if (o.title) body.title = o.title;
+          if (o.role) body.role = o.role;
+          if (o.managedHeadless === true) body.managed_headless = true;
+          if (o.isCommander === true) body.is_commander = true;
+          const reply = await request(chan, body, { timeoutMs: 30000 });
+          return reply.session || null;
+        } finally {
+          transport.closeChan(chan);
+        }
+      },
       // ---- per-session channel ----
       sessionChan,
-      async openSession(sessionId, workingDir) {
+      async openSession(sessionId, workingDir, oopts) {
         const chan = sessionChan(sessionId);
         await transport.openChan(chan);
         const body = { req: 'attach_session', session_id: sessionId };
         if (workingDir) body.working_dir = workingDir;
+        if (oopts && oopts.keepHeadlessOnDetach === true) body.keep_headless_on_detach = true;
         const reply = await request(chan, body, { timeoutMs: 30000 });
         return reply.session || null;
       },
