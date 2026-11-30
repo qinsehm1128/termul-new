@@ -49,7 +49,7 @@ export function createApi(transport: Transport): ApiClient {
   let seq = 0
   let createSeq = 1
   const pending = new Map<
-    string,
+    number,
     { chan: string; resolve: (v: any) => void; reject: (e: any) => void; timer: number }
   >()
   const eventSubs = new Map<string, Set<(frame: any) => void>>()
@@ -58,7 +58,7 @@ export function createApi(transport: Transport): ApiClient {
 
   transport.on('frame', (chan: string, frame: any) => {
     if (!frame || typeof frame !== 'object') return
-    if (typeof frame.reply_to === 'string' && pending.has(frame.reply_to)) {
+    if (typeof frame.reply_to === 'number' && pending.has(frame.reply_to)) {
       const p = pending.get(frame.reply_to)!
       pending.delete(frame.reply_to)
       window.clearTimeout(p.timer)
@@ -91,7 +91,7 @@ export function createApi(transport: Transport): ApiClient {
   })
 
   function request(chan: string, body: Record<string, unknown>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<any> {
-    const id = `r${++seq}`
+    const id = ++seq
     const frame = { v: 1, id, ...body }
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {

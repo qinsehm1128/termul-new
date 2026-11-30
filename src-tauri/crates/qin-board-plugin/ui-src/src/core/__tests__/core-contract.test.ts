@@ -176,6 +176,8 @@ describe('qin-board v0.2 core contracts', () => {
     })
     expect(created.session_id).toBe('ses_cmd_1')
     const createReq = sent.find((s) => s.frame.req === 'create_session')
+    expect(typeof createReq?.frame.id).toBe('number')
+    expect(createReq?.frame.id).toBeGreaterThan(0)
     expect(createReq?.frame).toMatchObject({
       working_dir: '/work/termul',
       title: 'Hub Commander',
