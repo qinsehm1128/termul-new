@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -204,33 +204,35 @@ impl QuicHostHandle {
     }
 }
 
-static GLOBAL_HANDLE: OnceLock<QuicHostHandle> = OnceLock::new();
-static GLOBAL_APP: OnceLock<Router> = OnceLock::new();
-static GLOBAL_AUTHORITY: OnceLock<Arc<RemoteAccessAuthority>> = OnceLock::new();
+static GLOBAL_HANDLE: LazyLock<RwLock<Option<QuicHostHandle>>> =
+    LazyLock::new(|| RwLock::new(None));
+static GLOBAL_APP: LazyLock<RwLock<Option<Router>>> = LazyLock::new(|| RwLock::new(None));
+static GLOBAL_AUTHORITY: LazyLock<RwLock<Option<Arc<RemoteAccessAuthority>>>> =
+    LazyLock::new(|| RwLock::new(None));
 
 /// Process-wide handle of the running QUIC host, if any.
 #[must_use]
 pub fn global_handle() -> Option<QuicHostHandle> {
-    GLOBAL_HANDLE.get().cloned()
+    GLOBAL_HANDLE.read().clone()
 }
 
 /// Process-wide production router cloned into the QUIC bridge (used by the
 /// in-process reverse connector for relayed HTTP-RPC streams).
 #[must_use]
 pub fn global_app() -> Option<Router> {
-    GLOBAL_APP.get().cloned()
+    GLOBAL_APP.read().clone()
 }
 
 /// Process-wide remote-access authority (used by the in-process reverse
 /// connector to authenticate relayed client streams).
 #[must_use]
 pub fn global_authority() -> Option<Arc<RemoteAccessAuthority>> {
-    GLOBAL_AUTHORITY.get().cloned()
+    GLOBAL_AUTHORITY.read().clone()
 }
 
 /// Update the process-wide active descriptor (relay override or direct).
 pub fn update_global_active_descriptor(descriptor: Option<TransportDescriptor>) {
-    if let Some(handle) = GLOBAL_HANDLE.get() {
+    if let Some(handle) = GLOBAL_HANDLE.read().as_ref() {
         handle.set_active_descriptor(descriptor);
     }
 }
@@ -299,9 +301,9 @@ pub fn start_quic_server(
         active_descriptor: Arc::new(RwLock::new(None)),
         default_descriptor,
     };
-    let _ = GLOBAL_HANDLE.set(handle.clone());
-    let _ = GLOBAL_APP.set(app.clone());
-    let _ = GLOBAL_AUTHORITY.set(Arc::clone(&authority));
+    *GLOBAL_HANDLE.write() = Some(handle.clone());
+    *GLOBAL_APP.write() = Some(app.clone());
+    *GLOBAL_AUTHORITY.write() = Some(Arc::clone(&authority));
 
     info!(
         target: "se_manager::web::quic_bridge",
@@ -486,6 +488,12 @@ async fn handle_control(
     write_frame(&mut send, &Frame::text(body))
         .await
         .map_err(|error| format!("control auth write failed: {error}"))?;
+    info!(
+        target: "se_manager::web::quic_bridge",
+        peer = %ctx.peer,
+        generation = principal.generation(),
+        "QUIC se-wire/1 client authenticated"
+    );
     ctx.auth
         .set(AuthSession {
             token: request.token,
@@ -1525,5 +1533,62 @@ mod tests {
             Some(APP_ERR_DEVICE_REVOKED)
         );
         client_endpoint.close(VarInt::from_u32(0), b"done");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_refreshes_global_handle_for_relay_descriptor() {
+        let dir1 = tempfile::tempdir().expect("dir1");
+        let dir2 = tempfile::tempdir().expect("dir2");
+        let auth1 = Arc::new(RemoteAccessAuthority::desktop_memory());
+        let auth2 = Arc::new(RemoteAccessAuthority::desktop_memory());
+        let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+        let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+
+        let h1 = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            dir1.path().to_path_buf(),
+            Router::new(),
+            auth1,
+            async move {
+                let _ = rx1.await;
+            },
+        )
+        .expect("start gen1");
+        let _ = tx1.send(());
+
+        let h2 = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            dir2.path().to_path_buf(),
+            Router::new(),
+            auth2,
+            async move {
+                let _ = rx2.await;
+            },
+        )
+        .expect("start gen2");
+
+        let relay_desc = TransportDescriptor {
+            quic_port: 8443,
+            quic_host: Some("66.154.107.152".to_string()),
+            spki_sha256: "b".repeat(64),
+            alpn: "se-wire/1".to_string(),
+            mode: "relay".to_string(),
+            datagrams: true,
+        };
+        update_global_active_descriptor(Some(relay_desc.clone()));
+
+        assert_eq!(
+            h2.descriptor(),
+            relay_desc,
+            "second generation handle must receive global relay descriptor update"
+        );
+        assert_eq!(
+            h1.descriptor().mode,
+            "direct",
+            "retired generation handle must remain isolated"
+        );
+        let _ = tx2.send(());
     }
 }
