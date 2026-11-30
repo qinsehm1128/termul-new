@@ -178,6 +178,7 @@ fn api_routes(provenance: IngressProvenance) -> Router<AppState> {
             .route("/fs/browse", get(fs_api::browse))
             .route("/fs/read", get(fs_api::read))
             .route("/fs/image", get(fs_api::image))
+            .route("/fs/asset", get(fs_api::asset))
             .route("/fs/info", get(fs_api::info))
             .route("/fs/delete", post(fs_api::delete))
             .route("/fs/rename", post(fs_api::rename))
@@ -1311,7 +1312,9 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/remote/attachments/stage")
-                    .header(header::CONTENT_TYPE, "image/gif")
+                    // A syntactically invalid MIME type: `image/gif` and other
+                    // non-raster images are valid generic file uploads now.
+                    .header(header::CONTENT_TYPE, "not-a-mime")
                     .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
                     .body(Body::from(tiny_png()))
                     .unwrap(),
@@ -1371,6 +1374,124 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert_eq!(json["code"], "FORBIDDEN");
         assert_eq!(json["capability"], "terminal.input");
+    }
+
+    fn asset_uri(path: &Path) -> String {
+        format!(
+            "/fs/asset?path={}",
+            path.to_string_lossy()
+                .replace(' ', "%20")
+                .replace('\\', "%5C")
+        )
+    }
+
+    #[tokio::test]
+    async fn attachment_stage_accepts_generic_file_and_sanitizes_traversal_name() {
+        const TOKEN: &str = "attachment-generic-token";
+        let authority = Arc::new(RemoteAccessAuthority::for_tests(TOKEN));
+        let app = api_routes(IngressProvenance::LocalOperator)
+            .with_state(route_test_state(std::env::temp_dir().as_path()))
+            .layer(Extension(IngressProvenance::LocalOperator))
+            .layer(Extension(authority));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/remote/attachments/stage")
+                    .header(header::CONTENT_TYPE, "application/pdf")
+                    .header("x-attachment-filename", "../../evil.pdf")
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .body(Body::from("%PDF-1.4 fixture"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(json["data"]["mime"], "application/pdf");
+        assert_eq!(json["data"]["fileName"], "evil.pdf");
+        assert_eq!(json["data"]["width"], 0);
+        assert_eq!(json["data"]["height"], 0);
+        let staged_path = json["data"]["path"].as_str().expect("absolute path");
+        assert!(staged_path.starts_with('/'), "{staged_path}");
+        assert!(staged_path.ends_with(".pdf"), "{staged_path}");
+        assert_eq!(fs::read(staged_path).unwrap(), b"%PDF-1.4 fixture");
+        let _ = fs::remove_file(staged_path);
+    }
+
+    #[tokio::test]
+    async fn attachment_stage_rejects_oversized_file() {
+        const TOKEN: &str = "attachment-oversize-token";
+        let authority = Arc::new(RemoteAccessAuthority::for_tests(TOKEN));
+        let app = api_routes(IngressProvenance::LocalOperator)
+            .with_state(route_test_state(std::env::temp_dir().as_path()))
+            .layer(Extension(IngressProvenance::LocalOperator))
+            .layer(Extension(authority));
+        let oversize = vec![b'a'; super::super::remote_attachments_api::BODY_LIMIT + 1];
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/remote/attachments/stage")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .body(Body::from(oversize))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn fs_asset_requires_bearer_and_serves_project_file() {
+        const TOKEN: &str = "fs-asset-token";
+        let dir = TempDir::new("fs-asset");
+        let file = dir.path().join("index.html");
+        fs::write(&file, "<html>preview</html>").expect("write asset");
+        let authority = Arc::new(RemoteAccessAuthority::for_tests(TOKEN));
+        let app = api_routes(IngressProvenance::LocalOperator)
+            .with_state(route_test_state(dir.path()))
+            .layer(Extension(IngressProvenance::LocalOperator))
+            .layer(Extension(authority));
+        let uri = asset_uri(&file);
+
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"<html>preview</html>");
     }
 
     #[tokio::test]

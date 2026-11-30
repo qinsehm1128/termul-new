@@ -234,7 +234,55 @@ export function BoardView({
   const shownPerm = cmd?.root.permission_mode === 'ask' || commanderConfig.permissionMode === 'ask' ? 'ask' : 'auto'
 
   return (
-    <main className="flex min-h-0 flex-1 overflow-hidden">
+    <main className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+      {/* Mobile: the directory switcher stays reachable as a horizontal strip. */}
+      <div
+        aria-label="项目目录"
+        role="group"
+        className="flex shrink-0 gap-1.5 overflow-x-auto border-b border-border/60 bg-card/30 px-3 py-2 md:hidden"
+      >
+        <button
+          type="button"
+          onClick={() => onSelectDir(null)}
+          className={cn(
+            'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1 text-[12px] transition-colors',
+            model.selected == null
+              ? 'border-primary/40 bg-primary/14 font-medium text-primary'
+              : 'border-border/70 text-muted-foreground hover:text-foreground'
+          )}
+        >
+          <span>全部工作区</span>
+          {model.totals.active > 0 ? (
+            <span className="font-mono text-[11px] text-[var(--qb-run)]">{model.totals.active}</span>
+          ) : null}
+          <span className="font-mono text-[11px]">{model.totals.total}</span>
+        </button>
+        {model.dirs.map((d) => {
+          const selected = model.selected === d.path
+          return (
+            <button
+              key={d.path || '__unknown__'}
+              type="button"
+              onClick={() => onSelectDir(d.path)}
+              title={d.path || '未知目录'}
+              className={cn(
+                'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1 text-[12px] transition-colors',
+                selected
+                  ? 'border-primary/40 bg-primary/14 font-medium text-primary'
+                  : 'border-border/70 text-muted-foreground hover:text-foreground'
+              )}
+            >
+              <Folder className={cn('size-3 shrink-0', d.isProject && 'text-primary')} />
+              <span>{d.path ? basename(d.path) : '未知目录'}</span>
+              {d.active > 0 ? (
+                <span className="font-mono text-[11px] text-[var(--qb-run)]">{d.active}</span>
+              ) : null}
+              <span className="font-mono text-[11px]">{d.total}</span>
+            </button>
+          )
+        })}
+      </div>
+
       <nav aria-label="项目目录" className="hidden w-52 shrink-0 flex-col gap-1 overflow-y-auto border-r border-border/60 bg-card/30 p-2.5 md:flex">
         <button
           type="button"

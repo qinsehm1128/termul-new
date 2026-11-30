@@ -758,6 +758,163 @@ pub async fn image(
     }
 }
 
+/// `GET /fs/asset?path=...` — read-only static asset preview (HTML + its
+/// same-directory CSS/JS/images/fonts, up to [`MAX_ASSET_PREVIEW_BYTES`]).
+///
+/// Shares `/fs/image`'s canonical-path project boundary and typed JSON error
+/// envelope (`400/403/404/413`), plus `nosniff`/`no-store` headers. `/fs/read`
+/// keeps its separate 3 MiB text contract.
+pub async fn asset(
+    State(state): State<AppState>,
+    axum::Extension(provenance): axum::Extension<IngressProvenance>,
+    Query(q): Query<PathQuery>,
+) -> axum::response::Response {
+    let path = match resolve_request_path(Path::new(&q.path)) {
+        Ok(path) => path,
+        Err((error, code)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(IpcBody::<()>::err(error, code)),
+            )
+                .into_response()
+        }
+    };
+    if let Some(forbidden) = check_project_boundary::<()>(&state, provenance, &path) {
+        log::warn!(
+            target: "se_manager::web_fs",
+            "operation=asset stable_code=OUTSIDE_PROJECT_ROOT path={}",
+            q.path
+        );
+        return (StatusCode::FORBIDDEN, Json(forbidden)).into_response();
+    }
+    let content_type = asset_content_type(&path);
+    let result = tokio::task::spawn_blocking(move || load_asset(&path)).await;
+    match result {
+        Ok(Ok(bytes)) => (
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_TYPE, content_type),
+                (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (axum::http::header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(error)) => {
+            let (status, message, code) = error.into_parts();
+            log::warn!(
+                target: "se_manager::web_fs",
+                "operation=asset stable_code={} http_status={}",
+                code,
+                status.as_u16()
+            );
+            (status, Json(IpcBody::<()>::err(message, code))).into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(IpcBody::<()>::err(
+                format!("Asset task failed: {error}"),
+                "READ_ERROR",
+            )),
+        )
+            .into_response(),
+    }
+}
+
+/// Maximum bytes served by `GET /fs/asset` (HTML preview resources). `/fs/read`
+/// keeps its own 3 MiB text cap.
+pub const MAX_ASSET_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+
+enum AssetError {
+    NotFound(String),
+    Invalid(String),
+    TooLarge { size: u64, limit: u64 },
+    Read(String),
+}
+
+impl AssetError {
+    fn into_parts(self) -> (StatusCode, String, &'static str) {
+        match self {
+            Self::NotFound(message) => (StatusCode::NOT_FOUND, message, "NOT_FOUND"),
+            Self::Invalid(message) => (StatusCode::BAD_REQUEST, message, "READ_ERROR"),
+            Self::TooLarge { size, limit } => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("asset is {size} bytes; the limit is {limit} bytes"),
+                "FILE_TOO_LARGE",
+            ),
+            Self::Read(message) => (StatusCode::INTERNAL_SERVER_ERROR, message, "READ_ERROR"),
+        }
+    }
+}
+
+fn load_asset(path: &Path) -> Result<Vec<u8>, AssetError> {
+    use std::io::Read;
+
+    let metadata = fs::metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            AssetError::NotFound(format!("asset '{}' does not exist", path.display()))
+        } else {
+            AssetError::Read(error.to_string())
+        }
+    })?;
+    if !metadata.is_file() {
+        return Err(AssetError::Invalid(
+            "asset preview requires a regular file".to_string(),
+        ));
+    }
+    if metadata.len() > MAX_ASSET_PREVIEW_BYTES {
+        return Err(AssetError::TooLarge {
+            size: metadata.len(),
+            limit: MAX_ASSET_PREVIEW_BYTES,
+        });
+    }
+    let file = fs::File::open(path).map_err(|error| AssetError::Read(error.to_string()))?;
+    // take(limit + 1) also enforces the bound if the file grows after stat.
+    let mut bytes = Vec::new();
+    file.take(MAX_ASSET_PREVIEW_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| AssetError::Read(error.to_string()))?;
+    if bytes.len() as u64 > MAX_ASSET_PREVIEW_BYTES {
+        return Err(AssetError::TooLarge {
+            size: bytes.len() as u64,
+            limit: MAX_ASSET_PREVIEW_BYTES,
+        });
+    }
+    Ok(bytes)
+}
+
+/// Content type by file extension; unknown extensions fall back to
+/// `application/octet-stream`.
+fn asset_content_type(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "txt" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "pdf" => "application/pdf",
+        "xml" => "application/xml; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
 /// `GET /fs/info?path=...` — return filesystem metadata for a file or
 /// directory (the web equivalent of the desktop `getFileInfo` facade). Returns
 /// `{ success: true, data: FileInfo }` or `{ success: false, error, code }`
@@ -1458,6 +1615,7 @@ mod tests {
             .route("/fs/browse", axum::routing::get(browse))
             .route("/fs/read", axum::routing::get(read))
             .route("/fs/image", axum::routing::get(image))
+            .route("/fs/asset", axum::routing::get(asset))
             .route("/fs/info", axum::routing::get(info))
             .route("/fs/delete", axum::routing::post(delete))
             .route("/fs/rename", axum::routing::post(rename))
@@ -2623,6 +2781,160 @@ mod tests {
                 assert!(body.success);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn asset_serves_project_files_with_exact_content_types() {
+        let root = TempDir::new("asset-mime");
+        let cases: &[(&str, &str, &[u8])] = &[
+            (
+                "index.html",
+                "text/html; charset=utf-8",
+                b"<html><body>hi</body></html>",
+            ),
+            ("styles.css", "text/css; charset=utf-8", b"body{color:red}"),
+            (
+                "app.js",
+                "application/javascript; charset=utf-8",
+                b"console.log(1)",
+            ),
+            ("data.json", "application/json; charset=utf-8", b"{\"a\":1}"),
+            (
+                "icon.svg",
+                "image/svg+xml",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            ),
+            ("blob.unknown", "application/octet-stream", b"raw-bytes"),
+        ];
+        for (name, mime, bytes) in cases {
+            let file = root.path().join(name);
+            fs::write(&file, bytes).expect("write asset");
+            let uri = format!("/fs/asset?path={}", urlencoding(&file.to_string_lossy()));
+            let response = get_request_from(
+                test_state_with_root(root.path()),
+                &uri,
+                SocketAddr::from(([10, 0, 0, 5], 1234)),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            assert_eq!(response.headers()["content-type"], *mime, "{name}");
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                *bytes,
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn asset_enforces_remote_boundary_and_traversal() {
+        let root = TempDir::new("asset-boundary-root");
+        let outside = TempDir::new("asset-boundary-outside");
+        let secret = outside.path().join("secret.html");
+        fs::write(&secret, "<html>secret</html>").expect("write outside asset");
+
+        let uri = format!("/fs/asset?path={}", urlencoding(&secret.to_string_lossy()));
+        let response = get_request_from(
+            test_state_with_root(root.path()),
+            &uri,
+            SocketAddr::from(([10, 0, 0, 5], 1234)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body: IpcBody<()> = body_as_json(response.into_body()).await;
+        assert_eq!(body.code.as_deref(), Some("OUTSIDE_PROJECT_ROOT"));
+
+        let traversal = root.path().join("..").join("secret.html");
+        let uri = format!(
+            "/fs/asset?path={}",
+            urlencoding(&traversal.to_string_lossy())
+        );
+        let response = get_request_from(
+            test_state_with_root(root.path()),
+            &uri,
+            SocketAddr::from(([10, 0, 0, 5], 1234)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: IpcBody<()> = body_as_json(response.into_body()).await;
+        assert_eq!(body.code.as_deref(), Some("PATH_TRAVERSAL"));
+    }
+
+    #[tokio::test]
+    async fn asset_rejects_oversized_missing_and_directories() {
+        let root = TempDir::new("asset-large");
+        let remote = SocketAddr::from(([10, 0, 0, 5], 1234));
+
+        let large = root.path().join("huge.html");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_ASSET_PREVIEW_BYTES + 1)
+            .unwrap();
+        let uri = format!("/fs/asset?path={}", urlencoding(&large.to_string_lossy()));
+        let response = get_request_from(test_state_with_root(root.path()), &uri, remote).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body: IpcBody<()> = body_as_json(response.into_body()).await;
+        assert_eq!(body.code.as_deref(), Some("FILE_TOO_LARGE"));
+
+        let missing = root.path().join("missing.html");
+        let uri = format!("/fs/asset?path={}", urlencoding(&missing.to_string_lossy()));
+        let response = get_request_from(test_state_with_root(root.path()), &uri, remote).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body: IpcBody<()> = body_as_json(response.into_body()).await;
+        assert_eq!(body.code.as_deref(), Some("NOT_FOUND"));
+
+        let directory = root.path().join("folder.html");
+        fs::create_dir(&directory).unwrap();
+        let uri = format!(
+            "/fs/asset?path={}",
+            urlencoding(&directory.to_string_lossy())
+        );
+        let response = get_request_from(test_state_with_root(root.path()), &uri, remote).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn asset_rejects_remote_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+        let root = TempDir::new("asset-link-root");
+        let outside = TempDir::new("asset-link-outside");
+        fs::write(outside.path().join("secret.html"), b"secret").unwrap();
+        symlink(
+            outside.path().join("secret.html"),
+            root.path().join("escape.html"),
+        )
+        .unwrap();
+        symlink(outside.path(), root.path().join("escape-dir")).unwrap();
+        let remote = SocketAddr::from(([10, 0, 0, 5], 1234));
+        for relative in ["escape.html", "escape-dir/secret.html"] {
+            let uri = format!(
+                "/fs/asset?path={}",
+                urlencoding(&root.path().join(relative).to_string_lossy())
+            );
+            let response = get_request_from(test_state_with_root(root.path()), &uri, remote).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{relative}");
+            let body: IpcBody<()> = body_as_json(response.into_body()).await;
+            assert_eq!(body.code.as_deref(), Some("OUTSIDE_PROJECT_ROOT"));
+        }
+
+        fs::write(root.path().join("safe.css"), b"ok").unwrap();
+        symlink(root.path().join("safe.css"), root.path().join("alias.css")).unwrap();
+        let uri = format!(
+            "/fs/asset?path={}",
+            urlencoding(&root.path().join("alias.css").to_string_lossy())
+        );
+        let response = get_request_from(test_state_with_root(root.path()), &uri, remote).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/css; charset=utf-8"
+        );
     }
 
     /// `/fs/delete` removes a file inside the project root.

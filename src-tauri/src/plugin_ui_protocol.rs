@@ -54,6 +54,18 @@ impl PluginUiSessions {
         }
     }
 
+    /// True only for a tuple issued by `POST /plugins/web/open`. The websocket
+    /// proxy trusts this instead of any client-supplied host or port.
+    pub fn contains(&self, plugin_id: &str, generation: &str, session_id: &str) -> bool {
+        self.0.lock().is_ok_and(|sessions| {
+            sessions.iter().any(|s| {
+                s.plugin_id == plugin_id
+                    && s.generation == generation
+                    && s.session_id == session_id
+            })
+        })
+    }
+
     fn find(&self, route: &Route) -> Option<Session> {
         self.0
             .lock()

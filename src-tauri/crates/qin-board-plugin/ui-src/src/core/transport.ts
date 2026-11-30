@@ -13,6 +13,42 @@ export interface EndpointInfo {
   token: string
 }
 
+export interface LocationLike {
+  protocol: string
+  pathname: string
+  host: string
+}
+
+/** Same-origin host proxy prefix issued for this view: `/plugin-ui/{id}/{gen}/{session}`. */
+const REMOTE_UI_PREFIX = /^\/plugin-ui\/([^/]+)\/([^/]+)\/([^/]+)/
+
+/**
+ * Resolves the sidecar websocket URL.
+ *
+ * - `se-plugin://` (desktop Tauri) or any non-HTTP origin keeps the local
+ *   `invoke('endpoint')` → `ws://127.0.0.1:{port}/?token=…` path.
+ * - A browser served over HTTP(S) under `/plugin-ui/{id}/{gen}/{session}` talks
+ *   to the host's same-origin reverse proxy `/plugin-ui-ws/{id}/{gen}/{session}`;
+ *   no loopback port or token crosses to the client.
+ */
+export function resolveSocketUrl(
+  locationLike: LocationLike,
+  endpoint: EndpointInfo | null
+): string | null {
+  const remote = locationLike.protocol === 'http:' || locationLike.protocol === 'https:'
+  if (remote) {
+    const match = REMOTE_UI_PREFIX.exec(locationLike.pathname)
+    if (match) {
+      const wsProtocol = locationLike.protocol === 'https:' ? 'wss:' : 'ws:'
+      return `${wsProtocol}//${locationLike.host}/plugin-ui-ws/${match[1]}/${match[2]}/${match[3]}`
+    }
+  }
+  if (endpoint) {
+    return `ws://127.0.0.1:${endpoint.port}/?token=${encodeURIComponent(endpoint.token)}`
+  }
+  return null
+}
+
 export interface Transport {
   readonly state: ConnectionState
   readonly detail: Record<string, unknown> | null
@@ -255,11 +291,12 @@ export function createTransport(deps: {
   }
 
   function openSocket(my: number) {
-    if (!endpoint) return
+    const url = resolveSocketUrl(window.location, endpoint)
+    if (!url) return
     setState('connecting', { attempt })
     let sock: WebSocket
     try {
-      sock = new WS(`ws://127.0.0.1:${endpoint.port}/?token=${encodeURIComponent(endpoint.token)}`)
+      sock = new WS(url)
     } catch (error: any) {
       scheduleReconnect(my, (error && error.message) || 'WebSocket 创建失败')
       return
@@ -301,6 +338,13 @@ export function createTransport(deps: {
     const fresh = opts.refetch || !endpoint
     setState(fresh ? 'endpoint' : 'connecting')
     teardownSocket('重新连接')
+    // A browser served through the host proxy has no loopback endpoint to ask
+    // for: the same-origin `/ws` route already carries the authorization.
+    if (resolveSocketUrl(window.location, null)) {
+      if (my !== gen) return
+      openSocket(my)
+      return
+    }
     try {
       endpoint = await fetchEndpoint(invoke, {
         tries: fresh ? ENDPOINT_TRIES : 1,

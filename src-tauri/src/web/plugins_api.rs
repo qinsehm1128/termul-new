@@ -10,16 +10,21 @@ use crate::core::PluginServiceHandle;
 use crate::plugin_ui_protocol::{respond_web, web_session_url, PluginUiSessions};
 use axum::{
     body::Body,
-    extract::{Extension, Json, Request},
+    extract::{
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+        Extension, FromRequestParts, Json, Path, Request,
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
 };
+use futures::{SinkExt, StreamExt};
 use se_plugin_protocol::*;
 use serde::{de::DeserializeOwned, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::Arc;
+use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 
 /// `None` is the standalone `se-server` and a desktop that has not started a
 /// Plugin Core; routes degrade to `PLUGIN_CORE_UNAVAILABLE`.
@@ -340,6 +345,187 @@ async fn plugin_ui(
 }
 
 // ---------------------------------------------------------------------------
+// PluginUi websocket proxy: same-origin `/ws` for the loopback sidecar
+// ---------------------------------------------------------------------------
+
+/// The plugin's `endpoint` command result, as emitted by the native side.
+#[derive(serde::Deserialize)]
+struct EndpointReply {
+    ready: bool,
+    port: u16,
+    token: String,
+}
+
+fn endpoint_target(value: Value) -> Option<(u16, String)> {
+    let reply: CommandReply = serde_json::from_value(value).ok()?;
+    let endpoint: EndpointReply = serde_json::from_value(reply.result).ok()?;
+    if !endpoint.ready
+        || endpoint.port == 0
+        || endpoint.token.is_empty()
+        || endpoint.token.len() > 512
+    {
+        return None;
+    }
+    Some((endpoint.port, endpoint.token))
+}
+
+/// Proxies one browser websocket to the plugin's loopback sidecar.
+///
+/// The destination is never client-controlled: it is resolved from the tracked
+/// session tuple through the plugin's own `endpoint` command, which can only
+/// report `127.0.0.1`. The per-launch token stays server-side and is never
+/// logged.
+async fn plugin_ui_ws(
+    Extension(plugins): Extension<PluginService>,
+    Extension(sessions): Extension<Arc<PluginUiSessions>>,
+    Path((plugin_id, generation, session_id)): Path<(String, String, String)>,
+    request: Request,
+) -> Response {
+    if !sessions.contains(&plugin_id, &generation, &session_id) {
+        // Only tuples issued through `POST /plugins/web/open` may open a tunnel.
+        log::warn!(
+            target: "se_manager::web::plugins",
+            "operation=plugin_ui_ws stable_code=session_not_found"
+        );
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(service) = plugins.as_ref() else {
+        log_failure("plugin_ui_ws", PLUGIN_CORE_UNAVAILABLE);
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(client) = service.client() else {
+        log_failure("plugin_ui_ws", PLUGIN_CORE_UNAVAILABLE);
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let command_request = json!({
+        "id": plugin_id,
+        "generation": generation,
+        "commandId": "endpoint",
+        "args": {},
+    });
+    let target = match client.request(METHOD_COMMAND, command_request).await {
+        Ok(value) => endpoint_target(value),
+        Err(error) => {
+            log_failure("plugin_ui_ws_endpoint", &error.code);
+            None
+        }
+    };
+    let Some((port, token)) = target else {
+        log::warn!(
+            target: "se_manager::web::plugins",
+            "operation=plugin_ui_ws stable_code=endpoint_unavailable"
+        );
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    // `port` is a validated u16 from Core; the origin is always loopback.
+    let Ok(mut url) = url::Url::parse(&format!("ws://127.0.0.1:{port}/")) else {
+        log::warn!(
+            target: "se_manager::web::plugins",
+            "operation=plugin_ui_ws stable_code=upstream_url_invalid"
+        );
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    url.query_pairs_mut().append_pair("token", &token);
+    let upstream = match tokio_tungstenite::connect_async(url.as_str()).await {
+        Ok((stream, _)) => stream,
+        Err(_) => {
+            log::warn!(
+                target: "se_manager::web::plugins",
+                "operation=plugin_ui_ws stable_code=upstream_connect_failed"
+            );
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+    log::info!(
+        target: "se_manager::web::plugins",
+        "operation=plugin_ui_ws stable_code=connected"
+    );
+    // Extract last: a plain asset GET on the shared wildcard route never sets
+    // upgrade state, and only `/ws` rewrites here.
+    let (mut parts, _) = request.into_parts();
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(ws) => ws,
+        Err(rejection) => return rejection.into_response(),
+    };
+    ws.on_upgrade(move |client| relay_plugin_ws(client, upstream))
+}
+
+fn client_frame_to_upstream(message: WsMessage) -> UpstreamMessage {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    match message {
+        WsMessage::Text(text) => UpstreamMessage::Text(text.as_str().into()),
+        WsMessage::Binary(bytes) => UpstreamMessage::Binary(bytes.to_vec().into()),
+        WsMessage::Ping(payload) => UpstreamMessage::Ping(payload.to_vec().into()),
+        WsMessage::Pong(payload) => UpstreamMessage::Pong(payload.to_vec().into()),
+        WsMessage::Close(frame) => UpstreamMessage::Close(frame.map(|frame| {
+            tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: CloseCode::from(u16::from(frame.code)),
+                reason: frame.reason.as_str().into(),
+            }
+        })),
+    }
+}
+
+fn upstream_frame_to_client(message: UpstreamMessage) -> Option<WsMessage> {
+    use axum::extract::ws::{CloseCode, CloseFrame};
+    match message {
+        UpstreamMessage::Text(text) => Some(WsMessage::Text(text.as_str().into())),
+        UpstreamMessage::Binary(bytes) => Some(WsMessage::Binary(bytes.to_vec().into())),
+        UpstreamMessage::Ping(payload) => Some(WsMessage::Ping(payload.to_vec().into())),
+        UpstreamMessage::Pong(payload) => Some(WsMessage::Pong(payload.to_vec().into())),
+        UpstreamMessage::Close(frame) => Some(WsMessage::Close(frame.map(|frame| CloseFrame {
+            code: CloseCode::from(u16::from(frame.code)),
+            reason: frame.reason.as_str().into(),
+        }))),
+        // Raw frames are never yielded while reading.
+        UpstreamMessage::Frame(_) => None,
+    }
+}
+
+/// Full-duplex frame relay; exits cleanly when either side closes.
+async fn relay_plugin_ws(
+    client: WebSocket,
+    upstream: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) {
+    let (mut client_tx, mut client_rx) = client.split();
+    let (mut upstream_tx, mut upstream_rx) = upstream.split();
+    loop {
+        tokio::select! {
+            incoming = client_rx.next() => {
+                let Some(Ok(message)) = incoming else { break };
+                let closing = matches!(message, WsMessage::Close(_));
+                if upstream_tx.send(client_frame_to_upstream(message)).await.is_err() {
+                    break;
+                }
+                if closing {
+                    break;
+                }
+            }
+            incoming = upstream_rx.next() => {
+                let Some(Ok(message)) = incoming else { break };
+                let closing = matches!(message, UpstreamMessage::Close(_));
+                if let Some(message) = upstream_frame_to_client(message) {
+                    if client_tx.send(message).await.is_err() {
+                        break;
+                    }
+                }
+                if closing {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = client_tx.close().await;
+    let _ = upstream_tx.close().await;
+    log::info!(
+        target: "se_manager::web::plugins",
+        "operation=plugin_ui_ws stable_code=closed"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Route table
 // ---------------------------------------------------------------------------
 
@@ -373,7 +559,15 @@ pub fn routes() -> Router<AppState> {
         RemoteRouteClass::PluginsManage,
     );
     let ui = classified_routes(
-        Router::<AppState>::new().route("/plugin-ui/{*rest}", get(plugin_ui).head(plugin_ui)),
+        // A dedicated prefix avoids matchit's wildcard/parameter sibling
+        // conflict with `/plugin-ui/{*rest}`; the browser resolves it in
+        // `resolveSocketUrl`.
+        Router::<AppState>::new()
+            .route(
+                "/plugin-ui-ws/{plugin_id}/{generation}/{session_id}",
+                get(plugin_ui_ws),
+            )
+            .route("/plugin-ui/{*rest}", get(plugin_ui).head(plugin_ui)),
         RemoteRouteClass::PluginUi,
     );
     plugins.merge(manage).merge(ui)
@@ -399,15 +593,37 @@ mod tests {
     }
 
     fn build_app(plugins: PluginService) -> (Router, Arc<RemoteAccessAuthority>) {
+        let (router, authority, _) = build_app_with_sessions(plugins);
+        (router, authority)
+    }
+
+    fn build_app_with_sessions(
+        plugins: PluginService,
+    ) -> (Router, Arc<RemoteAccessAuthority>, Arc<PluginUiSessions>) {
         let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
         authority.adopt_or_issue_desktop_credential(None).unwrap();
         let sessions = Arc::new(PluginUiSessions::default());
         let router = routes()
             .layer(Extension(Arc::clone(&authority)))
             .layer(Extension(plugins))
-            .layer(Extension(sessions))
+            .layer(Extension(Arc::clone(&sessions)))
             .with_state(state());
-        (router, authority)
+        (router, authority, sessions)
+    }
+
+    fn opened_session() -> WebOpenReply {
+        WebOpenReply {
+            boot_id: "boot".into(),
+            plugin_id: "org.qincode.board".into(),
+            view_id: "qin-board".into(),
+            generation: "11111111-1111-4111-8111-111111111111".into(),
+            session_id: "abcdef01-2345-4678-89ab-cdef01234567".into(),
+            nonce: "nonce".into(),
+            package_digest: "digest".into(),
+            entry: "index.html".into(),
+            allow: vec![],
+            shim_version: 1,
+        }
     }
 
     fn paired(authority: &RemoteAccessAuthority, scopes: Vec<&str>) -> String {
@@ -437,6 +653,22 @@ mod tests {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
         builder.body(AxumBody::from("{}")).unwrap()
+    }
+
+    /// `WebSocketUpgrade` rejects before the handler unless the upgrade
+    /// handshake headers are present.
+    fn ws_request(uri: &str, bearer: Option<&str>) -> HttpRequest<AxumBody> {
+        let mut builder = HttpRequest::builder()
+            .method("GET")
+            .uri(uri)
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        builder.body(AxumBody::empty()).unwrap()
     }
 
     async fn json_body(response: Response) -> Value {
@@ -534,5 +766,49 @@ mod tests {
             .unwrap();
         // PluginUi requires no bearer; with no Core/session it is a plain 404.
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn plugin_ui_ws_refuses_sessions_never_opened_through_the_web_route() {
+        let (app, authority, sessions) = build_app_with_sessions(None);
+        let token = paired(&authority, vec!["view"]);
+        // A real, live tuple exists, but the request forges the generation.
+        sessions.insert(&opened_session()).unwrap();
+        let response = app
+            .oneshot(ws_request(
+                "/plugin-ui-ws/org.qincode.board/22222222-2222-4222-8222-222222222222/abcdef01-2345-4678-89ab-cdef01234567",
+                Some(&token),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // No session at all is rejected before any Core call.
+        let (app, authority, _) = build_app_with_sessions(None);
+        let token = paired(&authority, vec!["view"]);
+        let response = app
+            .oneshot(ws_request(
+                "/plugin-ui-ws/org.qincode.board/11111111-1111-4111-8111-111111111111/abcdef01-2345-4678-89ab-cdef01234567",
+                Some(&token),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn plugin_ui_ws_routes_tracked_sessions_to_the_endpoint_handler() {
+        let (app, authority, sessions) = build_app_with_sessions(None);
+        let token = paired(&authority, vec!["view"]);
+        sessions.insert(&opened_session()).unwrap();
+        let response = app
+            .oneshot(ws_request(
+                "/plugin-ui-ws/org.qincode.board/11111111-1111-4111-8111-111111111111/abcdef01-2345-4678-89ab-cdef01234567",
+                Some(&token),
+            ))
+            .await
+            .unwrap();
+        // Reached the ws handler (Core unavailable), not the asset wildcard (404).
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

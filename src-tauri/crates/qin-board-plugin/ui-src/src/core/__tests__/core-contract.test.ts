@@ -10,7 +10,7 @@ import {
 } from '../board-model'
 import { createChatModel, groupChatItems } from '../chat-model'
 import { buildSlashSections } from '../slash'
-import type { Transport } from '../transport'
+import { resolveSocketUrl, type Transport } from '../transport'
 
 function makeMockTransport() {
   const listeners = new Map<string, Set<(...args: any[]) => void>>()
@@ -248,5 +248,44 @@ describe('qin-board v0.2 core contracts', () => {
       commands: []
     })
     expect(effSec[0].items.some((i) => i.value === 'high')).toBe(true)
+  })
+
+  it('resolves socket urls for desktop, http proxy and https proxy', () => {
+    const endpoint = { port: 4321, token: 'a b&c' }
+    // Desktop custom protocol keeps the loopback sidecar with its token.
+    expect(
+      resolveSocketUrl(
+        {
+          protocol: 'se-plugin:',
+          pathname: '/org.qincode.board/gen/sess/index.html',
+          host: 'localhost'
+        },
+        endpoint
+      )
+    ).toBe('ws://127.0.0.1:4321/?token=a%20b%26c')
+
+    // LAN browser talks to the host's same-origin proxy, no port/token.
+    expect(
+      resolveSocketUrl(
+        {
+          protocol: 'http:',
+          pathname: '/plugin-ui/org.qincode.board/gen/sess/index.html',
+          host: '192.168.1.5:8787'
+        },
+        null
+      )
+    ).toBe('ws://192.168.1.5:8787/plugin-ui-ws/org.qincode.board/gen/sess')
+
+    // Tailnet HTTPS upgrades the proxy socket to wss.
+    expect(
+      resolveSocketUrl(
+        {
+          protocol: 'https:',
+          pathname: '/plugin-ui/org.qincode.board/gen/sess/ui/index.html',
+          host: 'box.tailnet.ts.net'
+        },
+        endpoint
+      )
+    ).toBe('wss://box.tailnet.ts.net/plugin-ui-ws/org.qincode.board/gen/sess')
   })
 })

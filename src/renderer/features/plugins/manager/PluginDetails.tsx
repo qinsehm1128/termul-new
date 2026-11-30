@@ -42,6 +42,11 @@ export function PluginDetails({
     plugin.manifest.contributes.views.find((view) => view.location === 'sidebar')?.icon
   )
   const unavailable = disabled || lifecyclePending(plugin)
+  // `manage`-capable host state (config, lifecycle, processes) is desktop-only;
+  // a paired browser/phone keeps read-only detail and web-view interaction.
+  const tabs = manageable
+    ? (['overview', 'settings', 'contributions', 'services', 'processes'] as const)
+    : (['overview', 'contributions', 'services'] as const)
   const metadata = [
     [t('manager.identifier'), plugin.id],
     [t('manager.version'), plugin.manifest.version],
@@ -74,13 +79,11 @@ export function PluginDetails({
         className="p-5"
       >
         <TabsList aria-label={t('manager.detailTabs')} className="h-auto flex-wrap justify-start">
-          {(['overview', 'settings', 'contributions', 'services', 'processes'] as const).map(
-            (tab) => (
-              <TabsTrigger key={tab} value={tab}>
-                {t(`manager.tabs.${tab}`)}
-              </TabsTrigger>
-            )
-          )}
+          {tabs.map((tab) => (
+            <TabsTrigger key={tab} value={tab}>
+              {t(`manager.tabs.${tab}`)}
+            </TabsTrigger>
+          ))}
         </TabsList>
         <TabsContent value="overview" className="space-y-5 pt-3">
           <p className="text-sm leading-relaxed text-muted-foreground">
@@ -101,7 +104,7 @@ export function PluginDetails({
                   {t('manager.lastError')}: {plugin.lastError.code}: {plugin.lastError.message}
                 </p>
               )}
-              {(plugin.state === 'quarantined' || plugin.state === 'failed') && (
+              {(plugin.state === 'quarantined' || plugin.state === 'failed') && manageable && (
                 <Button variant="outline" size="sm" disabled={unavailable} onClick={onRetry}>
                   <RefreshCw size={14} aria-hidden="true" />
                   {t('manager.retry')}
@@ -142,34 +145,38 @@ export function PluginDetails({
             </div>
           ) : null}
         </TabsContent>
-        <TabsContent
-          value="settings"
-          forceMount={settingsVisited ? true : undefined}
-          hidden={tab !== 'settings'}
-          className="pt-3"
-        >
-          {connected && plugin.state === 'active' ? (
-            <fieldset disabled={disabled} className="min-w-0">
-              <legend className="sr-only">{t('settings.title')}</legend>
-              <PluginSettingsForm pluginId={plugin.id} />
-            </fieldset>
-          ) : (
-            <p className="text-sm text-muted-foreground">{t('manager.settingsUnavailable')}</p>
-          )}
-        </TabsContent>
+        {manageable ? (
+          <TabsContent
+            value="settings"
+            forceMount={settingsVisited ? true : undefined}
+            hidden={tab !== 'settings'}
+            className="pt-3"
+          >
+            {connected && plugin.state === 'active' ? (
+              <fieldset disabled={disabled} className="min-w-0">
+                <legend className="sr-only">{t('settings.title')}</legend>
+                <PluginSettingsForm pluginId={plugin.id} />
+              </fieldset>
+            ) : (
+              <p className="text-sm text-muted-foreground">{t('manager.settingsUnavailable')}</p>
+            )}
+          </TabsContent>
+        ) : null}
         <TabsContent value="contributions" className="pt-3">
           <PluginContributions plugin={plugin} connected={connected} />
         </TabsContent>
         <TabsContent value="services" className="pt-3">
           <PluginServices plugin={plugin} plugins={plugins} connected={connected} />
         </TabsContent>
-        <TabsContent value="processes" className="mt-6">
-          <PluginProcesses
-            plugin={plugin}
-            connected={connected}
-            disabled={disabled || lifecyclePending(plugin)}
-          />
-        </TabsContent>
+        {manageable ? (
+          <TabsContent value="processes" className="mt-6">
+            <PluginProcesses
+              plugin={plugin}
+              connected={connected}
+              disabled={disabled || lifecyclePending(plugin)}
+            />
+          </TabsContent>
+        ) : null}
       </Tabs>
       <div className="mx-5 mb-5 flex items-start gap-2 rounded-md border border-border bg-muted/30 p-3 text-xs leading-relaxed text-muted-foreground">
         <ShieldAlert size={16} className="mt-0.5 shrink-0" aria-hidden="true" />

@@ -37,6 +37,13 @@ function makeRequestId(): string {
   return `qin-board-${typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`}`
 }
 
+/** Phone layout default: the Todo drawer starts closed so the chat keeps its width. */
+function isMobileViewport(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 767px)').matches
+    : false
+}
+
 export function App() {
   const se = window.se
   const [standaloneError, setStandaloneError] = useState<string | null>(
@@ -55,7 +62,7 @@ export function App() {
   const [prefs, setPrefs] = useState<BoardPrefs>({
     dir: null,
     filter: 'all',
-    todoOpen: true,
+    todoOpen: !isMobileViewport(),
     commander: { ...DEFAULT_COMMANDER_CONFIG }
   })
   const [commanderLaunching, setCommanderLaunching] = useState(false)
@@ -509,7 +516,7 @@ export function App() {
           const loaded: BoardPrefs = {
             dir: typeof v.dir === 'string' || v.dir === null ? (v.dir as string | null) : null,
             filter: v.filter === 'active' || v.filter === 'all' ? v.filter : 'all',
-            todoOpen: typeof v.todoOpen === 'boolean' ? v.todoOpen : true,
+            todoOpen: typeof v.todoOpen === 'boolean' ? v.todoOpen : !isMobileViewport(),
             commander: normalizeCommanderConfig(v.commander)
           }
           prefsRef.current = loaded
@@ -863,8 +870,8 @@ export function App() {
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
       {/* Top Navigation Bar */}
-      <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border/60 bg-card/65 px-3.5">
-        <div className="flex items-center gap-2.5">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-card/65 px-3.5 py-2 sm:h-11 sm:flex-nowrap sm:gap-3 sm:py-0">
+        <div className="order-1 flex min-w-0 items-center gap-2.5">
           {page === 'chat' ? (
             <button
               type="button"
@@ -893,8 +900,8 @@ export function App() {
         </div>
 
         {page === 'board' ? (
-          <div className="flex min-w-0 flex-1 items-center justify-center gap-2">
-            <div className="relative flex w-full max-w-xs items-center">
+          <div className="order-3 flex w-full min-w-0 items-center gap-2 sm:order-2 sm:w-auto sm:flex-1 sm:justify-center">
+            <div className="relative flex w-full min-w-0 items-center sm:max-w-xs">
               <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
               <input
                 type="search"
@@ -931,10 +938,10 @@ export function App() {
             </div>
           </div>
         ) : (
-          <div className="flex-1" />
+          <div className="order-3 hidden flex-1 sm:block" />
         )}
 
-        <div className="flex items-center gap-2">
+        <div className="order-2 flex shrink-0 items-center gap-2 sm:order-3">
           {lastRefresh ? (
             <span className="hidden text-[11px] text-muted-foreground sm:inline">{relTime(lastRefresh)}</span>
           ) : null}

@@ -213,7 +213,7 @@ export function PromptComposer({
   let cursor = 0
 
   return (
-    <footer className="shrink-0 border-t border-border/60 bg-background/90 px-4 py-3 backdrop-blur-sm">
+    <footer className="shrink-0 border-t border-border/60 bg-background/90 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-sm">
       <div className="relative mx-auto max-w-3xl">
         {flatEntries.length > 0 ? (
           <div
@@ -294,7 +294,7 @@ export function PromptComposer({
                   setSlashDismissed(false)
                   textareaRef.current?.focus()
                 }}
-                className="inline-flex size-7 items-center justify-center rounded-lg border border-border/70 bg-secondary/40 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-40"
+                className="inline-flex size-9 items-center justify-center rounded-lg border border-border/70 bg-secondary/40 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-40 sm:size-7"
                 title="斜线命令与技能 (/)"
                 aria-label="斜线命令与技能"
               >
@@ -331,7 +331,7 @@ export function PromptComposer({
                   <button
                     type="button"
                     disabled={disabled}
-                    className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-40"
+                    className="inline-flex size-9 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-40 sm:size-7"
                     title="会话操作"
                     aria-label="会话操作"
                   >
@@ -399,7 +399,7 @@ export function PromptComposer({
                 <button
                   type="button"
                   onClick={onStop}
-                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-destructive/15 px-2.5 text-[12px] font-medium text-destructive transition-colors hover:bg-destructive/25"
+                  className="inline-flex h-9 items-center gap-1 rounded-lg bg-destructive/15 px-2.5 text-[12px] font-medium text-destructive transition-colors hover:bg-destructive/25 sm:h-7"
                   title="停止当前生成"
                 >
                   <Square className="size-3 fill-current" />
@@ -411,7 +411,7 @@ export function PromptComposer({
                 type="button"
                 disabled={disabled || !text.trim()}
                 onClick={submit}
-                className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2.5 text-[12px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-35"
+                className="inline-flex h-9 items-center gap-1 rounded-lg bg-primary px-2.5 text-[12px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-35 sm:h-7"
                 title={busy ? '排队追加发送' : '发送 (Enter)'}
               >
                 <ArrowUp className="size-3.5" />

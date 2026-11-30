@@ -52,7 +52,7 @@ function TodoDrawer({
   return (
     <aside
       aria-label="任务清单"
-      className="flex w-72 shrink-0 flex-col border-l border-border/60 bg-card/45"
+      className="fixed inset-y-0 right-0 z-40 flex w-[min(86vw,320px)] shrink-0 flex-col border-l border-border/60 bg-card shadow-2xl md:static md:w-72 md:shadow-none"
     >
       <div className="flex items-center justify-between border-b border-border/50 px-3.5 py-2.5">
         <div className="flex items-center gap-2 text-[12.5px] font-semibold">
@@ -425,7 +425,16 @@ export function ChatView({
         />
       </section>
 
-      {todoOpen ? <TodoDrawer todos={todos} error={todoError} onClose={onToggleTodo} /> : null}
+      {todoOpen ? (
+        <>
+          <div
+            aria-hidden="true"
+            onClick={onToggleTodo}
+            className="fixed inset-0 z-30 bg-background/60 backdrop-blur-[1px] md:hidden"
+          />
+          <TodoDrawer todos={todos} error={todoError} onClose={onToggleTodo} />
+        </>
+      ) : null}
     </main>
   )
 }
