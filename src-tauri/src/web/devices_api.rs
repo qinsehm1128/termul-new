@@ -148,9 +148,11 @@ async fn remote_transport(
         return respond(Err(RemoteAuthError::Provisioning));
     };
     let host_id = authority.host_id().map_err(DeviceApiError)?;
+    let desc = descriptor_json(&handle.descriptor());
     Ok(Json(serde_json::json!({
         "success": true,
-        "data": descriptor_json(&handle.descriptor()),
+        "data": desc.clone(),
+        "transport": desc,
         "hostId": host_id,
     })))
 }

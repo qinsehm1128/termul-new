@@ -65,8 +65,16 @@ struct HostTransportClient: Sendable {
     }
 
     nonisolated static func decode(_ data: Data) -> SeWireTransportDescriptor? {
-        // Either the descriptor at the top level, or `{ transport: {...} }`.
+        // Accept top-level descriptor, `{ data: {...} }` (IpcResult envelope),
+        // or `{ transport / transportDescriptor: {...} }`.
         if let descriptor = try? JSONDecoder().decode(SeWireTransportDescriptor.self, from: data), descriptor.isUsable {
+            return descriptor
+        }
+        if let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let wrapped = body["data"],
+           let payload = try? JSONSerialization.data(withJSONObject: wrapped),
+           let descriptor = try? JSONDecoder().decode(SeWireTransportDescriptor.self, from: payload),
+           descriptor.isUsable {
             return descriptor
         }
         return HostIdentityClient.decodeTransport(data)

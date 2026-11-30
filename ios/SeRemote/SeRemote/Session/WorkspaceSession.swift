@@ -329,6 +329,7 @@ final class WorkspaceSession {
                     try await transport.connect()
                     return true
                 } catch {
+                    HostLog.session.error("QUIC connect failed before fallback: \(String(describing: error), privacy: .public)")
                     return false
                 }
             }
