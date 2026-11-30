@@ -20,14 +20,23 @@ enum PluginBrowserPolicy {
     // MARK: - Bootstrap URL
 
     /// The first URL the browser loads: the paired origin's root with the
-    /// credential and the plugins route in the fragment.
+    /// credential and a route in the fragment.
     ///
     /// The token is percent-encoded with unreserved characters only. The fragment
     /// grammar splits on `&` and `=`, and the renderer reads it with
     /// `URLSearchParams` (where a bare `+` means a space), so `&`, `=`, `#`, `+`,
     /// `%` and spaces must never reach it raw. `nil` means the caller has no usable
     /// credential or origin and should show the pairing state instead of loading.
-    nonisolated static func bootstrapURL(origin: URL, token: String?) -> URL? {
+    ///
+    /// `route` defaults to the plugin list so existing callers keep their URL.
+    /// Anything that is not `/plugins` or one of its sub-routes is sanitized back
+    /// to `/plugins`, which keeps a stale/hostile route from leaving the plugin
+    /// surface.
+    nonisolated static func bootstrapURL(
+        origin: URL,
+        token: String?,
+        route: String = pluginsRoute
+    ) -> URL? {
         guard let token, !token.isEmpty else { return nil }
         guard let scheme = origin.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
         guard let host = origin.host(), !host.isEmpty else { return nil }
@@ -39,10 +48,66 @@ enum PluginBrowserPolicy {
         components.user = nil
         guard var base = components.url?.absoluteString else { return nil }
         while base.hasSuffix("/") { base.removeLast() }
-        let fragment = "access_token=\(encodedToken(token))&route=\(pluginsRoute)"
+        let fragment = "access_token=\(encodedToken(token))&route=\(encodedRoute(sanitizedRoute(route)))"
         // Build the string by hand: assigning `fragment` via URLComponents
         // would re-encode the already valid `%XX` escapes.
         return URL(string: "\(base)/#\(fragment)")
+    }
+
+    /// Keep a route inside the plugin surface: `/plugins` itself or a
+    /// `/plugins/...` sub-route. Query strings and fragments are dropped (the
+    /// credential fragment owns the `&`/`=` grammar) and anything else — an
+    /// external host, a `..` traversal, a command-like scheme — falls back to
+    /// the plugin list.
+    nonisolated static func sanitizedRoute(_ raw: String?) -> String {
+        guard let raw else { return pluginsRoute }
+        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return pluginsRoute }
+
+        // A hash route (`#/plugins/...`) is accepted when the path in front of
+        // it is empty: some shells only change the fragment.
+        if let hashIndex = candidate.firstIndex(of: "#") {
+            let hash = String(candidate[candidate.index(after: hashIndex)...])
+            let pathPart = String(candidate[..<hashIndex])
+            if hash.hasPrefix(pluginsRoute), pathPart.isEmpty || pathPart == "/" {
+                candidate = hash
+            } else {
+                candidate = pathPart
+            }
+        }
+        if let queryIndex = candidate.firstIndex(of: "?") {
+            candidate = String(candidate[..<queryIndex])
+        }
+
+        guard candidate.hasPrefix("/"),
+              !candidate.contains("&"),
+              !candidate.contains("="),
+              !candidate.contains("#"),
+              !candidate.contains(" "),
+              !candidate.contains("..")
+        else { return pluginsRoute }
+        if candidate == pluginsRoute { return pluginsRoute }
+        guard candidate.hasPrefix(pluginsRoute + "/") else { return pluginsRoute }
+        return candidate
+    }
+
+    /// Percent-encode a route for the credential fragment. Only the characters
+    /// that cannot break the `access_token=...&route=...` grammar survive raw.
+    nonisolated static func encodedRoute(_ route: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~/")
+        return route.addingPercentEncoding(withAllowedCharacters: allowed) ?? pluginsRoute
+    }
+
+    /// Stable, non-secret fingerprint of a credential, for view identities that
+    /// must change when the bearer rotates without ever carrying the secret.
+    nonisolated static func tokenFingerprint(_ token: String) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in token.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        return String(hash, radix: 16)
     }
 
     /// RFC 3986 unreserved characters: letters, digits, `-._~`.

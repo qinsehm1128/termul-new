@@ -561,6 +561,17 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn web_session_lease_is_thirty_minutes_and_expires_without_sleeping() {
+        assert_eq!(WEB_SESSION_LEASE_MS, 30 * 60 * 1_000);
+        let (mut hub, id) = make_hub();
+        // Age the session just past the lease instead of sleeping for 30 minutes.
+        hub.sessions.get_mut(&id).unwrap().touched = Instant::now()
+            .checked_sub(Duration::from_millis(WEB_SESSION_LEASE_MS + 1))
+            .unwrap();
+        assert_eq!(hub.get(&id).err().unwrap().code, PLUGIN_UI_SESSION_EXPIRED);
+        assert!(hub.sessions.is_empty());
+    }
+    #[test]
     fn web_session_revokes_with_generation() {
         let (mut hub, id) = make_hub();
         let session = hub.get(&id).unwrap();

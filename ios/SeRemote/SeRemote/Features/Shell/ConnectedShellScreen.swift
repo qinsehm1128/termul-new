@@ -18,10 +18,15 @@ struct ConnectedShellScreen: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.duoVerticalEdge) private var duoVerticalEdge
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var navigation = ShellNavigationState()
     @State private var hub = TerminalsHubStore()
     @State private var terminalModel: TerminalWorkbenchModel
+    /// One live `WKWebView` for the connected host: it survives tab switches,
+    /// background stays and process terminations, and it is never rebuilt by a
+    /// throwaway cover. Owned by the shell, so it lives as long as the session.
+    @State private var pluginStore = PluginWebViewStore()
 
     @State private var showsNeeds = false
     @State private var showsCommand = false
@@ -64,6 +69,17 @@ struct ConnectedShellScreen: View {
     private var hostName: String { link.title }
     private var workbenchVisible: Bool { navigation.workbenchVisible }
     private var themeIcon: SeIcon { mode == .night ? .moon : .sun }
+
+    /// The bearer the plugin web app bootstraps with. Read from the live link
+    /// first: a re-paired record rotates `pairingToken` before the session is
+    /// rebuilt, and the old session bearer must never win.
+    private var pluginToken: String? { link.pairingToken ?? session.credentials.bearer }
+
+    /// Plugins are host-scoped: the link's `view` + `plugins.use` grant decides
+    /// the tab, independent of any open terminal.
+    private var pluginsEntryEnabled: Bool {
+        PluginBrowserPolicy.entryEnabled(isRevoked: link.isRevoked, scopes: link.scopes)
+    }
 
     /// Settings' Back target: the last real tab the user was on, never
     /// Settings itself, falling back to Terminals.
@@ -262,6 +278,10 @@ struct ConnectedShellScreen: View {
                     showsCommand = false
                     openProject(projectID)
                 },
+                onOpenPlugins: {
+                    showsCommand = false
+                    navigation.select(.plugins)
+                },
                 onClose: { showsCommand = false }
             )
             .background(palette.canvas.ignoresSafeArea())
@@ -276,6 +296,13 @@ struct ConnectedShellScreen: View {
             // it so no first responder survives in an opacity-0 view.
             session.terminalSurfaceVisible = visible
             if !visible { session.dismissTerminalKeyboard() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Returning from the Home Screen re-attaches the cached web view.
+            // A healthy page only gets a resume event; a blank or dead one is
+            // silently re-bootstrapped on the last plugin route.
+            guard phase == .active else { return }
+            pluginStore.handleForegroundResume()
         }
         .onChange(of: session.phase) { _, phase in
             guard phase == .connected else { return }
@@ -544,6 +571,22 @@ struct ConnectedShellScreen: View {
             .badge(needSummary.total)
 
             Tab(
+                SidebarDestination.plugins.title,
+                systemImage: SidebarDestination.plugins.systemImage,
+                value: SidebarDestination.plugins
+            ) {
+                // One persistent surface: the store keeps the same WKWebView
+                // alive across every tab switch, so this tab is the only place
+                // the plugin app is ever mounted.
+                PluginBrowserScreen(
+                    origin: session.origin,
+                    token: pluginToken,
+                    store: pluginStore,
+                    entryEnabled: pluginsEntryEnabled
+                )
+            }
+
+            Tab(
                 SidebarDestination.tools.title,
                 systemImage: SidebarDestination.tools.systemImage,
                 value: SidebarDestination.tools
@@ -556,6 +599,9 @@ struct ConnectedShellScreen: View {
                     onOpenDrawer: { showsDrawer = true },
                     onSelectHost: { showsHosts = true },
                     onOpenSettings: { navigation.select(.settings) },
+                    // Tools' plugin tile is a shortcut to the one persistent
+                    // Plugins tab, never a second web view in a cover.
+                    onOpenPluginsTab: { navigation.select(.plugins) },
                     // A project row lands on that project's terminals. Without
                     // this the hub scopes the project and replays the stale
                     // `openRequest`, bouncing back to the previous project.

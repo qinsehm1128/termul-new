@@ -110,11 +110,28 @@ struct RemoteLink: Identifiable, Hashable, Codable {
         return originHost.caseInsensitiveCompare(other.originHost) == .orderedSame
     }
 
-    /// Identity of the live session this link opens: the saved record plus the
-    /// origin it dials. Keeping the record across a rescan must still replace the
-    /// session that dials the dead origin, so the address belongs in the key.
+    /// Stable, non-secret fingerprint of the credential this link dials with.
+    /// The shell keys the mounted workspace by `sessionIdentity`, which includes
+    /// it, so a re-pair that keeps the saved record but rotates the token
+    /// rebuilds the session on the fresh bearer instead of staying pinned to the
+    /// rejected `HostCredentials.bearer`.
+    var credentialFingerprint: String {
+        guard let token = pairingToken, !token.isEmpty else { return "none" }
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in token.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        return String(hash, radix: 16)
+    }
+
+    /// Identity of the live session this link opens: the saved record, the
+    /// origin it dials and a fingerprint of the credential it authenticates
+    /// with. Keeping the record across a rescan must still replace the session
+    /// that dials the dead origin or the rejected token, so both belong in the
+    /// key.
     var sessionIdentity: String {
-        "\(id.uuidString)#\(savedOrigin)"
+        "\(id.uuidString)#\(savedOrigin)#\(credentialFingerprint)"
     }
 
     /// Fold a fresh scan of this same host in: the record keeps its identity

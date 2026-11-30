@@ -53,7 +53,8 @@ describe('browser pairing bootstrap', () => {
     finish(reply())
     await pending
     expect(ready).toHaveReturnedWith('Bearer DEVICE_TOKEN')
-    expect(storage).not.toHaveBeenCalled()
+    // Only the session-scoped bearer is mirrored; the one-time pairing code never is.
+    expect(storage.mock.calls).toEqual([['se.remote.access_token', 'DEVICE_TOKEN']])
     expect(window.location.href).not.toContain('DEVICE_TOKEN')
     expect(window.location.href).not.toContain('ONE_TIME_CODE')
     expect(JSON.stringify(log.mock.calls)).not.toContain('DEVICE_TOKEN')

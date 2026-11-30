@@ -357,6 +357,40 @@ export function App() {
     [syncChatSnapshot]
   )
 
+  /**
+   * Quietly re-attach the active session after a transport reconnect. The
+   * rendered transcript stays on screen (no reset, no `attaching` spinner) and
+   * fresh history is swapped in only once it has arrived, so returning from an
+   * iOS background needs no user action.
+   */
+  const resumeSession = useCallback(
+    async (session: BoardSession) => {
+      const api = apiRef.current
+      if (!api) return
+      const sid = session.session_id
+      try {
+        await api.openSession(sid, session.working_dir || null, {
+          keepHeadlessOnDetach: shouldKeepHeadlessOnDetach(session)
+        })
+      } catch {
+        // Keep the transcript on screen; live events or the next refresh catch up.
+      }
+      if (disposedRef.current || activeSessionRef.current?.session_id !== sid) return
+      try {
+        const hist = await api.history(sid)
+        if (disposedRef.current || activeSessionRef.current?.session_id !== sid) return
+        chatModelRef.current.loadHistory(hist.messages, { keepLive: true })
+        syncChatSnapshot()
+        setLinkState('ready')
+        setLinkError(null)
+      } catch {
+        // Never blank a rendered transcript because a history refresh failed.
+      }
+      void todoRefresherRef.current?.trigger('resume')
+    },
+    [syncChatSnapshot]
+  )
+
   const openSession = useCallback(
     (session: BoardSession) => {
       const full = boardData?.sessions.find((s) => s.session_id === session.session_id) || session
@@ -467,8 +501,12 @@ export function App() {
       transport.on('connected', () => {
         void refreshCatalogModels()
         boardRefresher.sync('connected')
-        if (pageRef.current === 'chat' && activeSessionRef.current) {
-          void attachSession(activeSessionRef.current)
+        const cur = activeSessionRef.current
+        if (pageRef.current === 'chat' && cur) {
+          // A live subscription means the transcript is already rendered: resume
+          // quietly instead of resetting the chat model, which would blank it.
+          if (chatOffRef.current) void resumeSession(cur)
+          else void attachSession(cur)
         }
       })
     )
@@ -483,15 +521,38 @@ export function App() {
       })
     )
 
+    const probeTransport = () => {
+      if (disposedRef.current) return
+      transport.probeOrReconnect()
+    }
+    const syncRefreshers = (reason: string) => {
+      boardRefresher.sync(reason)
+      todoRefresher.sync(reason)
+    }
     const onVisibility = () => {
-      boardRefresher.sync('visible')
-      todoRefresher.sync('visible')
-      if (document.visibilityState === 'visible' && transport.state === 'backoff') {
-        void transport.reconnectNow()
-      }
+      syncRefreshers('visible')
+      if (document.visibilityState === 'visible') probeTransport()
+    }
+    // iOS restores pages from the back/forward cache without a visibilitychange,
+    // and the host shell forwards `se:app-resume` when the app foregrounds.
+    const onPageShow = () => {
+      syncRefreshers('pageshow')
+      probeTransport()
+    }
+    const onOnline = () => probeTransport()
+    const onHostResume = (event: MessageEvent) => {
+      if (event?.data?.type === 'se:app-resume') probeTransport()
     }
     document.addEventListener('visibilitychange', onVisibility)
-    cleanups.push(() => document.removeEventListener('visibilitychange', onVisibility))
+    window.addEventListener('pageshow', onPageShow)
+    window.addEventListener('online', onOnline)
+    window.addEventListener('message', onHostResume)
+    cleanups.push(() => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('pageshow', onPageShow)
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('message', onHostResume)
+    })
 
     const readProject = async () => {
       try {
@@ -589,7 +650,7 @@ export function App() {
         }
       })
     }
-  }, [se, loadBoard, loadTodosForActive, refreshCatalogModels, attachSession])
+  }, [se, loadBoard, loadTodosForActive, refreshCatalogModels, attachSession, resumeSession])
 
   const boardModel = useMemo(
     () =>

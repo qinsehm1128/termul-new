@@ -226,12 +226,14 @@ struct NocturneR1LabelTests {
         #expect(LiveFilter.needsYou.title == L("Need you"))
     }
 
-    @Test("Rail destinations keep the three primary entries and settings")
+    @Test("Rail destinations keep the four primary entries and settings")
     func railDestinations() {
-        // Terminals lead: connecting lands on the terminal list.
-        #expect(SidebarDestination.primary.map(\.rawValue) == ["terminals", "conversations", "tools"])
+        // Terminals lead: connecting lands on the terminal list. Plugins is a
+        // first-class primary entry between conversations and tools.
+        #expect(SidebarDestination.primary.map(\.rawValue) == ["terminals", "conversations", "plugins", "tools"])
         #expect(SidebarDestination.conversations.title == L("Conversations"))
         #expect(SidebarDestination.terminals.title == L("Terminals"))
+        #expect(SidebarDestination.plugins.title == L("Plugins"))
         #expect(SidebarDestination.tools.title == L("Tools"))
         #expect(SidebarDestination.settings.title == L("Settings"))
     }

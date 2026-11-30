@@ -9,11 +9,14 @@ private func L(_ key: String) -> String {
 
 @Suite("IA shell navigation")
 struct IAShellNavigationTests {
-    @Test func primarySectionsAreTerminalsConversationsTools() {
-        // Terminal first: connecting lands on the terminal surface.
-        #expect(SidebarDestination.primary.map(\.rawValue) == ["terminals", "conversations", "tools"])
-        #expect(SidebarDestination.primary.map(\.title) == [L("Terminals"), L("Conversations"), L("Tools")])
-        #expect(SidebarDestination.primary.map(\.icon.rawValue) == ["terminal", "chat", "folder"])
+    @Test func primarySectionsAreTerminalsConversationsPluginsTools() {
+        // Terminal first: connecting lands on the terminal surface. Plugins is
+        // a first-class primary section between conversations and tools, so
+        // the phone bar, iPad sidebar and workbench rail all reach it in one tap.
+        #expect(SidebarDestination.primary.map(\.rawValue) == ["terminals", "conversations", "plugins", "tools"])
+        #expect(SidebarDestination.primary.map(\.title) == [L("Terminals"), L("Conversations"), L("Plugins"), L("Tools")])
+        #expect(SidebarDestination.primary.map(\.icon.rawValue) == ["terminal", "chat", "plugins", "folder"])
+        #expect(SidebarDestination.plugins.systemImage == "puzzlepiece.extension.fill")
         #expect(SidebarDestination.settings.title == L("Settings"))
         #expect(!SidebarDestination.primary.contains(.settings))
     }

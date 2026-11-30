@@ -592,7 +592,7 @@ describe('Conversation production transport golden parity', () => {
     expect(lifecycle).not.toHaveBeenCalled()
   })
 
-  it('consumes the access fragment once, clears it, and retains only in-memory bearer state', () => {
+  it('consumes the access fragment once, strips it, and mirrors the bearer into sessionStorage', () => {
     const localWrite = vi.spyOn(Storage.prototype, 'setItem')
     window.history.replaceState(null, '', `/conversation?view=active#access_token=${ACCESS_TOKEN}`)
 
@@ -601,9 +601,10 @@ describe('Conversation production transport golden parity', () => {
     expect(window.location.search).toBe('?view=active')
     expect(remoteAccessHeaders().get('authorization')).toBe(`Bearer ${ACCESS_TOKEN}`)
     expect(getRemoteAccessCredential()).toBe(ACCESS_TOKEN)
-    expect(localWrite).not.toHaveBeenCalled()
+    // Only the session-scoped mirror may be written; localStorage stays empty.
+    expect(localWrite.mock.calls).toEqual([['se.remote.access_token', ACCESS_TOKEN]])
     expect(window.localStorage.length).toBe(0)
-    expect(window.sessionStorage.length).toBe(0)
+    expect(window.sessionStorage.getItem('se.remote.access_token')).toBe(ACCESS_TOKEN)
   })
 
   it('preserves release-stable application codes without transport remapping', () => {

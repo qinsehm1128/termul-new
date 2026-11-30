@@ -17,6 +17,9 @@ struct ConnectedCommandPalette: View {
     var onOpenConversation: ((String) -> Void)?
     /// Wired by the shell: open the project's terminal group in T1/T2.
     var onOpenProject: ((String) -> Void)?
+    /// Wired by the shell: plugins live in their own persistent tab, so the
+    /// palette selects that tab instead of presenting a second web view.
+    var onOpenPlugins: (() -> Void)?
     var onClose: () -> Void
 
     @State private var query = ""
@@ -27,11 +30,13 @@ struct ConnectedCommandPalette: View {
          onOpenSession: @escaping () -> Void,
          onOpenConversation: ((String) -> Void)? = nil,
          onOpenProject: ((String) -> Void)? = nil,
+         onOpenPlugins: (() -> Void)? = nil,
          onClose: @escaping () -> Void = {}) {
         self.session = session
         self.onOpenSession = onOpenSession
         self.onOpenConversation = onOpenConversation
         self.onOpenProject = onOpenProject
+        self.onOpenPlugins = onOpenPlugins
         self.onClose = onClose
     }
 
@@ -79,7 +84,11 @@ struct ConnectedCommandPalette: View {
                 onOpenSession()
             }
         case let .tool(tool):
-            presentedTool = tool
+            if tool == .plugins, let onOpenPlugins {
+                onOpenPlugins()
+            } else {
+                presentedTool = tool
+            }
         }
     }
 }

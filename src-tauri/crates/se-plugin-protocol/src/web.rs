@@ -18,7 +18,10 @@ pub const WEB_SHIM_VERSION: u32 = 1;
 pub const MAX_WEB_SESSIONS: usize = 16;
 pub const MAX_WEB_SESSIONS_PER_PLUGIN: usize = 8;
 pub const MAX_WEB_SESSIONS_PER_VIEW: usize = 2;
-pub const WEB_SESSION_LEASE_MS: u64 = 15_000;
+/// Idle lease for a plugin web session. Long enough to survive an iOS app
+/// suspension or WebKit restore (~15s after suspension); active polling still
+/// refreshes `touched` on every read, so this only bounds genuinely idle views.
+pub const WEB_SESSION_LEASE_MS: u64 = 30 * 60 * 1_000;
 pub const WEB_POLL_INTERVAL_MS: u64 = 250;
 pub const MAX_WEB_PENDING_REQUESTS: usize = 32;
 pub const WEB_RATE_PER_SECOND: usize = 20;

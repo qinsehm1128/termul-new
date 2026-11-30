@@ -111,6 +111,69 @@ struct PluginBrowserPolicyTests {
             url: URL(string: "custom://plugin"), isMainFrame: false, origin: origin) == .cancel)
     }
 
+    // MARK: - Routes
+
+    @Test func bootstrapRouteDefaultsToThePluginList() throws {
+        let url = try #require(PluginBrowserPolicy.bootstrapURL(origin: origin, token: "token"))
+        #expect(url.absoluteString.hasSuffix("&route=/plugins"))
+    }
+
+    @Test func bootstrapKeepsACustomPluginViewRoute() throws {
+        let route = "/plugins/org.qincode.board/views/qin-board"
+        let url = try #require(PluginBrowserPolicy.bootstrapURL(origin: origin, token: "token", route: route))
+        #expect(url.absoluteString == "http://10.0.0.5:8090/#access_token=token&route=\(route)")
+    }
+
+    @Test func routesOutsideThePluginSurfaceFallBackToTheList() throws {
+        let rejected = [
+            "/terminal",
+            "https://evil.example/plugins",
+            "/plugins/../secret",
+            "/plugins/&route=/x",
+        ]
+        for route in rejected {
+            #expect(PluginBrowserPolicy.sanitizedRoute(route) == PluginBrowserPolicy.pluginsRoute)
+            let url = try #require(PluginBrowserPolicy.bootstrapURL(origin: origin, token: "token", route: route))
+            #expect(url.absoluteString.hasSuffix("&route=/plugins"), "route \(route) must fall back")
+        }
+        #expect(PluginBrowserPolicy.sanitizedRoute("/plugins/a/views/b") == "/plugins/a/views/b")
+        #expect(PluginBrowserPolicy.sanitizedRoute("/plugins?tab=all#x") == "/plugins")
+        #expect(PluginBrowserPolicy.sanitizedRoute("#/plugins/a") == "/plugins/a")
+        #expect(PluginBrowserPolicy.sanitizedRoute(nil) == "/plugins")
+    }
+
+    // MARK: - Persistent web view store
+
+    @MainActor
+    @Test func storeCachesOneWebViewPerCredential() throws {
+        let store = PluginWebViewStore()
+        let first = store.webView(origin: origin, token: "token", loadsOnCreation: false)
+        #expect(store.webView(origin: origin, token: "token", loadsOnCreation: false) === first)
+
+        let rotated = store.webView(origin: origin, token: "rotated", loadsOnCreation: false)
+        #expect(rotated !== first)
+
+        let moved = try #require(URL(string: "http://10.0.0.6:8090"))
+        let rebuilt = store.webView(origin: moved, token: "rotated", loadsOnCreation: false)
+        #expect(rebuilt !== rotated)
+        #expect(store.webView(origin: moved, token: "rotated", loadsOnCreation: false) === rebuilt)
+    }
+
+    @MainActor
+    @Test func storeRemembersTheLastPluginRoute() {
+        let store = PluginWebViewStore()
+        #expect(store.lastPluginRoute == PluginBrowserPolicy.pluginsRoute)
+        #expect(!store.isInsidePlugin)
+
+        store.record(route: "/plugins/org.qincode.board/views/qin-board")
+        #expect(store.lastPluginRoute == "/plugins/org.qincode.board/views/qin-board")
+        #expect(store.isInsidePlugin)
+
+        store.record(route: "/plugins")
+        #expect(store.lastPluginRoute == PluginBrowserPolicy.pluginsRoute)
+        #expect(!store.isInsidePlugin)
+    }
+
     // MARK: - Entry gating
 
     @Test func pluginsEntryNeedsBothViewAndPluginScope() {
@@ -138,6 +201,14 @@ struct PluginBrowserPolicyTests {
         #expect(!ToolDestination.plugins.browserEntryEnabled(for: makeLink(isRevoked: true, scopes: ["view", "plugins.use"])))
         // Other tools keep their existing gate (terminal scope lives elsewhere).
         #expect(ToolDestination.git.browserEntryEnabled(for: makeLink(scopes: ["terminal.input"])))
+    }
+
+    @Test func pluginsIsAFirstClassPrimaryDestination() {
+        #expect(SidebarDestination.primary == [.terminals, .conversations, .plugins, .tools])
+        #expect(SidebarDestination.primary.contains(.plugins))
+        #expect(SidebarDestination.plugins.title == String(localized: "Plugins"))
+        #expect(SidebarDestination.plugins.systemImage == "puzzlepiece.extension.fill")
+        #expect(SidebarDestination.plugins.icon == .plugins)
     }
 
     private func makeLink(isRevoked: Bool = false, scopes: [String]?) -> RemoteLink {

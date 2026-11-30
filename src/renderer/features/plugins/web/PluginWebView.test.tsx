@@ -50,6 +50,23 @@ afterEach(() => {
 function frame(): HTMLIFrameElement {
   return screen.getByTitle(props.title, { selector: 'iframe' }) as HTMLIFrameElement
 }
+function handshake(target: HTMLIFrameElement = frame()): void {
+  act(() => {
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: target.contentWindow,
+        origin: 'null',
+        data: JSON.stringify({
+          channel: 'se-plugin-ui',
+          version: 1,
+          sessionId: webSession.sessionId,
+          nonce: webSession.nonce,
+          type: 'ready'
+        })
+      })
+    )
+  })
+}
 
 describe('PluginWebView lifecycle and isolation', () => {
   it('waits for lifecycle listener readiness and aborts opens when disconnected during setup', async () => {
@@ -72,14 +89,90 @@ describe('PluginWebView lifecycle and isolation', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('web.revoked')
   })
 
-  it('revokes subsequent frame document navigations instead of reusing a session capability', async () => {
+  it('re-handshakes the same session after a WebKit document reload instead of revoking', async () => {
     render(<PluginWebView {...props} />)
     await waitFor(() => expect(frame()).toBeInTheDocument())
     const target = frame()
+    const post = vi
+      .spyOn(target.contentWindow as Window, 'postMessage')
+      .mockImplementation(() => {})
     fireEvent.load(target)
+    handshake(target)
+    expect(post.mock.calls.map(([data]) => JSON.parse(data as string))).toContainEqual(
+      expect.objectContaining({ type: 'welcome' })
+    )
+    post.mockClear()
+    // iOS restores the WebContent process: the same document loads again.
     fireEvent.load(target)
+    expect(api.closeWebSession).not.toHaveBeenCalled()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    // The restored document completes a fresh handshake on the same capability.
+    handshake(target)
+    expect(post.mock.calls.map(([data]) => JSON.parse(data as string))).toContainEqual(
+      expect.objectContaining({ type: 'welcome' })
+    )
+  })
+
+  it('silently reopens an expired session and only revokes after the retry budget', async () => {
+    let opened = 0
+    api.openWebSession.mockImplementation(async (request: { generation: string }) => {
+      opened += 1
+      return {
+        success: true,
+        data: {
+          ...webSession,
+          generation: request.generation,
+          url: `${webSession.url}?v=${opened}`
+        }
+      }
+    })
+    const expired = { success: false, code: 'PLUGIN_UI_SESSION_EXPIRED', error: 'expired' }
+    render(<PluginWebView {...props} />)
+    await waitFor(() => expect(frame().src).toContain('v=1'))
+
+    await act(async () => {})
+    api.readWebSession.mockResolvedValueOnce(expired)
+    handshake()
+    await waitFor(() => expect(api.openWebSession).toHaveBeenCalledTimes(2))
     expect(api.closeWebSession).toHaveBeenCalledOnce()
-    expect(screen.getByRole('alert')).toHaveTextContent('web.revoked')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    await waitFor(() => expect(frame().src).toContain('v=2'))
+
+    await act(async () => {})
+    api.readWebSession.mockResolvedValueOnce(expired)
+    handshake()
+    await waitFor(() => expect(api.openWebSession).toHaveBeenCalledTimes(3))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    await waitFor(() => expect(frame().src).toContain('v=3'))
+
+    await act(async () => {})
+    api.readWebSession.mockResolvedValueOnce(expired)
+    handshake()
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('web.revoked'))
+    expect(api.openWebSession).toHaveBeenCalledTimes(3)
+  })
+
+  it('forwards app resume to the active plugin frame', async () => {
+    render(<PluginWebView {...props} />)
+    await waitFor(() => expect(frame()).toBeInTheDocument())
+    const post = vi
+      .spyOn(frame().contentWindow as Window, 'postMessage')
+      .mockImplementation(() => {})
+    act(() => {
+      window.dispatchEvent(new Event('se:app-resume'))
+    })
+    expect(post).toHaveBeenCalledWith({ type: 'se:app-resume' }, '*')
+    post.mockClear()
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    act(() => {
+      window.dispatchEvent(new Event('visibilitychange'))
+    })
+    expect(post).not.toHaveBeenCalled()
+    visibility.mockReturnValue('visible')
+    act(() => {
+      window.dispatchEvent(new Event('visibilitychange'))
+    })
+    expect(post).toHaveBeenCalledWith({ type: 'se:app-resume' }, '*')
   })
 
   it('uses the exact opaque sandbox, session URL and host-owned title/trust/reload chrome', async () => {

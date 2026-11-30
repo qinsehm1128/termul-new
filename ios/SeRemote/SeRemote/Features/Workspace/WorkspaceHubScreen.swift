@@ -9,6 +9,10 @@ struct WorkspaceHubScreen: View {
     var onOpenDrawer: () -> Void = {}
     var onSelectHost: () -> Void = {}
     var onOpenSettings: () -> Void = {}
+    /// The shell wires this to select the Plugins tab. Tools keeps a quick link
+    /// to plugins, but it must reuse the one persistent tab/web view instead of
+    /// presenting a throwaway cover.
+    var onOpenPluginsTab: (() -> Void)?
     /// The shell wires this to T1's project grouping. When it is absent (the
     /// old call sites, previews) the hub falls back to selecting the project.
     var onOpenProject: ((String) -> Void)?
@@ -20,7 +24,6 @@ struct WorkspaceHubScreen: View {
     @Environment(\.seThemeMode) private var mode
     @Environment(\.remoteDeviceLink) private var deviceLink
     @State private var path: [ToolDestination] = []
-    @State private var pluginsCover = false
     @State private var selectionTask: Task<Void, Never>?
     @State private var selectingProject = false
 
@@ -74,13 +77,13 @@ struct WorkspaceHubScreen: View {
                     guard let destination = ToolDestination(rawValue: tool.id) else { return }
                     if destination == .plugins {
                         guard pluginsEnabled else { return }
-                        pluginsCover = true
+                        onOpenPluginsTab?()
                         return
                     }
                     guard scope.isEnabled else { return }
                     path.append(destination)
                 },
-                onOpenPlugins: { if pluginsEnabled { pluginsCover = true } },
+                onOpenPlugins: { if pluginsEnabled { onOpenPluginsTab?() } },
                 onOpenProject: openProject,
                 onSelectHost: onSelectHost,
                 onOpenCommand: onOpenCommand,
@@ -93,14 +96,6 @@ struct WorkspaceHubScreen: View {
             .overlay { if selectingProject { ProgressView().accessibilityLabel("Opening project") } }
             .navigationDestination(for: ToolDestination.self) { destination in
                 toolDestination(destination)
-            }
-            .fullScreenCover(isPresented: $pluginsCover) {
-                PluginBrowserScreen(
-                    origin: session.origin,
-                    token: deviceLink?.pairingToken ?? session.credentials.bearer,
-                    http: session.http
-                )
-                .background(palette.canvas.ignoresSafeArea())
             }
             .toolbar(usesSystemChrome ? .visible : .hidden, for: .navigationBar)
             .toolbar {
@@ -175,11 +170,14 @@ struct WorkspaceHubScreen: View {
         case .screenText:
             ScreenFeatureView(session: session)
         case .plugins:
-            PluginBrowserScreen(
-                origin: session.origin,
-                token: deviceLink?.pairingToken ?? session.credentials.bearer,
-                http: session.http
+            // Plugins is a first-class tab now. This route is only reachable
+            // defensively; never mount a second WKWebView behind the live one.
+            NocturneEmptyState(
+                systemImage: "puzzlepiece.extension",
+                title: String(localized: "Plugins"),
+                icon: .plugins
             )
+            .padding(NocturneToolMetrics.gutter)
         }
     }
 

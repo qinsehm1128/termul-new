@@ -7,6 +7,8 @@ const READY_TIMEOUT_MS = 8000
 const CHAN_OPEN_TIMEOUT_MS = 12000
 const PING_EVERY_MS = 15000
 const SILENCE_LIMIT_MS = 40000
+/** How long a resume probe waits for any inbound frame before declaring the socket dead. */
+const FAST_PROBE_MS = 2500
 
 export interface EndpointInfo {
   port: number
@@ -56,6 +58,11 @@ export interface Transport {
   start: () => Promise<void>
   refetch: () => Promise<void>
   reconnectNow: () => Promise<void>
+  /**
+   * Resume-time liveness probe. Invisible to the user when the socket is
+   * healthy; fast-fails a zombie socket that iOS kept "open" after backgrounding.
+   */
+  probeOrReconnect: (fastTimeoutMs?: number) => void
   openChan: (chan: string) => Promise<any>
   closeChan: (chan: string) => void
   send: (chan: string, frame: Record<string, unknown>) => boolean
@@ -124,6 +131,7 @@ export function createTransport(deps: {
   let backoffTimer: number | null = null
   let readyTimer: number | null = null
   let pingTimer: number | null = null
+  let fastProbeTimer: number | null = null
   let lastSeen = 0
 
   interface ChanEntry {
@@ -168,6 +176,56 @@ export function createTransport(deps: {
       window.clearTimeout(pingTimer)
       pingTimer = null
     }
+    if (fastProbeTimer != null) {
+      window.clearTimeout(fastProbeTimer)
+      fastProbeTimer = null
+    }
+  }
+
+  /**
+   * Any inbound frame proves the socket is alive, so a pending resume probe is
+   * satisfied and must not tear the connection down.
+   */
+  function cancelFastProbe() {
+    if (fastProbeTimer != null) {
+      window.clearTimeout(fastProbeTimer)
+      fastProbeTimer = null
+    }
+  }
+
+  /**
+   * Resume-time probe for the iOS "zombie socket" case: the app was suspended,
+   * the TCP connection died, but the browser never fired `onclose`, so we still
+   * believe we are `open` and would otherwise wait a full ping interval (15s)
+   * plus the silence limit (40s) before noticing.
+   *
+   * - Healthy socket: one extra ping, answered by a pong/frame in a few ms and
+   *   the fast timer is cancelled — the user sees nothing.
+   * - Dead socket: no inbound frame within `fastTimeoutMs`, so we force a
+   *   reconnect immediately instead of waiting for the periodic ping timeout.
+   * - Not open (backoff/connecting/closed): skip the probe and reconnect now.
+   */
+  function probeOrReconnect(fastTimeoutMs: number = FAST_PROBE_MS) {
+    if (state === 'disposed') return
+    if (state !== 'open') {
+      cancelFastProbe()
+      if (backoffTimer != null) {
+        window.clearTimeout(backoffTimer)
+        backoffTimer = null
+      }
+      void reconnectNow()
+      return
+    }
+    const my = gen
+    cancelFastProbe()
+    if (!rawSend({ op: 'ping' })) return
+    const timeout =
+      Number.isFinite(fastTimeoutMs) && fastTimeoutMs > 0 ? fastTimeoutMs : FAST_PROBE_MS
+    fastProbeTimer = window.setTimeout(() => {
+      fastProbeTimer = null
+      if (my !== gen || state !== 'open') return
+      void reconnectNow()
+    }, timeout)
   }
 
   function dropChans(reason: string) {
@@ -314,6 +372,7 @@ export function createTransport(deps: {
     sock.onmessage = (event) => {
       if (my !== gen) return
       lastSeen = Date.now()
+      cancelFastProbe()
       try {
         const msg = JSON.parse(String(event.data))
         if (msg && typeof msg === 'object') handleMessage(msg, my)
@@ -363,6 +422,11 @@ export function createTransport(deps: {
     }
     if (my !== gen) return
     openSocket(my)
+  }
+
+  function reconnectNow(): Promise<void> {
+    attempt = 0
+    return connect({ refetch: false })
   }
 
   function openChan(chan: string): Promise<any> {
@@ -441,10 +505,8 @@ export function createTransport(deps: {
       attempt = 0
       return connect({ refetch: true })
     },
-    reconnectNow: () => {
-      attempt = 0
-      return connect({ refetch: false })
-    },
+    reconnectNow,
+    probeOrReconnect,
     openChan,
     closeChan,
     send: (chan, frame) => rawSend({ op: 'send', chan, frame }),

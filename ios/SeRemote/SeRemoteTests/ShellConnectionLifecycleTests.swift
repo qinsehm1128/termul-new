@@ -53,4 +53,20 @@ struct ShellConnectionLifecycleTests {
             activeSession: rescanned.sessionIdentity
         ))
     }
+
+    @Test("A re-pair that keeps the record but rotates the credential replaces the session")
+    func rotatedCredentialStopsOldSession() throws {
+        // Same saved record (same id, same origin) — only the bearer changed.
+        // The old session still dials with the rejected token and must be
+        // released so the mounted workspace rebuilds on the fresh one.
+        let saved = try Self.link("http://192.168.6.105:53231", token: "old")
+        var rePaired = saved
+        rePaired.bearer = "new"
+        #expect(rePaired.id == saved.id)
+        #expect(rePaired.sessionIdentity != saved.sessionIdentity)
+        #expect(ShellConnectionLifecycle.shouldStop(
+            disappearingSession: saved.sessionIdentity,
+            activeSession: rePaired.sessionIdentity
+        ))
+    }
 }

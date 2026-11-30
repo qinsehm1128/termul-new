@@ -27,8 +27,10 @@ struct RootView: View {
         ZStack {
             if let link = store.activeLink {
                 WorkspaceView(store: store, settings: settings, link: link)
-                    // Keep the terminal subtree mounted for this saved host.
-                    .id(link.id)
+                    // Keep the terminal subtree mounted for this saved host,
+                    // and rebuild it when the credential or origin rotates:
+                    // a re-pair must not keep dialing with a stale bearer.
+                    .id(link.sessionIdentity)
                     .environment(\.remoteDeviceLink, link)
                     .allowsHitTesting(!isRevoked)
                     .accessibilityHidden(isRevoked)

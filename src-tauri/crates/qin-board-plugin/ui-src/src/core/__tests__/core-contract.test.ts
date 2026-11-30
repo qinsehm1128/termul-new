@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../api'
 import {
   buildModel,
@@ -10,7 +10,68 @@ import {
 } from '../board-model'
 import { createChatModel, groupChatItems } from '../chat-model'
 import { buildSlashSections } from '../slash'
-import { resolveSocketUrl, type Transport } from '../transport'
+import { createTransport, resolveSocketUrl, type Transport } from '../transport'
+
+// Vitest runs this suite in the `node` environment, so install the small slice of
+// the browser surface the transport and api clients touch. Delegating to
+// `globalThis` keeps `vi.useFakeTimers()` authoritative.
+const globalAny = globalThis as any
+if (!globalAny.window) {
+  globalAny.window = {
+    setTimeout: (fn: (...args: any[]) => void, ms?: number) => globalThis.setTimeout(fn, ms),
+    clearTimeout: (id: any) => globalThis.clearTimeout(id),
+    location: {
+      protocol: 'http:',
+      pathname: '/plugin-ui/org.qincode.board/gen/sess/index.html',
+      host: '127.0.0.1:7788'
+    }
+  }
+}
+
+/** Minimal WebSocket double that records frames and lets a test emit inbound traffic. */
+class MockWebSocket {
+  static instances: MockWebSocket[] = []
+  readyState = 1
+  closed = false
+  sent: any[] = []
+  onopen: ((ev: any) => void) | null = null
+  onmessage: ((ev: any) => void) | null = null
+  onclose: ((ev: any) => void) | null = null
+  onerror: ((ev: any) => void) | null = null
+  constructor(readonly url: string) {
+    MockWebSocket.instances.push(this)
+  }
+  send(data: string) {
+    this.sent.push(JSON.parse(data))
+  }
+  close() {
+    if (this.closed) return
+    this.closed = true
+    this.readyState = 3
+    this.onclose?.({})
+  }
+  emit(msg: any) {
+    this.onmessage?.({ data: JSON.stringify(msg) })
+  }
+  /** The browser delivers `onclose` when the TCP socket really dies. */
+  kill() {
+    this.readyState = 3
+    this.onclose?.({})
+  }
+}
+
+async function openTransport() {
+  const transport = createTransport({
+    invoke: async () => ({ ready: true, port: 4321, token: 'test-token' }),
+    WebSocketImpl: MockWebSocket as unknown as typeof WebSocket
+  })
+  await transport.start()
+  const sock = MockWebSocket.instances[MockWebSocket.instances.length - 1]
+  expect(sock).toBeTruthy()
+  sock.emit({ op: 'ready' })
+  expect(transport.state).toBe('open')
+  return { transport, sock }
+}
 
 function makeMockTransport() {
   const listeners = new Map<string, Set<(...args: any[]) => void>>()
@@ -27,6 +88,7 @@ function makeMockTransport() {
     async start() {},
     async refetch() {},
     async reconnectNow() {},
+    probeOrReconnect() {},
     async openChan() {
       return null
     },
@@ -313,5 +375,74 @@ describe('qin-board v0.2 core contracts', () => {
         endpoint
       )
     ).toBe('wss://box.tailnet.ts.net/plugin-ui-ws/org.qincode.board/gen/sess')
+  })
+})
+
+describe('transport resume probe', () => {
+  beforeEach(() => {
+    MockWebSocket.instances = []
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('reconnects immediately from backoff without waiting for the backoff timer', async () => {
+    const { transport, sock } = await openTransport()
+
+    sock.kill()
+    expect(transport.state).toBe('backoff')
+    expect(MockWebSocket.instances).toHaveLength(1)
+
+    transport.probeOrReconnect()
+
+    expect(MockWebSocket.instances).toHaveLength(2)
+    expect(transport.state).not.toBe('backoff')
+    // The cancelled 1s backoff timer must not open a third socket.
+    vi.advanceTimersByTime(3000)
+    expect(MockWebSocket.instances).toHaveLength(2)
+    transport.dispose()
+  })
+
+  it('reconnects a silent zombie `open` socket after the default fast timeout', async () => {
+    const { transport, sock } = await openTransport()
+
+    transport.probeOrReconnect()
+    expect(sock.sent.some((frame) => frame.op === 'ping')).toBe(true)
+    expect(MockWebSocket.instances).toHaveLength(1)
+
+    vi.advanceTimersByTime(2499)
+    expect(MockWebSocket.instances).toHaveLength(1)
+
+    vi.advanceTimersByTime(2)
+    expect(MockWebSocket.instances).toHaveLength(2)
+    expect(transport.state).not.toBe('open')
+    transport.dispose()
+  })
+
+  it('keeps a healthy `open` socket when a pong arrives before the fast timeout', async () => {
+    const { transport, sock } = await openTransport()
+
+    transport.probeOrReconnect()
+    sock.emit({ op: 'pong' })
+
+    vi.advanceTimersByTime(10000)
+    expect(MockWebSocket.instances).toHaveLength(1)
+    expect(transport.state).toBe('open')
+    expect(sock.closed).toBe(false)
+    transport.dispose()
+  })
+
+  it('honours an explicit fast timeout', async () => {
+    const { transport } = await openTransport()
+
+    transport.probeOrReconnect(600)
+    vi.advanceTimersByTime(599)
+    expect(MockWebSocket.instances).toHaveLength(1)
+
+    vi.advanceTimersByTime(2)
+    expect(MockWebSocket.instances).toHaveLength(2)
+    transport.dispose()
   })
 })

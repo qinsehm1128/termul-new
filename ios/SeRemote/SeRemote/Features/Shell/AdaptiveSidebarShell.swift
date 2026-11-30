@@ -1,22 +1,26 @@
 import SwiftUI
 
-/// The three places the connected shell exposes. Terminals lead: that is where
-/// the host lands, and the rail lists them before anything else.
+/// The places the connected shell exposes. Terminals lead: that is where the
+/// host lands, and the rail lists them before anything else. Plugins is the
+/// third primary section, so it keeps a 1-tap route in the iPhone bar, the
+/// iPad sidebar and the in-workbench rail.
 enum SidebarDestination: String, CaseIterable, Identifiable, Sendable {
     case conversations
     case terminals
+    case plugins
     case tools
     case settings
 
     var id: String { rawValue }
 
-    /// The three primary sections, in bar/rail order.
-    static let primary: [SidebarDestination] = [.terminals, .conversations, .tools]
+    /// The primary sections, in bar/rail order.
+    static let primary: [SidebarDestination] = [.terminals, .conversations, .plugins, .tools]
 
     var title: String {
         switch self {
         case .conversations: String(localized: "Conversations")
         case .terminals: String(localized: "Terminals")
+        case .plugins: String(localized: "Plugins")
         case .tools: String(localized: "Tools")
         case .settings: String(localized: "Settings")
         }
@@ -26,6 +30,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .conversations: .chat
         case .terminals: .terminal
+        case .plugins: .plugins
         case .tools: .folder
         case .settings: .gear
         }
@@ -35,10 +40,11 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Sendable {
     /// in iPhone Duo's trailing vertical bar and iPad's adaptive tab bar.
     var systemImage: String {
         switch self {
-        case .conversations: "bubble.left.and.bubble.right"
-        case .terminals: "terminal"
-        case .tools: "square.grid.2x2"
-        case .settings: "gearshape"
+        case .conversations: "bubble.left.and.bubble.right.fill"
+        case .terminals: "terminal.fill"
+        case .plugins: "puzzlepiece.extension.fill"
+        case .tools: "square.grid.2x2.fill"
+        case .settings: "gearshape.fill"
         }
     }
 }
@@ -118,6 +124,7 @@ struct AdaptiveSidebarShell: View {
                     }
                     nav(.terminals)
                     nav(.conversations)
+                    nav(.plugins)
                     nav(.tools)
                     if !collapsed {
                         groupLabel(String(localized: "Host"))
@@ -332,7 +339,7 @@ struct AdaptiveSidebarShell: View {
             }
             .padding(.horizontal, collapsed ? 0 : 9)
             .frame(maxWidth: collapsed ? nil : .infinity, alignment: collapsed ? .center : .leading)
-            .frame(width: collapsed ? 44 : nil, height: 38)
+            .frame(width: collapsed ? 44 : nil, height: 44)
             .background(on ? palette.accentSubtle : Color.clear,
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))

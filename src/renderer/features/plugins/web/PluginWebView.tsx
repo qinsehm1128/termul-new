@@ -6,6 +6,9 @@ import { createWebBridge } from './bridge'
 
 export const PLUGIN_WEB_SANDBOX =
   'allow-scripts allow-forms allow-modals allow-popups allow-downloads'
+/** Bound silent reopens so a permanently broken backend cannot loop forever. */
+const MAX_AUTO_RECOVERIES = 2
+const AUTO_RECOVERY_WINDOW_MS = 60_000
 type ViewState = 'loading' | 'ready' | 'error' | 'crashed' | 'revoked'
 interface Props {
   pluginId: string
@@ -33,6 +36,13 @@ export function PluginWebView({
   const [reload, setReload] = useState(0)
   const loaded = useRef(false)
   const revoke = useRef<() => void>(() => {})
+  const recoveries = useRef<number[]>([])
+  // Mirrors the newest authority so a late bridge callback never reopens a view
+  // whose plugin was disabled, reloaded, or replaced by another generation.
+  const authority = useRef({ available, generation })
+  useEffect(() => {
+    authority.current = { available, generation }
+  }, [available, generation])
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: explicit reload rotates the session capability even when its native owner is unchanged.
   useEffect(() => {
@@ -104,9 +114,33 @@ export function PluginWebView({
         setSession(current)
       })
       .catch(() => fail('error'))
+    // An idle lease can lapse while iOS suspended the WebView. Reopen the same
+    // view silently instead of showing a dead-end revocation, but stop after a
+    // small budget so a broken backend cannot spin.
+    const recover = (): void => {
+      const latest = authority.current
+      if (!latest.available || !latest.generation || latest.generation !== generation) {
+        fail('revoked')
+        return
+      }
+      const now = Date.now()
+      const recent = recoveries.current.filter((at) => now - at < AUTO_RECOVERY_WINDOW_MS)
+      if (recent.length >= MAX_AUTO_RECOVERIES) {
+        recoveries.current = recent
+        fail('revoked')
+        return
+      }
+      recoveries.current = [...recent, now]
+      setState('loading')
+      close()
+      setReload((value) => value + 1)
+    }
     // Bridge mounting follows the iframe's ref commit in the separate effect below.
     const attach = (): void => {
       if (iframe.current && current && !closed && live) {
+        // Re-attaching for a reloaded document must drop the previous listener
+        // set or the new document would never be welcomed.
+        stopBridge()
         stopBridge = createWebBridge({
           iframe: iframe.current,
           session: current,
@@ -114,7 +148,13 @@ export function PluginWebView({
           onReady: () => {
             if (live) setState('ready')
           },
-          onError: (code) => fail(code.includes('EXPIRED') ? 'revoked' : 'error')
+          onError: (code) => {
+            if (code.includes('EXPIRED')) {
+              recover()
+              return
+            }
+            fail('error')
+          }
         })
       }
     }
@@ -131,6 +171,23 @@ export function PluginWebView({
   useEffect(() => {
     if (session) attachBridge.current()
   }, [session])
+
+  // Waking from an iOS suspension must not look like a fresh mount: nudge the
+  // embedded plugin so it can probe or reconnect its own sockets immediately.
+  useEffect(() => {
+    const forward = (): void => {
+      iframe.current?.contentWindow?.postMessage({ type: 'se:app-resume' }, '*')
+    }
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'visible') forward()
+    }
+    window.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('se:app-resume', forward)
+    return () => {
+      window.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('se:app-resume', forward)
+    }
+  }, [])
 
   // Absolute capability URLs ignore the base; the browser transport returns a
   // same-origin relative path (/plugin-ui/…) that must resolve against this origin.
@@ -180,8 +237,15 @@ export function PluginWebView({
           referrerPolicy="no-referrer"
           className="min-h-0 w-full flex-1 border-0"
           onLoad={() => {
-            if (loaded.current) revoke.current()
-            loaded.current = true
+            if (!loaded.current) {
+              loaded.current = true
+              return
+            }
+            // iOS WebKit restores or reloads the same document after suspension.
+            // Re-handshake the existing session instead of revoking the view; a
+            // third-party document cannot complete the handshake without the
+            // session nonce, so the capability stays safe without a dead end.
+            attachBridge.current()
           }}
           onError={() => revoke.current()}
         />
