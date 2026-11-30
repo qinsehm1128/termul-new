@@ -109,6 +109,32 @@ struct DesktopShotSender {
             draftAgentChat?(id, DesktopShellPath.stagedArgument(staged.path))
         }
     }
+
+    /// Stages an arbitrary file (any type, up to 25 MiB) and types its host
+    /// path into the PTY or the agent draft. The generic sibling of `send`.
+    func sendFile(_ upload: StagedFileUpload, to target: DesktopShotTarget) async throws {
+        let staged = try await http.stageAttachment(
+            data: upload.data,
+            mimeType: upload.mimeType,
+            fileName: upload.fileName
+        )
+        let argument = DesktopShellPath.stagedArgument(staged.path)
+        switch target {
+        case .chat:
+            // Attach sheets target a terminal or the agent, never a conversation.
+            throw DesktopShotSendError.noTerminal
+        case let .terminal(id):
+            if let writeTerminal {
+                await writeTerminal(argument)
+                return
+            }
+            guard let terminals else { throw DesktopShotSendError.noTerminal }
+            await terminals.open(id)
+            await terminals.write(argument)
+        case let .agentChat(id):
+            draftAgentChat?(id, argument)
+        }
+    }
 }
 
 /// Sheet chrome per §6.2/§6.3: a 44pt bar, the existing desktop canvas, and a

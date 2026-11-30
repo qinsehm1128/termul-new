@@ -110,6 +110,7 @@ struct HTMLSandboxPolicyTests {
             "about:blank",
             "data:text/html,<p>hi</p>",
             "data:image/png;base64,AAAA",
+            "se-preview://host/Users/q/report.html",
         ] {
             let url = try #require(URL(string: raw))
             #expect(HTMLSandboxPolicy.allows(url))
@@ -145,8 +146,9 @@ struct HTMLSandboxPolicyTests {
             #expect(csp.lowerBound < title.lowerBound)
         }
         #expect(document.contains("default-src 'none'"))
-        #expect(document.contains("script-src 'none'"))
-        #expect(document.contains("img-src data:"))
+        #expect(document.contains("script-src 'unsafe-inline' 'unsafe-eval'"))
+        #expect(document.contains("img-src se-preview: data: blob: https:"))
+        #expect(document.contains("connect-src se-preview:"))
     }
 
     @Test("Documents without a head still start with the policy")
@@ -165,6 +167,39 @@ struct HTMLSandboxPolicyTests {
         )
         #expect(document.contains("color: #F2F0E8"))
         #expect(document.contains("background: transparent"))
+    }
+
+    @Test("The preview base URL percent-encodes the host path")
+    func previewURLEncoding() throws {
+        let path = "/Users/q/My Project/图 1.html"
+        let url = try #require(HTMLSandboxPolicy.previewURL(filePath: path))
+        #expect(url.scheme == "se-preview")
+        #expect(url.host == "host")
+        #expect(url.path == path)
+        #expect(!url.absoluteString.contains(" "))
+        #expect(url.absoluteString.contains("%20"))
+        #expect(HTMLSandboxPolicy.previewFilePath(from: url) == path)
+    }
+
+    @Test("Relative resources resolve under the preview scheme")
+    func relativeResourceResolution() throws {
+        let base = try #require(HTMLSandboxPolicy.previewURL(filePath: "/tmp/report/index.html"))
+        let style = try #require(URL(string: "./style.css", relativeTo: base))
+        #expect(style.scheme == "se-preview")
+        #expect(HTMLSandboxPolicy.previewFilePath(from: style) == "/tmp/report/style.css")
+        #expect(HTMLSandboxPolicy.allows(style))
+    }
+
+    @Test("Main-frame navigation stays inside the preview")
+    func mainFrameNavigation() throws {
+        for raw in ["se-preview://host/a/b.html", "about:blank", "data:text/html,x"] {
+            let url = try #require(URL(string: raw))
+            #expect(HTMLSandboxPolicy.allows(url), "Expected \(raw) to be allowed")
+        }
+        for raw in ["https://example.com/", "file:///etc/passwd", "javascript:alert(1)"] {
+            let url = try #require(URL(string: raw))
+            #expect(!HTMLSandboxPolicy.allows(url), "Expected \(raw) to be blocked")
+        }
     }
 }
 
@@ -208,6 +243,24 @@ struct ImagePreviewRequestTests {
             }
             #expect(code == expected)
         }
+    }
+
+    @Test("The asset URL keeps the full host path in the query")
+    func assetQueryEncoding() throws {
+        let origin = try #require(URL(string: "https://mac.example.com/"))
+        let path = "/Users/q/My Project/图 1.html"
+        let url = try #require(HostHTTP.fileAssetURL(origin: origin, path: path))
+        let components = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        #expect(components.path == "/fs/asset")
+        #expect(components.queryItems?.first { $0.name == "path" }?.value == path)
+        #expect(!url.absoluteString.contains("//fs/asset"))
+    }
+
+    @Test("Asset MIME prefers the host header and falls back to the extension")
+    func assetMimeType() {
+        #expect(HostHTTP.assetMimeType(path: "/a/b.html", contentType: "text/html; charset=utf-8") == "text/html")
+        #expect(HostHTTP.assetMimeType(path: "/a/b.html", contentType: nil) == "text/html")
+        #expect(HostHTTP.assetMimeType(path: "/a/noext", contentType: nil) == "application/octet-stream")
     }
 }
 

@@ -147,10 +147,38 @@ final class FileStore {
             errorMessage = nil
             return true
         } catch {
+            // Generated reports often exceed the host's `/fs/read` text limit
+            // (3 MiB). For HTML the raw asset route still serves up to 16 MiB,
+            // so a large report previews instead of failing.
+            if initialKind == .html,
+               FilePreviewFailure.resolve(error) == .tooLarge,
+               let content = await Self.loadLargeHTML(http: http, path: path) {
+                preview = content
+                previewKind = .html
+                errorMessage = nil
+                return true
+            }
             HostLog.session.error("File preview load failed")
             previewFailure = FilePreviewFailure.resolve(error) ?? .unavailable
             return false
         }
+    }
+
+    /// Fetches an oversized HTML document through `/fs/asset` (16 MiB cap) and
+    /// decodes it as UTF-8 with compatible fallbacks.
+    private static func loadLargeHTML(http: HostHTTP, path: String) async -> FileContent? {
+        guard let asset = try? await http.fileAsset(path: path) else { return nil }
+        let cap = 16 * 1024 * 1024
+        guard asset.data.count <= cap else { return nil }
+        guard let text = decodeHTML(asset.data) else { return nil }
+        return FileContent(content: text, encoding: "utf-8", size: asset.data.count, modifiedAt: nil)
+    }
+
+    private static func decodeHTML(_ data: Data) -> String? {
+        if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
+        if let utf16 = String(data: data, encoding: .utf16) { return utf16 }
+        if let latin1 = String(data: data, encoding: .isoLatin1) { return latin1 }
+        return nil
     }
 
     private func clearPreview() {

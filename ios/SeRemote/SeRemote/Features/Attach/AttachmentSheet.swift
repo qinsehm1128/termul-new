@@ -3,12 +3,12 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// The workbench `+` sheet: pick a photo, take one, or choose an image file,
-/// then stage it on the host and deliver its path to the terminal or the agent.
+/// The workbench `+` sheet: pick a photo, take one, or choose any file, then
+/// stage it on the host and deliver its path to the terminal or the agent.
 ///
-/// Images only: the host stage route accepts PNG/JPEG up to 8 MiB and 4096 px
-/// (`src-tauri/src/web/remote_attachments_api.rs`), so the Files row is limited
-/// to `UTType.image` and `AttachmentImagePolicy` preflights every pick.
+/// Photos still go through `AttachmentImagePolicy` (downscale + EXIF strip);
+/// every other file is staged byte-for-byte up to the host's 25 MiB cap, so
+/// PDFs, code, documents and archives are all accepted by the Files row.
 struct AttachmentSheet: View {
     @State private var model: AttachmentPickerModel
     @State private var photoItem: PhotosPickerItem?
@@ -57,7 +57,7 @@ struct AttachmentSheet: View {
         .interactiveDismissDisabled(model.isUploading)
         .fileImporter(
             isPresented: $showsFiles,
-            allowedContentTypes: [.image],
+            allowedContentTypes: [.item],
             allowsMultipleSelection: false
         ) { result in
             handleFileImport(result)
@@ -198,7 +198,6 @@ struct AttachmentSheet: View {
                 AttachmentSourceRow(
                     icon: .folder,
                     title: String(localized: "Files"),
-                    trailing: String(localized: "Images only"),
                     isUploading: uploading,
                     palette: rowPalette
                 )
@@ -206,7 +205,7 @@ struct AttachmentSheet: View {
             .buttonStyle(.plain)
             .disabled(model.isUploading)
             .accessibilityLabel(Text("Files"))
-            .accessibilityHint(Text("Choose an image file"))
+            .accessibilityHint(Text("Choose a file"))
         }
         .background(palette.card, in: RoundedRectangle(cornerRadius: SeNocturneRadius.card, style: .continuous))
         .overlay {
@@ -308,7 +307,7 @@ struct AttachmentSheet: View {
             model.fail(String(localized: "That photo could not be read."))
             return
         }
-        await model.send(data: data, name: photoName(item))
+        await model.sendPhoto(data: data, name: photoName(item))
         photoItem = nil
     }
 
@@ -318,7 +317,7 @@ struct AttachmentSheet: View {
             model.fail(String(localized: "That photo could not be read."))
             return
         }
-        Task { await model.send(data: data, name: "camera.jpg") }
+        Task { await model.sendPhoto(data: data, name: "camera.jpg") }
     }
 
     /// A library pick may be HEIC; the staged copy is always PNG or JPEG, so the

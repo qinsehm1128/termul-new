@@ -113,26 +113,29 @@ struct PluginBrowserPolicyTests {
 
     // MARK: - Entry gating
 
-    @Test func pluginsEntryDoesNotFollowTheTerminalScope() {
-        // Host-scoped: no terminal scope is involved at all.
-        #expect(PluginBrowserPolicy.entryEnabled(isRevoked: false, scopes: ["view"]))
+    @Test func pluginsEntryNeedsBothViewAndPluginScope() {
+        // Host-scoped, but the page needs view and activation needs plugins.use.
+        #expect(PluginBrowserPolicy.entryEnabled(isRevoked: false, scopes: ["view", "plugins.use"]))
+        #expect(!PluginBrowserPolicy.entryEnabled(isRevoked: false, scopes: ["view"]))
+        #expect(!PluginBrowserPolicy.entryEnabled(isRevoked: false, scopes: ["plugins.use"]))
         // Legacy bearers without a scope list keep the old allow policy.
         #expect(PluginBrowserPolicy.entryEnabled(isRevoked: false, scopes: nil))
     }
 
-    @Test func pluginsEntryRequiresALiveViewGrant() {
-        let missingView = makeLink(scopes: ["terminal.input"])
+    @Test func pluginsEntryRequiresALiveGrant() {
+        let missingGrant = makeLink(scopes: ["terminal.input"])
         #expect(PluginBrowserPolicy.entryEnabled(isRevoked: false, scopes: ["terminal.input"]) == false)
-        #expect(PluginBrowserPolicy.entryEnabled(isRevoked: true, scopes: ["view"]) == false)
-        #expect(missingView.isRevoked == false)
+        #expect(PluginBrowserPolicy.entryEnabled(isRevoked: true, scopes: ["view", "plugins.use"]) == false)
+        #expect(missingGrant.isRevoked == false)
     }
 
     @MainActor
     @Test func pluginsDestinationUsesTheLinkGrant() {
         #expect(ToolDestination.plugins.browserEntryEnabled(for: nil))
-        #expect(ToolDestination.plugins.browserEntryEnabled(for: makeLink(scopes: ["view"])))
+        #expect(ToolDestination.plugins.browserEntryEnabled(for: makeLink(scopes: ["view", "plugins.use"])))
+        #expect(!ToolDestination.plugins.browserEntryEnabled(for: makeLink(scopes: ["view"])))
         #expect(!ToolDestination.plugins.browserEntryEnabled(for: makeLink(scopes: ["terminal.input"])))
-        #expect(!ToolDestination.plugins.browserEntryEnabled(for: makeLink(isRevoked: true, scopes: ["view"])))
+        #expect(!ToolDestination.plugins.browserEntryEnabled(for: makeLink(isRevoked: true, scopes: ["view", "plugins.use"])))
         // Other tools keep their existing gate (terminal scope lives elsewhere).
         #expect(ToolDestination.git.browserEntryEnabled(for: makeLink(scopes: ["terminal.input"])))
     }

@@ -24,6 +24,7 @@ struct TerminalFilePreviewCover: View {
 
     @State private var chromeVisible = true
     @State private var didCopy = false
+    @State private var previewMode: PreviewMode = .rendered
 
     init(
         session: WorkspaceSession,
@@ -65,6 +66,7 @@ struct TerminalFilePreviewCover: View {
         .onChange(of: request.path) { _, _ in
             didCopy = false
             chromeVisible = true
+            previewMode = .rendered
         }
         .seHaptic(trigger: didCopy) { _, copied in copied ? .success : nil }
         .accessibilityAction(named: chromeVisible ? Text("Hide controls") : Text("Show controls")) {
@@ -114,6 +116,12 @@ struct TerminalFilePreviewCover: View {
         return text
     }
 
+    /// HTML and Markdown offer the Preview / Source switch in the top bar.
+    private var showsModeToggle: Bool {
+        guard failure == nil, kind?.supportsRenderedMode == true else { return false }
+        return content?.content.isEmpty == false
+    }
+
     private var shareImage: (data: Data, image: UIImage)? {
         guard let imageData, let image = UIImage(data: imageData) else { return nil }
         return (imageData, image)
@@ -130,7 +138,10 @@ struct TerminalFilePreviewCover: View {
                     imageData: imageData,
                     failure: failure,
                     isLoading: isLoading,
-                    availableHeight: proxy.size.height
+                    availableHeight: proxy.size.height,
+                    mode: previewMode,
+                    filePath: request.path,
+                    hostHTTP: session.http
                 )
                 .id(request.path)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -191,6 +202,11 @@ struct TerminalFilePreviewCover: View {
                 }
             }
             .padding(.horizontal, 18)
+            if showsModeToggle {
+                PreviewModeToggle(mode: $previewMode)
+                    .padding(.top, 4)
+                    .accessibilityIdentifier("file-preview-mode")
+            }
         }
         .padding(.top, 6)
         .padding(.bottom, 8)
@@ -344,6 +360,9 @@ struct FilePreviewBody: View {
     let failure: FilePreviewFailure?
     let isLoading: Bool
     let availableHeight: CGFloat
+    let mode: PreviewMode
+    let filePath: String?
+    let hostHTTP: HostHTTP?
 
     @State private var imageScale: CGFloat = 1
     @GestureState private var imagePinch: CGFloat = 1
@@ -360,9 +379,9 @@ struct FilePreviewBody: View {
             } else if let kind {
                 switch kind {
                 case .markdown:
-                    markdown
+                    if mode == .rendered { markdown } else { source }
                 case .html:
-                    html
+                    if mode == .rendered { html } else { source }
                 case .image:
                     image
                 case .text:
@@ -408,7 +427,9 @@ struct FilePreviewBody: View {
                 SandboxedHTMLView(
                     html: text,
                     textColor: UIColor(palette.ink),
-                    backgroundColor: .clear
+                    backgroundColor: .clear,
+                    filePath: filePath,
+                    hostHTTP: hostHTTP
                 )
                 .frame(height: max(320, availableHeight * 0.62))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

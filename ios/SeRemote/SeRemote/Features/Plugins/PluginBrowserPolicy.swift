@@ -55,11 +55,15 @@ enum PluginBrowserPolicy {
     // MARK: - Entry gating
 
     /// Plugins are host-scoped, not terminal-scoped: the hub must offer this
-    /// entry without an open terminal. It is available only on a live link that
-    /// grants the `view` scope. Legacy bearers without scopes stay allowed, like
-    /// every other feature's `allows(_:)` fallback.
+    /// entry without an open terminal. On a live link with fine-grained scopes
+    /// the entry needs both `view` (the plugin page and browse reads) and
+    /// `plugins.use` (activating a plugin), so a view-only device never enters
+    /// the browser only to collect 403s everywhere. Legacy bearers without a
+    /// scope list keep the old allow policy.
     nonisolated static func entryEnabled(isRevoked: Bool, scopes: [String]?) -> Bool {
-        !isRevoked && (scopes?.contains("view") ?? true)
+        guard !isRevoked else { return false }
+        guard let scopes else { return true }
+        return scopes.contains("view") && scopes.contains("plugins.use")
     }
 
     // MARK: - Navigation

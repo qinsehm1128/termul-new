@@ -98,17 +98,77 @@ struct AttachmentPickerModelTests {
         #expect(!model.isUploading)
     }
 
-    @Test func aNonImageNeverReachesTheHost() async {
-        var attempts = 0
-        let model = Self.model(agentReady: false, deliver: { _, _ in
-            attempts += 1
-        })
+    @Test func aTextFileStagesThroughTheGenericPath() async {
+        var imageAttempts = 0
+        var uploads: [(upload: StagedFileUpload, target: DesktopShotTarget)] = []
+        let model = Self.model(
+            agentReady: false,
+            deliver: { _, _ in imageAttempts += 1 },
+            deliverFile: { upload, target in uploads.append((upload, target)) }
+        )
+        let bytes = Data("not an image".utf8)
 
-        await model.send(data: Data("not an image".utf8), name: "notes.txt")
+        await model.send(data: bytes, name: "notes.txt")
+
+        #expect(imageAttempts == 0)
+        #expect(uploads.count == 1)
+        #expect(uploads.first?.upload.mimeType == "text/plain")
+        #expect(uploads.first?.upload.fileName == "notes.txt")
+        #expect(uploads.first?.upload.data == bytes)
+        #expect(uploads.first?.target == .terminal(id: "term-1"))
+        #expect(model.errorMessage == nil)
+        #expect(model.isClosed)
+    }
+
+    @Test func anEmptyFileIsRejectedBeforeStaging() async {
+        var attempts = 0
+        let model = Self.model(agentReady: false, deliverFile: { _, _ in attempts += 1 })
+
+        await model.send(data: Data(), name: "empty.pdf")
 
         #expect(attempts == 0)
         #expect(!model.isClosed)
-        #expect(model.errorMessage == String(localized: "That file is not an image."))
+        #expect(model.errorMessage == String(localized: "That file is empty."))
+    }
+
+    @Test func anOversizedFileIsRejectedBeforeStaging() async {
+        var attempts = 0
+        let model = Self.model(agentReady: false, deliverFile: { _, _ in attempts += 1 })
+        let data = Data(count: AttachmentFilePolicy.maxBytes + 1)
+
+        await model.send(data: data, name: "huge.bin")
+
+        #expect(attempts == 0)
+        #expect(!model.isClosed)
+        #expect(model.errorMessage == String(localized: "The file is larger than 25 MiB."))
+    }
+
+    @Test func theFileNameHeaderPercentEncodesNonASCII() {
+        #expect(AttachmentStageRequest.encodedFileName("notes.txt") == "notes.txt")
+        #expect(AttachmentStageRequest.encodedFileName(nil) == nil)
+        #expect(AttachmentStageRequest.encodedFileName("") == nil)
+        #expect(AttachmentStageRequest.encodedFileName("报告 final.pdf") == "%E6%8A%A5%E5%91%8A%20final.pdf")
+    }
+
+    @Test @MainActor func theRequestCarriesTheEncodedFileNameHeader() {
+        let credentials = HostCredentials(
+            accessURL: URL(string: "https://host.example/base?token=link")!,
+            bearer: "secret"
+        )
+        let request = AttachmentStageRequest(data: Data("x".utf8), mimeType: "application/pdf", fileName: "报告.pdf")
+            .make(origin: credentials.origin, credentials: credentials)
+        #expect(request.value(forHTTPHeaderField: "X-Attachment-Filename") == "%E6%8A%A5%E5%91%8A.pdf")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/pdf")
+
+        let unnamed = AttachmentStageRequest(data: Data("x".utf8), mimeType: "application/pdf")
+            .make(origin: credentials.origin, credentials: credentials)
+        #expect(unnamed.value(forHTTPHeaderField: "X-Attachment-Filename") == nil)
+    }
+
+    @Test func fileMimeTypeIsInferredFromTheExtension() {
+        #expect(AttachmentFilePolicy.prepare(data: Data("x".utf8), name: "report.pdf") == .ready(mimeType: "application/pdf"))
+        #expect(AttachmentFilePolicy.prepare(data: Data("x".utf8), name: "notes.txt") == .ready(mimeType: "text/plain"))
+        #expect(AttachmentFilePolicy.mimeType(for: "Makefile") == "application/octet-stream")
     }
 
     @Test func anUnreadablePickCanReportThroughTheSameErrorArea() {
@@ -123,6 +183,7 @@ struct AttachmentPickerModelTests {
     private static func model(
         agentReady: Bool,
         deliver: @escaping (ShotAttachment, DesktopShotTarget) async throws -> Void = { _, _ in },
+        deliverFile: @escaping (StagedFileUpload, DesktopShotTarget) async throws -> Void = { _, _ in },
         close: @escaping () -> Void = {}
     ) -> AttachmentPickerModel {
         AttachmentPickerModel(
@@ -130,6 +191,7 @@ struct AttachmentPickerModelTests {
             terminalTitle: "zsh — Terminal",
             agentReady: agentReady,
             deliver: deliver,
+            deliverFile: deliverFile,
             close: close
         )
     }
