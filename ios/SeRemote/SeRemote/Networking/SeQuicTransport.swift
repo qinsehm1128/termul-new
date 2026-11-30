@@ -82,6 +82,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     // All mutable state below is guarded by `lock`.
     private let lock = NSLock()
     private var group: NWConnectionGroup?
+    private var datagramConnection: NWConnection?
     private var state: State = .idle
     private var generation = 0
     private var readyWaiters: [CheckedContinuation<Void, Error>] = []
@@ -160,12 +161,17 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     /// UDP-blocked network can never stall the owner's fallback to HTTP/WS.
     func connect() async throws {
         let token = try startGroup()
-        do {
-            try await waitUntilReady(timeout: configuration.connectTimeout, token: token)
-            try await authenticate(token: token)
-        } catch {
-            fail(token: token, message: describe(error), state: errorState(for: error))
-            throw error
+        try await withTaskCancellationHandler {
+            do {
+                try await waitUntilReady(timeout: configuration.connectTimeout, token: token)
+                try await authenticate(token: token)
+                openDatagramChannelIfSupported(token: token)
+            } catch {
+                fail(token: token, message: describe(error), state: errorState(for: error))
+                throw error
+            }
+        } onCancel: { [weak self] in
+            self?.cancel()
         }
     }
 
@@ -185,9 +191,11 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     private func teardownLocked(state newState: State) {
         generation += 1
         let oldGroup = group
+        let oldDatagram = datagramConnection
         let streams = Array(openStreams.values)
         let liveness = livenessTask
         group = nil
+        datagramConnection = nil
         controlStream = nil
         openStreams.removeAll()
         livenessTask = nil
@@ -200,6 +208,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         DispatchQueue.global().async {
             liveness?.cancel()
             for stream in streams { stream.cancel() }
+            oldDatagram?.cancel()
             oldGroup?.cancel()
             for continuation in waiters { continuation.resume(throwing: TransportError.cancelled) }
             for (_, continuation) in pings { continuation.resume(throwing: TransportError.cancelled) }
@@ -207,12 +216,13 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     }
 
     private func fail(token: Int, message: String, state newState: State) {
-        let outcome = lock.withLock { () -> (group: NWConnectionGroup?, streams: [SeQuicStreamCore], liveness: Task<Void, Never>?,
+        let outcome = lock.withLock { () -> (group: NWConnectionGroup?, datagram: NWConnection?, streams: [SeQuicStreamCore], liveness: Task<Void, Never>?,
                                              waiters: [CheckedContinuation<Void, Error>], pings: [CheckedContinuation<Void, Error>])? in
             guard generation == token else { return nil }
-            let captured = (group: group, streams: Array(openStreams.values), liveness: livenessTask,
+            let captured = (group: group, datagram: datagramConnection, streams: Array(openStreams.values), liveness: livenessTask,
                             waiters: readyWaiters, pings: Array(pendingPings.values))
             group = nil
+            datagramConnection = nil
             controlStream = nil
             openStreams.removeAll()
             livenessTask = nil
@@ -225,6 +235,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         guard let tornDown = outcome else { return }
         tornDown.liveness?.cancel()
         for stream in tornDown.streams { stream.cancel() }
+        tornDown.datagram?.cancel()
         tornDown.group?.cancel()
         for continuation in tornDown.waiters { continuation.resume(throwing: TransportError.timeout(message)) }
         for continuation in tornDown.pings { continuation.resume(throwing: TransportError.timeout(message)) }
@@ -263,7 +274,12 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
 
     private static func makeParameters(descriptor: SeWireTransportDescriptor, configuration: Configuration) -> NWParameters {
         let quic = NWProtocolQUIC.Options(alpn: [SeWire.alpn])
-        quic.isDatagram = true
+        // `isDatagram` turns a stream into the single QUIC datagram flow; keep
+        // it false on the multiplex group so extracted streams are normal
+        // bidirectional QUIC streams, while `maxDatagramFrameSize` negotiates
+        // RFC 9221 datagram support for the dedicated datagram channel.
+        quic.direction = .bidirectional
+        quic.isDatagram = false
         quic.maxDatagramFrameSize = configuration.maxDatagramFrameSize
         quic.idleTimeout = configuration.idleTimeoutMilliseconds
         quic.initialMaxStreamsBidirectional = configuration.initialMaxStreamsBidirectional
@@ -571,8 +587,11 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         }
         let core = SeQuicStreamCore(kind: kind, frameLimit: Self.frameLimit(for: kind), queue: queue)
         register(core)
-        // `extract` opens a new stream on a multiplex group.
-        guard let connection = currentGroup.extract(connectionTo: nil, using: nil) else {
+        // `extract` opens a new bidirectional QUIC stream on the multiplex group.
+        let streamOptions = NWProtocolQUIC.Options(alpn: [SeWire.alpn])
+        streamOptions.direction = .bidirectional
+        streamOptions.isDatagram = false
+        guard let connection = currentGroup.extract(connectionTo: nil, using: streamOptions) else {
             unregister(core)
             throw TransportError.notReady
         }
@@ -680,10 +699,47 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         }
     }
 
+    private func openDatagramChannelIfSupported(token: Int) {
+        guard descriptor.datagrams else { return }
+        let currentGroup: NWConnectionGroup? = lock.withLock {
+            guard generation == token, state == .ready else { return nil }
+            return group
+        }
+        guard let currentGroup else { return }
+        let dgOptions = NWProtocolQUIC.Options(alpn: [SeWire.alpn])
+        dgOptions.isDatagram = true
+        guard let dgConn = currentGroup.extract(connectionTo: nil, using: dgOptions) else { return }
+        let installed: Bool = lock.withLock {
+            guard generation == token, state == .ready else { return false }
+            datagramConnection = dgConn
+            return true
+        }
+        guard installed else {
+            dgConn.cancel()
+            return
+        }
+        dgConn.start(queue: queue)
+        receiveNextDatagram(on: dgConn, token: token)
+    }
+
+    private func receiveNextDatagram(on dgConn: NWConnection, token: Int) {
+        dgConn.receiveMessage { [weak self] content, _, _, error in
+            guard let self else { return }
+            if let content, !content.isEmpty {
+                self.ingestDatagram(content)
+            }
+            let stillActive: Bool = self.lock.withLock {
+                self.generation == token && self.datagramConnection === dgConn && self.state == .ready
+            }
+            if error == nil, stillActive {
+                self.receiveNextDatagram(on: dgConn, token: token)
+            }
+        }
+    }
+
     private func sendDatagramPacket(_ packet: Data) {
-        guard let group = lock.withLock({ state == .ready ? group : nil }) else { return }
-        let message = NWConnectionGroup.Message(identifier: "se-wire-datagram")
-        group.send(content: packet, to: nil, message: message, completion: { _ in })
+        guard let dgConn = lock.withLock({ state == .ready ? datagramConnection : nil }) else { return }
+        dgConn.send(content: packet, completion: .contentProcessed { _ in })
     }
 
     /// Feed one received datagram through the reassembler; completed frames
@@ -828,6 +884,7 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
     private var connection: NWConnection?
     private var decoder: SeWireFrameDecoder
     private var waiters: [StreamWaiter] = []
+    private var sendWaiters: [SendWaiter] = []
     private var queued: [SeWireFrame] = []
     private var closed = false
     private var failure: Error?
@@ -848,33 +905,39 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
     }
 
     func cancel() {
-        let (old, pending): (NWConnection?, [StreamWaiter]) = lock.withLock {
+        let (old, pending, pendingSends): (NWConnection?, [StreamWaiter], [SendWaiter]) = lock.withLock {
             closed = true
             let old = connection
             connection = nil
             let pending = waiters
             waiters.removeAll()
+            let pendingSends = sendWaiters
+            sendWaiters.removeAll()
             queued.removeAll()
             writeTail?.cancel()
             writeTail = nil
-            return (old, pending)
+            return (old, pending, pendingSends)
         }
         old?.cancel()
         for waiter in pending { waiter.resume(throwing: StreamError.closed) }
+        for waiter in pendingSends { waiter.resume(throwing: StreamError.closed) }
     }
 
     func markClosed() {
-        let (old, pending): (NWConnection?, [StreamWaiter]) = lock.withLock {
-            guard !closed else { return (nil, []) }
+        let (old, pending, pendingSends): (NWConnection?, [StreamWaiter], [SendWaiter]) = lock.withLock {
+            guard !closed else { return (nil, [], []) }
             closed = true
             let old = connection
             connection = nil
             let pending = waiters
             waiters.removeAll()
-            return (old, pending)
+            let pendingSends = sendWaiters
+            sendWaiters.removeAll()
+            return (old, pending, pendingSends)
         }
         old?.cancel()
         for waiter in pending { waiter.resume(throwing: StreamError.closed) }
+        for waiter in pendingSends { waiter.resume(throwing: StreamError.closed) }
     }
 
     // MARK: Write
@@ -896,10 +959,22 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
     }
 
     func sendRaw(_ data: Data) async throws {
+        let waiter = SendWaiter()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            enqueueSend(data) { error in
-                if let error { continuation.resume(throwing: error) }
-                else { continuation.resume() }
+            waiter.install(continuation)
+            let isClosed: Bool = lock.withLock {
+                if closed { return true }
+                sendWaiters.append(waiter)
+                return false
+            }
+            if isClosed {
+                waiter.resume(throwing: StreamError.closed)
+                return
+            }
+            enqueueSend(data) { [weak self] error in
+                self?.lock.withLock { self?.sendWaiters.removeAll { $0 === waiter } }
+                if let error { waiter.resume(throwing: error) }
+                else { waiter.resume() }
             }
         }
     }
@@ -1115,7 +1190,43 @@ nonisolated final class StreamWaiter: @unchecked Sendable {
     }
 
     func abandon() {
-        lock.withLock { continuation = nil }
+        resume(throwing: SeQuicStreamCore.StreamError.timeout)
+    }
+}
+
+/// One-shot send continuation gate so `cancel()` / `markClosed()` always resumes
+/// every pending `sendRaw` caller and never deadlocks structured concurrency.
+private nonisolated final class SendWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var settled: Result<Void, Error>?
+
+    func install(_ continuation: CheckedContinuation<Void, Error>) {
+        let early: Result<Void, Error>? = lock.withLock {
+            if let settled { return settled }
+            self.continuation = continuation
+            return nil
+        }
+        if let early { continuation.resume(with: early) }
+    }
+
+    func resume() {
+        resume(with: .success(()))
+    }
+
+    func resume(throwing error: Error) {
+        resume(with: .failure(error))
+    }
+
+    private func resume(with result: Result<Void, Error>) {
+        let continuation: CheckedContinuation<Void, Error>? = lock.withLock {
+            guard settled == nil else { return nil }
+            settled = result
+            let value = self.continuation
+            self.continuation = nil
+            return value
+        }
+        continuation?.resume(with: result)
     }
 }
 
