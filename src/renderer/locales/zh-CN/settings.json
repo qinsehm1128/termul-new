@@ -327,14 +327,29 @@
       "cloudflareQuick": "Cloudflare 免费临时隧道（随机域名）",
       "cloudflareNamed": "自己的 Cloudflare 命名隧道",
       "frp": "FRP（自建服务端）",
-      "sshReverse": "SSH 反向隧道（自建 VPS）"
+      "sshReverse": "SSH 反向隧道（自建 VPS）",
+      "seRelay": "自建单点 QUIC 中继（se-relay，自动部署）"
     },
     "hints": {
       "cloudflareQuick": "无需配置。每次开启都会生成新的 https://*.trycloudflare.com 地址。",
       "cloudflareNamed": "使用内置 cloudflared 和你的 tunnel token。请把 Cloudflare 入口指到 http://127.0.0.1 和下面的本地端口。",
       "frp": "用 frpc 连接你的 frps。填写自定义域名（HTTP 代理）或远程端口（TCP）。请安装 frpc，或设置 SE_FRPC_PATH。二维码使用 HTTP。",
-      "sshReverse": "用 ssh -N -R 连到你的 VPS，并发布 http://主机:远程端口。可从 ~/.ssh/config 选主机，或填写账号密码。sshd 需要 GatewayPorts yes 或 clientspecified。"
+      "sshReverse": "用 ssh -N -R 连到你的 VPS，并发布 http://主机:远程端口。可从 ~/.ssh/config 选主机，或填写账号密码。sshd 需要 GatewayPorts yes 或 clientspecified。",
+      "seRelay": "通过 SSH 自动上传并常驻部署独立 se-relay 二进制，提供单连接 QUIC/UDP 主通道与同端口 TCP 自动回落。"
     },
+    "seRelaySavedProfile": "已保存 SSH 服务器",
+    "seRelaySavedProfileNone": "选择已保存 SSH 服务器",
+    "seRelayPort": "中继 UDP/TCP 端口",
+    "seRelayPortHint": "同端口承载 QUIC（UDP）主通道与 HTTP/WS（TCP）回落，默认 8443。",
+    "seRelaySaveAndDeploy": "保存并自动部署",
+    "seRelayDeploying": "正在自动上传并部署…",
+    "seRelayProbe": "检测连通性",
+    "seRelayDeployed": "已部署 {{version}}（{{host}}:{{port}}）",
+    "seRelayDeployFailed": "自动部署失败。",
+    "seRelayUdpReady": "QUIC/UDP 已连通",
+    "seRelayUdpBlocked": "UDP 未通（请放行安全组/防火墙 UDP 端口）",
+    "seRelayTcpReady": "TCP 回落已连通",
+    "seRelayTcpBlocked": "TCP 未连通",
     "namedHostname": "公网主机名",
     "namedHostnameHint": "已经解析到这条命名隧道的域名，例如 se.example.com。",
     "namedLocalPort": "本地绑定端口",

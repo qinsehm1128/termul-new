@@ -5063,7 +5063,7 @@ pub async fn remote_server_start(
                     let probe_url = tunnel.url.clone();
                     let provider = tunnel.provider.as_str().to_string();
                     if let Err(e) =
-                        remote_state.attach_tunnel_as(tunnel.url, tunnel.child, &provider)
+                        remote_state.attach_tunnel_as(tunnel.url, tunnel.child, tunnel.relay, &provider)
                     {
                         if publish_mode == remote::PublishMode::Lan {
                             log::warn!(

@@ -25,4 +25,50 @@ struct HostIdentityClient: Sendable {
         guard !value.isEmpty else { return nil }
         return UUID(uuidString: value)?.uuidString.lowercased() ?? value
     }
+
+    /// `/info` and `/pair` may carry a `transport` object: the host's QUIC
+    /// descriptor. Absent on older hosts, and never a connection gate.
+    nonisolated static func decodeTransport(_ data: Data) -> SeWireTransportDescriptor? {
+        guard let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let raw = body["transport"] ?? body["transportDescriptor"] else { return nil }
+        guard let payload = try? JSONSerialization.data(withJSONObject: raw) else { return nil }
+        guard let descriptor = try? JSONDecoder().decode(SeWireTransportDescriptor.self, from: payload) else { return nil }
+        return descriptor.isUsable ? descriptor : nil
+    }
+}
+
+/// Authenticated `GET /remote/transport`: discovers or refreshes the host's
+/// QUIC descriptor for an already-paired phone. Bounded by a short timeout
+/// and never fatal: an older host answers 404, a blocked network times out,
+/// and both simply return `nil`.
+struct HostTransportClient: Sendable {
+    var session: URLSession = .shared
+
+    nonisolated func fetch(origin: URL, credentials: HostCredentials, timeout: TimeInterval = 3) async -> SeWireTransportDescriptor? {
+        let url = origin.appendingPathComponent("remote").appendingPathComponent("transport")
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.httpMethod = "GET"
+        request.assumesHTTP3Capable = false
+        // Same two headers `HostCredentials.apply` sets, without hopping to
+        // the main actor: this probe runs off-main and must never block UI.
+        if let bearer = credentials.bearer, !bearer.isEmpty {
+            request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        }
+        request.setValue(origin.originString, forHTTPHeaderField: "Origin")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else { return nil }
+            return Self.decode(data)
+        } catch {
+            return nil
+        }
+    }
+
+    nonisolated static func decode(_ data: Data) -> SeWireTransportDescriptor? {
+        // Either the descriptor at the top level, or `{ transport: {...} }`.
+        if let descriptor = try? JSONDecoder().decode(SeWireTransportDescriptor.self, from: data), descriptor.isUsable {
+            return descriptor
+        }
+        return HostIdentityClient.decodeTransport(data)
+    }
 }

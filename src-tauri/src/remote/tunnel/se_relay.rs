@@ -1,0 +1,1055 @@
+//! One-click `se-relay` deployment over SSH plus public reachability probes.
+//!
+//! The Mac host resolves an SSH target (saved profile keychain credential or
+//! ad-hoc config), uploads the matching Linux `se-relay` binary over SFTP,
+//! writes its `0600` config with a 256-bit shared secret, prints the pinned
+//! SPKI, installs a persistent service and finally probes the public
+//! UDP/QUIC + TCP ports so the operator gets an actionable firewall message.
+//!
+//! Secrets (`relay_secret`, SSH passwords, private keys) are never logged and
+//! never returned to the renderer.
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use ssh2::{CheckResult, HostKeyType, KnownHostFileKind, Session};
+
+use super::config::{TunnelConfig, TunnelConfigStore};
+use crate::ssh::profile_manager::SSHProfile;
+use crate::ssh::SSHManager;
+
+/// Result mirrored by `SeRelayDeployResult` in `src/shared/types/ipc.types.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeRelayDeployResult {
+    pub host: String,
+    pub port: u16,
+    pub version: String,
+    pub spki_sha256: String,
+    pub service_manager: String,
+    pub udp_quic_reachable: bool,
+    pub tcp_http_reachable: bool,
+    pub diagnostic: String,
+}
+
+#[derive(Debug, Clone)]
+struct SshTarget {
+    host: String,
+    port: u16,
+    username: String,
+    auth: SshAuth,
+}
+
+#[derive(Debug, Clone)]
+enum SshAuth {
+    Password(String),
+    KeyFile {
+        path: PathBuf,
+        passphrase: Option<String>,
+    },
+    InlineKey {
+        key: String,
+        passphrase: Option<String>,
+    },
+    Agent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceManager {
+    SystemdSystem,
+    SystemdUser,
+    Nohup,
+}
+
+impl ServiceManager {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::SystemdSystem => "systemd-system",
+            Self::SystemdUser => "systemd-user",
+            Self::Nohup => "nohup",
+        }
+    }
+}
+
+/// Resolve the SSH target from the selected saved profile (keychain-loaded) or
+/// the ad-hoc `ssh*` config fields and tunnel secrets.
+fn resolve_target(
+    config: &TunnelConfig,
+    store: &TunnelConfigStore,
+    ssh_manager: Option<&SSHManager>,
+) -> Result<SshTarget, String> {
+    if let Some(id) = config
+        .se_relay_ssh_profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let manager = ssh_manager
+            .ok_or_else(|| "SSH profile store is unavailable in this context".to_string())?;
+        let profile = manager
+            .profiles
+            .get_with_credentials(id)?
+            .ok_or_else(|| "Selected SSH profile no longer exists".to_string())?;
+        return target_from_profile(profile);
+    }
+
+    let host = config
+        .ssh_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| {
+            "Select a saved SSH profile (or fill the SSH host) before deploying se-relay".to_string()
+        })?
+        .to_string();
+    let username = config
+        .ssh_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|user| !user.is_empty())
+        .ok_or_else(|| "SSH user is required to deploy se-relay".to_string())?
+        .to_string();
+    let port = config.ssh_port.unwrap_or(22);
+
+    let auth = if let Some(key) = store.ssh_private_key()? {
+        SshAuth::InlineKey {
+            key,
+            passphrase: None,
+        }
+    } else if let Some(password) = store.ssh_password()? {
+        SshAuth::Password(password)
+    } else if let Some(path) = config
+        .ssh_identity_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        SshAuth::KeyFile {
+            path: expand_home(path),
+            passphrase: None,
+        }
+    } else {
+        SshAuth::Agent
+    };
+
+    Ok(SshTarget {
+        host,
+        port,
+        username,
+        auth,
+    })
+}
+
+fn target_from_profile(profile: SSHProfile) -> Result<SshTarget, String> {
+    if profile.host.trim().is_empty() || profile.username.trim().is_empty() {
+        return Err("Selected SSH profile is missing a host or user".to_string());
+    }
+    let auth = match profile.auth_method.as_str() {
+        "key" => {
+            let path = profile
+                .private_key_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| "Selected SSH profile has no private key path".to_string())?;
+            SshAuth::KeyFile {
+                path: expand_home(path),
+                passphrase: profile.passphrase,
+            }
+        }
+        "agent" => SshAuth::Agent,
+        // `password`, and any legacy/unknown value, fall through to password
+        // when one is available; otherwise use the agent.
+        _ => match profile.password {
+            Some(password) if !password.is_empty() => SshAuth::Password(password),
+            _ => SshAuth::Agent,
+        },
+    };
+    Ok(SshTarget {
+        host: profile.host,
+        port: if profile.port == 0 { 22 } else { profile.port },
+        username: profile.username,
+        auth,
+    })
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+/// Deploy `se-relay` to the configured VPS and probe its public ports.
+pub async fn deploy_se_relay(
+    config: &TunnelConfig,
+    store: &TunnelConfigStore,
+    ssh_manager: Option<&SSHManager>,
+    resource_dir: Option<PathBuf>,
+) -> Result<SeRelayDeployResult, String> {
+    let target = resolve_target(config, store, ssh_manager)?;
+    let public_host = relay_public_host(config, &target.host)?;
+    let port = config.effective_se_relay_port();
+    let secret = store.ensure_se_relay_secret()?;
+    let relay_config = config.clone();
+
+    let deployed = tokio::task::spawn_blocking(move || {
+        deploy_blocking(target, public_host, port, secret, relay_config, resource_dir)
+    })
+    .await
+    .map_err(|error| format!("se-relay deploy task failed: {error}"))??;
+
+    store.record_se_relay_deployment(
+        deployed.0.spki_sha256.clone(),
+        deployed.0.version.clone(),
+    )?;
+
+    let probe = probe_public_endpoints(&deployed.0.host, deployed.0.port, &deployed.0.spki_sha256).await;
+    Ok(SeRelayDeployResult {
+        udp_quic_reachable: probe.udp_quic_reachable,
+        tcp_http_reachable: probe.tcp_http_reachable,
+        diagnostic: probe.diagnostic,
+        ..deployed.0
+    })
+}
+
+fn relay_public_host(config: &TunnelConfig, fallback: &str) -> Result<String, String> {
+    if let Some(host) = config
+        .se_relay_public_hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+    {
+        // `se_relay_public_hostname` may include a scheme; reduce it to a host.
+        let host = host
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(host)
+            .trim_end_matches('/');
+        let host = host.split('/').next().unwrap_or(host);
+        return Ok(host.to_string());
+    }
+    Ok(fallback.to_string())
+}
+
+fn deploy_blocking(
+    target: SshTarget,
+    public_host: String,
+    port: u16,
+    secret: String,
+    _config: TunnelConfig,
+    resource_dir: Option<PathBuf>,
+) -> Result<(SeRelayDeployResult, PathBuf), String> {
+    let session = connect_session(&target)?;
+
+    let os = run_command(&session, "uname -s")?.trim().to_string();
+    if os != "Linux" {
+        return Err(format!(
+            "se-relay deployment requires a Linux host (remote reported {os:?})"
+        ));
+    }
+    let machine = run_command(&session, "uname -m")?.trim().to_string();
+    let arch = match machine.as_str() {
+        "x86_64" | "amd64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        other => {
+            return Err(format!(
+                "unsupported remote architecture {other:?}; build a se-relay binary for it first"
+            ))
+        }
+    };
+
+    let local_binary = locate_relay_binary(arch, resource_dir.as_deref()).ok_or_else(|| {
+        format!(
+            "No local se-relay-linux-{arch} binary found. Build it with \
+             `scripts/build-se-relay.sh` (or set SE_RELAY_BIN_DIR to the directory containing it)."
+        )
+    })?;
+    let binary = std::fs::read(&local_binary)
+        .map_err(|error| format!("failed to read {}: {error}", local_binary.display()))?;
+    let local_sha = hex::encode(Sha256::digest(&binary));
+    let remote_sha = run_command(
+        &session,
+        "sha256sum ~/.se-relay/se-relay 2>/dev/null | cut -d' ' -f1 || true",
+    )?;
+    if remote_sha.trim() != local_sha {
+        upload_binary(&session, &binary)?;
+    }
+
+    let version = run_command(&session, "~/.se-relay/se-relay --version 2>/dev/null || true")?;
+    let version = if version.trim().is_empty() {
+        "0.1.0".to_string()
+    } else {
+        version.trim().lines().next().unwrap_or("0.1.0").to_string()
+    };
+
+    let remote_home = run_command(&session, "printf %s \"$HOME\"")?.trim().to_string();
+    let remote_home = if remote_home.is_empty() {
+        "/root".to_string()
+    } else {
+        remote_home
+    };
+
+    write_remote_config(&session, &remote_home, &public_host, &target.host, port, &secret)?;
+
+    let spki_output = run_command(
+        &session,
+        "~/.se-relay/se-relay --config ~/.se-relay/config.json --print-spki 2>/dev/null",
+    )?;
+    let spki_sha256 = extract_spki(&spki_output).ok_or_else(|| {
+        "se-relay did not print a 64-character SPKI SHA-256; check the remote logs".to_string()
+    })?;
+
+    let service_manager = install_service(&session, &remote_home, port)?;
+    std::thread::sleep(Duration::from_millis(700));
+
+    Ok((
+        SeRelayDeployResult {
+            host: public_host,
+            port,
+            version,
+            spki_sha256,
+            service_manager: service_manager.as_str().to_string(),
+            udp_quic_reachable: false,
+            tcp_http_reachable: false,
+            diagnostic: "Deployment complete; running reachability probes…".to_string(),
+        },
+        local_binary,
+    ))
+}
+
+fn connect_session(target: &SshTarget) -> Result<Session, String> {
+    let address = (target.host.as_str(), target.port)
+        .to_socket_addrs()
+        .map_err(|error| format!("failed to resolve {}: {error}", target.host))?
+        .next()
+        .ok_or_else(|| format!("{} resolved to no address", target.host))?;
+    let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(15))
+        .map_err(|error| format!("SSH connect to {}:{} failed: {error}", target.host, target.port))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(30)))
+        .ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(30)))
+        .ok();
+
+    let mut session = Session::new().map_err(|error| format!("SSH session failed: {error}"))?;
+    session.set_timeout(30_000);
+    session.set_tcp_stream(tcp);
+    session
+        .handshake()
+        .map_err(|error| format!("SSH handshake failed: {error}"))?;
+    verify_accept_new_host(&session, &target.host, target.port)?;
+
+    match &target.auth {
+        SshAuth::Password(password) => session
+            .userauth_password(&target.username, password)
+            .map_err(|error| format!("SSH password authentication failed: {error}"))?,
+        SshAuth::KeyFile { path, passphrase } => session
+            .userauth_pubkey_file(
+                &target.username,
+                None,
+                path,
+                passphrase.as_deref().filter(|value| !value.is_empty()),
+            )
+            .map_err(|error| format!("SSH key authentication failed: {error}"))?,
+        SshAuth::InlineKey { key, passphrase } => session
+            .userauth_pubkey_memory(
+                &target.username,
+                None,
+                key,
+                passphrase.as_deref().filter(|value| !value.is_empty()),
+            )
+            .map_err(|error| format!("SSH inline key authentication failed: {error}"))?,
+        SshAuth::Agent => session
+            .userauth_agent(&target.username)
+            .map_err(|error| format!("SSH agent authentication failed: {error}"))?,
+    }
+    if !session.authenticated() {
+        return Err("SSH authentication did not complete".to_string());
+    }
+    Ok(session)
+}
+
+/// Accept-new host-key policy: verify an existing entry, append an unknown one,
+/// and reject a mismatch loudly.
+fn verify_accept_new_host(session: &Session, host: &str, port: u16) -> Result<(), String> {
+    let Some((key, key_type)) = session.host_key() else {
+        return Ok(());
+    };
+    let Some(home) = std::env::var_os("HOME") else {
+        return Ok(());
+    };
+    let path = PathBuf::from(home).join(".ssh").join("known_hosts");
+    let Ok(mut known) = session.known_hosts() else {
+        return Ok(());
+    };
+    if path.exists() {
+        let _ = known.read_file(&path, KnownHostFileKind::OpenSSH);
+    }
+    let label = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    match known.check(&label, key) {
+        CheckResult::Match => {}
+        CheckResult::Mismatch => {
+            return Err(format!(
+                "SSH host key for {host} does not match ~/.ssh/known_hosts; refusing to deploy"
+            ));
+        }
+        CheckResult::NotFound | CheckResult::Failure => {
+            let format = match key_type {
+                HostKeyType::Rsa => ssh2::KnownHostKeyFormat::SshRsa,
+                HostKeyType::Dss => ssh2::KnownHostKeyFormat::SshDss,
+                HostKeyType::Ecdsa256 => ssh2::KnownHostKeyFormat::Ecdsa256,
+                HostKeyType::Ecdsa384 => ssh2::KnownHostKeyFormat::Ecdsa384,
+                HostKeyType::Ecdsa521 => ssh2::KnownHostKeyFormat::Ecdsa521,
+                HostKeyType::Ed25519 => ssh2::KnownHostKeyFormat::Ed25519,
+                HostKeyType::Unknown => return Ok(()),
+            };
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if known
+                .add(&label, key, "se-manager accept-new", format)
+                .and_then(|()| known.write_file(&path, KnownHostFileKind::OpenSSH))
+                .is_ok()
+            {
+                log::info!(
+                    target: "se_manager::remote::tunnel::se_relay",
+                    "pinned new SSH host key for {host}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_command(session: &Session, command: &str) -> Result<String, String> {
+    let mut channel = session
+        .channel_session()
+        .map_err(|error| format!("SSH command channel failed: {error}"))?;
+    channel
+        .exec(command)
+        .map_err(|error| format!("SSH exec failed: {error}"))?;
+    let mut stdout = String::new();
+    channel
+        .read_to_string(&mut stdout)
+        .map_err(|error| format!("SSH command read failed: {error}"))?;
+    let mut stderr = String::new();
+    channel
+        .stderr()
+        .read_to_string(&mut stderr)
+        .map_err(|error| format!("SSH stderr read failed: {error}"))?;
+    channel
+        .wait_close()
+        .map_err(|error| format!("SSH command wait failed: {error}"))?;
+    if !stderr.trim().is_empty() {
+        log::debug!(
+            target: "se_manager::remote::tunnel::se_relay",
+            "remote command stderr: {}",
+            stderr.trim()
+        );
+    }
+    Ok(stdout)
+}
+
+fn upload_binary(session: &Session, binary: &[u8]) -> Result<(), String> {
+    run_command(session, "mkdir -p ~/.se-relay && chmod 700 ~/.se-relay")?;
+    let sftp = session
+        .sftp()
+        .map_err(|error| format!("SFTP session failed: {error}"))?;
+    let temp = Path::new(".se-relay/se-relay.tmp");
+    let mut file = sftp
+        .create(temp)
+        .map_err(|error| format!("SFTP create failed: {error}"))?;
+    file.write_all(binary)
+        .map_err(|error| format!("SFTP upload failed: {error}"))?;
+    file.flush()
+        .map_err(|error| format!("SFTP upload flush failed: {error}"))?;
+    drop(file);
+    sftp.setstat(
+        temp,
+        ssh2::FileStat {
+            size: None,
+            uid: None,
+            gid: None,
+            perm: Some(0o755),
+            atime: None,
+            mtime: None,
+        },
+    )
+    .map_err(|error| format!("SFTP chmod failed: {error}"))?;
+    run_command(session, "mv -f ~/.se-relay/se-relay.tmp ~/.se-relay/se-relay")?;
+    Ok(())
+}
+
+fn write_remote_config(
+    session: &Session,
+    remote_home: &str,
+    public_host: &str,
+    target_host: &str,
+    port: u16,
+    secret: &str,
+) -> Result<(), String> {
+    let mut san_names = vec![public_host.to_string()];
+    if !target_host.is_empty() && !san_names.iter().any(|item| item == target_host) {
+        san_names.push(target_host.to_string());
+    }
+    if !san_names.iter().any(|item| item == "localhost") {
+        san_names.push("localhost".to_string());
+    }
+    let config = serde_json::json!({
+        "listen_addr": format!("0.0.0.0:{port}"),
+        "relay_secret": secret,
+        "cert_dir": format!("{remote_home}/.se-relay"),
+        "san_names": san_names,
+    });
+    let bytes = serde_json::to_vec_pretty(&config)
+        .map_err(|error| format!("failed to serialize relay config: {error}"))?;
+    let sftp = session
+        .sftp()
+        .map_err(|error| format!("SFTP session failed: {error}"))?;
+    let path = Path::new(".se-relay/config.json");
+    let mut file = sftp
+        .create(path)
+        .map_err(|error| format!("SFTP config create failed: {error}"))?;
+    file.write_all(&bytes)
+        .map_err(|error| format!("SFTP config write failed: {error}"))?;
+    file.flush()
+        .map_err(|error| format!("SFTP config flush failed: {error}"))?;
+    drop(file);
+    sftp.setstat(
+        path,
+        ssh2::FileStat {
+            size: None,
+            uid: None,
+            gid: None,
+            perm: Some(0o600),
+            atime: None,
+            mtime: None,
+        },
+    )
+    .map_err(|error| format!("SFTP config chmod failed: {error}"))?;
+    Ok(())
+}
+
+fn extract_spki(output: &str) -> Option<String> {
+    output
+        .split_whitespace()
+        .find(|token| {
+            token.len() == 64
+                && token
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .map(str::to_string)
+}
+
+fn install_service(session: &Session, remote_home: &str, port: u16) -> Result<ServiceManager, String> {
+    let uid = run_command(session, "id -u")?.trim().to_string();
+    let has_systemctl = run_command(session, "command -v systemctl >/dev/null 2>&1 && echo yes || true")?
+        .trim()
+        == "yes";
+
+    if uid == "0" && has_systemctl {
+        let unit = format!(
+            "[Unit]\nDescription=Se Relay\nAfter=network-online.target\n\n\
+             [Service]\nType=simple\nExecStart={remote_home}/.se-relay/se-relay --config {remote_home}/.se-relay/config.json\n\
+             Restart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n"
+        );
+        write_remote_file(session, "/etc/systemd/system/se-relay.service", unit.as_bytes(), 0o644)?;
+        run_command(
+            session,
+            "systemctl daemon-reload && systemctl enable se-relay.service && systemctl restart se-relay.service",
+        )?;
+        let ufw = run_command(session, "command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null || true")?;
+        if ufw.contains("Status: active") {
+            let _ = run_command(
+                session,
+                &format!("ufw allow {port}/udp && ufw allow {port}/tcp"),
+            );
+        }
+        return Ok(ServiceManager::SystemdSystem);
+    }
+
+    let user_systemctl = run_command(
+        session,
+        "systemctl --user show-environment >/dev/null 2>&1 && echo yes || true",
+    )?;
+    if user_systemctl.trim() == "yes" {
+        let unit = format!(
+            "[Unit]\nDescription=Se Relay\nAfter=network-online.target\n\n\
+             [Service]\nType=simple\nExecStart={remote_home}/.se-relay/se-relay --config {remote_home}/.se-relay/config.json\n\
+             Restart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n"
+        );
+        let _ = run_command(session, "mkdir -p ~/.config/systemd/user");
+        let path = format!("{remote_home}/.config/systemd/user/se-relay.service");
+        write_remote_file(session, &path, unit.as_bytes(), 0o644)?;
+        run_command(
+            session,
+            "systemctl --user daemon-reload && systemctl --user enable se-relay.service && systemctl --user restart se-relay.service",
+        )?;
+        return Ok(ServiceManager::SystemdUser);
+    }
+
+    // Last resort: a supervised nohup process with a pidfile.
+    let script = "( [ -f ~/.se-relay/se-relay.pid ] && kill \"$(cat ~/.se-relay/se-relay.pid)\" 2>/dev/null ) || true; \
+                  nohup ~/.se-relay/se-relay --config ~/.se-relay/config.json \
+                  > ~/.se-relay/se-relay.log 2>&1 & echo $! > ~/.se-relay/se-relay.pid";
+    run_command(session, &format!("sh -c '{script}'"))?;
+    Ok(ServiceManager::Nohup)
+}
+
+fn write_remote_file(
+    session: &Session,
+    path: &str,
+    contents: &[u8],
+    mode: u32,
+) -> Result<(), String> {
+    let sftp = session
+        .sftp()
+        .map_err(|error| format!("SFTP session failed: {error}"))?;
+    let path = Path::new(path);
+    let mut file = sftp
+        .create(path)
+        .map_err(|error| format!("SFTP create {path:?} failed: {error}"))?;
+    file.write_all(contents)
+        .map_err(|error| format!("SFTP write {path:?} failed: {error}"))?;
+    file.flush().ok();
+    drop(file);
+    sftp.setstat(
+        path,
+        ssh2::FileStat {
+            size: None,
+            uid: None,
+            gid: None,
+            perm: Some(mode),
+            atime: None,
+            mtime: None,
+        },
+    )
+    .map_err(|error| format!("SFTP chmod {path:?} failed: {error}"))?;
+    Ok(())
+}
+
+/// Find a matching local Linux `se-relay` binary.
+fn locate_relay_binary(arch: &str, resource_dir: Option<&Path>) -> Option<PathBuf> {
+    let names = [
+        format!("se-relay-linux-{arch}"),
+        format!("se-relay-linux-{arch}-musl"),
+    ];
+    let mut roots = Vec::new();
+    if let Some(dir) = std::env::var_os("SE_RELAY_BIN_DIR") {
+        roots.push(PathBuf::from(dir));
+    }
+    if let Some(dir) = resource_dir {
+        roots.push(dir.join("se-relay"));
+        roots.push(dir.to_path_buf());
+    }
+    // Repo dev path and cwd-relative fallback.
+    roots.push(PathBuf::from("src-tauri/resources/se-relay"));
+    roots.push(PathBuf::from("resources/se-relay"));
+    for root in roots {
+        for name in &names {
+            let candidate = root.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Reachability probes
+// ---------------------------------------------------------------------------
+
+struct ProbeOutcome {
+    udp_quic_reachable: bool,
+    tcp_http_reachable: bool,
+    diagnostic: String,
+}
+
+async fn probe_public_endpoints(host: &str, port: u16, spki_sha256: &str) -> ProbeOutcome {
+    let tcp = probe_tcp(host, port).await;
+    let udp = probe_quic(host, port, spki_sha256).await;
+    let diagnostic = match (udp, tcp) {
+        (true, true) => format!(
+            "UDP {port} (QUIC) and TCP {port} are reachable and the SPKI pin matches."
+        ),
+        (true, false) => format!(
+            "QUIC works, but TCP {port} is blocked. Open TCP {port} on the VPS firewall/security group \
+             so browser fallback and plain HTTP/WS keep working."
+        ),
+        (false, true) => format!(
+            "TCP {port} works, but UDP {port} is blocked. Open UDP {port} on the VPS firewall/security group \
+             so the QUIC transport (and remote desktop datagrams) can connect."
+        ),
+        (false, false) => format!(
+            "Neither UDP {port} nor TCP {port} is reachable. Open both UDP {port} and TCP {port} on the VPS \
+             firewall/security group and confirm the service is running."
+        ),
+    };
+    ProbeOutcome {
+        udp_quic_reachable: udp,
+        tcp_http_reachable: tcp,
+        diagnostic,
+    }
+}
+
+async fn probe_tcp(host: &str, port: u16) -> bool {
+    let Ok(mut resolved) = tokio::net::lookup_host(format!("{host}:{port}")).await else {
+        return false;
+    };
+    let Some(addr) = resolved.next() else {
+        return false;
+    };
+    let connect = tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(addr));
+    let Ok(Ok(mut stream)) = connect.await else {
+        return false;
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let request = format!("GET /relay-status HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    if tokio::time::timeout(Duration::from_secs(4), stream.write_all(request.as_bytes()))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mut buffer = [0u8; 64];
+    match tokio::time::timeout(Duration::from_secs(4), stream.read(&mut buffer)).await {
+        Ok(Ok(read)) => read > 0 && buffer.starts_with(b"HTTP/"),
+        _ => false,
+    }
+}
+
+async fn probe_quic(host: &str, port: u16, spki_sha256: &str) -> bool {
+    let Ok(mut resolved) = tokio::net::lookup_host(format!("{host}:{port}")).await else {
+        return false;
+    };
+    let Some(addr) = resolved.next() else {
+        return false;
+    };
+    let connect = tokio::time::timeout(
+        Duration::from_secs(4),
+        se_transport::connect_pinned(addr, host, spki_sha256, &[se_transport::ALPN_SE_WIRE]),
+    )
+    .await;
+    match connect {
+        Ok(Ok((endpoint, conn))) => {
+            conn.close(quinn::VarInt::from_u32(0), b"probe");
+            endpoint.close(quinn::VarInt::from_u32(0), b"probe");
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Probe an already-deployed relay using the persisted config.
+pub async fn probe_configured(
+    config: &TunnelConfig,
+    store: &TunnelConfigStore,
+) -> Result<SeRelayDeployResult, String> {
+    let host = relay_public_host(config, config.ssh_host.as_deref().unwrap_or(""))?;
+    if host.trim().is_empty() {
+        return Err("No relay host configured".to_string());
+    }
+    let port = config.effective_se_relay_port();
+    let spki = config
+        .se_relay_spki_sha256
+        .clone()
+        .or_else(|| store.load().ok().and_then(|c| c.se_relay_spki_sha256))
+        .ok_or_else(|| "Deploy se-relay first to record its SPKI pin".to_string())?;
+    let probe = probe_public_endpoints(&host, port, &spki).await;
+    Ok(SeRelayDeployResult {
+        host,
+        port,
+        version: config
+            .se_relay_deployed_version
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string()),
+        spki_sha256: spki,
+        service_manager: "nohup".to_string(),
+        udp_quic_reachable: probe.udp_quic_reachable,
+        tcp_http_reachable: probe.tcp_http_reachable,
+        diagnostic: probe.diagnostic,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// In-process reverse connector (M3)
+// ---------------------------------------------------------------------------
+
+/// Start the in-process reverse `se-relay/1` connector for an active
+/// `SeRelay` tunnel and point discovery at the relay descriptor.
+pub async fn start_in_process_connector(
+    config: &TunnelConfig,
+    store: &TunnelConfigStore,
+    local_http_port: u16,
+) -> Result<crate::web::quic_bridge::RelayReverseConnector, String> {
+    let host = relay_public_host(config, config.ssh_host.as_deref().unwrap_or(""))?;
+    if host.is_empty() {
+        return Err("Relay public host is required".to_string());
+    }
+    let port = config.effective_se_relay_port();
+    let spki = config
+        .se_relay_spki_sha256
+        .clone()
+        .or_else(|| store.load().ok().and_then(|c| c.se_relay_spki_sha256))
+        .ok_or_else(|| "Deploy se-relay first to record its SPKI pin".to_string())?;
+    let secret = store
+        .se_relay_secret()?
+        .ok_or_else(|| "Deploy se-relay first to provision its shared secret".to_string())?;
+    let handle = crate::web::quic_bridge::global_handle()
+        .ok_or_else(|| "QUIC host is not running".to_string())?;
+    let app = crate::web::quic_bridge::global_app()
+        .ok_or_else(|| "QUIC host router is unavailable".to_string())?;
+    let authority = crate::web::quic_bridge::global_authority()
+        .ok_or_else(|| "remote authority is unavailable".to_string())?;
+
+    let parsed = host
+        .split_once(':')
+        .filter(|(_, p)| p.parse::<u16>().is_ok())
+        .map(|(h, p)| (h.to_string(), p.parse::<u16>().unwrap_or(port)))
+        .unwrap_or((host.clone(), port));
+
+    let connector = crate::web::quic_bridge::run_relay_reverse_connector(
+        parsed.0.clone(),
+        parsed.1,
+        spki.clone(),
+        secret,
+        local_http_port,
+        app,
+        authority,
+    )
+    .await?;
+
+    handle.set_active_descriptor(Some(se_transport::TransportDescriptor {
+        quic_port: parsed.1,
+        quic_host: Some(parsed.0),
+        spki_sha256: spki,
+        alpn: "se-wire/1".to_string(),
+        mode: "relay".to_string(),
+        datagrams: true,
+    }));
+    Ok(connector)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spki_extraction_accepts_only_64_hex() {
+        let pin = "a".repeat(64);
+        assert_eq!(extract_spki(&format!("spki: {pin}\n")), Some(pin.clone()));
+        assert_eq!(extract_spki(&"z".repeat(64)), None);
+        assert_eq!(extract_spki("short"), None);
+    }
+
+    #[test]
+    fn relay_public_host_strips_scheme_and_path() {
+        let config = TunnelConfig {
+            se_relay_public_hostname: Some("https://relay.example.com/".to_string()),
+            ..TunnelConfig::default()
+        };
+        assert_eq!(relay_public_host(&config, "1.2.3.4").unwrap(), "relay.example.com");
+        let config = TunnelConfig::default();
+        assert_eq!(relay_public_host(&config, "1.2.3.4").unwrap(), "1.2.3.4");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "live VPS SSH auto-deploy and public QUIC/TCP end-to-end test; set SE_RELAY_LIVE_HOST"]
+    async fn live_deploy_and_round_trip_through_vps() {
+        let host = std::env::var("SE_RELAY_LIVE_HOST").expect("SE_RELAY_LIVE_HOST");
+        let user = std::env::var("SE_RELAY_LIVE_USER").unwrap_or_else(|_| "root".to_string());
+        let ssh_port: u16 = std::env::var("SE_RELAY_LIVE_SSH_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(22);
+        let relay_port: u16 = std::env::var("SE_RELAY_LIVE_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8443);
+        let identity_file = std::env::var("SE_RELAY_LIVE_KEY").ok();
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = TunnelConfigStore::new(temp.path().to_path_buf());
+        let cfg = TunnelConfig {
+            provider: super::super::config::TunnelProviderKind::SeRelay,
+            ssh_host: Some(host.clone()),
+            ssh_port: Some(ssh_port),
+            ssh_user: Some(user),
+            ssh_identity_file: identity_file,
+            se_relay_port: Some(relay_port),
+            ..TunnelConfig::default()
+        };
+        store.save(&cfg).expect("save config");
+
+        let deployed = deploy_se_relay(&cfg, &store, None, None)
+            .await
+            .expect("deploy_se_relay succeeded");
+        eprintln!(
+            "LIVE DEPLOY RESULT: host={} port={} version={} manager={} spki={} udp={} tcp={} diag={}",
+            deployed.host,
+            deployed.port,
+            deployed.version,
+            deployed.service_manager,
+            deployed.spki_sha256,
+            deployed.udp_quic_reachable,
+            deployed.tcp_http_reachable,
+            deployed.diagnostic
+        );
+        assert!(deployed.udp_quic_reachable, "UDP/QUIC must be reachable: {}", deployed.diagnostic);
+        assert!(deployed.tcp_http_reachable, "TCP fallback must be reachable: {}", deployed.diagnostic);
+
+        // Start a local HTTP server + authority + outbound se-relay/1 reverse connector.
+        let authority = std::sync::Arc::new(crate::web::auth::RemoteAccessAuthority::desktop_memory());
+        let lease = authority.rotate_desktop_credential().expect("bearer");
+        let bearer = lease.bearer().to_string();
+        let app = axum::Router::new()
+            .route("/health", axum::routing::get(|| async { "OK" }))
+            .route(
+                "/echo-check",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"ok": true, "via": "se-relay"})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind local http");
+        let local_port = listener.local_addr().unwrap().port();
+        let app_clone = app.clone();
+        let http_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app_clone.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let secret = store.se_relay_secret().expect("read secret").expect("secret set");
+        let connector = crate::web::quic_bridge::run_relay_reverse_connector(
+            deployed.host.clone(),
+            deployed.port,
+            deployed.spki_sha256.clone(),
+            secret,
+            local_port,
+            app,
+            std::sync::Arc::clone(&authority),
+        )
+        .await
+        .expect("reverse connector started");
+
+        // Wait briefly for registration to complete on the VPS.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        // 1. Public QUIC se-wire/1 client -> VPS -> Mac Host: Auth + Ping/Pong + HttpRpc
+        let addr: std::net::SocketAddr = tokio::net::lookup_host(format!("{}:{}", deployed.host, deployed.port))
+            .await
+            .expect("resolve")
+            .next()
+            .expect("addr");
+        let (client_ep, client_conn) = se_transport::connect_pinned(
+            addr,
+            &deployed.host,
+            &deployed.spki_sha256,
+            &[se_transport::ALPN_SE_WIRE],
+        )
+        .await
+        .expect("public QUIC connect_pinned");
+
+        let (mut ctx, mut crx) = client_conn.open_bi().await.expect("open control");
+        se_transport::write_channel_header(&mut ctx, se_transport::ChannelKind::Control)
+            .await
+            .expect("ctrl header");
+        let auth_req = se_transport::ControlAuthRequest {
+            token: bearer.clone(),
+            device_id: "live-test-device".into(),
+            client_name: "m5-live-test".into(),
+            protocol_version: 1,
+            capabilities: vec![],
+        };
+        se_transport::write_frame(
+            &mut ctx,
+            &se_transport::Frame::text(serde_json::to_vec(&auth_req).unwrap()),
+        )
+        .await
+        .expect("send auth");
+        let auth_reply = se_transport::read_frame_for(&mut crx, se_transport::ChannelKind::Control)
+            .await
+            .expect("auth reply");
+        let auth_json: serde_json::Value = auth_reply.as_json().expect("auth json");
+        eprintln!("LIVE QUIC AUTH REPLY: {auth_json}");
+        assert_eq!(auth_json.get("type").and_then(|v| v.as_str()), Some("auth_ok"));
+
+        let ping_start = std::time::Instant::now();
+        let nonce = [0x42u8; 8];
+        se_transport::write_frame(&mut ctx, &se_transport::Frame::ping(nonce))
+            .await
+            .expect("send ping");
+        let pong = se_transport::read_frame_for(&mut crx, se_transport::ChannelKind::Control)
+            .await
+            .expect("read pong");
+        assert_eq!(se_transport::ping_nonce(&pong).unwrap(), nonce);
+        eprintln!("LIVE QUIC PING RTT: {:?}", ping_start.elapsed());
+
+        let (mut rtx, mut rrx) = client_conn.open_bi().await.expect("open rpc");
+        se_transport::write_channel_header(&mut rtx, se_transport::ChannelKind::HttpRpc)
+            .await
+            .expect("rpc header");
+        let rpc_meta = se_transport::HttpRpcRequestMeta {
+            method: "GET".into(),
+            path: "/echo-check".into(),
+            headers: vec![("authorization".into(), format!("Bearer {bearer}"))],
+            body_len: 0,
+        };
+        se_transport::write_frame(
+            &mut rtx,
+            &se_transport::Frame::text(serde_json::to_vec(&rpc_meta).unwrap()),
+        )
+        .await
+        .expect("rpc meta");
+        let _ = rtx.finish();
+        let resp_meta: se_transport::HttpRpcResponseMeta =
+            se_transport::read_frame_for(&mut rrx, se_transport::ChannelKind::HttpRpc)
+                .await
+                .expect("rpc resp meta")
+                .as_json()
+                .expect("resp meta json");
+        let resp_body = se_transport::read_frame_for(&mut rrx, se_transport::ChannelKind::HttpRpc)
+            .await
+            .expect("rpc resp body");
+        eprintln!(
+            "LIVE QUIC HTTP-RPC /echo-check: status={} body={}",
+            resp_meta.status,
+            String::from_utf8_lossy(&resp_body.payload)
+        );
+        assert_eq!(resp_meta.status, 200);
+        assert!(String::from_utf8_lossy(&resp_body.payload).contains("se-relay"));
+
+        // 2. Public TCP fallback -> VPS -> Mac Host: GET /relay-status & GET /health
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s1 = tokio::net::TcpStream::connect(addr).await.expect("tcp status");
+        s1.write_all(format!("GET /relay-status HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", deployed.host).as_bytes()).await.unwrap();
+        let mut buf1 = String::new();
+        s1.read_to_string(&mut buf1).await.unwrap();
+        eprintln!("LIVE TCP /relay-status: {}", buf1.replace('\r', ""));
+        assert!(buf1.contains("200 OK") && buf1.contains("\"hostConnected\":true"));
+
+        let mut s2 = tokio::net::TcpStream::connect(addr).await.expect("tcp health");
+        s2.write_all(format!("GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", deployed.host).as_bytes()).await.unwrap();
+        let mut buf2 = String::new();
+        s2.read_to_string(&mut buf2).await.unwrap();
+        eprintln!("LIVE TCP /health via QUIC reverse tunnel: {}", buf2.replace('\r', ""));
+        assert!(buf2.contains("200 OK") && buf2.ends_with("OK"));
+
+        client_conn.close(quinn::VarInt::from_u32(0), b"done");
+        client_ep.close(quinn::VarInt::from_u32(0), b"done");
+        connector.stop();
+        http_task.abort();
+    }
+}

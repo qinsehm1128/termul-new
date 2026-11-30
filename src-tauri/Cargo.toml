@@ -90,6 +90,8 @@ se-agent-session = { path = "crates/se-agent-session" }
 # Native plugins run in Plugin Core, never in the GUI runtime.
 se-plugin-host = { path = "crates/se-plugin-host" }
 se-plugin-protocol = { path = "crates/se-plugin-protocol" }
+# QUIC wire/transport primitives shared with `se-relay` and the iOS client.
+se-transport = { path = "crates/se-transport" }
 # Recursive fs watching for `fs_watcher`. Pinned to the same major the fs plugin
 # already resolves, so this adds no new resolution to the lockfile.
 notify = "8"
@@ -131,6 +133,12 @@ portable-pty = "0.9"
 anyhow = "1"
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-util = "0.7"
+# QUIC endpoint types are re-used directly by the web QUIC bridge (the codec
+# itself lives in `se-transport`).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+tower = "0.5"
+bytes = "1"
+hex = "0.4"
 parking_lot = "0.12"
 futures = "0.3"
 futures-concurrency = "7"
@@ -202,6 +210,7 @@ fs2 = "0.4"
 # Remote terminal server (embedded Axum HTTP + WebSocket)
 # Reuses the existing tokio + hyper 1.x + tower stack already in the dep tree.
 axum = { version = "0.8", features = ["ws"] }
+socket2 = "0.6"
 tokio-tungstenite = "0.29"
 tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
 

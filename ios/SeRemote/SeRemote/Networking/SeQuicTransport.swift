@@ -1,0 +1,1170 @@
+import Foundation
+import Network
+import Security
+
+/// Apple-native QUIC client for `se-wire/1`.
+///
+/// ONE `NWConnectionGroup` (QUIC over `NWMultiplexGroup`) carries every
+/// channel: each `openChannel` / `httpRpc` call extracts a fresh bidirectional
+/// QUIC stream from the group, so RPCs never queue behind terminal output and
+/// vice versa. Desktop video chunks and pointer input use QUIC unreliable
+/// datagrams on the same connection.
+///
+/// Concurrency model (the project's default isolation is `MainActor`): the
+/// class is `nonisolated` and `Sendable`; every mutable field is guarded by
+/// one lock (`withLock`, never raw `lock()` from async contexts), Network.framework
+/// callbacks arrive on a private queue, and all public async entry points may
+/// be called from any executor.
+nonisolated final class SeQuicTransport: @unchecked Sendable {
+    nonisolated enum State: Equatable, Sendable {
+        case idle
+        case connecting
+        case ready
+        case failed(String)
+        case revoked
+        case cancelled
+    }
+
+    nonisolated enum TransportError: Error, Equatable, Sendable {
+        case notReady
+        case badDescriptor(String)
+        case timeout(String)
+        case streamClosed
+        case closed(code: String, message: String)
+        case pinRejected
+        case cancelled
+    }
+
+    struct Configuration: Sendable {
+        var idleTimeoutMilliseconds: Int = 30_000
+        var maxDatagramFrameSize: Int = 1_200
+        var initialMaxStreamsBidirectional: Int = 128
+        var initialMaxStreamsUnidirectional: Int = 32
+        var initialMaxData: Int = 16_777_216
+        var initialMaxStreamDataBidirectionalLocal: Int = 4_194_304
+        var initialMaxStreamDataBidirectionalRemote: Int = 4_194_304
+        /// Bounds the handshake race only; the owner decides on fallback.
+        var connectTimeout: Duration = .seconds(3)
+        var authTimeout: Duration = .seconds(8)
+        var pingInterval: Duration = .seconds(10)
+        var pingTimeout: Duration = .seconds(2)
+        /// One datagram payload = header + chunk, so the chunk budget is MTU
+        /// minus the 9-byte `se-wire` datagram header.
+        var datagramChunkBudget: Int { max(1, maxDatagramFrameSize - SeWire.datagramHeaderLength) }
+    }
+
+    /// Replies and notifications from the control channel.
+    nonisolated enum ControlEvent: Sendable, Equatable {
+        case authOk
+        case authFailed(code: String, message: String)
+        case revoked(message: String)
+        case generationChanged
+        case ping
+        case pong
+        case closed(code: String, message: String)
+        case unknown(type: String)
+    }
+
+    nonisolated enum PathEvent: Sendable, Equatable {
+        /// A better path (e.g. Wi-Fi after cellular) is available; the stack
+        /// migrates on its own, this is informational.
+        case betterPath
+        case viable(Bool)
+    }
+
+    let descriptor: SeWireTransportDescriptor
+    let origin: URL
+    let credentials: HostCredentials
+    let host: NWEndpoint.Host
+    let configuration: Configuration
+    let queue: DispatchQueue
+
+    // All mutable state below is guarded by `lock`.
+    private let lock = NSLock()
+    private var group: NWConnectionGroup?
+    private var state: State = .idle
+    private var generation = 0
+    private var readyWaiters: [CheckedContinuation<Void, Error>] = []
+    private var controlStream: SeQuicStreamCore?
+    private var livenessTask: Task<Void, Never>?
+    private var lastInboundAt: ContinuousClock.Instant?
+    private var datagramSequence: UInt32 = 0
+    private var reassembler = SeWireDatagramReassembler()
+    private var pendingPings: [UInt64: CheckedContinuation<Void, Error>] = [:]
+    private var nextPingNonce: UInt64 = 0
+    private var controlHandlers: [UUID: @Sendable (ControlEvent) -> Void] = [:]
+    private var datagramHandlers: [UUID: @Sendable (Data) -> Void] = [:]
+    private var pathHandlers: [UUID: @Sendable (PathEvent) -> Void] = [:]
+    private var openStreams: [ObjectIdentifier: SeQuicStreamCore] = [:]
+
+    // MARK: Init
+
+    init(descriptor: SeWireTransportDescriptor, origin: URL, credentials: HostCredentials, configuration: Configuration = Configuration()) {
+        self.descriptor = descriptor
+        self.origin = origin
+        self.credentials = credentials
+        self.configuration = configuration
+        let hostString = descriptor.quicHost?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.host = NWEndpoint.Host(hostString.flatMap { $0.isEmpty ? nil : $0 } ?? origin.host() ?? "localhost")
+        self.queue = DispatchQueue(label: "\(HostLog.subsystem).se-wire.quic")
+    }
+
+    var currentState: State {
+        lock.withLock { state }
+    }
+
+    var isReady: Bool { currentState == .ready }
+
+    /// Most recent authenticated handshake or inbound frame, for liveness checks.
+    var lastActivity: ContinuousClock.Instant? {
+        lock.withLock { lastInboundAt }
+    }
+
+    // MARK: Observation
+
+    @discardableResult
+    func observeControl(_ handler: @escaping @Sendable (ControlEvent) -> Void) -> UUID {
+        let token = UUID()
+        lock.withLock { controlHandlers[token] = handler }
+        return token
+    }
+
+    @discardableResult
+    func observeDatagramFrames(_ handler: @escaping @Sendable (Data) -> Void) -> UUID {
+        let token = UUID()
+        lock.withLock { datagramHandlers[token] = handler }
+        return token
+    }
+
+    @discardableResult
+    func observePathChanges(_ handler: @escaping @Sendable (PathEvent) -> Void) -> UUID {
+        let token = UUID()
+        lock.withLock { pathHandlers[token] = handler }
+        return token
+    }
+
+    func removeObserver(_ token: UUID) {
+        lock.withLock {
+            controlHandlers.removeValue(forKey: token)
+            datagramHandlers.removeValue(forKey: token)
+            pathHandlers.removeValue(forKey: token)
+        }
+    }
+
+    // MARK: Connect / teardown
+
+    /// Open the QUIC connection, authenticate on the control stream and wait
+    /// until the transport is ready for channels.
+    ///
+    /// The handshake is bounded by `connectTimeout` (default 3 s) so an
+    /// UDP-blocked network can never stall the owner's fallback to HTTP/WS.
+    func connect() async throws {
+        let token = try startGroup()
+        do {
+            try await waitUntilReady(timeout: configuration.connectTimeout, token: token)
+            try await authenticate(token: token)
+        } catch {
+            fail(token: token, message: describe(error), state: errorState(for: error))
+            throw error
+        }
+    }
+
+    /// Cancel everything. Idempotent; a later `connect()` may start fresh.
+    func cancel() {
+        lock.withLock { teardownLocked(state: .cancelled) }
+    }
+
+    /// Terminal for this session: the device's grant was revoked.
+    func revoke() {
+        lock.withLock { teardownLocked(state: .revoked) }
+    }
+
+    /// Tear down the current group but keep this instance reusable. Callers
+    /// must hold `lock`; continuations are resumed on a global queue after
+    /// the lock is released so nothing re-enters this transport under it.
+    private func teardownLocked(state newState: State) {
+        generation += 1
+        let oldGroup = group
+        let streams = Array(openStreams.values)
+        let liveness = livenessTask
+        group = nil
+        controlStream = nil
+        openStreams.removeAll()
+        livenessTask = nil
+        let waiters = readyWaiters
+        readyWaiters.removeAll()
+        let pings = pendingPings
+        pendingPings.removeAll()
+        reassembler.reset()
+        if state != .revoked { state = newState }
+        DispatchQueue.global().async {
+            liveness?.cancel()
+            for stream in streams { stream.cancel() }
+            oldGroup?.cancel()
+            for continuation in waiters { continuation.resume(throwing: TransportError.cancelled) }
+            for (_, continuation) in pings { continuation.resume(throwing: TransportError.cancelled) }
+        }
+    }
+
+    private func fail(token: Int, message: String, state newState: State) {
+        let outcome = lock.withLock { () -> (group: NWConnectionGroup?, streams: [SeQuicStreamCore], liveness: Task<Void, Never>?,
+                                             waiters: [CheckedContinuation<Void, Error>], pings: [CheckedContinuation<Void, Error>])? in
+            guard generation == token else { return nil }
+            let captured = (group: group, streams: Array(openStreams.values), liveness: livenessTask,
+                            waiters: readyWaiters, pings: Array(pendingPings.values))
+            group = nil
+            controlStream = nil
+            openStreams.removeAll()
+            livenessTask = nil
+            readyWaiters.removeAll()
+            pendingPings.removeAll()
+            reassembler.reset()
+            state = newState
+            return captured
+        }
+        guard let tornDown = outcome else { return }
+        tornDown.liveness?.cancel()
+        for stream in tornDown.streams { stream.cancel() }
+        tornDown.group?.cancel()
+        for continuation in tornDown.waiters { continuation.resume(throwing: TransportError.timeout(message)) }
+        for continuation in tornDown.pings { continuation.resume(throwing: TransportError.timeout(message)) }
+    }
+
+    private func startGroup() throws -> Int {
+        guard descriptor.isUsable else {
+            throw TransportError.badDescriptor("QUIC descriptor is missing a usable pin or port")
+        }
+        let parameters = Self.makeParameters(descriptor: descriptor, configuration: configuration)
+        let token: Int = lock.withLock {
+            teardownLocked(state: .cancelled)
+            state = .connecting
+            return generation
+        }
+        let port = NWEndpoint.Port(rawValue: descriptor.quicPort)!
+        let multiplex = NWMultiplexGroup(to: NWEndpoint.hostPort(host: host, port: port))
+        let newGroup = NWConnectionGroup(with: multiplex, using: parameters)
+        lock.withLock { group = newGroup }
+        newGroup.stateUpdateHandler = { [weak self] newState in
+            self?.handleGroupState(newState, token: token)
+        }
+        // Streams the peer opens (server-pushed revocation / generation change).
+        newGroup.newConnectionHandler = { [weak self] connection in
+            self?.handleInboundStream(connection)
+        }
+        // RFC 9221 unreliable datagrams (desktop video chunks). Reassembled
+        // frames are handed to `observeDatagramFrames` subscribers.
+        newGroup.setReceiveHandler(maximumMessageSize: 1 << 20) { [weak self] _, content, _ in
+            guard let self, let content, !content.isEmpty else { return }
+            self.ingestDatagram(content)
+        }
+        newGroup.start(queue: queue)
+        return token
+    }
+
+    private static func makeParameters(descriptor: SeWireTransportDescriptor, configuration: Configuration) -> NWParameters {
+        let quic = NWProtocolQUIC.Options(alpn: [SeWire.alpn])
+        quic.isDatagram = true
+        quic.maxDatagramFrameSize = configuration.maxDatagramFrameSize
+        quic.idleTimeout = configuration.idleTimeoutMilliseconds
+        quic.initialMaxStreamsBidirectional = configuration.initialMaxStreamsBidirectional
+        quic.initialMaxStreamsUnidirectional = configuration.initialMaxStreamsUnidirectional
+        quic.initialMaxData = configuration.initialMaxData
+        quic.initialMaxStreamDataBidirectionalLocal = configuration.initialMaxStreamDataBidirectionalLocal
+        quic.initialMaxStreamDataBidirectionalRemote = configuration.initialMaxStreamDataBidirectionalRemote
+        // Strict SPKI pinning. The pin is captured once, normalized, and never
+        // empty: a connection whose leaf certificate does not hash to it is
+        // rejected outright — no system-trust fallback, no "trust anything".
+        let expectedPin = descriptor.normalizedPin ?? ""
+        let verifyQueue = DispatchQueue(label: "\(HostLog.subsystem).se-wire.pin")
+        sec_protocol_options_set_verify_block(quic.securityProtocolOptions, { _, secTrust, complete in
+            guard !expectedPin.isEmpty else {
+                complete(false)
+                return
+            }
+            let trust = sec_trust_copy_ref(secTrust).takeUnretainedValue()
+            complete(SeSpkiPinning.verifyCertificateTrust(trust, expectedSpkiSha256: expectedPin))
+        }, verifyQueue)
+        let parameters = NWParameters(quic: quic)
+        parameters.serviceClass = .interactiveVideo
+        return parameters
+    }
+
+    private func handleGroupState(_ newState: NWConnectionGroup.State, token: Int) {
+        switch newState {
+        case .ready:
+            let waiters: [CheckedContinuation<Void, Error>]? = lock.withLock {
+                guard generation == token, state == .connecting else { return nil }
+                state = .ready
+                lastInboundAt = .now
+                let waiters = readyWaiters
+                readyWaiters.removeAll()
+                return waiters
+            }
+            for continuation in waiters ?? [] { continuation.resume() }
+        case .waiting(let error):
+            // The stack keeps trying (e.g. no route yet); the handshake race
+            // owned by `waitUntilReady` decides when to fall back.
+            HostLog.session.info("se-wire QUIC waiting for path: \(String(describing: error), privacy: .public)")
+        case .failed(let error):
+            fail(token: token, message: "QUIC connection failed: \(String(describing: error))",
+                 state: .failed("QUIC connection failed"))
+        case .cancelled:
+            let (waiters, wasConnecting): ([CheckedContinuation<Void, Error>], Bool) = lock.withLock {
+                let waiters = readyWaiters
+                readyWaiters.removeAll()
+                let wasConnecting = state == .connecting
+                if state != .revoked { state = .cancelled }
+                return (waiters, wasConnecting)
+            }
+            if wasConnecting {
+                for continuation in waiters { continuation.resume(throwing: TransportError.cancelled) }
+            }
+        case .setup:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleInboundStream(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let kind = try await SeQuicStreamCore.readChannelHeader(connection, timeout: .seconds(5))
+                guard kind == .control else {
+                    connection.cancel()
+                    return
+                }
+                let core = SeQuicStreamCore(kind: kind, frameLimit: SeWire.maxFrameSize, queue: self.queue)
+                self.register(core)
+                core.attach(connection)
+                for await frame in core.frames {
+                    self.handleControlFrame(frame, from: core)
+                }
+            } catch {
+                connection.cancel()
+            }
+        }
+    }
+
+    private func register(_ core: SeQuicStreamCore) {
+        lock.withLock { openStreams[ObjectIdentifier(core)] = core }
+    }
+
+    func unregister(_ core: SeQuicStreamCore) {
+        lock.withLock { _ = openStreams.removeValue(forKey: ObjectIdentifier(core)) }
+    }
+
+    private func currentGeneration() -> Int {
+        lock.withLock { generation }
+    }
+
+    private func waitUntilReady(timeout: Duration, token: Int) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let alreadySettled: Result<Void, Error>? = lock.withLock {
+                guard generation == token else { return .failure(TransportError.cancelled) }
+                switch state {
+                case .ready: return .success(())
+                case .failed(let message): return .failure(TransportError.timeout(message))
+                case .cancelled, .revoked: return .failure(TransportError.cancelled)
+                case .idle, .connecting:
+                    // Exactly one of ready / failed / cancelled / timeout resumes
+                    // this waiter: every one of those paths drains `readyWaiters`
+                    // under the lock, so it can never be resumed twice.
+                    readyWaiters.append(continuation)
+                    return nil
+                }
+            }
+            if let alreadySettled {
+                continuation.resume(with: alreadySettled)
+                return
+            }
+            Task { [weak self] in
+                try? await Task.sleep(for: timeout)
+                self?.timeoutReady(token: token)
+            }
+        }
+    }
+
+    private func timeoutReady(token: Int) {
+        let stillConnecting: Bool = lock.withLock { generation == token && state == .connecting }
+        guard stillConnecting else { return }
+        fail(token: token, message: "QUIC handshake timed out", state: .failed("QUIC handshake timed out"))
+    }
+
+    // MARK: Authentication
+
+    private func authenticate(token: Int) async throws {
+        let core = try await openStream(kind: .control)
+        let accepted: Bool = lock.withLock {
+            guard generation == token else { return false }
+            controlStream = core
+            return true
+        }
+        guard accepted else {
+            core.cancel()
+            throw TransportError.cancelled
+        }
+        let auth: [String: Any] = [
+            "type": "auth",
+            "token": credentials.bearer ?? "",
+            "client": "ios",
+            "binaryTerminal": true
+        ]
+        try await core.sendText(String(decoding: try SeWireJSON.data(from: auth), as: UTF8.self))
+        let deadline = ContinuousClock.now.advanced(by: configuration.authTimeout)
+        while true {
+            let remaining = max(.milliseconds(1), ContinuousClock.now.duration(to: deadline))
+            guard let frame = try await core.nextFrame(timeout: remaining) else {
+                throw TransportError.timeout("auth")
+            }
+            switch frame.type {
+            case .close:
+                let failure = closeError(from: frame)
+                if case .closed(let code, _) = failure, code == "DEVICE_REVOKED" {
+                    emit(.revoked(message: closeMessage(frame.payload)))
+                    throw TransportError.pinRejected
+                }
+                throw failure
+            case .text:
+                guard let object = SeWireJSON.object(from: frame.payload) else { continue }
+                let type = object["type"] as? String
+                if type == "auth_ok" {
+                    touchActivity()
+                    startLiveness(core: core, token: token)
+                    emit(.authOk)
+                    return
+                }
+                if let code = object["code"] as? String {
+                    if code == "DEVICE_REVOKED" {
+                        emit(.revoked(message: object["message"] as? String ?? code))
+                        revoke()
+                        throw TransportError.pinRejected
+                    }
+                    emit(.authFailed(code: code, message: object["message"] as? String ?? code))
+                    throw TransportError.closed(code: code, message: object["message"] as? String ?? code)
+                }
+            case .binary, .ping, .pong:
+                continue
+            }
+        }
+    }
+
+    /// 10 s ping / 2 s pong watchdog on the control stream.
+    private func startLiveness(core: SeQuicStreamCore, token: Int) {
+        let previous: Task<Void, Never>? = lock.withLock {
+            let old = livenessTask
+            livenessTask = nil
+            return old
+        }
+        previous?.cancel()
+        let interval = configuration.pingInterval
+        let task = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard let self, !Task.isCancelled else { return }
+                guard self.currentGeneration() == token else { return }
+                do {
+                    try await self.ping()
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    HostLog.session.error("se-wire control ping failed; tearing transport down")
+                    self.fail(token: token, message: "control ping timed out", state: .failed("control ping timed out"))
+                    return
+                }
+            }
+        }
+        let installed: Bool = lock.withLock {
+            guard generation == token else { return false }
+            livenessTask = task
+            return true
+        }
+        if !installed { task.cancel() }
+    }
+
+    private func touchActivity() {
+        lock.withLock { lastInboundAt = .now }
+    }
+
+    // MARK: Control
+
+    func sendControl(_ object: [String: Any]) async throws {
+        let core = try controlStreamOrThrow()
+        try await core.sendText(String(decoding: try SeWireJSON.data(from: object), as: UTF8.self))
+    }
+
+    /// Round-trip one ping frame; `TransportError.timeout` after `pingTimeout`.
+    func ping() async throws {
+        let core = try controlStreamOrThrow()
+        let nonce: UInt64 = lock.withLock {
+            nextPingNonce &+= 1
+            return nextPingNonce
+        }
+        try await core.sendFrame(.ping, payload: Self.pingPayload(nonce))
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { [self] in
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    let installed: Bool = lock.withLock {
+                        guard state == .ready else { return false }
+                        pendingPings[nonce] = continuation
+                        return true
+                    }
+                    if !installed { continuation.resume(throwing: TransportError.notReady) }
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: self.configuration.pingTimeout)
+                throw TransportError.timeout("ping")
+            }
+            do {
+                try await group.next()
+                group.cancelAll()
+            } catch {
+                group.cancelAll()
+                lock.withLock { _ = pendingPings.removeValue(forKey: nonce) }
+                throw error
+            }
+        }
+    }
+
+    nonisolated static func pingPayload(_ nonce: UInt64) -> Data {
+        withUnsafeBytes(of: nonce.bigEndian) { Data($0) }
+    }
+
+    nonisolated static func pingNonce(from payload: Data) -> UInt64? {
+        guard payload.count == 8 else { return nil }
+        return payload.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }.bigEndian
+    }
+
+    /// Control-stream liveness for channel owners that need a quick verdict.
+    /// A ping timeout is `.unknown` (the path may be waking, not dead); a
+    /// torn-down transport is `.dead`. Never blocks longer than `pingTimeout`.
+    func probeLiveness() async -> TransportLiveness {
+        guard isReady else { return .dead }
+        do {
+            try await ping()
+            return .alive
+        } catch let error as TransportError {
+            if case .timeout = error { return .unknown }
+            return .dead
+        } catch {
+            return .unknown
+        }
+    }
+
+    private func controlStreamOrThrow() throws -> SeQuicStreamCore {
+        try lock.withLock {
+            guard let controlStream, state == .ready else { throw TransportError.notReady }
+            return controlStream
+        }
+    }
+
+    // MARK: Streams
+
+    /// Extract a new bidirectional QUIC stream from the multiplexed group and
+    /// write its 3-byte channel header. One stream per channel / RPC.
+    func openStream(kind: SeWire.ChannelKind) async throws -> SeQuicStreamCore {
+        let (currentGroup, token): (NWConnectionGroup, Int) = try lock.withLock {
+            guard state == .ready, let group else { throw TransportError.notReady }
+            return (group, generation)
+        }
+        let core = SeQuicStreamCore(kind: kind, frameLimit: Self.frameLimit(for: kind), queue: queue)
+        register(core)
+        // `extract` opens a new stream on a multiplex group.
+        guard let connection = currentGroup.extract(connectionTo: nil, using: nil) else {
+            unregister(core)
+            throw TransportError.notReady
+        }
+        connection.stateUpdateHandler = { [weak core] newState in
+            switch newState {
+            case .failed, .cancelled: core?.markClosed()
+            default: break
+            }
+        }
+        connection.start(queue: queue)
+        core.attach(connection)
+        do {
+            try await core.sendRaw(SeWire.encodeChannelHeader(kind))
+        } catch {
+            core.cancel()
+            unregister(core)
+            throw error
+        }
+        guard currentGeneration() == token else {
+            core.cancel()
+            unregister(core)
+            throw TransportError.cancelled
+        }
+        return core
+    }
+
+    /// Long-lived channel for ACP, terminal or desktop.
+    func openChannel(_ kind: SeWire.ChannelKind) async throws -> SeQuicChannelStream {
+        SeQuicChannelStream(core: try await openStream(kind: kind), kind: kind, transport: self)
+    }
+
+    nonisolated static func frameLimit(for kind: SeWire.ChannelKind) -> Int {
+        kind == .desktop ? SeWire.maxDesktopFrameSize : SeWire.maxFrameSize
+    }
+
+    // MARK: HTTP-over-QUIC RPC
+
+    /// One request per bidirectional stream; no head-of-line blocking against
+    /// any other channel. Mirrors `HostHTTP`: credentials and Origin headers
+    /// are applied, access failures are classified from the status/body.
+    func httpRpc(
+        method: String,
+        path: String,
+        headers: [String: String] = [:],
+        body: Data? = nil,
+        timeout: Duration = .seconds(20)
+    ) async throws -> SeWireRpcResponse {
+        let core = try await openStream(kind: .httpRpc)
+        defer {
+            core.cancel()
+            unregister(core)
+        }
+        var requestHeaders = headers
+        if let bearer = credentials.bearer, !bearer.isEmpty, requestHeaders["authorization"] == nil {
+            requestHeaders["authorization"] = "Bearer \(bearer)"
+        }
+        if requestHeaders["origin"] == nil {
+            requestHeaders["origin"] = origin.originString
+        }
+        let meta = SeWireHttpRequestMeta(method: method, path: path, headers: requestHeaders)
+        try await core.sendRaw(SeWireRpc.encodeRequest(meta, body: body))
+
+        guard let metaFrame = try await core.nextFrame(timeout: timeout) else {
+            throw TransportError.timeout("rpc meta")
+        }
+        if metaFrame.type == .close { throw closeError(from: metaFrame) }
+        let responseMeta = try SeWireRpc.decodeResponseMeta(from: metaFrame)
+        var responseBody = Data()
+        while true {
+            guard let frame = try await core.nextFrame(timeout: timeout) else {
+                throw TransportError.timeout("rpc body")
+            }
+            switch frame.type {
+            case .binary, .text:
+                responseBody.append(frame.payload)
+            case .ping:
+                try await core.sendFrame(.pong, payload: frame.payload)
+            case .pong:
+                continue
+            case .close:
+                touchActivity()
+                return SeWireRpcResponse(status: responseMeta.status, headers: responseMeta.headers, body: responseBody)
+            }
+        }
+    }
+
+    // MARK: Datagrams
+
+    /// Fire-and-forget pointer datagram (kind 0x11).
+    func sendDatagramPointer(_ payload: Data) {
+        let packet = SeWireDatagram.encode(kind: .desktopPointer, sequence: 0, chunkIndex: 0, chunkTotal: 1, payload: payload)
+        sendDatagramPacket(packet)
+    }
+
+    /// Split a desktop frame into `desktopFrameChunk` datagrams and send all.
+    func sendDatagramFrame(_ payload: Data) {
+        let (ready, sequence, budget): (Bool, UInt32, Int) = lock.withLock {
+            guard state == .ready, group != nil else { return (false, 0, 0) }
+            datagramSequence &+= 1
+            return (true, datagramSequence, configuration.datagramChunkBudget)
+        }
+        guard ready else { return }
+        for packet in SeWireDatagram.chunk(kind: .desktopFrameChunk, sequence: sequence, payload: payload, payloadBudget: budget) {
+            sendDatagramPacket(packet)
+        }
+    }
+
+    private func sendDatagramPacket(_ packet: Data) {
+        guard let group = lock.withLock({ state == .ready ? group : nil }) else { return }
+        let message = NWConnectionGroup.Message(identifier: "se-wire-datagram")
+        group.send(content: packet, to: nil, message: message, completion: { _ in })
+    }
+
+    /// Feed one received datagram through the reassembler; completed frames
+    /// are delivered to `observeDatagramFrames` handlers.
+    func ingestDatagram(_ data: Data) {
+        guard let datagram = SeWireDatagram.decode(data) else { return }
+        switch datagram.kind {
+        case .desktopFrameChunk:
+            let (event, handlers): (SeWireDatagramReassembler.Event?, [@Sendable (Data) -> Void]) = lock.withLock {
+                let event = reassembler.ingest(datagram)
+                return (event, Array(datagramHandlers.values))
+            }
+            if case .completed(_, let payload) = event {
+                for handler in handlers { handler(payload) }
+            }
+        case .desktopPointer:
+            // Pointer input is client -> host only; ignore inbound.
+            break
+        }
+    }
+
+    // MARK: Path migration
+
+    /// The QUIC connection migrates paths on its own. Owners that observe the
+    /// group through this hook get informational events (e.g. to log or to
+    /// re-probe liveness after a Wi-Fi <-> cellular switch).
+    func notePathEvent(_ event: PathEvent) {
+        let handlers: [@Sendable (PathEvent) -> Void] = lock.withLock { Array(pathHandlers.values) }
+        for handler in handlers { handler(event) }
+    }
+
+    // MARK: Control frame dispatch
+
+    private func handleControlFrame(_ frame: SeWireFrame, from core: SeQuicStreamCore) {
+        touchActivity()
+        switch frame.type {
+        case .ping:
+            core.sendFrame(.pong, payload: frame.payload) { _ in }
+            emit(.ping)
+        case .pong:
+            if let nonce = Self.pingNonce(from: frame.payload) {
+                let continuation: CheckedContinuation<Void, Error>? = lock.withLock {
+                    pendingPings.removeValue(forKey: nonce)
+                }
+                continuation?.resume()
+            }
+            emit(.pong)
+        case .text:
+            guard let object = SeWireJSON.object(from: frame.payload) else { return }
+            switch object["type"] as? String {
+            case "auth_ok": emit(.authOk)
+            case "revoked", "device_revoked":
+                emit(.revoked(message: object["message"] as? String ?? "DEVICE_REVOKED"))
+            case "generation_changed":
+                emit(.generationChanged)
+            case let type?: emit(.unknown(type: type))
+            default: emit(.unknown(type: "unknown"))
+            }
+        case .close:
+            let code = closeCode(frame.payload) ?? "CLOSED"
+            emit(.closed(code: code, message: closeMessage(frame.payload)))
+        case .binary:
+            break
+        }
+    }
+
+    private func emit(_ event: ControlEvent) {
+        let handlers: [@Sendable (ControlEvent) -> Void] = lock.withLock {
+            lastInboundAt = .now
+            return Array(controlHandlers.values)
+        }
+        for handler in handlers { handler(event) }
+    }
+
+    private func closeError(from frame: SeWireFrame) -> TransportError {
+        .closed(code: closeCode(frame.payload) ?? "CLOSED", message: closeMessage(frame.payload))
+    }
+
+    private func closeCode(_ payload: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return nil }
+        return object["code"] as? String
+    }
+
+    private func closeMessage(_ payload: Data) -> String {
+        guard let object = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return "" }
+        return object["message"] as? String ?? ""
+    }
+
+    private func errorState(for error: Error) -> State {
+        if case TransportError.pinRejected = error { return .revoked }
+        return .failed(describe(error))
+    }
+
+    private func describe(_ error: Error) -> String {
+        if let transport = error as? TransportError {
+            switch transport {
+            case .timeout(let what): return "timed out (\(what))"
+            case .closed(let code, let message): return "closed (\(code)) \(message)"
+            case .pinRejected: return "certificate pin rejected"
+            case .notReady: return "transport not ready"
+            case .badDescriptor(let why): return "bad descriptor: \(why)"
+            case .streamClosed: return "stream closed"
+            case .cancelled: return "cancelled"
+            }
+        }
+        return String(describing: error)
+    }
+}
+
+/// Result of one `httpRpc` exchange.
+nonisolated struct SeWireRpcResponse: Sendable {
+    let status: Int
+    let headers: [String: String]
+    let body: Data
+}
+
+extension URL {
+    /// `scheme://host[:port]` without path, query or fragment. Nonisolated
+    /// mirror of `HostCredentials.originString` for the QUIC RPC headers.
+    nonisolated var originString: String {
+        guard let scheme = scheme?.lowercased(), let host = host() else { return absoluteString }
+        if let port { return "\(scheme)://\(host):\(port)" }
+        return "\(scheme)://\(host)"
+    }
+}
+
+// MARK: - Stream core
+
+/// One QUIC bidirectional stream: a serial reader feeding waiters / a frame
+/// queue, and a serialized writer that preserves frame order.
+nonisolated final class SeQuicStreamCore: @unchecked Sendable {
+    nonisolated enum StreamError: Error, Sendable {
+        case closed
+        case malformed
+        case timeout
+    }
+
+    let kind: SeWire.ChannelKind
+    let frameLimit: Int
+    let queue: DispatchQueue
+    private let lock = NSLock()
+    private var connection: NWConnection?
+    private var decoder: SeWireFrameDecoder
+    private var waiters: [StreamWaiter] = []
+    private var queued: [SeWireFrame] = []
+    private var closed = false
+    private var failure: Error?
+    private var writeTail: Task<Void, Never>?
+
+    init(kind: SeWire.ChannelKind, frameLimit: Int, queue: DispatchQueue) {
+        self.kind = kind
+        self.frameLimit = frameLimit
+        self.queue = queue
+        self.decoder = SeWireFrameDecoder(limit: frameLimit)
+    }
+
+    var isClosed: Bool { lock.withLock { closed } }
+
+    func attach(_ connection: NWConnection) {
+        lock.withLock { self.connection = connection }
+        receiveNext()
+    }
+
+    func cancel() {
+        let (old, pending): (NWConnection?, [StreamWaiter]) = lock.withLock {
+            closed = true
+            let old = connection
+            connection = nil
+            let pending = waiters
+            waiters.removeAll()
+            queued.removeAll()
+            writeTail?.cancel()
+            writeTail = nil
+            return (old, pending)
+        }
+        old?.cancel()
+        for waiter in pending { waiter.resume(throwing: StreamError.closed) }
+    }
+
+    func markClosed() {
+        let (old, pending): (NWConnection?, [StreamWaiter]) = lock.withLock {
+            guard !closed else { return (nil, []) }
+            closed = true
+            let old = connection
+            connection = nil
+            let pending = waiters
+            waiters.removeAll()
+            return (old, pending)
+        }
+        old?.cancel()
+        for waiter in pending { waiter.resume(throwing: StreamError.closed) }
+    }
+
+    // MARK: Write
+
+    func sendText(_ text: String) async throws {
+        try await sendFrame(.text, payload: Data(text.utf8))
+    }
+
+    func sendFrame(_ type: SeWire.FrameType, payload: Data) async throws {
+        try await sendRaw(SeWire.encodeFrame(type, payload: payload, limit: frameLimit))
+    }
+
+    func sendFrame(_ type: SeWire.FrameType, payload: Data, completion: @escaping @Sendable (Error?) -> Void) {
+        do {
+            enqueueSend(try SeWire.encodeFrame(type, payload: payload, limit: frameLimit), completion: completion)
+        } catch {
+            completion(error)
+        }
+    }
+
+    func sendRaw(_ data: Data) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            enqueueSend(data) { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            }
+        }
+    }
+
+    private func enqueueSend(_ data: Data, completion: @escaping @Sendable (Error?) -> Void) {
+        let pending: (NWConnection, Task<Void, Never>?)? = lock.withLock {
+            guard let connection, !closed else { return nil }
+            return (connection, writeTail)
+        }
+        guard let pending else {
+            completion(StreamError.closed)
+            return
+        }
+        let target = pending.0
+        let previous = pending.1
+        let task = Task { [weak self] in
+            await previous?.value
+            guard let self else {
+                completion(StreamError.closed)
+                return
+            }
+            let stillOpen: Bool = self.lock.withLock { !self.closed && self.connection === target }
+            guard stillOpen else {
+                completion(StreamError.closed)
+                return
+            }
+            target.send(content: data, completion: .contentProcessed { error in
+                completion(error == nil ? nil : StreamError.closed)
+            })
+        }
+        let installed: Bool = lock.withLock {
+            guard !closed else { return false }
+            writeTail = task
+            return true
+        }
+        if !installed { task.cancel() }
+    }
+
+    // MARK: Read
+
+    /// Next frame, or throws `StreamError.timeout` when `timeout` elapses with
+    /// nothing arriving (the stream stays usable) and `StreamError.closed`
+    /// when the peer ended the stream. A timed-out waiter is retracted so a
+    /// late frame can never resume an abandoned continuation.
+    func nextFrame(timeout: Duration) async throws -> SeWireFrame? {
+        let waiter = StreamWaiter()
+        return try await withThrowingTaskGroup(of: SeWireFrame?.self) { group in
+            group.addTask { [self] in
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SeWireFrame, Error>) in
+                    waiter.install(continuation)
+                    let settled: Result<SeWireFrame, Error>? = lock.withLock {
+                        if let frame = queued.first {
+                            queued.removeFirst()
+                            return .success(frame)
+                        }
+                        if closed {
+                            return .failure(failure ?? StreamError.closed)
+                        }
+                        waiters.append(waiter)
+                        return nil
+                    }
+                    if let settled { waiter.resume(with: settled) }
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                throw StreamError.timeout
+            }
+            // Only the read task can complete normally (with a frame); the
+            // timeout task always throws. So a normal `next()` is the frame.
+            do {
+                let next = try await group.next()
+                group.cancelAll()
+                return next ?? nil
+            } catch {
+                group.cancelAll()
+                lock.withLock { waiters.removeAll { $0 === waiter } }
+                waiter.abandon()
+                throw error
+            }
+        }
+    }
+
+    /// Async sequence of frames until the stream closes.
+    var frames: AsyncStream<SeWireFrame> {
+        AsyncStream { continuation in
+            let task = Task { [weak self] in
+                while let self, !Task.isCancelled {
+                    do {
+                        guard let frame = try await self.nextFrame(timeout: .seconds(3600)) else {
+                            continuation.finish()
+                            return
+                        }
+                        if case .enqueued = continuation.yield(frame) { continue }
+                        continuation.finish()
+                        return
+                    } catch {
+                        continuation.finish()
+                        return
+                    }
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Read a stream's leading 3-byte channel header (server-opened streams).
+    nonisolated static func readChannelHeader(_ connection: NWConnection, timeout: Duration) async throws -> SeWire.ChannelKind {
+        try await withThrowingTaskGroup(of: SeWire.ChannelKind.self) { group in
+            group.addTask {
+                try await withCheckedThrowingContinuation { continuation in
+                    connection.receive(minimumIncompleteLength: SeWire.channelHeaderLength, maximumLength: SeWire.channelHeaderLength) { content, _, _, error in
+                        if let error { continuation.resume(throwing: error); return }
+                        guard let content else { continuation.resume(throwing: StreamError.closed); return }
+                        do { continuation.resume(returning: try SeWire.decodeChannelHeader(content)) }
+                        catch { continuation.resume(throwing: error) }
+                    }
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                throw StreamError.timeout
+            }
+            guard let first = try await group.next() else { throw StreamError.timeout }
+            group.cancelAll()
+            return first
+        }
+    }
+
+    private func receiveNext() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let connection: NWConnection? = self.lock.withLock {
+                guard !self.closed else { return nil }
+                return self.connection
+            }
+            guard let connection else { return }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] content, _, isComplete, error in
+                guard let self else { return }
+                if let content, !content.isEmpty {
+                    self.ingest(content)
+                }
+                if error != nil {
+                    self.lock.withLock { self.failure = StreamError.closed }
+                    self.markClosed()
+                    return
+                }
+                if isComplete {
+                    self.markClosed()
+                    return
+                }
+                self.receiveNext()
+            }
+        }
+    }
+
+    private func ingest(_ data: Data) {
+        let (frames, malformed): ([SeWireFrame], Bool) = lock.withLock {
+            decoder.append(data)
+            do {
+                return (try decoder.drain(), false)
+            } catch {
+                return ([], true)
+            }
+        }
+        if malformed {
+            lock.withLock { failure = StreamError.malformed }
+            markClosed()
+            return
+        }
+        for frame in frames {
+            let waiter: StreamWaiter? = lock.withLock {
+                guard !closed else { return nil }
+                if let waiter = waiters.first {
+                    waiters.removeFirst()
+                    return waiter
+                }
+                queued.append(frame)
+                return nil
+            }
+            waiter?.resume(returning: frame)
+        }
+    }
+}
+
+/// One pending read. `resume` fires exactly once; `abandon` (on timeout)
+/// disarms it so a late frame is queued for the next reader instead of
+/// resuming a continuation that was already abandoned.
+nonisolated final class StreamWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<SeWireFrame, Error>?
+
+    func install(_ continuation: CheckedContinuation<SeWireFrame, Error>) {
+        lock.withLock { self.continuation = continuation }
+    }
+
+    func resume(with result: Result<SeWireFrame, Error>) {
+        let continuation: CheckedContinuation<SeWireFrame, Error>? = lock.withLock {
+            let value = self.continuation
+            self.continuation = nil
+            return value
+        }
+        continuation?.resume(with: result)
+    }
+
+    func resume(returning frame: SeWireFrame) {
+        resume(with: .success(frame))
+    }
+
+    func resume(throwing error: Error) {
+        resume(with: .failure(error))
+    }
+
+    func abandon() {
+        lock.withLock { continuation = nil }
+    }
+}
+
+// MARK: - Channel stream (public)
+
+/// A long-lived multiplexed channel handed to ACP / terminal / desktop.
+nonisolated final class SeQuicChannelStream: @unchecked Sendable {
+    let core: SeQuicStreamCore
+    let kind: SeWire.ChannelKind
+    private let transport: SeQuicTransport?
+
+    init(core: SeQuicStreamCore, kind: SeWire.ChannelKind, transport: SeQuicTransport?) {
+        self.core = core
+        self.kind = kind
+        self.transport = transport
+    }
+
+    var isClosed: Bool { core.isClosed }
+
+    func sendText(_ text: String) async throws {
+        try await core.sendText(text)
+    }
+
+    func sendBinary(_ data: Data) async throws {
+        try await core.sendFrame(.binary, payload: data)
+    }
+
+    func sendRaw(_ data: Data) async throws {
+        try await core.sendRaw(data)
+    }
+
+    func sendFrame(_ type: SeWire.FrameType, payload: Data) async throws {
+        try await core.sendFrame(type, payload: payload)
+    }
+
+    /// Next frame. `nil` is never returned for an open stream: a quiet stream
+    /// throws `timeout`, a closed one throws `closed`.
+    func receiveFrame(timeout: Duration = .seconds(3600)) async throws -> SeWireFrame? {
+        try await core.nextFrame(timeout: timeout)
+    }
+
+    var frames: AsyncStream<SeWireFrame> {
+        core.frames
+    }
+
+    /// Send a close frame then tear the stream down.
+    func close() {
+        core.sendFrame(.close, payload: Data()) { _ in }
+        core.cancel()
+        transport?.unregister(core)
+    }
+}

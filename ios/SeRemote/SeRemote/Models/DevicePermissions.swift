@@ -31,4 +31,7 @@ struct PairExchange: Decodable, Sendable {
     let deviceId: String
     let deviceToken: String
     let scopes: [String]
+    /// `se-wire/1` descriptor, present only on hosts that advertise QUIC.
+    /// Optional so pairing responses from older hosts decode unchanged.
+    let transport: SeWireTransportDescriptor?
 }

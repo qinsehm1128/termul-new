@@ -327,14 +327,29 @@
       "cloudflareQuick": "Cloudflare Quick Tunnel (free, random hostname)",
       "cloudflareNamed": "Your Cloudflare named tunnel",
       "frp": "FRP (your server)",
-      "sshReverse": "SSH reverse tunnel (your VPS)"
+      "sshReverse": "SSH reverse tunnel (your VPS)",
+      "seRelay": "Self-hosted QUIC relay (se-relay, auto-deploy)"
     },
     "hints": {
       "cloudflareQuick": "Zero setup. Each enable creates a new https://*.trycloudflare.com URL.",
       "cloudflareNamed": "Uses the bundled cloudflared binary with your tunnel token. Point Cloudflare ingress at http://127.0.0.1 and the local port below.",
       "frp": "Runs frpc against your frps. Provide a custom domain (HTTP proxy) or a remote port (TCP). Install frpc or set SE_FRPC_PATH. The QR uses HTTP.",
-      "sshReverse": "Runs ssh -N -R to your VPS and publishes http://host:remotePort. Pick a host from ~/.ssh/config or enter user/password. sshd needs GatewayPorts yes or clientspecified."
+      "sshReverse": "Runs ssh -N -R to your VPS and publishes http://host:remotePort. Pick a host from ~/.ssh/config or enter user/password. sshd needs GatewayPorts yes or clientspecified.",
+      "seRelay": "Deploys standalone se-relay over SSH to your VPS for single-connection QUIC/UDP transport with TCP fallback."
     },
+    "seRelaySavedProfile": "Saved SSH server",
+    "seRelaySavedProfileNone": "Choose a saved SSH server",
+    "seRelayPort": "Relay UDP/TCP port",
+    "seRelayPortHint": "Single port for QUIC (UDP) and HTTP/WS fallback (TCP). Defaults to 8443.",
+    "seRelaySaveAndDeploy": "Save & auto-deploy",
+    "seRelayDeploying": "Deploying se-relay…",
+    "seRelayProbe": "Check connectivity",
+    "seRelayDeployed": "Deployed {{version}} on {{host}}:{{port}}",
+    "seRelayDeployFailed": "Auto-deploy failed.",
+    "seRelayUdpReady": "QUIC/UDP ready",
+    "seRelayUdpBlocked": "UDP blocked (check firewall/security group)",
+    "seRelayTcpReady": "TCP fallback ready",
+    "seRelayTcpBlocked": "TCP unreachable",
     "namedHostname": "Public hostname",
     "namedHostnameHint": "The hostname already routed to this named tunnel, for example se.example.com.",
     "namedLocalPort": "Local bind port",

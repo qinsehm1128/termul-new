@@ -4,6 +4,7 @@ import type {
   RemoteBindMode,
   RemoteServerApi,
   RemoteStatus,
+  SeRelayDeployResult,
   SshConfigHost,
   TunnelConfigApi,
   TunnelConfigUpdate,
@@ -60,6 +61,12 @@ export const tunnelConfigApi: TunnelConfigApi = {
   },
   async listSshHosts(): Promise<IpcResult<SshConfigHost[]>> {
     return invokeIpc<SshConfigHost[]>('tunnel_ssh_config_hosts')
+  },
+  async deploySeRelay(): Promise<IpcResult<SeRelayDeployResult>> {
+    return invokeIpc<SeRelayDeployResult>('se_relay_deploy')
+  },
+  async probeSeRelay(): Promise<IpcResult<SeRelayDeployResult>> {
+    return invokeIpc<SeRelayDeployResult>('se_relay_probe')
   }
 }
 

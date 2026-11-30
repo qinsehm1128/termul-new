@@ -241,6 +241,10 @@ struct DesktopQuickSheet: View {
         .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: viewfinder)
         .task {
             socket.configure(http: sender.http)
+            // Reuse the session's QUIC transport when it won the connect race;
+            // the sheet then streams over channel 0x05 + datagrams, otherwise
+            // it transparently stays on the WebSocket.
+            socket.attachQuic(sender.http.quicTransport)
             await socket.open()
             opened = true
             seedSelectionIfNeeded()

@@ -35,6 +35,9 @@ struct PairingClient {
         paired.deviceId = grant.deviceId
         paired.deviceName = name
         paired.scopes = grant.scopes
+        // A host that advertises QUIC hands its descriptor over with the
+        // grant; older hosts omit it and the link stays HTTP/WS-only.
+        paired.adoptQuicDescriptor(grant.transport ?? link.quicDescriptor)
         if paired.stableHostID == nil {
             paired.hostId = await HostIdentityClient(session: session).fetch(origin: link.originURL)
         }

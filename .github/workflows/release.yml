@@ -808,9 +808,72 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Standalone single-node relay binary (`se-relay`): a fully static musl build
+  # so it runs on a minimal VPS with no glibc. Built for linux-x64 (the same
+  # architecture as the standalone `se-server`) and uploaded beside it. The
+  # source crate lives at `src-tauri/crates/se-relay`.
+  build-se-relay-linux:
+    name: Build se-relay (linux-x64 musl)
+    needs: changelog
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a5ad31d6a139d249332a2605b85202e8c0b78450 # v2
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          workspaces: src-tauri
+          cache-on-failure: false
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Build se-relay (linux-x64 musl release)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build --locked --release -p se-relay --bin se-relay \
+            --target x86_64-unknown-linux-musl
+
+      - name: Stage se-relay binary + checksum
+        shell: bash
+        run: |
+          mkdir -p se-relay-collected
+          cp src-tauri/target/x86_64-unknown-linux-musl/release/se-relay \
+            se-relay-collected/se-relay-linux-x86_64
+          (cd se-relay-collected && sha256sum se-relay-linux-x86_64 > se-relay-linux-x86_64.sha256)
+          ls -la se-relay-collected
+
+      - name: Upload se-relay workflow artifact
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with:
+          name: release-se-relay-linux
+          # Single root so upload-artifact's least-common-ancestor does not
+          # collapse to the workspace root and re-prefix every path.
+          path: se-relay-collected/
+          if-no-files-found: error
+          retention-days: 1
+
   publish_release:
     name: Validate, upload, and publish release
-    needs: [changelog, create_release, component_identity, build, standalone-server]
+    needs: [changelog, create_release, component_identity, build, standalone-server, build-se-relay-linux]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
@@ -877,6 +940,16 @@ jobs:
           cp release-inputs/release-standalone-server/se-server release-assets/se-server
           cp release-inputs/release-standalone-server/se-server.sig release-assets/se-server.sig
           manifests+=("release-inputs/release-standalone-server/server-manifest.json")
+
+          # Standalone `se-relay` binary + checksum (built by build-se-relay-linux).
+          for relay_file in se-relay-linux-x86_64 se-relay-linux-x86_64.sha256; do
+            src="release-inputs/release-se-relay-linux/$relay_file"
+            if [[ ! -s "$src" ]]; then
+              echo "Missing se-relay release asset: $relay_file" >&2
+              exit 1
+            fi
+            cp "$src" "release-assets/$relay_file"
+          done
 
           # Channel selection: stable (`v*` tag) vs Insider RC (`v*-rc.*` tag).
           # The merge validator derives the asset URL tag from the channel:

@@ -1,0 +1,910 @@
+//! `se-wire/1` binary multiplexing codec.
+//!
+//! Every QUIC bidirectional stream begins with a 3-byte channel header
+//! `[magic=0x53, version=0x01, channel_kind]`, followed by any number of
+//! frames in the form `[frame_type: u8][payload_len: u32 BE][payload]`
+//! (all integers are big-endian).
+//!
+//! Frame payloads are bounded by `max_len` (16 MiB for ordinary channels and
+//! 64 MiB for the Desktop channel) so a hostile or buggy peer cannot make the
+//! reader allocate unbounded memory. The limit is enforced on the length
+//! prefix *before* any payload buffer is allocated.
+
+use std::io;
+
+use bytes::{BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// ALPN identifier for client ↔ host (direct or via `se-relay`).
+pub const ALPN_SE_WIRE: &[u8] = b"se-wire/1";
+/// ALPN identifier for the host → `se-relay` reverse tunnel.
+pub const ALPN_SE_RELAY: &[u8] = b"se-relay/1";
+
+/// First byte of every channel header (`'S'`).
+pub const WIRE_MAGIC: u8 = 0x53;
+/// Current `se-wire` protocol version.
+pub const WIRE_VERSION: u8 = 0x01;
+/// Length of the channel header in bytes.
+pub const CHANNEL_HEADER_LEN: usize = 3;
+/// Length of the frame header (`type` + `len`) in bytes.
+pub const FRAME_HEADER_LEN: usize = 5;
+
+/// Maximum frame payload for every channel except `Desktop`.
+pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+/// Maximum frame payload on the `Desktop` channel (keyframes).
+pub const MAX_DESKTOP_FRAME_SIZE: usize = 64 * 1024 * 1024;
+
+/// Peer closed the connection because this device was revoked.
+pub const APP_ERR_DEVICE_REVOKED: u32 = 0x4401;
+/// Peer closed the connection because authentication failed.
+pub const APP_ERR_AUTH_FAILED: u32 = 0x4402;
+/// Peer is shutting down gracefully; clients should reconnect elsewhere.
+pub const APP_ERR_GOING_AWAY: u32 = 0x4400;
+
+/// Length of the Ping/Pong payload (nonce/timestamp).
+pub const PING_PAYLOAD_LEN: usize = 8;
+
+/// Which multiplexed channel a QUIC stream carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    /// Control / auth / heartbeat; one long-lived stream per connection.
+    Control = 0x01,
+    /// HTTP-over-QUIC RPC; one bidirectional stream per request.
+    HttpRpc = 0x02,
+    /// ACP conversation; one long-lived bidirectional stream.
+    Acp = 0x03,
+    /// Terminal PTY; one long-lived bidirectional stream.
+    Terminal = 0x04,
+    /// Remote Desktop control and keyframes; opened on demand.
+    Desktop = 0x05,
+    /// `se-relay` host registration (ALPN `se-relay/1`).
+    RelayRegister = 0x10,
+    /// `se-relay` client stream (ALPN `se-relay/1`).
+    RelayClientStream = 0x11,
+    /// `se-relay` TCP fallback stream (ALPN `se-relay/1`).
+    RelayTcpStream = 0x12,
+}
+
+impl ChannelKind {
+    /// Wire byte for this channel kind.
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a wire byte, or `None` if it is not a known channel.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0x01 => Self::Control,
+            0x02 => Self::HttpRpc,
+            0x03 => Self::Acp,
+            0x04 => Self::Terminal,
+            0x05 => Self::Desktop,
+            0x10 => Self::RelayRegister,
+            0x11 => Self::RelayClientStream,
+            0x12 => Self::RelayTcpStream,
+            _ => return None,
+        })
+    }
+
+    /// Maximum frame payload accepted on this channel.
+    pub const fn max_frame_size(self) -> usize {
+        match self {
+            Self::Desktop => MAX_DESKTOP_FRAME_SIZE,
+            _ => MAX_FRAME_SIZE,
+        }
+    }
+}
+
+impl TryFrom<u8> for ChannelKind {
+    type Error = WireError;
+
+    fn try_from(code: u8) -> Result<Self, Self::Error> {
+        Self::from_code(code).ok_or(WireError::UnknownChannelKind(code))
+    }
+}
+
+/// Stream frame type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameType {
+    /// Text / JSON payload.
+    Text = 0x01,
+    /// Binary payload.
+    Binary = 0x02,
+    /// Heartbeat probe; payload is an 8-byte nonce/timestamp.
+    Ping = 0x03,
+    /// Heartbeat reply; payload echoes the Ping payload.
+    Pong = 0x04,
+    /// Close / error; payload is JSON `{ code, message }`.
+    Close = 0x05,
+}
+
+impl FrameType {
+    /// Wire byte for this frame type.
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a wire byte, or `None` if it is not a known frame type.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0x01 => Self::Text,
+            0x02 => Self::Binary,
+            0x03 => Self::Ping,
+            0x04 => Self::Pong,
+            0x05 => Self::Close,
+            _ => return None,
+        })
+    }
+}
+
+impl TryFrom<u8> for FrameType {
+    type Error = WireError;
+
+    fn try_from(code: u8) -> Result<Self, Self::Error> {
+        Self::from_code(code).ok_or(WireError::UnknownFrameType(code))
+    }
+}
+
+/// A decoded stream frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    /// Frame type.
+    pub frame_type: FrameType,
+    /// Frame payload (`Bytes` so it can be forwarded without copying).
+    pub payload: Bytes,
+}
+
+impl Frame {
+    /// Build a Text frame from a UTF-8 string.
+    pub fn text(s: impl Into<Bytes>) -> Self {
+        Self {
+            frame_type: FrameType::Text,
+            payload: s.into(),
+        }
+    }
+
+    /// Build a Binary frame.
+    pub fn binary(b: impl Into<Bytes>) -> Self {
+        Self {
+            frame_type: FrameType::Binary,
+            payload: b.into(),
+        }
+    }
+
+    /// Build a Ping frame carrying `nonce`.
+    pub fn ping(nonce: [u8; PING_PAYLOAD_LEN]) -> Self {
+        Self {
+            frame_type: FrameType::Ping,
+            payload: Bytes::copy_from_slice(&nonce),
+        }
+    }
+
+    /// Build a Pong frame echoing `nonce`.
+    pub fn pong(nonce: [u8; PING_PAYLOAD_LEN]) -> Self {
+        Self {
+            frame_type: FrameType::Pong,
+            payload: Bytes::copy_from_slice(&nonce),
+        }
+    }
+
+    /// Build a Close frame from a JSON payload.
+    pub fn close_json<T: serde::Serialize>(payload: &T) -> Result<Self, WireError> {
+        Ok(Self {
+            frame_type: FrameType::Close,
+            payload: Bytes::from(serde_json::to_vec(payload)?),
+        })
+    }
+
+    /// Interpret the payload as UTF-8 text.
+    pub fn as_text(&self) -> Option<&str> {
+        if self.frame_type != FrameType::Text {
+            return None;
+        }
+        std::str::from_utf8(&self.payload).ok()
+    }
+
+    /// Parse the payload as JSON.
+    pub fn as_json<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
+        serde_json::from_slice(&self.payload).ok()
+    }
+
+    /// If this is a Ping/Pong frame, return its 8-byte nonce.
+    pub fn ping_nonce(&self) -> Option<[u8; PING_PAYLOAD_LEN]> {
+        if !matches!(self.frame_type, FrameType::Ping | FrameType::Pong) {
+            return None;
+        }
+        let nonce: [u8; PING_PAYLOAD_LEN] = self.payload.as_ref().try_into().ok()?;
+        Some(nonce)
+    }
+}
+
+/// Errors produced by the `se-wire/1` codec.
+#[derive(Debug, thiserror::Error)]
+pub enum WireError {
+    /// Underlying stream I/O failure.
+    #[error("wire io error: {0}")]
+    Io(#[from] io::Error),
+    /// Channel header did not start with `[0x53, 0x01]`.
+    #[error("bad channel header: magic=0x{magic:02x} version=0x{version:02x}")]
+    BadHeader { magic: u8, version: u8 },
+    /// Unknown channel kind byte.
+    #[error("unknown channel kind: 0x{0:02x}")]
+    UnknownChannelKind(u8),
+    /// Unknown frame type byte.
+    #[error("unknown frame type: 0x{0:02x}")]
+    UnknownFrameType(u8),
+    /// Peer declared a payload longer than the caller's limit.
+    #[error("frame payload too large: {len} bytes exceeds limit {max_len}")]
+    FrameTooLarge { len: u32, max_len: usize },
+    /// Ping/Pong frame did not carry exactly 8 bytes.
+    #[error("invalid ping payload length: {0}")]
+    InvalidPingLen(usize),
+    /// JSON (de)serialization failure.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// `TransportDescriptor` carried an empty or malformed SPKI pin.
+    #[error("invalid SPKI pin: must be 64 lowercase hex characters")]
+    InvalidPin,
+    /// `TransportDescriptor` carried an ALPN this crate does not speak.
+    #[error("unsupported ALPN: {0}")]
+    UnsupportedAlpn(String),
+}
+
+/// Result alias for codec operations.
+pub type WireResult<T> = Result<T, WireError>;
+
+/// Structural equality: two errors are equal when they are the same variant
+/// with the same payload. `io::Error` and `serde_json::Error` are compared by
+/// their `Display` output because they do not implement `PartialEq`.
+impl PartialEq for WireError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Io(a), Self::Io(b)) => a.to_string() == b.to_string(),
+            (Self::BadHeader { magic: am, version: av }, Self::BadHeader { magic: bm, version: bv }) => {
+                am == bm && av == bv
+            }
+            (Self::UnknownChannelKind(a), Self::UnknownChannelKind(b)) => a == b,
+            (Self::UnknownFrameType(a), Self::UnknownFrameType(b)) => a == b,
+            (
+                Self::FrameTooLarge { len: al, max_len: am },
+                Self::FrameTooLarge { len: bl, max_len: bm },
+            ) => al == bl && am == bm,
+            (Self::InvalidPingLen(a), Self::InvalidPingLen(b)) => a == b,
+            (Self::Json(a), Self::Json(b)) => a.to_string() == b.to_string(),
+            (Self::InvalidPin, Self::InvalidPin) => true,
+            (Self::UnsupportedAlpn(a), Self::UnsupportedAlpn(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Encode the 3-byte channel header.
+pub fn channel_header_bytes(kind: ChannelKind) -> [u8; CHANNEL_HEADER_LEN] {
+    [WIRE_MAGIC, WIRE_VERSION, kind.code()]
+}
+
+/// Write the 3-byte channel header (`[0x53, 0x01, kind]`).
+pub async fn write_channel_header<W>(writer: &mut W, kind: ChannelKind) -> WireResult<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    writer.write_all(&channel_header_bytes(kind)).await?;
+    Ok(())
+}
+
+/// Read and validate the 3-byte channel header.
+pub async fn read_channel_header<R>(reader: &mut R) -> WireResult<ChannelKind>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut header = [0u8; CHANNEL_HEADER_LEN];
+    reader.read_exact(&mut header).await?;
+    decode_channel_header(&header)
+}
+
+/// Decode a channel header from bytes (no I/O).
+pub fn decode_channel_header(bytes: &[u8]) -> WireResult<ChannelKind> {
+    if bytes.len() < CHANNEL_HEADER_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "channel header shorter than 3 bytes",
+        )
+        .into());
+    }
+    let [magic, version, kind] = [bytes[0], bytes[1], bytes[2]];
+    if magic != WIRE_MAGIC || version != WIRE_VERSION {
+        return Err(WireError::BadHeader { magic, version });
+    }
+    ChannelKind::try_from(kind)
+}
+
+/// Encode a frame (header + payload) into a freshly allocated buffer.
+pub fn encode_frame(frame: &Frame) -> Bytes {
+    let len = frame.payload.len();
+    debug_assert!(len <= u32::MAX as usize);
+    let mut out = BytesMut::with_capacity(FRAME_HEADER_LEN + len);
+    out.put_u8(frame.frame_type.code());
+    out.put_u32(len as u32);
+    out.extend_from_slice(&frame.payload);
+    out.freeze()
+}
+
+/// Write a frame (`[frame_type][len: u32 BE][payload]`).
+pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> WireResult<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let len = frame.payload.len();
+    if len > u32::MAX as usize {
+        return Err(WireError::FrameTooLarge {
+            len: u32::MAX,
+            max_len: u32::MAX as usize,
+        });
+    }
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    header[0] = frame.frame_type.code();
+    header[1..5].copy_from_slice(&(len as u32).to_be_bytes());
+    writer.write_all(&header).await?;
+    writer.write_all(&frame.payload).await?;
+    Ok(())
+}
+
+/// Read one frame, refusing any payload longer than `max_len`.
+///
+/// The length prefix is checked before the payload buffer is allocated, so an
+/// oversized frame never causes a large allocation. On rejection the stream is
+/// left at an unknown position and should be discarded.
+pub async fn read_frame<R>(reader: &mut R, max_len: usize) -> WireResult<Frame>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    reader.read_exact(&mut header).await?;
+    decode_frame_header(header, max_len, reader).await
+}
+
+/// Read one frame using the default limit for `kind`.
+pub async fn read_frame_for<R>(reader: &mut R, kind: ChannelKind) -> WireResult<Frame>
+where
+    R: AsyncRead + Unpin,
+{
+    read_frame(reader, kind.max_frame_size()).await
+}
+
+async fn decode_frame_header<R>(
+    header: [u8; FRAME_HEADER_LEN],
+    max_len: usize,
+    reader: &mut R,
+) -> WireResult<Frame>
+where
+    R: AsyncRead + Unpin,
+{
+    let frame_type = FrameType::try_from(header[0])?;
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    if len as usize > max_len {
+        return Err(WireError::FrameTooLarge {
+            len,
+            max_len: max_len.min(u32::MAX as usize),
+        });
+    }
+    let mut payload = vec![0u8; len as usize];
+    reader.read_exact(&mut payload).await?;
+    Ok(Frame {
+        frame_type,
+        payload: Bytes::from(payload),
+    })
+}
+
+/// Read exactly `len` bytes as the Ping/Pong nonce from a decoded frame.
+pub fn ping_nonce(frame: &Frame) -> WireResult<[u8; PING_PAYLOAD_LEN]> {
+    frame.ping_nonce().ok_or(WireError::InvalidPingLen(frame.payload.len()))
+}
+
+// ---------------------------------------------------------------------------
+// Typed control messages
+// ---------------------------------------------------------------------------
+
+/// Client → host authentication request (first frame on the Control channel).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlAuthRequest {
+    /// Bearer token previously issued by `/pair`.
+    pub token: String,
+    /// Client-provided device identifier (matches the paired device record).
+    #[serde(default)]
+    pub device_id: String,
+    /// Human-readable client name, e.g. "SeRemote (iPhone)".
+    #[serde(default)]
+    pub client_name: String,
+    /// Protocol version the client speaks; currently `1`.
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u8,
+    /// Client capabilities, e.g. `["desktop", "terminal", "acp"]`.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+const fn default_protocol_version() -> u8 {
+    WIRE_VERSION
+}
+
+/// Host → client: authentication succeeded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlAuthOk {
+    /// Server-assigned session identifier.
+    pub session_id: String,
+    /// Authorization generation the client was admitted under.
+    pub generation: u64,
+    /// Whether the host can deliver desktop frames over unreliable datagrams.
+    pub datagrams: bool,
+}
+
+impl ControlAuthOk {
+    /// Serialize with `"type": "auth_ok"` included for cross-platform clients (iOS Swift + Rust).
+    pub fn to_wire_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&serde_json::json!({
+            "type": "auth_ok",
+            "session_id": self.session_id,
+            "generation": self.generation,
+            "datagrams": self.datagrams,
+        }))
+    }
+}
+
+/// Host → client: authentication failed; the host closes with
+/// `APP_ERR_AUTH_FAILED` afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlAuthErr {
+    /// Stable machine-readable error code (never a secret).
+    pub code: String,
+    /// Human-readable message (never a secret).
+    pub message: String,
+}
+
+/// Payload of a `Close` frame: `{ code, message }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlClosePayload {
+    /// Stable machine-readable code, e.g. `DEVICE_REVOKED`.
+    pub code: String,
+    /// Human-readable message.
+    pub message: String,
+}
+
+impl ControlClosePayload {
+    /// Build a payload.
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// Stable close codes carried in `ControlClosePayload::code`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseCode {
+    /// This device was revoked by the host.
+    DeviceRevoked,
+    /// The authorization generation changed; the client must re-pair.
+    GenerationChanged,
+    /// Authentication failed.
+    AuthFailed,
+    /// The host is shutting down.
+    GoingAway,
+}
+
+impl CloseCode {
+    /// Wire string for this code.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeviceRevoked => "DEVICE_REVOKED",
+            Self::GenerationChanged => "GENERATION_CHANGED",
+            Self::AuthFailed => "AUTH_FAILED",
+            Self::GoingAway => "GOING_AWAY",
+        }
+    }
+
+    /// Parse a close code string.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "DEVICE_REVOKED" => Self::DeviceRevoked,
+            "GENERATION_CHANGED" => Self::GenerationChanged,
+            "AUTH_FAILED" => Self::AuthFailed,
+            "GOING_AWAY" => Self::GoingAway,
+            _ => return None,
+        })
+    }
+}
+
+/// Serialize HTTP headers as a JSON object `{ "k": "v" }` (matching iOS Swift
+/// `[String: String]`), while deserializing either a JSON object or a legacy
+/// `[["k", "v"]]` array of pairs.
+mod headers_wire {
+    use serde::de::{MapAccess, SeqAccess, Visitor};
+    use serde::ser::SerializeMap;
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S>(headers: &[(String, String)], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(headers.len()))?;
+        for (k, v) in headers {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct HeadersVisitor;
+        impl<'de> Visitor<'de> for HeadersVisitor {
+            type Value = Vec<(String, String)>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object or array of [key, value] header pairs")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, String>()? {
+                    out.push((k, v));
+                }
+                Ok(out)
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out = Vec::new();
+                while let Some(pair) = seq.next_element::<(String, String)>()? {
+                    out.push(pair);
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_any(HeadersVisitor)
+    }
+}
+
+/// HTTP request metadata sent as the first frame of an `HttpRpc` stream.
+///
+/// The body, if any, is sent as a subsequent `Binary` frame so the metadata
+/// frame stays small and parseable before the body arrives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRpcRequestMeta {
+    /// HTTP method, e.g. `GET`.
+    pub method: String,
+    /// Request path including the query string, e.g. `/api/state?x=1`.
+    pub path: String,
+    /// Request headers.
+    #[serde(default, with = "headers_wire", skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
+    /// Total body length in bytes that follows in `Binary` frames.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub body_len: u64,
+}
+
+/// HTTP response metadata sent as the first frame of an `HttpRpc` stream reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRpcResponseMeta {
+    /// HTTP status code.
+    pub status: u16,
+    /// Response headers.
+    #[serde(default, with = "headers_wire", skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
+    /// Total body length in bytes that follows in `Binary` frames.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub body_len: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Transport discovery contract exposed via `/info`, `/pair` and
+/// `/remote/transport`.
+///
+/// `spki_sha256` is the lowercase hex SHA-256 of the host certificate's
+/// SubjectPublicKeyInfo DER and is the *only* trust anchor the client uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportDescriptor {
+    /// UDP port the host's QUIC endpoint listens on.
+    pub quic_port: u16,
+    /// Optional host override (relay hostname or LAN address).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_host: Option<String>,
+    /// Lowercase hex SHA-256 of the host certificate SPKI (64 chars).
+    pub spki_sha256: String,
+    /// ALPN identifier, `se-wire/1`.
+    pub alpn: String,
+    /// Deployment mode: `lan`, `tailscale` or `relay`.
+    pub mode: String,
+    /// Whether the path supports QUIC unreliable datagrams.
+    pub datagrams: bool,
+}
+
+impl TransportDescriptor {
+    /// Validate the descriptor before it is used to pin a connection.
+    ///
+    /// Rejects empty pins, non-64-char pins, non-hex pins and unknown ALPNs so
+    /// a malformed descriptor can never degrade into "trust anything".
+    pub fn validate(&self) -> Result<(), WireError> {
+        if !is_valid_spki_pin(&self.spki_sha256) {
+            return Err(WireError::InvalidPin);
+        }
+        if self.alpn.as_bytes() != ALPN_SE_WIRE {
+            return Err(WireError::UnsupportedAlpn(self.alpn.clone()));
+        }
+        Ok(())
+    }
+}
+
+/// Returns true if `pin` is a well-formed lowercase hex SHA-256 pin.
+pub fn is_valid_spki_pin(pin: &str) -> bool {
+    pin.len() == 64
+        && pin
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_kind_round_trip() {
+        for kind in [
+            ChannelKind::Control,
+            ChannelKind::HttpRpc,
+            ChannelKind::Acp,
+            ChannelKind::Terminal,
+            ChannelKind::Desktop,
+            ChannelKind::RelayRegister,
+            ChannelKind::RelayClientStream,
+            ChannelKind::RelayTcpStream,
+        ] {
+            assert_eq!(ChannelKind::from_code(kind.code()), Some(kind));
+            assert_eq!(channel_header_bytes(kind), [0x53, 0x01, kind.code()]);
+        }
+        assert_eq!(ChannelKind::from_code(0x00), None);
+        assert_eq!(ChannelKind::from_code(0x06), None);
+        assert!(ChannelKind::try_from(0x06u8).is_err());
+    }
+
+    #[test]
+    fn desktop_channel_has_larger_limit() {
+        assert_eq!(ChannelKind::Control.max_frame_size(), MAX_FRAME_SIZE);
+        assert_eq!(ChannelKind::Desktop.max_frame_size(), MAX_DESKTOP_FRAME_SIZE);
+        assert_eq!(ChannelKind::RelayTcpStream.max_frame_size(), MAX_FRAME_SIZE);
+    }
+
+    #[test]
+    fn frame_type_round_trip() {
+        for ft in [
+            FrameType::Text,
+            FrameType::Binary,
+            FrameType::Ping,
+            FrameType::Pong,
+            FrameType::Close,
+        ] {
+            assert_eq!(FrameType::from_code(ft.code()), Some(ft));
+        }
+        assert_eq!(FrameType::from_code(0x06), None);
+        assert!(FrameType::try_from(0x99u8).is_err());
+    }
+
+    #[test]
+    fn decode_channel_header_rejects_bad_magic_or_version() {
+        assert_eq!(
+            decode_channel_header(&[0x53, 0x01, 0x01]),
+            Ok(ChannelKind::Control)
+        );
+        assert!(matches!(
+            decode_channel_header(&[0x52, 0x01, 0x01]),
+            Err(WireError::BadHeader { magic: 0x52, version: 0x01 })
+        ));
+        assert!(matches!(
+            decode_channel_header(&[0x53, 0x02, 0x01]),
+            Err(WireError::BadHeader { magic: 0x53, version: 0x02 })
+        ));
+        assert!(matches!(
+            decode_channel_header(&[0x53, 0x01, 0x7f]),
+            Err(WireError::UnknownChannelKind(0x7f))
+        ));
+        assert!(matches!(
+            decode_channel_header(&[0x53]),
+            Err(WireError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn encode_frame_layout_is_exact() {
+        let frame = Frame::binary(Bytes::from_static(&[0xAA, 0xBB, 0xCC]));
+        let bytes = encode_frame(&frame);
+        assert_eq!(&bytes[..5], &[0x02, 0x00, 0x00, 0x00, 0x03]);
+        assert_eq!(&bytes[5..], &[0xAA, 0xBB, 0xCC]);
+
+        let empty = Frame::text("");
+        assert_eq!(&encode_frame(&empty)[..], &[0x01, 0, 0, 0, 0]);
+
+        let big = Frame::binary(vec![0u8; 70_000]);
+        assert_eq!(&encode_frame(&big)[..5], &[0x02, 0x00, 0x01, 0x11, 0x70]);
+    }
+
+    #[test]
+    fn ping_nonce_requires_eight_bytes_on_ping_frames() {
+        let nonce = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let ping = Frame::ping(nonce);
+        assert_eq!(ping_nonce(&ping), Ok(nonce));
+        assert_eq!(ping_nonce(&Frame::pong(nonce)), Ok(nonce));
+        assert_eq!(ping_nonce(&Frame::ping(nonce)).unwrap(), nonce);
+
+        let bad = Frame {
+            frame_type: FrameType::Ping,
+            payload: Bytes::from_static(&[1, 2, 3]),
+        };
+        assert!(matches!(ping_nonce(&bad), Err(WireError::InvalidPingLen(3))));
+        assert!(ping_nonce(&Frame::text("12345678")).is_err());
+    }
+
+    #[test]
+    fn frame_json_helpers() {
+        let f = Frame::text(r#"{"a":1}"#);
+        assert_eq!(f.as_text(), Some(r#"{"a":1}"#));
+        assert_eq!(f.as_json::<serde_json::Value>().unwrap()["a"], 1);
+        assert!(Frame::binary(b"{}" as &[u8]).as_text().is_none());
+
+        let close = Frame::close_json(&ControlClosePayload::new("DEVICE_REVOKED", "bye")).unwrap();
+        assert_eq!(close.frame_type, FrameType::Close);
+        let parsed: ControlClosePayload = close.as_json().unwrap();
+        assert_eq!(parsed.code, "DEVICE_REVOKED");
+        assert_eq!(CloseCode::parse(&parsed.code), Some(CloseCode::DeviceRevoked));
+    }
+
+    #[test]
+    fn close_code_round_trip() {
+        for code in [
+            CloseCode::DeviceRevoked,
+            CloseCode::GenerationChanged,
+            CloseCode::AuthFailed,
+            CloseCode::GoingAway,
+        ] {
+            assert_eq!(CloseCode::parse(code.as_str()), Some(code));
+        }
+        assert_eq!(CloseCode::parse("nope"), None);
+    }
+
+    #[test]
+    fn transport_descriptor_validation() {
+        let good = TransportDescriptor {
+            quic_port: 4433,
+            quic_host: Some("192.168.1.10".into()),
+            spki_sha256: "ab".repeat(32),
+            alpn: "se-wire/1".into(),
+            mode: "lan".into(),
+            datagrams: true,
+        };
+        assert!(good.validate().is_ok());
+
+        let json = serde_json::to_value(&good).unwrap();
+        assert_eq!(json["alpn"], "se-wire/1");
+        assert_eq!(json["spki_sha256"], "ab".repeat(32));
+        assert_eq!(json["datagrams"], true);
+        let back: TransportDescriptor = serde_json::from_value(json).unwrap();
+        assert_eq!(back, good);
+
+        let mut empty_pin = good.clone();
+        empty_pin.spki_sha256 = String::new();
+        assert!(matches!(empty_pin.validate(), Err(WireError::InvalidPin)));
+
+        let mut short = good.clone();
+        short.spki_sha256 = "abcd".into();
+        assert!(matches!(short.validate(), Err(WireError::InvalidPin)));
+
+        let mut upper = good.clone();
+        upper.spki_sha256 = "AB".repeat(32);
+        assert!(matches!(upper.validate(), Err(WireError::InvalidPin)));
+
+        let mut non_hex = good.clone();
+        non_hex.spki_sha256 = "zz".repeat(32);
+        assert!(matches!(non_hex.validate(), Err(WireError::InvalidPin)));
+
+        let mut wrong_alpn = good.clone();
+        wrong_alpn.alpn = "se-relay/1".into();
+        assert!(matches!(
+            wrong_alpn.validate(),
+            Err(WireError::UnsupportedAlpn(a)) if a == "se-relay/1"
+        ));
+
+        let mut no_host = good;
+        no_host.quic_host = None;
+        let json = serde_json::to_value(&no_host).unwrap();
+        assert!(json.get("quic_host").is_none());
+    }
+
+    #[test]
+    fn typed_control_messages_json_shape() {
+        let req = ControlAuthRequest {
+            token: "t".into(),
+            device_id: "d".into(),
+            client_name: "iPhone".into(),
+            protocol_version: 1,
+            capabilities: vec!["desktop".into()],
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["token"], "t");
+        assert_eq!(v["protocol_version"], 1);
+        assert_eq!(v["capabilities"], serde_json::json!(["desktop"]));
+        let back: ControlAuthRequest = serde_json::from_value(v).unwrap();
+        assert_eq!(back, req);
+
+        let ok = ControlAuthOk {
+            session_id: "s".into(),
+            generation: 7,
+            datagrams: true,
+        };
+        let v = serde_json::to_value(&ok).unwrap();
+        assert_eq!(v["generation"], 7);
+        assert_eq!(serde_json::from_value::<ControlAuthOk>(v).unwrap(), ok);
+
+        let err = ControlAuthErr {
+            code: "AUTH_FAILED".into(),
+            message: "bad token".into(),
+        };
+        let v = serde_json::to_value(&err).unwrap();
+        assert_eq!(v["code"], "AUTH_FAILED");
+
+        let req_meta = HttpRpcRequestMeta {
+            method: "POST".into(),
+            path: "/api/terminal".into(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body_len: 12,
+        };
+        let v = serde_json::to_value(&req_meta).unwrap();
+        assert_eq!(v["headers"]["content-type"], "application/json");
+        assert_eq!(serde_json::from_value::<HttpRpcRequestMeta>(v).unwrap(), req_meta);
+        // Also accept legacy array-of-pairs header form and iOS minimal auth JSON.
+        let legacy: HttpRpcRequestMeta = serde_json::from_str(
+            r#"{"method":"GET","path":"/health","headers":[["x-test","1"]]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.headers, vec![("x-test".into(), "1".into())]);
+        let ios_auth: ControlAuthRequest = serde_json::from_str(
+            r#"{"type":"auth","token":"tok","client":"ios","binaryTerminal":true}"#,
+        )
+        .unwrap();
+        assert_eq!(ios_auth.token, "tok");
+        assert_eq!(ios_auth.protocol_version, WIRE_VERSION);
+        let ok_wire: serde_json::Value = serde_json::from_slice(&ok.to_wire_json().unwrap()).unwrap();
+        assert_eq!(ok_wire["type"], "auth_ok");
+
+        let resp_meta = HttpRpcResponseMeta {
+            status: 200,
+            headers: vec![],
+            body_len: 0,
+        };
+        let v = serde_json::to_value(&resp_meta).unwrap();
+        assert_eq!(v["status"], 200);
+        assert_eq!(serde_json::from_value::<HttpRpcResponseMeta>(v).unwrap(), resp_meta);
+    }
+
+    #[test]
+    fn http_rpc_meta_omits_default_empty_collections() {
+        let meta = HttpRpcRequestMeta {
+            method: "GET".into(),
+            path: "/info".into(),
+            headers: vec![],
+            body_len: 0,
+        };
+        let s = serde_json::to_string(&meta).unwrap();
+        assert!(!s.contains("\"headers\":[]"), "empty headers should be omitted: {s}");
+        assert!(!s.contains("body_len"), "zero body_len should be omitted: {s}");
+    }
+}

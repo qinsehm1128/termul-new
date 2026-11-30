@@ -156,7 +156,8 @@ pub async fn start_ssh_reverse_tunnel(
     );
     Ok(StartedTunnel {
         url,
-        child,
+        child: Some(child),
+        relay: None,
         provider: TunnelProviderKind::SshReverse,
     })
 }

@@ -1,0 +1,1529 @@
+//! QUIC `se-wire/1` bridge: runs a parallel QUIC bus beside the Axum HTTP/WS
+//! server and reuses 100% of the production router for RPC.
+//!
+//! A single QUIC connection multiplexes Control (auth/heartbeat/revocation),
+//! HTTP-RPC (one stream per request, dispatched through the exact Axum router
+//! so `capability_middleware` keeps governing remote access), ACP/Terminal/
+//! Desktop long-lived channels (bridged to the loopback WebSocket endpoints),
+//! and unreliable Datagrams for desktop frames / pointer input.
+//!
+//! The same stream dispatcher serves direct LAN/Tailscale connections and the
+//! reverse `se-relay/1` tunnel: relayed client streams carry an 8-byte
+//! `client_id` prefix before their inner `se-wire/1` channel header.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::Router;
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use parking_lot::RwLock;
+use quinn::{Connection, RecvStream, SendStream, VarInt};
+use se_transport::{
+    chunk_payload, decode_datagram, decode_relay_datagram, encode_relay_datagram, read_channel_header,
+    read_frame_for, write_channel_header, write_frame, ControlAuthErr, ControlAuthOk, ControlAuthRequest,
+    ControlClosePayload, DatagramKind, Frame, FrameType, HttpRpcRequestMeta, HttpRpcResponseMeta,
+    TransportDescriptor, ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED, APP_ERR_DEVICE_REVOKED,
+    MAX_FRAME_SIZE,
+};
+use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::time::timeout;
+use tower::ServiceExt;
+use tracing::{debug, info, warn};
+
+use super::auth::RemoteAccessAuthority;
+
+/// Authentication state shared by every stream of one QUIC connection (or of
+/// one relayed client inside a reverse tunnel). The raw bearer is retained in
+/// memory only so the loopback WebSocket endpoints can be authenticated; it is
+/// never logged.
+#[derive(Default)]
+struct AuthState {
+    session: Mutex<Option<AuthSession>>,
+    notify: Notify,
+}
+
+#[derive(Clone)]
+struct AuthSession {
+    token: String,
+}
+
+impl AuthState {
+    async fn set(&self, session: AuthSession) {
+        *self.session.lock().await = Some(session);
+        self.notify.notify_waiters();
+    }
+
+    async fn get(&self) -> Option<AuthSession> {
+        self.session.lock().await.clone()
+    }
+
+    async fn wait(&self, within: Duration) -> Option<AuthSession> {
+        timeout(within, async {
+            loop {
+                if let Some(session) = self.get().await {
+                    return Some(session);
+                }
+                self.notify.notified().await;
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+/// How desktop binary frames leave this host for a given stream's client.
+#[derive(Clone)]
+enum DatagramSink {
+    /// Direct QUIC connection: datagrams are sent verbatim.
+    Direct(Connection),
+    /// Reverse `se-relay` tunnel: datagrams are wrapped in the relay envelope.
+    Relay { conn: Connection, client_id: u64 },
+}
+
+impl DatagramSink {
+    fn max_size(&self) -> Option<usize> {
+        match self {
+            Self::Direct(conn) => conn.max_datagram_size(),
+            Self::Relay { conn, .. } => conn
+                .max_datagram_size()
+                .map(|size| size.saturating_sub(se_transport::RELAY_ENVELOPE_HEADER_LEN)),
+        }
+    }
+
+    fn send_desktop_frame(&self, seq: u32, payload: &[u8]) {
+        let Some(max) = self.max_size() else {
+            return;
+        };
+        let Ok(chunks) = chunk_payload(DatagramKind::DesktopFrameChunk, seq, payload, max) else {
+            return;
+        };
+        match self {
+            Self::Direct(conn) => {
+                for chunk in chunks {
+                    let _ = conn.send_datagram(chunk);
+                }
+            }
+            Self::Relay { conn, client_id } => {
+                for chunk in chunks {
+                    let _ = conn.send_datagram(encode_relay_datagram(*client_id, &chunk));
+                }
+            }
+        }
+    }
+}
+
+/// Shared context for one stream carrier (a whole direct QUIC connection, or
+/// one relayed client within the reverse tunnel).
+struct StreamCtx {
+    http_port: u16,
+    app: Router,
+    authority: Arc<RemoteAccessAuthority>,
+    auth: AuthState,
+    conn: Connection,
+    datagram_sink: DatagramSink,
+    peer: SocketAddr,
+    desktop_input: RwLock<Option<mpsc::Sender<Bytes>>>,
+}
+
+impl StreamCtx {
+    fn install_desktop_input(&self, tx: mpsc::Sender<Bytes>) {
+        *self.desktop_input.write() = Some(tx);
+    }
+
+    fn clear_desktop_input(&self) {
+        *self.desktop_input.write() = None;
+    }
+
+    fn desktop_input_tx(&self) -> Option<mpsc::Sender<Bytes>> {
+        self.desktop_input.read().clone()
+    }
+
+    /// Close the whole connection with a stable app close code.
+    fn close_connection(&self, code: u32, reason: &[u8]) {
+        self.conn.close(VarInt::from_u32(code), reason);
+    }
+}
+
+/// Handle to the running QUIC host, shared with the HTTP discovery routes.
+#[derive(Clone)]
+pub struct QuicHostHandle {
+    /// UDP port the QUIC endpoint listens on.
+    pub local_quic_port: u16,
+    /// SPKI SHA-256 pin of the persisted host identity.
+    pub local_spki_sha256: String,
+    active_descriptor: Arc<RwLock<Option<TransportDescriptor>>>,
+    default_descriptor: TransportDescriptor,
+}
+
+impl QuicHostHandle {
+    /// The descriptor currently advertised: the relay override when a
+    /// `se-relay` tunnel is active, otherwise the direct/tailnet default.
+    #[must_use]
+    pub fn descriptor(&self) -> TransportDescriptor {
+        self.active_descriptor
+            .read()
+            .clone()
+            .unwrap_or_else(|| self.default_descriptor.clone())
+    }
+
+    /// Point discovery at the relay (`Some`) or back at the direct endpoint
+    /// (`None`).
+    pub fn set_active_descriptor(&self, descriptor: Option<TransportDescriptor>) {
+        *self.active_descriptor.write() = descriptor;
+    }
+
+    /// The direct/tailnet descriptor, ignoring any relay override.
+    #[must_use]
+    pub fn direct_descriptor(&self) -> TransportDescriptor {
+        self.default_descriptor.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(quic_port: u16, spki_sha256: &str) -> Self {
+        Self {
+            local_quic_port: quic_port,
+            local_spki_sha256: spki_sha256.to_string(),
+            active_descriptor: Arc::new(RwLock::new(None)),
+            default_descriptor: TransportDescriptor {
+                quic_port,
+                quic_host: None,
+                spki_sha256: spki_sha256.to_string(),
+                alpn: "se-wire/1".to_string(),
+                mode: "direct".to_string(),
+                datagrams: true,
+            },
+        }
+    }
+}
+
+static GLOBAL_HANDLE: OnceLock<QuicHostHandle> = OnceLock::new();
+static GLOBAL_APP: OnceLock<Router> = OnceLock::new();
+static GLOBAL_AUTHORITY: OnceLock<Arc<RemoteAccessAuthority>> = OnceLock::new();
+
+/// Process-wide handle of the running QUIC host, if any.
+#[must_use]
+pub fn global_handle() -> Option<QuicHostHandle> {
+    GLOBAL_HANDLE.get().cloned()
+}
+
+/// Process-wide production router cloned into the QUIC bridge (used by the
+/// in-process reverse connector for relayed HTTP-RPC streams).
+#[must_use]
+pub fn global_app() -> Option<Router> {
+    GLOBAL_APP.get().cloned()
+}
+
+/// Process-wide remote-access authority (used by the in-process reverse
+/// connector to authenticate relayed client streams).
+#[must_use]
+pub fn global_authority() -> Option<Arc<RemoteAccessAuthority>> {
+    GLOBAL_AUTHORITY.get().cloned()
+}
+
+/// Update the process-wide active descriptor (relay override or direct).
+pub fn update_global_active_descriptor(descriptor: Option<TransportDescriptor>) {
+    if let Some(handle) = GLOBAL_HANDLE.get() {
+        handle.set_active_descriptor(descriptor);
+    }
+}
+
+/// Start the parallel QUIC `se-wire/1` server.
+///
+/// Binds UDP on `(bind_addr.ip(), http_local_addr.port())` so QUIC and HTTP
+/// share a memorable port number, falling back to an OS-assigned port when the
+/// UDP port is already taken so `serve_router` never fails because of QUIC.
+/// The server accepts connections until `shutdown` resolves.
+pub fn start_quic_server(
+    bind_addr: SocketAddr,
+    http_local_addr: SocketAddr,
+    cert_dir: PathBuf,
+    app: Router,
+    authority: Arc<RemoteAccessAuthority>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<QuicHostHandle, String> {
+    let san_names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+    let identity = se_transport::load_or_generate_identity(&cert_dir, &san_names)
+        .map_err(|error| format!("failed to load QUIC host identity: {error}"))?;
+
+    let bind_ip = bind_addr.ip();
+    let preferred: SocketAddr = (bind_ip, http_local_addr.port()).into();
+    let wildcard_fallback: SocketAddr = (bind_ip, 0).into();
+    let (endpoint, bound) = match se_transport::bind_server(preferred, &identity, &[ALPN_SE_WIRE]) {
+        Ok(endpoint) => (endpoint, preferred),
+        Err(error) => {
+            warn!(
+                target: "se_manager::web::quic_bridge",
+                "QUIC UDP port {} unavailable ({error}); falling back to an OS-assigned port",
+                preferred.port()
+            );
+            let endpoint = se_transport::bind_server(wildcard_fallback, &identity, &[ALPN_SE_WIRE])
+                .map_err(|error| format!("failed to bind QUIC endpoint: {error}"))?;
+            (endpoint, wildcard_fallback)
+        }
+    };
+    let local_addr = endpoint
+        .local_addr()
+        .map_err(|error| format!("failed to read QUIC endpoint address: {error}"))?;
+    debug_assert_ne!(local_addr.port(), 0, "QUIC endpoint must bind a concrete port (asked {bound})");
+
+    let mode = if bind_ip.is_loopback() {
+        "direct"
+    } else if let std::net::IpAddr::V4(v4) = bind_ip {
+        if crate::remote::tailnet::is_tailnet_ipv4(v4) {
+            "tailnet"
+        } else {
+            "direct"
+        }
+    } else {
+        "direct"
+    };
+    let default_descriptor = TransportDescriptor {
+        quic_port: local_addr.port(),
+        quic_host: None,
+        spki_sha256: identity.spki_sha256.clone(),
+        alpn: "se-wire/1".to_string(),
+        mode: mode.to_string(),
+        datagrams: true,
+    };
+    let handle = QuicHostHandle {
+        local_quic_port: local_addr.port(),
+        local_spki_sha256: identity.spki_sha256.clone(),
+        active_descriptor: Arc::new(RwLock::new(None)),
+        default_descriptor,
+    };
+    let _ = GLOBAL_HANDLE.set(handle.clone());
+    let _ = GLOBAL_APP.set(app.clone());
+    let _ = GLOBAL_AUTHORITY.set(Arc::clone(&authority));
+
+    info!(
+        target: "se_manager::web::quic_bridge",
+        port = local_addr.port(),
+        "QUIC se-wire/1 server listening on udp://{local_addr}"
+    );
+
+    let http_port = http_local_addr.port();
+    tokio::spawn(run_accept_loop(endpoint, app, authority, http_port, shutdown));
+    Ok(handle)
+}
+
+async fn run_accept_loop(
+    endpoint: quinn::Endpoint,
+    app: Router,
+    authority: Arc<RemoteAccessAuthority>,
+    http_port: u16,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                endpoint.close(VarInt::from_u32(0), b"host shutdown");
+                break;
+            }
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break };
+                let app = app.clone();
+                let authority = Arc::clone(&authority);
+                tokio::spawn(async move {
+                    let connection = match incoming.await {
+                        Ok(connection) => connection,
+                        Err(error) => {
+                            debug!(%error, "QUIC handshake failed");
+                            return;
+                        }
+                    };
+                    serve_se_wire_connection(connection, http_port, app, authority).await;
+                });
+            }
+        }
+    }
+}
+
+/// Serve one direct `se-wire/1` connection until it closes.
+///
+/// Also used for relay-proxied client handling (through [`dispatch_stream`]):
+/// every stream is authenticated against the shared [`RemoteAccessAuthority`]
+/// and HTTP-RPC streams reuse the production Axum router.
+pub async fn serve_se_wire_connection(
+    conn: Connection,
+    http_port: u16,
+    app: Router,
+    authority: Arc<RemoteAccessAuthority>,
+) {
+    let ctx = Arc::new(StreamCtx {
+        http_port,
+        app,
+        authority,
+        auth: AuthState::default(),
+        datagram_sink: DatagramSink::Direct(conn.clone()),
+        peer: conn.remote_address(),
+        desktop_input: RwLock::new(None),
+        conn: conn.clone(),
+    });
+    spawn_direct_datagram_loop(Arc::clone(&ctx));
+    loop {
+        match conn.accept_bi().await {
+            Ok((send, recv)) => {
+                let ctx = Arc::clone(&ctx);
+                tokio::spawn(async move {
+                    if let Err(error) = dispatch_stream(send, recv, ctx, true).await {
+                        debug!(%error, "se-wire stream ended");
+                    }
+                });
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn spawn_direct_datagram_loop(ctx: Arc<StreamCtx>) {
+    tokio::spawn(async move {
+        loop {
+            match ctx.conn.read_datagram().await {
+                Ok(datagram) => {
+                    if let Ok(d) = decode_datagram(&datagram) {
+                        if d.kind == DatagramKind::DesktopPointer {
+                            if let Some(tx) = ctx.desktop_input_tx() {
+                                let _ = tx.try_send(Bytes::copy_from_slice(d.payload));
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// Read the stream channel header and dispatch to the channel handler.
+///
+/// `read_header_first` is true for direct streams (the header is the first 3
+/// bytes); relayed client streams pass `false` because their 8-byte
+/// `client_id` prefix is consumed before this point and the header read is
+/// part of this function regardless.
+async fn dispatch_stream(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: Arc<StreamCtx>,
+    read_header_first: bool,
+) -> Result<(), String> {
+    let _ = read_header_first;
+    let kind = read_channel_header(&mut recv)
+        .await
+        .map_err(|error| format!("bad channel header: {error}"))?;
+    match kind {
+        se_transport::ChannelKind::Control => handle_control(send, recv, ctx).await,
+        se_transport::ChannelKind::HttpRpc => handle_http_rpc(send, recv, ctx).await,
+        se_transport::ChannelKind::Acp => {
+            handle_ws_bridge(send, recv, ctx, "/ws", &[], None).await
+        }
+        se_transport::ChannelKind::Terminal => {
+            handle_ws_bridge(send, recv, ctx, "/terminal/ws", &["se-terminal-v2.binary"], None).await
+        }
+        se_transport::ChannelKind::Desktop => handle_desktop_bridge(send, recv, ctx).await,
+        other => {
+            let payload = ControlClosePayload::new("UNSUPPORTED_CHANNEL", "unsupported channel kind");
+            let frame = Frame::close_json(&payload).map_err(|error| error.to_string())?;
+            let _ = write_frame(&mut send, &frame).await;
+            Err(format!("unsupported channel kind: {other:?}"))
+        }
+    }
+}
+
+async fn handle_control(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: Arc<StreamCtx>,
+) -> Result<(), String> {
+    let first = read_frame_for(&mut recv, se_transport::ChannelKind::Control)
+        .await
+        .map_err(|error| format!("control auth read failed: {error}"))?;
+    let request: ControlAuthRequest = first
+        .as_json()
+        .ok_or_else(|| "control auth request must be a JSON frame".to_string())?;
+
+    let verified = ctx
+        .authority
+        .verify_bearer(&request.token)
+        .and_then(|principal| {
+            ctx.authority
+                .validate_principal(&principal)
+                .map(|()| principal)
+        });
+    let principal = match verified {
+        Ok(principal) => principal,
+        Err(_) => {
+            let err = ControlAuthErr {
+                code: "AUTH_FAILED".to_string(),
+                message: "authentication failed".to_string(),
+            };
+            if let Ok(body) = serde_json::to_vec(&err) {
+                let _ = write_frame(&mut send, &Frame::text(body)).await;
+                let _ = send.finish();
+            }
+            // Let the peer drain the ControlAuthErr frame before the QUIC
+            // connection close tears the stream down.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ctx.close_connection(APP_ERR_AUTH_FAILED, b"authentication failed");
+            return Err("control authentication failed".to_string());
+        }
+    };
+
+    let ok = ControlAuthOk {
+        session_id: uuid::Uuid::new_v4().to_string(),
+        generation: principal.generation(),
+        datagrams: true,
+    };
+    let body = ok.to_wire_json().map_err(|error| error.to_string())?;
+    write_frame(&mut send, &Frame::text(body))
+        .await
+        .map_err(|error| format!("control auth write failed: {error}"))?;
+    ctx.auth
+        .set(AuthSession {
+            token: request.token,
+        })
+        .await;
+
+    let mut generation_rx = ctx.authority.subscribe_generation();
+    let mut devices_rx = ctx.authority.subscribe_devices();
+    loop {
+        tokio::select! {
+            frame = read_frame_for(&mut recv, se_transport::ChannelKind::Control) => {
+                match frame {
+                    Ok(frame) => match frame.frame_type {
+                        FrameType::Ping => {
+                            if let Some(nonce) = frame.ping_nonce() {
+                                if write_frame(&mut send, &Frame::pong(nonce)).await.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        FrameType::Pong => {}
+                        FrameType::Close => return Ok(()),
+                        _ => {}
+                    },
+                    Err(_) => return Ok(()),
+                }
+            }
+            changed = generation_rx.changed() => {
+                if changed.is_err() || ctx.authority.validate_principal(&principal).is_err() {
+                    send_revoked_close(&mut send, &ctx).await;
+                    return Ok(());
+                }
+            }
+            changed = devices_rx.changed() => {
+                if changed.is_err() || ctx.authority.validate_principal(&principal).is_err() {
+                    send_revoked_close(&mut send, &ctx).await;
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+async fn send_revoked_close(send: &mut SendStream, ctx: &Arc<StreamCtx>) {
+    let payload = ControlClosePayload::new("DEVICE_REVOKED", "device revoked");
+    if let Ok(frame) = Frame::close_json(&payload) {
+        let _ = write_frame(send, &frame).await;
+        let _ = send.finish();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    ctx.close_connection(APP_ERR_DEVICE_REVOKED, b"device revoked");
+}
+
+async fn handle_http_rpc(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    ctx: Arc<StreamCtx>,
+) -> Result<(), String> {
+    let Some(session) = ctx.auth.wait(Duration::from_secs(15)).await else {
+        let payload = ControlClosePayload::new("AUTH_FAILED", "unauthenticated");
+        if let Ok(frame) = Frame::close_json(&payload) {
+            let _ = write_frame(&mut send, &frame).await;
+        }
+        return Err("http rpc opened before authentication".to_string());
+    };
+
+    let meta_frame = read_frame_for(&mut recv, se_transport::ChannelKind::HttpRpc)
+        .await
+        .map_err(|error| format!("rpc meta read failed: {error}"))?;
+    let meta: HttpRpcRequestMeta = meta_frame
+        .as_json()
+        .ok_or_else(|| "rpc meta frame must be JSON".to_string())?;
+    if meta.body_len as usize > MAX_FRAME_SIZE {
+        return Err("rpc body exceeds frame limit".to_string());
+    }
+    let mut body = Vec::with_capacity(meta.body_len as usize);
+    if meta.body_len > 0 {
+        while (body.len() as u64) < meta.body_len {
+            let frame = read_frame_for(&mut recv, se_transport::ChannelKind::HttpRpc)
+                .await
+                .map_err(|error| format!("rpc body read failed: {error}"))?;
+            if frame.frame_type == FrameType::Close {
+                break;
+            }
+            if frame.frame_type != FrameType::Binary {
+                return Err("rpc body must be binary frames".to_string());
+            }
+            body.extend_from_slice(&frame.payload);
+        }
+        body.truncate(meta.body_len as usize);
+    } else {
+        // Cross-platform clients (e.g. iOS Swift `SeWireRpc`) omit `body_len`
+        // and terminate the request with an empty `Close` frame or stream FIN.
+        while let Ok(frame) = read_frame_for(&mut recv, se_transport::ChannelKind::HttpRpc).await {
+            match frame.frame_type {
+                FrameType::Binary | FrameType::Text => {
+                    if body.len().saturating_add(frame.payload.len()) > MAX_FRAME_SIZE {
+                        return Err("rpc body exceeds frame limit".to_string());
+                    }
+                    body.extend_from_slice(&frame.payload);
+                }
+                FrameType::Close => break,
+                FrameType::Ping | FrameType::Pong => {}
+            }
+        }
+    }
+
+    let mut builder = axum::http::Request::builder()
+        .method(meta.method.as_str())
+        .uri(meta.path.as_str());
+    for (key, value) in &meta.headers {
+        builder = builder.header(key.as_str(), value.as_str());
+    }
+    let _ = &session;
+    let mut request = builder
+        .body(Body::from(body))
+        .map_err(|error| format!("rpc request build failed: {error}"))?;
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(ctx.peer));
+
+    let response = ctx
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .map_err(|error| format!("rpc dispatch failed: {error}"))?;
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(key, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|text| (key.as_str().to_string(), text.to_string()))
+        })
+        .collect::<Vec<_>>();
+    let body_bytes = axum::body::to_bytes(response.into_body(), MAX_FRAME_SIZE)
+        .await
+        .map_err(|error| format!("rpc response read failed: {error}"))?;
+
+    let response_meta = HttpRpcResponseMeta {
+        status,
+        headers,
+        body_len: body_bytes.len() as u64,
+    };
+    let meta_json = serde_json::to_vec(&response_meta).map_err(|error| error.to_string())?;
+    write_frame(&mut send, &Frame::text(meta_json))
+        .await
+        .map_err(|error| format!("rpc meta write failed: {error}"))?;
+    if !body_bytes.is_empty() {
+        write_frame(&mut send, &Frame::binary(body_bytes.to_vec()))
+            .await
+            .map_err(|error| format!("rpc body write failed: {error}"))?;
+    }
+    // Emit a zero-length `Close` terminator so framing-driven clients (iOS Swift)
+    // immediately finalize the response without waiting for transport FIN.
+    let _ = write_frame(
+        &mut send,
+        &Frame {
+            frame_type: FrameType::Close,
+            payload: Bytes::new(),
+        },
+    )
+    .await;
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn handle_ws_bridge(
+    mut send: SendStream,
+    recv: RecvStream,
+    ctx: Arc<StreamCtx>,
+    path: &str,
+    subprotocols: &[&str],
+    input_rx: Option<mpsc::Receiver<Bytes>>,
+) -> Result<(), String> {
+    let Some(session) = ctx.auth.wait(Duration::from_secs(15)).await else {
+        let payload = ControlClosePayload::new("AUTH_FAILED", "unauthenticated");
+        if let Ok(frame) = Frame::close_json(&payload) {
+            let _ = write_frame(&mut send, &frame).await;
+        }
+        return Err("channel opened before authentication".to_string());
+    };
+    let url = format!("ws://127.0.0.1:{}{}", ctx.http_port, path);
+    let mut builder = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(url.as_str())
+        .header("origin", format!("http://127.0.0.1:{}", ctx.http_port))
+        .header("authorization", format!("Bearer {}", session.token));
+    for subprotocol in subprotocols {
+        builder = builder.header("sec-websocket-protocol", *subprotocol);
+    }
+    let request = builder
+        .body(())
+        .map_err(|error| format!("ws bridge request build failed: {error}"))?;
+    let (ws_stream, _response) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(|error| format!("ws bridge connect failed: {error}"))?;
+
+    // The ACP/terminal protocols authenticate in their first JSON frame; the
+    // Authorization header already covered admission, and this frame keeps
+    // first-frame-authenticated handlers satisfied as well.
+    let auth_frame = serde_json::json!({
+        "id": "se-quic-bridge-auth",
+        "type": "authenticate",
+        "payload": { "token": session.token },
+    });
+    let mut ws_stream = ws_stream;
+    ws_stream
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            auth_frame.to_string().into(),
+        ))
+        .await
+        .map_err(|error| format!("ws bridge authenticate failed: {error}"))?;
+
+    pump_ws_quic(send, recv, ws_stream, ctx, input_rx).await
+}
+
+async fn handle_desktop_bridge(
+    send: SendStream,
+    recv: RecvStream,
+    ctx: Arc<StreamCtx>,
+) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel::<Bytes>(256);
+    ctx.install_desktop_input(tx);
+    let result = handle_ws_bridge(send, recv, Arc::clone(&ctx), "/remote/desktop/stream", &[], Some(rx)).await;
+    ctx.clear_desktop_input();
+    result
+}
+
+async fn pump_ws_quic(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    mut ws_stream: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    ctx: Arc<StreamCtx>,
+    mut input_rx: Option<mpsc::Receiver<Bytes>>,
+) -> Result<(), String> {
+    use tokio_tungstenite::tungstenite::Message;
+
+    let kind = se_transport::ChannelKind::Desktop;
+    let mut datagram_seq: u32 = 0;
+    loop {
+        tokio::select! {
+            frame = read_frame_for(&mut recv, kind) => {
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(_) => break,
+                };
+                match frame.frame_type {
+                    FrameType::Text => {
+                        let text = String::from_utf8_lossy(&frame.payload).into_owned();
+                        if ws_stream.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    FrameType::Binary => {
+                        if ws_stream.send(Message::Binary(frame.payload.to_vec().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    FrameType::Ping => {
+                        if let Some(nonce) = frame.ping_nonce() {
+                            if write_frame(&mut send, &Frame::pong(nonce)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    FrameType::Pong => {}
+                    FrameType::Close => break,
+                }
+            }
+            message = ws_stream.next() => {
+                let message = match message {
+                    Some(Ok(message)) => message,
+                    Some(Err(_)) | None => break,
+                };
+                match message {
+                    Message::Text(text) => {
+                        if write_frame(&mut send, &Frame::text(text.as_bytes().to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Binary(binary) => {
+                        // Desktop binary frames prefer unreliable datagrams when
+                        // the path negotiated them; the stream stays ordered
+                        // for control + keyframes either way.
+                        if input_rx.is_some() && ctx.datagram_sink.max_size().is_some() {
+                            datagram_seq = datagram_seq.wrapping_add(1);
+                            ctx.datagram_sink.send_desktop_frame(datagram_seq, &binary);
+                        } else if write_frame(&mut send, &Frame::binary(binary.to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Ping(payload) => {
+                        let _ = ws_stream.send(Message::Pong(payload)).await;
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            input = async {
+                match input_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match input {
+                    Some(payload) => {
+                        if ws_stream.send(Message::Binary(payload.to_vec().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Reverse `se-relay/1` connector
+// ---------------------------------------------------------------------------
+
+/// Per-relayed-client state inside the reverse tunnel.
+struct RelayClientEntry {
+    ctx: Arc<StreamCtx>,
+}
+
+/// Cancellation handle for the reverse connector task.
+pub struct RelayReverseConnector {
+    task: tokio::task::JoinHandle<()>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl RelayReverseConnector {
+    /// Signal the connector to stop and abort its task.
+    pub fn stop(self) {
+        self.cancel.cancel();
+        self.task.abort();
+    }
+}
+
+impl std::fmt::Debug for RelayReverseConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayReverseConnector").finish_non_exhaustive()
+    }
+}
+
+/// Connect outbound from this host to `relay_host:relay_port` with the SPKI
+/// pin and keep registering with `relay_secret`, reconnecting with exponential
+/// backoff. Incoming relayed client/TCP streams are dispatched exactly like
+/// direct `se-wire/1` streams.
+///
+/// The secret is only written onto the wire; it is never logged.
+pub async fn run_relay_reverse_connector(
+    relay_host: String,
+    relay_port: u16,
+    relay_spki: String,
+    relay_secret: String,
+    http_local_port: u16,
+    app: Router,
+    authority: Arc<RemoteAccessAuthority>,
+) -> Result<RelayReverseConnector, String> {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_task = cancel.clone();
+    let task = tokio::spawn(async move {
+        relay_connector_loop(
+            relay_host,
+            relay_port,
+            relay_spki,
+            relay_secret,
+            http_local_port,
+            app,
+            authority,
+            cancel_task,
+        )
+        .await;
+    });
+    Ok(RelayReverseConnector { task, cancel })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_connector_loop(
+    relay_host: String,
+    relay_port: u16,
+    relay_spki: String,
+    relay_secret: String,
+    http_local_port: u16,
+    app: Router,
+    authority: Arc<RemoteAccessAuthority>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let mut backoff = Duration::from_millis(500);
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let result = run_one_relay_connection(
+            &relay_host,
+            relay_port,
+            &relay_spki,
+            &relay_secret,
+            http_local_port,
+            app.clone(),
+            Arc::clone(&authority),
+            cancel.clone(),
+        )
+        .await;
+        match result {
+            Ok(()) => backoff = Duration::from_millis(500),
+            Err(error) => {
+                debug!(%error, "se-relay reverse connection ended");
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one_relay_connection(
+    relay_host: &str,
+    relay_port: u16,
+    relay_spki: &str,
+    relay_secret: &str,
+    http_local_port: u16,
+    app: Router,
+    authority: Arc<RemoteAccessAuthority>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    let mut resolved = tokio::net::lookup_host(format!("{relay_host}:{relay_port}"))
+        .await
+        .map_err(|error| format!("relay host resolution failed: {error}"))?;
+    let addr = resolved
+        .next()
+        .ok_or_else(|| "relay host resolved to no address".to_string())?;
+    let (endpoint, conn) = timeout(
+        Duration::from_secs(10),
+        se_transport::connect_pinned(addr, relay_host, relay_spki, &[ALPN_SE_RELAY]),
+    )
+    .await
+    .map_err(|_| "relay QUIC handshake timed out".to_string())?
+    .map_err(|error| format!("relay QUIC handshake failed: {error}"))?;
+
+    // Registration stream: relay channel header + one JSON frame holding the
+    // 256-bit secret, then a 10s Ping/Pong heartbeat. The secret is written to
+    // the wire only; it never appears in logs.
+    let (mut register_send, mut register_recv) = conn
+        .open_bi()
+        .await
+        .map_err(|error| format!("relay register stream failed: {error}"))?;
+    write_channel_header(&mut register_send, se_transport::ChannelKind::RelayRegister)
+        .await
+        .map_err(|error| error.to_string())?;
+    // `se-relay/1` registration contract (src-tauri/crates/se-relay):
+    // Frame::Text JSON `{"type":"register","secret":...,"hostId":...,"version":...}`.
+    let host_id = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "se-manager-host".to_string());
+    let register_body = serde_json::json!({
+        "type": "register",
+        "secret": relay_secret,
+        "hostId": host_id,
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    let register_json =
+        serde_json::to_vec(&register_body).map_err(|error| error.to_string())?;
+    write_frame(&mut register_send, &Frame::text(register_json))
+        .await
+        .map_err(|error| error.to_string())?;
+
+    // The relay answers with register_ok / register_err before any ping loop
+    // starts; a rejected secret must fail the connection instead of looping.
+    let reply = timeout(
+        Duration::from_secs(10),
+        read_frame_for(&mut register_recv, se_transport::ChannelKind::RelayRegister),
+    )
+    .await
+    .map_err(|_| "relay registration reply timed out".to_string())?
+    .map_err(|error| format!("relay registration reply failed: {error}"))?;
+    let reply: serde_json::Value = reply
+        .as_json()
+        .ok_or_else(|| "relay registration reply was not JSON".to_string())?;
+    if reply["type"] == "register_err" {
+        return Err(format!(
+            "relay rejected registration: {}",
+            reply["message"].as_str().unwrap_or("UNAUTHORIZED")
+        ));
+    }
+    if reply["type"] != "register_ok" {
+        return Err("relay did not acknowledge registration".to_string());
+    }
+
+    let register_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            tokio::select! {
+                _ = register_cancel.cancelled() => return,
+                _ = interval.tick() => {
+                    let nonce = se_transport::ping_nonce(&Frame::ping([0x5E; 8])).unwrap_or([0x5E; 8]);
+                    if write_frame(&mut register_send, &Frame::ping(nonce)).await.is_err() {
+                        return;
+                    }
+                }
+                frame = read_frame_for(&mut register_recv, se_transport::ChannelKind::RelayRegister) => {
+                    match frame {
+                        Ok(frame) if frame.frame_type == FrameType::Ping => {
+                            if let Some(nonce) = frame.ping_nonce() {
+                                if write_frame(&mut register_send, &Frame::pong(nonce)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Ok(frame) if frame.frame_type == FrameType::Close => return,
+                        Ok(_) => {}
+                        Err(_) => return,
+                    }
+                }
+            }
+        }
+    });
+
+    info!(
+        target: "se_manager::web::quic_bridge",
+        "se-relay reverse tunnel registered"
+    );
+
+    let clients: Arc<parking_lot::Mutex<HashMap<u64, Arc<RelayClientEntry>>>> =
+        Arc::new(parking_lot::Mutex::new(HashMap::new()));
+
+    // Datagram loop: relay envelopes carry per-client desktop input.
+    {
+        let conn = conn.clone();
+        let clients = Arc::clone(&clients);
+        tokio::spawn(async move {
+            loop {
+                match conn.read_datagram().await {
+                    Ok(datagram) => {
+                        if let Some((client_id, inner)) = decode_relay_datagram(&datagram) {
+                            if let Ok(d) = decode_datagram(inner) {
+                                if d.kind == DatagramKind::DesktopPointer {
+                                    let entry = clients.lock().get(&client_id).cloned();
+                                    if let Some(entry) = entry {
+                                        if let Some(tx) = entry.ctx.desktop_input_tx() {
+                                            let _ = tx.try_send(Bytes::copy_from_slice(d.payload));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                conn.close(VarInt::from_u32(0), b"tunnel shutdown");
+                break;
+            }
+            accepted = conn.accept_bi() => {
+                let (send, recv) = match accepted {
+                    Ok(streams) => streams,
+                    Err(_) => break,
+                };
+                let clients = Arc::clone(&clients);
+                let conn = conn.clone();
+                let app = app.clone();
+                let authority = Arc::clone(&authority);
+                tokio::spawn(async move {
+                    if let Err(error) = dispatch_relay_stream(
+                        send, recv, conn, clients, app, authority, http_local_port,
+                    ).await {
+                        debug!(%error, "relay stream ended");
+                    }
+                });
+            }
+        }
+    }
+    endpoint.close(VarInt::from_u32(0), b"tunnel closed");
+    Ok(())
+}
+
+async fn dispatch_relay_stream(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    conn: Connection,
+    clients: Arc<parking_lot::Mutex<HashMap<u64, Arc<RelayClientEntry>>>>,
+    app: Router,
+    authority: Arc<RemoteAccessAuthority>,
+    http_local_port: u16,
+) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+
+    let kind = read_channel_header(&mut recv)
+        .await
+        .map_err(|error| format!("bad relay channel header: {error}"))?;
+    match kind {
+        se_transport::ChannelKind::RelayTcpStream => {
+            use tokio::io::AsyncWriteExt;
+            // After the channel header the remainder of the stream is raw TCP
+            // payload destined for the loopback HTTP server.
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", http_local_port))
+                .await
+                .map_err(|error| format!("loopback TCP connect failed: {error}"))?;
+            // Quinn streams are half-duplex: pump each direction independently
+            // and propagate half-close immediately so HTTP/1.1 `Connection: close`
+            // responses terminate cleanly without waiting for the client write half.
+            let (mut tcp_read, mut tcp_write) = tcp.into_split();
+            let upload = async {
+                let res = tokio::io::copy(&mut recv, &mut tcp_write).await;
+                let _ = tcp_write.shutdown().await;
+                res
+            };
+            let download = async {
+                let res = tokio::io::copy(&mut tcp_read, &mut send).await;
+                let _ = send.finish();
+                res
+            };
+            let (up, down) = tokio::join!(upload, download);
+            up.map_err(|error| format!("tcp fallback upload failed: {error}"))?;
+            down.map_err(|error| format!("tcp fallback download failed: {error}"))?;
+            Ok(())
+        }
+        se_transport::ChannelKind::RelayClientStream => {
+            let mut id_bytes = [0u8; 8];
+            recv.read_exact(&mut id_bytes)
+                .await
+                .map_err(|error| format!("relay client id read failed: {error}"))?;
+            let client_id = u64::from_be_bytes(id_bytes);
+            let entry = {
+                let mut guard = clients.lock();
+                guard
+                    .entry(client_id)
+                    .or_insert_with(|| {
+                        Arc::new(RelayClientEntry {
+                            ctx: Arc::new(StreamCtx {
+                                http_port: http_local_port,
+                                app: app.clone(),
+                                authority: Arc::clone(&authority),
+                                auth: AuthState::default(),
+                                conn: conn.clone(),
+                                datagram_sink: DatagramSink::Relay {
+                                    conn: conn.clone(),
+                                    client_id,
+                                },
+                                peer: conn.remote_address(),
+                                desktop_input: RwLock::new(None),
+                            }),
+                        })
+                    })
+                    .clone()
+            };
+            dispatch_stream(send, recv, Arc::clone(&entry.ctx), false).await
+        }
+        other => Err(format!("unexpected relay stream kind: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use axum::{middleware, Extension, Json};
+    use se_transport::{write_channel_header, ControlAuthRequest, Frame};
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::sync::watch;
+
+    fn test_identity_dir() -> tempfile::TempDir {
+        tempfile::tempdir().expect("temp identity dir")
+    }
+
+    /// A shutdown future that fires when the sender is dropped or triggered.
+    fn shutdown_pair() -> (watch::Sender<bool>, impl Future<Output = ()> + Send + 'static) {
+        let (tx, mut rx) = watch::channel(false);
+        let future = async move {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        (tx, future)
+    }
+
+    async fn start_test_host(
+        authority: Arc<RemoteAccessAuthority>,
+        app: Router,
+    ) -> (QuicHostHandle, watch::Sender<bool>, tempfile::TempDir) {
+        let dir = test_identity_dir();
+        let bind: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
+        let http: SocketAddr = (Ipv4Addr::LOCALHOST, 1).into();
+        let (shutdown_tx, shutdown) = shutdown_pair();
+        let handle = start_quic_server(
+            bind,
+            http,
+            dir.path().to_path_buf(),
+            app,
+            authority,
+            shutdown,
+        )
+        .expect("quic server starts");
+        (handle, shutdown_tx, dir)
+    }
+
+    async fn connect_client(
+        handle: &QuicHostHandle,
+    ) -> (quinn::Endpoint, Connection) {
+        let addr: SocketAddr = (Ipv4Addr::LOCALHOST, handle.local_quic_port).into();
+        timeout(
+            Duration::from_secs(10),
+            se_transport::connect_pinned(
+                addr,
+                "localhost",
+                &handle.local_spki_sha256,
+                &[ALPN_SE_WIRE],
+            ),
+        )
+        .await
+        .expect("client handshake within timeout")
+        .expect("client handshake")
+    }
+
+    async fn authenticate(conn: &Connection, token: &str) -> ControlAuthOk {
+        let (mut send, mut recv) = conn.open_bi().await.expect("control stream");
+        write_channel_header(&mut send, se_transport::ChannelKind::Control)
+            .await
+            .unwrap();
+        let request = ControlAuthRequest {
+            token: token.to_string(),
+            device_id: "dev-test".to_string(),
+            client_name: "test".to_string(),
+            protocol_version: 1,
+            capabilities: vec![],
+        };
+        let body = serde_json::to_vec(&request).unwrap();
+        write_frame(&mut send, &Frame::text(body)).await.unwrap();
+        let reply = read_frame_for(&mut recv, se_transport::ChannelKind::Control)
+            .await
+            .expect("auth reply frame");
+        let ok: ControlAuthOk = reply.as_json().expect("auth ok json");
+        // Leak the streams: the control channel must stay open for revocation.
+        std::mem::forget((send, recv));
+        ok
+    }
+
+    async fn rpc_get(
+        conn: &Connection,
+        path: &str,
+        bearer: Option<&str>,
+    ) -> (u16, Vec<u8>) {
+        let (mut send, mut recv) = conn.open_bi().await.expect("rpc stream");
+        write_channel_header(&mut send, se_transport::ChannelKind::HttpRpc)
+            .await
+            .unwrap();
+        let mut headers = Vec::new();
+        if let Some(token) = bearer {
+            headers.push(("authorization".to_string(), format!("Bearer {token}")));
+        }
+        let meta = HttpRpcRequestMeta {
+            method: "GET".to_string(),
+            path: path.to_string(),
+            headers,
+            body_len: 0,
+        };
+        let meta_json = serde_json::to_vec(&meta).unwrap();
+        write_frame(&mut send, &Frame::text(meta_json)).await.unwrap();
+        let _ = send.finish();
+
+        let meta_frame = read_frame_for(&mut recv, se_transport::ChannelKind::HttpRpc)
+            .await
+            .expect("rpc response meta");
+        let response_meta: HttpRpcResponseMeta = meta_frame.as_json().expect("meta json");
+        let mut body = Vec::new();
+        while (body.len() as u64) < response_meta.body_len {
+            let frame = read_frame_for(&mut recv, se_transport::ChannelKind::HttpRpc)
+                .await
+                .expect("rpc response body frame");
+            body.extend_from_slice(&frame.payload);
+        }
+        (response_meta.status, body)
+    }
+
+    /// Test router with a `/health` endpoint and a `/remote/transport` route
+    /// protected by the same capability middleware as production.
+    fn test_app(
+        authority: Arc<RemoteAccessAuthority>,
+        quic: QuicHostHandle,
+    ) -> Router {
+        use super::super::auth::{capability_middleware, RemoteRouteClass};
+        Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/remote/transport",
+                get(
+                    |Extension(handle): Extension<QuicHostHandle>| async move {
+                        let descriptor = handle.descriptor();
+                        Json(serde_json::json!({
+                            "success": true,
+                            "data": {
+                                "quicPort": descriptor.quic_port,
+                                "quicHost": descriptor.quic_host,
+                                "spkiSha256": descriptor.spki_sha256,
+                                "alpn": descriptor.alpn,
+                                "mode": descriptor.mode,
+                                "datagrams": descriptor.datagrams,
+                            }
+                        }))
+                    },
+                )
+                .route_layer(middleware::from_fn(capability_middleware))
+                .route_layer(middleware::from_fn(
+                    |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                        request
+                            .extensions_mut()
+                            .insert(RemoteRouteClass::RemoteTransport);
+                        next.run(request).await
+                    },
+                )),
+            )
+            .layer(Extension(quic))
+            .layer(Extension(authority))
+    }
+
+    async fn pair_device(authority: &RemoteAccessAuthority) -> (String, String) {
+        use super::super::devices::PairRequest;
+        authority
+            .adopt_or_issue_desktop_credential(None)
+            .expect("desktop credential");
+        let code = authority.issue_pairing_code().expect("pairing code").code;
+        let response = authority
+            .pair_device_for_peer(
+                PairRequest {
+                    code,
+                    name: "Test Phone".to_string(),
+                    platform: "ios".to_string(),
+                },
+                Ipv4Addr::LOCALHOST.into(),
+            )
+            .expect("pair succeeds");
+        (response.device_id, response.device_token)
+    }
+
+    #[tokio::test]
+    async fn quic_auth_ping_pong_and_health_rpc() {
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        let (device_id, token) = pair_device(&authority).await;
+        let _ = device_id;
+        let placeholder = QuicHostHandle::for_test(9, &"a".repeat(64));
+        let app = test_app(authority.clone(), placeholder);
+        let (handle, _shutdown, _dir) = start_test_host(authority.clone(), app).await;
+
+        let (client_endpoint, conn) = connect_client(&handle).await;
+        let ok = authenticate(&conn, &token).await;
+        assert!(ok.datagrams);
+
+        // Control Ping → Pong: reuse the still-open control stream implicitly
+        // by opening a fresh RPC against /health.
+        let (status, body) = rpc_get(&conn, "/health", None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, b"ok");
+        client_endpoint.close(VarInt::from_u32(0), b"done");
+    }
+
+    #[tokio::test]
+    async fn quic_control_ping_pong_round_trip() {
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        let (_device_id, token) = pair_device(&authority).await;
+        let placeholder = QuicHostHandle::for_test(9, &"a".repeat(64));
+        let app = test_app(authority.clone(), placeholder);
+        let (handle, _shutdown, _dir) = start_test_host(authority.clone(), app).await;
+        let (client_endpoint, conn) = connect_client(&handle).await;
+
+        let (mut send, mut recv) = conn.open_bi().await.expect("control stream");
+        write_channel_header(&mut send, se_transport::ChannelKind::Control)
+            .await
+            .unwrap();
+        let request = ControlAuthRequest {
+            token,
+            device_id: "dev-test".to_string(),
+            client_name: "test".to_string(),
+            protocol_version: 1,
+            capabilities: vec![],
+        };
+        write_frame(
+            &mut send,
+            &Frame::text(serde_json::to_vec(&request).unwrap()),
+        )
+        .await
+        .unwrap();
+        let reply = read_frame_for(&mut recv, se_transport::ChannelKind::Control)
+            .await
+            .expect("auth reply");
+        assert!(reply.as_json::<ControlAuthOk>().is_some());
+
+        write_frame(&mut send, &Frame::ping([7u8; 8])).await.unwrap();
+        let pong = read_frame_for(&mut recv, se_transport::ChannelKind::Control)
+            .await
+            .expect("pong frame");
+        assert_eq!(pong.frame_type, FrameType::Pong);
+        assert_eq!(pong.ping_nonce(), Some([7u8; 8]));
+        client_endpoint.close(VarInt::from_u32(0), b"done");
+    }
+
+    #[tokio::test]
+    async fn quic_transport_rpc_requires_auth_and_returns_descriptor() {
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        let (_device_id, token) = pair_device(&authority).await;
+        let placeholder = QuicHostHandle::for_test(9, &"a".repeat(64));
+        let app = test_app(authority.clone(), placeholder);
+        let (handle, _shutdown, _dir) = start_test_host(authority.clone(), app).await;
+        let (client_endpoint, conn) = connect_client(&handle).await;
+        authenticate(&conn, &token).await;
+
+        // Unauthenticated HTTP request over the authenticated QUIC connection:
+        // the middleware must answer 401 without a bearer header.
+        let (status, _body) = rpc_get(&conn, "/remote/transport", None).await;
+        assert_eq!(status, 401);
+
+        // Authenticated: descriptor JSON comes back.
+        let (status, body) = rpc_get(&conn, "/remote/transport", Some(&token)).await;
+        assert_eq!(status, 200);
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["success"], true);
+        assert!(json["data"]["spkiSha256"].is_string());
+        assert_eq!(json["data"]["alpn"], "se-wire/1");
+        client_endpoint.close(VarInt::from_u32(0), b"done");
+    }
+
+    #[tokio::test]
+    async fn quic_bad_token_is_rejected_with_auth_close_code() {
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        let (_device_id, _token) = pair_device(&authority).await;
+        let placeholder = QuicHostHandle::for_test(9, &"a".repeat(64));
+        let app = test_app(authority.clone(), placeholder);
+        let (handle, _shutdown, _dir) = start_test_host(authority.clone(), app).await;
+        let (client_endpoint, conn) = connect_client(&handle).await;
+
+        let (mut send, mut recv) = conn.open_bi().await.expect("control stream");
+        write_channel_header(&mut send, se_transport::ChannelKind::Control)
+            .await
+            .unwrap();
+        let request = ControlAuthRequest {
+            token: "wrong-token".to_string(),
+            device_id: "dev-test".to_string(),
+            client_name: "test".to_string(),
+            protocol_version: 1,
+            capabilities: vec![],
+        };
+        write_frame(
+            &mut send,
+            &Frame::text(serde_json::to_vec(&request).unwrap()),
+        )
+        .await
+        .unwrap();
+        let reply = read_frame_for(&mut recv, se_transport::ChannelKind::Control)
+            .await
+            .expect("auth err frame");
+        let err: ControlAuthErr = reply.as_json().expect("auth err json");
+        assert_eq!(err.code, "AUTH_FAILED");
+
+        // The connection must close with APP_ERR_AUTH_FAILED.
+        let closed = timeout(Duration::from_secs(5), conn.closed()).await;
+        assert!(closed.is_ok(), "connection must close after auth failure");
+        let reason = conn.close_reason().expect("close reason");
+        assert_eq!(
+            se_transport::app_close_code(&reason),
+            Some(APP_ERR_AUTH_FAILED)
+        );
+        client_endpoint.close(VarInt::from_u32(0), b"done");
+    }
+
+    #[tokio::test]
+    async fn quic_device_revocation_closes_connection_with_revoked_code() {
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        let (device_id, token) = pair_device(&authority).await;
+        let placeholder = QuicHostHandle::for_test(9, &"a".repeat(64));
+        let app = test_app(authority.clone(), placeholder);
+        let (handle, _shutdown, _dir) = start_test_host(authority.clone(), app).await;
+        let (client_endpoint, conn) = connect_client(&handle).await;
+
+        let (mut send, mut recv) = conn.open_bi().await.expect("control stream");
+        write_channel_header(&mut send, se_transport::ChannelKind::Control)
+            .await
+            .unwrap();
+        let request = ControlAuthRequest {
+            token,
+            device_id: "dev-test".to_string(),
+            client_name: "test".to_string(),
+            protocol_version: 1,
+            capabilities: vec![],
+        };
+        write_frame(
+            &mut send,
+            &Frame::text(serde_json::to_vec(&request).unwrap()),
+        )
+        .await
+        .unwrap();
+        let reply = read_frame_for(&mut recv, se_transport::ChannelKind::Control)
+            .await
+            .expect("auth reply");
+        assert!(reply.as_json::<ControlAuthOk>().is_some());
+
+        // Revoke the device: the host must send DEVICE_REVOKED on Control and
+        // close the QUIC connection with APP_ERR_DEVICE_REVOKED.
+        authority.revoke_device(&device_id).expect("revoke succeeds");
+
+        let close_frame = timeout(
+            Duration::from_secs(5),
+            read_frame_for(&mut recv, se_transport::ChannelKind::Control),
+        )
+        .await
+        .expect("close frame within timeout")
+        .expect("close frame readable");
+        assert_eq!(close_frame.frame_type, FrameType::Close);
+        let payload: ControlClosePayload = close_frame.as_json().expect("close payload");
+        assert_eq!(payload.code, "DEVICE_REVOKED");
+
+        let closed = timeout(Duration::from_secs(5), conn.closed()).await;
+        assert!(closed.is_ok(), "connection must close after revocation");
+        let reason = conn.close_reason().expect("close reason");
+        assert_eq!(
+            se_transport::app_close_code(&reason),
+            Some(APP_ERR_DEVICE_REVOKED)
+        );
+        client_endpoint.close(VarInt::from_u32(0), b"done");
+    }
+}

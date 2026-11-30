@@ -99,6 +99,47 @@ pub struct PairResponse {
     pub device_id: String,
     pub device_token: String,
     pub scopes: BTreeSet<String>,
+    /// QUIC transport discovery for the freshly paired client. Present when the
+    /// parallel QUIC bus is running; omitted for HTTP-only hosts.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "transport_descriptor_camel"
+    )]
+    pub transport: Option<se_transport::TransportDescriptor>,
+}
+
+/// Serialize the transport descriptor with the camelCase field names the
+/// renderer/iOS contracts use (`quicPort`, `spkiSha256`), while keeping the
+/// shared `se-transport` type on the Rust side.
+fn transport_descriptor_camel<S: serde::Serializer>(
+    value: &Option<se_transport::TransportDescriptor>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::Serialize;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct View<'a> {
+        quic_port: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quic_host: Option<&'a str>,
+        spki_sha256: &'a str,
+        alpn: &'a str,
+        mode: &'a str,
+        datagrams: bool,
+    }
+    match value {
+        Some(descriptor) => View {
+            quic_port: descriptor.quic_port,
+            quic_host: descriptor.quic_host.as_deref(),
+            spki_sha256: descriptor.spki_sha256.as_str(),
+            alpn: descriptor.alpn.as_str(),
+            mode: descriptor.mode.as_str(),
+            datagrams: descriptor.datagrams,
+        }
+        .serialize(serializer),
+        None => serializer.serialize_none(),
+    }
 }
 #[derive(Serialize)]
 pub struct DeviceList {
@@ -326,6 +367,7 @@ impl RemoteAccessAuthority {
                 device_id: id,
                 device_token: token,
                 scopes,
+                transport: None,
             })
         })
     }

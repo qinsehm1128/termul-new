@@ -14,6 +14,7 @@ use axum::{
     routing::{get, patch, post},
     Extension, Json, Router,
 };
+use super::quic_bridge::QuicHostHandle;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -34,6 +35,47 @@ pub fn routes() -> Router<AppState> {
     management_routes()
         .route("/pair", post(pair))
         .route("/info", get(host_info))
+        .merge(transport_route())
+}
+
+/// Authenticated transport discovery for paired clients. Carries its own
+/// capability gate (`RemoteTransport` → `view`) so it never relies on tests.
+fn transport_route<S: Clone + Send + Sync + 'static>() -> Router<S> {
+    Router::new()
+        .route("/remote/transport", get(remote_transport))
+        .route_layer(middleware::from_fn(auth::capability_middleware))
+        .route_layer(middleware::from_fn(
+            move |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                request
+                    .extensions_mut()
+                    .insert(RemoteRouteClass::RemoteTransport);
+                next.run(request).await
+            },
+        ))
+}
+
+/// Canonical camelCase JSON shape of a transport descriptor (the wire type
+/// serializes snake_case; every host-facing contract is camelCase).
+/// Prefer the router-attached handle; fall back to the process-wide one so a
+/// request dispatched through the QUIC bridge (whose router snapshot was built
+/// before the handle existed) still sees the live transport descriptor.
+fn resolve_quic_handle(attached: Option<Extension<QuicHostHandle>>) -> Option<QuicHostHandle> {
+    attached
+        .map(|Extension(handle)| handle)
+        .or_else(super::quic_bridge::global_handle)
+}
+
+pub(crate) fn descriptor_json(descriptor: &se_transport::TransportDescriptor) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("quicPort".into(), descriptor.quic_port.into());
+    if let Some(host) = &descriptor.quic_host {
+        map.insert("quicHost".into(), host.clone().into());
+    }
+    map.insert("spkiSha256".into(), descriptor.spki_sha256.clone().into());
+    map.insert("alpn".into(), descriptor.alpn.clone().into());
+    map.insert("mode".into(), descriptor.mode.clone().into());
+    map.insert("datagrams".into(), descriptor.datagrams.into());
+    serde_json::Value::Object(map)
 }
 
 /// Management routes carry their own capability gate because production
@@ -87,23 +129,46 @@ pub fn disconnect_all_service(authority: &RemoteAccessAuthority) -> Result<(), R
 
 async fn host_info(
     Extension(authority): Extension<Arc<RemoteAccessAuthority>>,
+    quic: Option<Extension<QuicHostHandle>>,
 ) -> ApiResult<serde_json::Value> {
-    respond(
-        authority
-            .host_id()
-            .map(|host_id| serde_json::json!({"hostId": host_id})),
-    )
+    respond(authority.host_id().map(|host_id| {
+        let mut value = serde_json::json!({"hostId": host_id});
+        if let Some(handle) = resolve_quic_handle(quic) {
+            value["transport"] = descriptor_json(&handle.descriptor());
+        }
+        value
+    }))
+}
+
+async fn remote_transport(
+    Extension(authority): Extension<Arc<RemoteAccessAuthority>>,
+    quic: Option<Extension<QuicHostHandle>>,
+) -> ApiResult<serde_json::Value> {
+    let Some(handle) = resolve_quic_handle(quic) else {
+        return respond(Err(RemoteAuthError::Provisioning));
+    };
+    let host_id = authority.host_id().map_err(DeviceApiError)?;
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "data": descriptor_json(&handle.descriptor()),
+        "hostId": host_id,
+    })))
 }
 
 async fn pair(
     Extension(authority): Extension<Arc<RemoteAccessAuthority>>,
+    quic: Option<Extension<QuicHostHandle>>,
     peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(request): Json<PairRequest>,
 ) -> ApiResult<PairResponse> {
     let peer = peer
         .map(|Extension(axum::extract::ConnectInfo(address))| address.ip())
         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-    respond(authority.pair_device_for_peer(request, peer))
+    let mut response = authority.pair_device_for_peer(request, peer).map_err(DeviceApiError)?;
+    if let Some(handle) = resolve_quic_handle(quic) {
+        response.transport = Some(handle.descriptor());
+    }
+    Ok(Json(response))
 }
 async fn list(
     Extension(authority): Extension<Arc<RemoteAccessAuthority>>,
@@ -435,4 +500,92 @@ pub fn remote_devices_audit(
     authority: tauri::State<'_, Arc<RemoteAccessAuthority>>,
 ) -> Vec<DeviceAuditEntry> {
     authority.device_audit()
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+        routing::get,
+        Extension, Router,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn production_transport_route_rejects_anonymous_and_returns_descriptor() {
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        let (_host, _) = authority.adopt_or_issue_desktop_credential(None).unwrap();
+        let code = authority.issue_pairing_code().unwrap().code;
+        let paired = authority
+            .pair_device_for_peer(
+                PairRequest {
+                    code,
+                    name: "Transport Phone".to_string(),
+                    platform: "ios".to_string(),
+                },
+                std::net::Ipv4Addr::LOCALHOST.into(),
+            )
+            .unwrap();
+        let quic = QuicHostHandle::for_test(9443, &"b".repeat(64));
+        let app = || {
+            Router::new()
+                .merge(transport_route::<()>())
+                .layer(Extension(authority.clone()))
+                .layer(Extension(quic.clone()))
+        };
+
+        let anonymous = app()
+            .oneshot(
+                Request::get("/remote/transport")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            anonymous.status(),
+            StatusCode::UNAUTHORIZED,
+            "GET /remote/transport must carry its own auth"
+        );
+
+        let authenticated = app()
+            .oneshot(
+                Request::get("/remote/transport")
+                    .header("authorization", format!("Bearer {}", paired.device_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authenticated.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(authenticated.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["success"], true);
+        assert_eq!(body["data"]["quicPort"], 9443);
+        assert_eq!(body["data"]["alpn"], "se-wire/1");
+        assert_eq!(body["data"]["datagrams"], true);
+    }
+
+    #[tokio::test]
+    async fn host_info_includes_transport_when_quic_is_running() {
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        authority.adopt_or_issue_desktop_credential(None).unwrap();
+        let quic = QuicHostHandle::for_test(9555, &"d".repeat(64));
+        let response = Router::new()
+            .route("/info", get(host_info))
+            .layer(Extension(quic))
+            .layer(Extension(authority))
+            .oneshot(Request::get("/info").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert!(body["hostId"].is_string());
+        assert_eq!(body["transport"]["quicPort"], 9555);
+        assert_eq!(body["transport"]["mode"], "direct");
+    }
 }

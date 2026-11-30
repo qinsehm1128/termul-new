@@ -218,6 +218,10 @@ final class WorkspaceSession {
             try await http.probeHealth()
             try Task.checkCancellation()
             guard startEpoch == epoch else { return }
+            // Bounded QUIC race before the channel handshakes. Losing it is
+            // normal (old host / UDP blocked) and must never delay the connect.
+            await establishQuicIfAvailable()
+            guard startEpoch == epoch else { return }
             try await connectAgent()
             guard startEpoch == epoch else { return }
             conversations.errorMessage = nil
@@ -225,14 +229,13 @@ final class WorkspaceSession {
             files.errorMessage = nil
             chat.errorMessage = nil
             terminals.errorMessage = nil
-            await conversations.refresh()
-            await projects.refresh()
-            await liveAgents.refresh()
-            do {
-                try await terminals.ensureConnected()
-            } catch {
-                terminals.errorMessage = error.localizedDescription
-            }
+            // Structured concurrency: these four fetches are independent, so
+            // run them concurrently instead of a serial waterfall.
+            async let conversationsRefresh: Void = conversations.refresh()
+            async let projectsRefresh: Void = projects.refresh()
+            async let liveAgentsRefresh: Void = liveAgents.refresh()
+            async let terminalsConnect: Void = ensureTerminalsConnected()
+            _ = await (conversationsRefresh, projectsRefresh, liveAgentsRefresh, terminalsConnect)
             guard startEpoch == epoch else { return }
             let wasEstablished = hasEstablishedConnection
             hasEstablishedConnection = true
@@ -289,6 +292,64 @@ final class WorkspaceSession {
             }
         }
         throw lastError ?? HostError.network(String(localized: "The phone could not open the host WebSocket."))
+    }
+
+    /// Discover the host's `se-wire/1` descriptor and race a bounded QUIC
+    /// connect. On success the one transport is attached to every channel and
+    /// the shared `HostHTTP` binding; on any failure we stay on HTTP/WS without
+    /// slowing the connect down (3 s cap, transport torn down on loss).
+    private func establishQuicIfAvailable() async {
+        if let existing = http.quicTransport, existing.isReady { return }
+        let descriptor = await HostTransportClient().fetch(origin: origin, credentials: credentials)
+        guard let descriptor, descriptor.isUsable else {
+            HostLog.session.info("Host advertises no usable QUIC transport; using HTTP/WS")
+            return
+        }
+        let transport = SeQuicTransport(descriptor: descriptor, origin: origin, credentials: credentials)
+        let connected = await Self.raceQuicConnect(transport, timeout: .seconds(3))
+        guard connected, phase != .revoked else {
+            HostLog.session.info("QUIC connect race lost; staying on HTTP/WS")
+            return
+        }
+        // One shared binding: every store already holding a copy of `http`
+        // starts using QUIC as soon as this returns.
+        http.bindQuic(transport)
+        acp.attachQuic(transport)
+        terminalSocket.attachQuic(transport)
+        desktopSocket.attachQuic(transport)
+        HostLog.session.info("QUIC transport attached to http/acp/terminal/desktop")
+    }
+
+    /// Race `connect()` against a hard deadline. The loser is torn down so a
+    /// UDP-blocked handshake can never outlive the HTTP/WS fallback.
+    private static func raceQuicConnect(_ transport: SeQuicTransport, timeout: Duration) async -> Bool {
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                do {
+                    try await transport.connect()
+                    return true
+                } catch {
+                    return false
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            if !first { transport.cancel() }
+            return first
+        }
+    }
+
+    /// Terminals connect through the (possibly QUIC-backed) terminal channel.
+    private func ensureTerminalsConnected() async {
+        do {
+            try await terminals.ensureConnected()
+        } catch {
+            terminals.errorMessage = error.localizedDescription
+        }
     }
 
     func retry() async {
@@ -358,6 +419,13 @@ final class WorkspaceSession {
         acp.stop()
         terminalSocket.stop()
         desktopSocket.close()
+        // Full teardown: release the shared transport and every channel.
+        // (`retry()` keeps it bound so the reconnect can reuse a live QUIC.)
+        http.quicTransport?.cancel()
+        http.bindQuic(nil)
+        acp.attachQuic(nil)
+        terminalSocket.attachQuic(nil)
+        desktopSocket.attachQuic(nil)
     }
 
     /// Poll the same 15 s cadence as the desktop agent tracker. The first tick
@@ -430,6 +498,9 @@ final class WorkspaceSession {
         }
         // The initial callback is the baseline, not a change.
         guard wasSatisfied != nil else { return }
+        // Stale HTTP/1.1 Keep-Alive sockets outlive a path change and hang the
+        // next request for the full timeout. Flush the pool before we retry.
+        HostURLSession.resetPool(reason: "path_change")
         HostLog.session.info("Network path changed")
         scheduleTransportRefresh(reason: "path-change")
     }

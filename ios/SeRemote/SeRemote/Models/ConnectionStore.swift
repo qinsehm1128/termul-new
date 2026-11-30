@@ -2,7 +2,9 @@ import Foundation
 import Observation
 import UIKit
 
-private struct SavedLinkRecord: Codable {
+/// Persisted per-link record. Internal (not file-private) so
+/// `SeRemoteTests` can pin its backward-compatible QUIC decoding.
+struct SavedLinkRecord: Codable {
     var id: UUID
     var title: String
     var origin: String
@@ -12,6 +14,11 @@ private struct SavedLinkRecord: Codable {
     var deviceName: String? = nil
     var scopes: [String]? = nil
     var isRevoked: Bool? = nil
+    /// QUIC descriptor. All optional: records saved before se-wire/1 have none.
+    var quicPort: UInt16? = nil
+    var quicHost: String? = nil
+    var quicSpkiSha256: String? = nil
+    var quicAlpn: String? = nil
 }
 
 @MainActor
@@ -296,7 +303,9 @@ final class ConnectionStore {
                 origin: link.savedOrigin,
                 createdAt: link.createdAt,
                 hostId: link.stableHostID, deviceId: link.deviceId, deviceName: link.deviceName,
-                scopes: link.scopes, isRevoked: link.isRevoked
+                scopes: link.scopes, isRevoked: link.isRevoked,
+                quicPort: link.quicPort, quicHost: link.quicHost,
+                quicSpkiSha256: link.quicSpkiSha256, quicAlpn: link.quicAlpn
             )
         }
         guard let data = try? JSONEncoder().encode(records) else { return }
@@ -323,6 +332,10 @@ final class ConnectionStore {
                 link.deviceName = record.deviceName
                 link.scopes = record.scopes
                 link.isRevoked = record.isRevoked == true || bearer?.isEmpty != false
+                link.quicPort = record.quicPort
+                link.quicHost = record.quicHost
+                link.quicSpkiSha256 = record.quicSpkiSha256
+                link.quicAlpn = record.quicAlpn
                 return link
             }
         }
@@ -350,7 +363,9 @@ private enum ConnectionStorePlaceholder {
                 origin: $0.savedOrigin,
                 createdAt: $0.createdAt,
                 hostId: $0.stableHostID, deviceId: $0.deviceId, deviceName: $0.deviceName,
-                scopes: $0.scopes, isRevoked: $0.isRevoked
+                scopes: $0.scopes, isRevoked: $0.isRevoked,
+                quicPort: $0.quicPort, quicHost: $0.quicHost,
+                quicSpkiSha256: $0.quicSpkiSha256, quicAlpn: $0.quicAlpn
             )
         }
     }

@@ -57,7 +57,8 @@ pub async fn start_named_tunnel(
     );
     Ok(StartedTunnel {
         url,
-        child,
+        child: Some(child),
+        relay: None,
         provider: TunnelProviderKind::CloudflareNamed,
     })
 }

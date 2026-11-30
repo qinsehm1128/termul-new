@@ -21,6 +21,12 @@ struct RemoteLink: Identifiable, Hashable, Codable {
     /// One-time code: never encoded or saved to Keychain.
     var pairCode: String? = nil
     var createdAt: Date
+    /// `se-wire/1` transport descriptor, optional so every saved link that
+    /// predates QUIC decodes unchanged. `nil` means "dial HTTP/WS only".
+    var quicPort: UInt16? = nil
+    var quicHost: String? = nil
+    var quicSpkiSha256: String? = nil
+    var quicAlpn: String? = nil
 
     init(id: UUID = UUID(), title: String? = nil, accessURL: URL, bearer: String? = nil, createdAt: Date = .now) {
         self.id = id
@@ -29,6 +35,32 @@ struct RemoteLink: Identifiable, Hashable, Codable {
         self.bearer = bearer ?? RemoteLink.accessToken(in: self.accessURL)
         self.createdAt = createdAt
         self.pairCode = Self.fragmentValue("pair", in: accessURL.fragment)
+    }
+
+    /// The QUIC descriptor this link can dial, or `nil` when it has none (or
+    /// only a partial one). Validates the pin so a corrupt record never
+    /// reaches the transport.
+    var quicDescriptor: SeWireTransportDescriptor? {
+        guard let port = quicPort, let pin = quicSpkiSha256 else { return nil }
+        let descriptor = SeWireTransportDescriptor(
+            quicPort: port,
+            quicHost: quicHost,
+            spkiSha256: pin,
+            alpn: quicAlpn ?? SeWire.alpn,
+            mode: "direct",
+            datagrams: true
+        )
+        return descriptor.isUsable ? descriptor : nil
+    }
+
+    /// Adopt a descriptor learned from `/remote/transport` (or `/pair`).
+    /// Only a usable descriptor replaces what is saved.
+    mutating func adoptQuicDescriptor(_ descriptor: SeWireTransportDescriptor?) {
+        guard let descriptor, descriptor.isUsable else { return }
+        quicPort = descriptor.quicPort
+        quicHost = descriptor.quicHost
+        quicSpkiSha256 = descriptor.normalizedPin
+        quicAlpn = descriptor.alpn
     }
 
     var originHost: String {
@@ -104,6 +136,13 @@ struct RemoteLink: Identifiable, Hashable, Codable {
         merged.scopes = fresh.scopes ?? scopes
         merged.isRevoked = fresh.deviceId != nil ? false : isRevoked
         merged.pairCode = fresh.pairCode
+        // Transport descriptor: a fresh scan that advertises QUIC wins; one
+        // that does not (older host, or QR without the field) keeps the pin
+        // already saved for this host.
+        merged.quicPort = fresh.quicPort ?? quicPort
+        merged.quicHost = fresh.quicHost ?? quicHost
+        merged.quicSpkiSha256 = fresh.quicSpkiSha256 ?? quicSpkiSha256
+        merged.quicAlpn = fresh.quicAlpn ?? quicAlpn
         return merged
     }
 
@@ -125,6 +164,7 @@ struct RemoteLink: Identifiable, Hashable, Codable {
 
     enum CodingKeys: String, CodingKey {
         case id, title, accessURL, accessURLString, bearer, createdAt, hostId, deviceId, deviceName, scopes, isRevoked
+        case quicPort, quicHost, quicSpkiSha256, quicAlpn
     }
 
     init(from decoder: Decoder) throws {
@@ -146,6 +186,12 @@ struct RemoteLink: Identifiable, Hashable, Codable {
         deviceName = try container.decodeIfPresent(String.self, forKey: .deviceName)
         scopes = try container.decodeIfPresent([String].self, forKey: .scopes)
         isRevoked = try container.decodeIfPresent(Bool.self, forKey: .isRevoked) ?? false
+        // QUIC descriptor: absent on every record saved before se-wire/1, so
+        // all four fields are optional and default to nil.
+        quicPort = try container.decodeIfPresent(UInt16.self, forKey: .quicPort)
+        quicHost = try container.decodeIfPresent(String.self, forKey: .quicHost)
+        quicSpkiSha256 = try container.decodeIfPresent(String.self, forKey: .quicSpkiSha256)
+        quicAlpn = try container.decodeIfPresent(String.self, forKey: .quicAlpn)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -167,6 +213,10 @@ struct RemoteLink: Identifiable, Hashable, Codable {
         try container.encodeIfPresent(deviceName, forKey: .deviceName)
         try container.encodeIfPresent(scopes, forKey: .scopes)
         try container.encode(isRevoked, forKey: .isRevoked)
+        try container.encodeIfPresent(quicPort, forKey: .quicPort)
+        try container.encodeIfPresent(quicHost, forKey: .quicHost)
+        try container.encodeIfPresent(quicSpkiSha256, forKey: .quicSpkiSha256)
+        try container.encodeIfPresent(quicAlpn, forKey: .quicAlpn)
     }
 
     /// Deep-link schemes this build owns, read out of its own `CFBundleURLTypes`

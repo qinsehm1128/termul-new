@@ -29,13 +29,13 @@ artifact: {"work_id":null,"created_by_session":"session_lizard_1794024668506_6ff
 
 ### 统计
 
-本表按 `src-tauri/src/lib.rs` 的 `generate_handler!` 逐条核对（2026-11-07 宿主 MCP、SSH 命令黑名单及独立记忆入口退役同步后用脚本比对）：后端共 349 个命令，全部已分类。合并为同一 op 的命令按各自原有分类计入，重复登记的只计一次。
+本表按 `src-tauri/src/lib.rs` 的 `generate_handler!` 逐条核对（2026-11-07 宿主 MCP、SSH 命令黑名单及独立记忆入口退役同步后用脚本比对）：后端共 360 个命令，全部已分类。合并为同一 op 的命令按各自原有分类计入，重复登记的只计一次。
 
 | 来源 | 总数 | OPEN | OPEN-REDACTED | SECRET-EXCLUDED | INTERNAL |
 |---|---|---|---|---|---|
-| 后端 Tauri 命令 | 349 | 311 | 12 | 9 | 17 |
+| 后端 Tauri 命令 | 360 | 322 | 12 | 9 | 17 |
 | 前端独有能力（无 Rust 命令） | 39 | 39 | 0 | 0 | 0 |
-| **合计** | **388** | **350** | **12** | **9** | **17** |
+| **合计** | **399** | **361** | **12** | **9** | **17** |
 
 各部分的范围：
 - A：Agent、会话、对话、记忆、Skills、定时任务、AI 渠道、MCP、远程访问、插件；
@@ -563,13 +563,15 @@ Source of truth: `src-tauri/src/lib.rs:3757-4120` invoke_handler; implementation
 | se.sftp.writeFile | sftp_write_file — commands.rs:4609 | W | sshConnection | none | OPEN | `{connectionId, remotePath, content}` → `()`. Overwrites the remote file. |
 | se.sftp.createFile | sftp_create_file — commands.rs:4629 | W | sshConnection | none | OPEN | `{connectionId, remotePath}` → `()`. Errors if it exists. |
 
-#### Tunnel / workspace manifest (6)
+#### Tunnel / workspace manifest (8)
 
 | op id | source cmd (file:line) | class | scope | confirm | exposure | notes |
 |---|---|---|---|---|---|---|
 | se.tunnel.configGet | tunnel_config_get — remote/tunnel/commands.rs:12 | R | global | none | OPEN-REDACTED | `()` → `TunnelConfigView` (provider, hostname/ports, frp/ssh endpoints, `sshIdentityFile` **path**). `sshPassword`/`sshPrivateKey` never in the view (unit-tested, config.rs:822-833). |
 | se.tunnel.configSet | tunnel_config_set — remote/tunnel/commands.rs:22 | W | global | grant | OPEN | `TunnelConfigUpdate` → `TunnelConfigView`. Secret fields are host-credential-backend write-only; the returned view stays redacted. |
 | se.tunnel.sshConfigHosts | tunnel_ssh_config_hosts — remote/tunnel/commands.rs:36 | R | global | none | OPEN | `()` → `ParsedSSHProfile[]` from `~/.ssh/config` (host/user/port/identity path). No keys/secrets. |
+| se.tunnel.seRelayDeploy | se_relay_deploy — remote/tunnel/commands.rs:45 | W | global | per-call | OPEN | `()` → `SeRelayDeployResult{host,port,version,spkiSha256,serviceManager,udpQuicReachable,tcpHttpReachable,diagnostic}`. Resolves the selected SSH profile (keychain credential) or ad-hoc SSH config, uploads `se-relay-linux-{arch}` over SFTP atomically, writes the remote `0600` config with the 256-bit shared secret, prints the SPKI pin, installs systemd (system/user) or a nohup supervisor, then probes UDP/QUIC + TCP. The relay secret is never returned or logged. |
+| se.tunnel.seRelayProbe | se_relay_probe — remote/tunnel/commands.rs:70 | R | global | none | OPEN | `()` → `SeRelayDeployResult`. Reads the saved relay host/port/SPKI and performs a pinned `se-wire/1` QUIC handshake plus `GET /relay-status` over TCP (4 s each); the diagnostic names exactly which UDP or TCP port must be opened. |
 | se.workspace.manifestGet | workspace_manifest_get — commands.rs:8226 | R | project | none | OPEN | `(projectId)` → `WorkspaceManifest?` (success(None) when absent/degraded). |
 | se.workspace.manifestWrite | workspace_manifest_write — commands.rs:8283 | W | project | none | OPEN | `(projectId, basedRevision?, manifest)` → `WriteOutcome{Updated|Conflict}`. Revision-checked; `envVars`/raw claims rejected as VALIDATION_ERROR. |
 | se.workspace.manifestDelete | workspace_manifest_delete — commands.rs:8350 | W | project | none | OPEN | `(projectId)` → `()`. Idempotent; never touches PTY/agent state. |
@@ -911,6 +913,7 @@ Per-group: browser 20 (14 OPEN, 6 INTERNAL) · data_migration 6 · secure_storag
 | PUT /mcp/host/access | `src-tauri/src/web/mcp_host_api.rs:76` | se.mcp.hostAccessPut | OPEN / per-call | 同一 provenance 门禁；body `{expectedRevision,policy}`，返回策略或带错误码的 IpcBody（包括 `REVISION_CONFLICT`），不假定冲突一定是 HTTP 409。 |
 | POST /mcp/host/access/preview | `src-tauri/src/web/mcp_host_api.rs:120`；`src-tauri/src/web/router.rs:83,95` | se.mcp.hostAccessPreview | OPEN / none | 两种 provenance 路径均注册，handler 仍 `require_local`；body 为 request，结果为预览或 IPC 错误。无 credentials/network/worker/jobs/persist，不回显原始 command/pattern，PublicTunnel 403。 |
 | POST /mcp/host/call | `src-tauri/src/web/mcp_host_api.rs:96` | se.mcp.hostCall | OPEN / per-call | 同一 provenance 门禁；body `{provider,tool,arguments}`，执行已授权操作；HTTP request drop 取消本次调用的 token。 |
+| GET /remote/transport | `src-tauri/src/web/devices_api.rs`（`transport_route`） | se.tunnel.configGet | OPEN / none | 自带 `RemoteTransport` 路由类与 `capability_middleware`（`view` scope），无 bearer 返回 401；返回 `{success:true,data:{quicPort,quicHost?,spkiSha256,alpn,mode,datagrams},hostId}`。同一 descriptor 在 QUIC 运行时也随 `GET /info` 与 `POST /pair` 返回，均为向后兼容的可选字段。 |
 
 无 principal 为 HTTP 401，非 LocalOperator（包括 PublicTunnel）为 HTTP 403。**PublicTunnel 不能调用这四条接口（前三条及本轮 preview），连宿主授权候选读取也不能**；不能因为其他 MCP 配置接口支持公开隧道只读，就把这四条误写成公开隧道可读。桌面通过 Tauri，本地 shared-live 和 standalone 通过 HTTP 复用同一服务；`WebHostServices` 注入缺失时返回 `UNAVAILABLE`，不是成功的空列表。接线来源另见 `src-tauri/src/web/mod.rs:514-516`、`src-tauri/src/server_main.rs:525,603`、`src-tauri/src/lib.rs:3638-3652` 与 `src-tauri/src/remote/host.rs`。
 
@@ -1014,6 +1017,6 @@ bridge 的独立 token 不是外部 MCP bearer，也不是插件授权令牌。H
 5. **验收场景 H1：** 第三方插件「整理历史会话」完整跑通（见 `plugin-platform-plan` 的 H1）。
 6. **核实遗留项：** 以下各项要逐项核实，结论写回本清单：`conversation_migration_control` 的参数、`acp_fetch_registry_snapshot` 和 `acp_install_registry_binary` 的实现、`RemoteStatus` 的字段、`plugin_web_read` 的路径限定、通知 store、命令面板的置顶与最近使用、项目默认 shell 的写入路径。
 
-7. **本次目录同步检查：** `python3 .agents/skills/plugin-capability-sync/scripts/check_catalog.py` 应输出 `registered commands: 329; unclassified: 0`；合并统计为后端 329（OPEN 292 / OPEN-REDACTED 12 / SECRET-EXCLUDED 8 / INTERNAL 17）与前端 38，共 367；原宿主 MCP 追加后的后端 328 / OPEN 291、总计 366 / OPEN 329 为本轮前基线，仅新增 preview 一个 OPEN。确认既有来源、清单及事件完整保留，新增命令各仅一个主分类；四条 HTTP twin（前轮三条及本轮 preview）、两条 INTERNAL bridge 路由和 provider 子工具不重复计数。历史 explorer 子表继续按原约定保留。
+7. **本次目录同步检查：** `python3 .agents/skills/plugin-capability-sync/scripts/check_catalog.py` 应输出 `registered commands: 329; unclassified: 0`；合并统计为后端 329（OPEN 292 / OPEN-REDACTED 12 / SECRET-EXCLUDED 8 / INTERNAL 17）与前端 38，共 367；原宿主 MCP 追加后的后端 328 / OPEN 291、总计 366 / OPEN 329 为本轮前基线，仅新增 preview 一个 OPEN。确认既有来源、清单及事件完整保留，新增命令各仅一个主分类；四条 HTTP twin（前轮三条及本轮 preview）、两条 INTERNAL bridge 路由和 provider 子工具不重复计数。历史 explorer 子表继续按原约定保留。**M3 同步：** `check_catalog.py` 报告 `registered commands: 360; unclassified: 0`；新增 `se_relay_deploy` / `se_relay_probe` 两个 OPEN 命令；`GET /remote/transport` 作为 HTTP twin 由 `se.tunnel.configGet` 覆盖，不重复计数。
 8. **后续插件运行时验收（本次不宣称通过）：** 四个增量 op 的成功/越权/哨兵不泄漏测试（其中 put/call 的无确认 per-call 拒绝；get/preview 为 none）；所有 workspace group 计数先过滤授权成员，未同步区别于空集；SSH profile+operation+roots+job 归属限制；HTTP 无 principal 为 401、PublicTunnel 为 403、缺服务为 UNAVAILABLE；私有 bridge token 不出插件边界，取消不误报远端停止。检查策略或相关表单改动不能隐式扩大授权；按插件身份隔离若未实现必须明确标注，不得以共享 MCP policy 冒充多租户授权。
 9. **本轮 SSH deny 目录契约（运行时由对应 owner 验收，本次仅静态同步）：** 覆盖 v2 规则读写、全局/profile 并集、非法规则 fail closed、默认全部 13 操作仍受 deny、execute/job_start/direct-job/worker 统一门禁及普通授权编辑保留规则；preview 的 matched/not_matched、matches ID/source、policyRevision/draft/blockedBy 与非法规则 IPC 错误均有对应实现验收。验证 preview 零 credentials/network/worker/jobs/persist、无 command/pattern 回显及日志泄漏；两种 HTTP provenance 分支均注册但 PublicTunnel 必须 403。不得把目录 checker 通过写成 Rust/UI 功能回归或插件 registry 已实现。

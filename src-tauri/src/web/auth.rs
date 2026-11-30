@@ -162,6 +162,8 @@ pub enum RemoteRouteClass {
     RemoteDesktop,
     RemoteDesktopWebSocket,
     RemoteAttachment,
+    /// Paired clients fetch the current QUIC transport descriptor.
+    RemoteTransport,
     Pair,
     AgentHooksStatus,
     AgentHooksResume,
@@ -201,6 +203,7 @@ impl RemoteRouteClass {
             Self::RemoteDesktop => "remote_desktop",
             Self::RemoteDesktopWebSocket => "remote_desktop_websocket",
             Self::RemoteAttachment => "remote_attachment",
+            Self::RemoteTransport => "remote_transport",
             Self::Pair => "pair",
             Self::AgentHooksStatus => "agent_hooks_status",
             Self::AgentHooksResume => "agent_hooks_resume",
@@ -238,6 +241,7 @@ impl RemoteRouteClass {
             // caller must already be able to write terminal input. No loopback
             // bypass applies: a paired phone reaches this over LAN/tunnel.
             Self::RemoteAttachment => Some("terminal.input"),
+            Self::RemoteTransport => Some("view"),
             _ if read => Some("view"),
             Self::Git => Some("git.write"),
             Self::Filesystem | Self::Worktree => Some("files.write"),
@@ -322,6 +326,8 @@ impl RemoteRouteClass {
             Some(Self::RemoteDesktop)
         } else if path == "/remote/attachments/stage" {
             Some(Self::RemoteAttachment)
+        } else if path == "/remote/transport" {
+            Some(Self::RemoteTransport)
         } else if path.starts_with("/remote/") {
             Some(Self::RemoteAccess)
         } else if matches!(path, "/health" | "/info") {

@@ -57,6 +57,7 @@ pub mod permissions;
 pub mod plugins_api;
 pub mod project_registry;
 pub mod projects_api;
+pub mod quic_bridge;
 pub mod quick_terminal_api;
 pub mod remote_attachments_api;
 pub mod remote_desktop;
@@ -554,6 +555,15 @@ pub async fn serve_router(
     // Origin registration above must not rewrite the host decision. `router` reads this exact
     // value and injects it before request middleware; ConnectInfo remains transport metadata only.
     debug_assert_eq!(authority.ingress_provenance(), host_ingress_provenance);
+    // Share one shutdown signal between the Axum server and the parallel QUIC
+    // bus. The caller's original future is consumed once; both servers observe
+    // the same watch flag.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown.await;
+        let _ = shutdown_tx.send(true);
+    });
+    let quic_authority = Arc::clone(&authority);
     let app = router::router(
         acp,
         pty,
@@ -595,6 +605,44 @@ pub async fn serve_router(
         spawn_plugin_event_bridge(&ws_relay, plugins);
     }
 
+    // Parallel QUIC `se-wire/1` bus. A QUIC bind failure must never take down
+    // the HTTP/WS server, so it is logged and the descriptor routes degrade to
+    // `TRANSPORT_UNAVAILABLE` instead.
+    let mut quic_shutdown_rx = shutdown_rx.clone();
+    let quic_shutdown = async move {
+        while !*quic_shutdown_rx.borrow() {
+            if quic_shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    let cert_dir = cfg.service_account_state_dir().join("remote-quic");
+    let app = match quic_bridge::start_quic_server(
+        bind_addr,
+        addr,
+        cert_dir,
+        app.clone(),
+        quic_authority,
+        quic_shutdown,
+    ) {
+        Ok(handle) => app.layer(axum::Extension(handle)),
+        Err(error) => {
+            warn!(
+                target: "se_manager::web::quic_bridge",
+                "QUIC transport unavailable; HTTP/WS remains active: {error}"
+            );
+            app
+        }
+    };
+    let mut http_shutdown_rx = shutdown_rx;
+    let shutdown = async move {
+        while !*http_shutdown_rx.borrow() {
+            if http_shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+
     let handle = tokio::spawn(async move {
         // Terminal I/O is many tiny frames (one keystroke in, a few bytes of
         // echo out). Nagle would hold each one back until the previous one is
@@ -625,15 +673,25 @@ pub async fn serve_router(
 
 /// Per-connection socket options for the web listener.
 ///
-/// Disables Nagle: terminal keystrokes and echoes are tiny frames that would
-/// otherwise wait for the previous segment's ACK, costing a round trip each on
-/// a relayed tailnet or tunnel path. Failure only costs latency, so it is
-/// logged with a stable code and the connection proceeds.
+/// Disables Nagle (terminal keystrokes and echoes are tiny frames that would
+/// otherwise wait for the previous segment's ACK on a relayed tailnet or tunnel
+/// path) and enables TCP keepalive (15s idle, 5s interval) so half-open mobile
+/// sockets are detected and reaped promptly instead of lingering indefinitely.
 fn configure_accepted_stream(stream: &mut tokio::net::TcpStream) {
     if let Err(err) = stream.set_nodelay(true) {
         warn!(
             stable_code = "TCP_NODELAY_FAILED",
             "failed to set TCP_NODELAY on accepted connection: {err}"
+        );
+    }
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(15))
+        .with_interval(std::time::Duration::from_secs(5));
+    let sock_ref = socket2::SockRef::from(&*stream);
+    if let Err(err) = sock_ref.set_tcp_keepalive(&keepalive) {
+        warn!(
+            stable_code = "TCP_KEEPALIVE_FAILED",
+            "failed to set TCP_KEEPALIVE on accepted connection: {err}"
         );
     }
 }
@@ -789,6 +847,11 @@ mod tests {
         assert!(
             accepted.nodelay().expect("read nodelay"),
             "web listener must set TCP_NODELAY"
+        );
+        let sock_ref = socket2::SockRef::from(&accepted);
+        assert!(
+            sock_ref.keepalive().expect("read keepalive"),
+            "web listener must enable SO_KEEPALIVE"
         );
     }
 

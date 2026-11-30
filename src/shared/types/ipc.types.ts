@@ -790,7 +790,12 @@ export interface VisibilityApi {
 /** Network bind scope for the embedded remote terminal server. */
 export type RemoteBindMode = 'localhost' | 'all' | 'tailnet'
 
-export type TunnelProviderKind = 'cloudflareQuick' | 'cloudflareNamed' | 'frp' | 'sshReverse'
+export type TunnelProviderKind =
+  | 'cloudflareQuick'
+  | 'cloudflareNamed'
+  | 'frp'
+  | 'sshReverse'
+  | 'seRelay'
 
 export type RemotePublishMode = 'lan' | 'tunnel' | 'tailnet'
 
@@ -804,6 +809,26 @@ export interface SshConfigHost {
   username: string
   authMethod: string
   privateKeyPath: string | null
+}
+
+export interface TransportDescriptor {
+  quicPort: number
+  quicHost?: string | null
+  spkiSha256: string
+  alpn: string
+  mode: 'direct' | 'tailnet' | 'relay'
+  datagrams: boolean
+}
+
+export interface SeRelayDeployResult {
+  host: string
+  port: number
+  version: string
+  spkiSha256: string
+  serviceManager: 'systemd-system' | 'systemd-user' | 'nohup'
+  udpQuicReachable: boolean
+  tcpHttpReachable: boolean
+  diagnostic: string
 }
 
 export interface TunnelConfigView {
@@ -826,6 +851,12 @@ export interface TunnelConfigView {
   sshPublicHttps: boolean
   sshPrivateKeySet: boolean
   sshPasswordSet: boolean
+  seRelaySshProfileId?: string | null
+  seRelayPort?: number | null
+  seRelayPublicHostname?: string | null
+  seRelaySpkiSha256?: string | null
+  seRelayDeployedVersion?: string | null
+  seRelaySecretSet?: boolean
 }
 
 export interface TunnelConfigUpdate {
@@ -850,6 +881,9 @@ export interface TunnelConfigUpdate {
   sshPublicHttps?: boolean
   sshPrivateKey?: string | null
   sshPassword?: string | null
+  seRelaySshProfileId?: string | null
+  seRelayPort?: number | null
+  seRelayPublicHostname?: string | null
 }
 
 export interface RemoteAccessIntent {
@@ -861,6 +895,8 @@ export interface TunnelConfigApi {
   get: () => Promise<IpcResult<TunnelConfigView>>
   set: (update: TunnelConfigUpdate) => Promise<IpcResult<TunnelConfigView>>
   listSshHosts: () => Promise<IpcResult<SshConfigHost[]>>
+  deploySeRelay: () => Promise<IpcResult<SeRelayDeployResult>>
+  probeSeRelay: () => Promise<IpcResult<SeRelayDeployResult>>
 }
 
 // Remote terminal server status (mirrors Rust remote::RemoteStatus)

@@ -368,6 +368,7 @@ async fn shared_live_serve_router_uses_the_existing_host_service_instance() {
         web::WebHostServices {
             service: Some(fixture.service.clone()),
             store: Some(fixture.store.clone()),
+            plugins: None,
         },
     )
     .await

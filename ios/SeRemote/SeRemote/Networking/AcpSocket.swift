@@ -46,6 +46,28 @@ final class AcpSocket {
     private var connectTask: Task<Void, Error>?
     private var connectSerial = 0
     private(set) var lastInboundAt: ContinuousClock.Instant?
+    /// `se-wire/1` channel 0x03. When attached and connected, the ACP stream
+    /// is multiplexed on the shared QUIC connection instead of a WebSocket.
+    private var quic: SeQuicTransport?
+    private var quicStream: SeQuicChannelStream?
+    private var isOnQuic = false
+
+    /// Hand the agent channel a live QUIC transport. A nil or not-ready
+    /// transport keeps the WebSocket path, so old hosts and UDP-blocked
+    /// networks are unchanged.
+    func attachQuic(_ transport: SeQuicTransport?) {
+        quic = transport
+        if transport == nil || transport?.isReady != true {
+            if isOnQuic {
+                quicStream?.close()
+                quicStream = nil
+                isOnQuic = false
+                if state == .connected || state == .connecting {
+                    stopSocketOnly()
+                }
+            }
+        }
+    }
 
     func connect(origin: URL, credentials: HostCredentials) async throws {
         guard state != .revoked else { throw HostError.deviceRevoked }
@@ -77,6 +99,34 @@ final class AcpSocket {
         runtimePolicy = AcpRuntimePolicy()
         guard let token = credentials.bearer, !token.isEmpty else {
             throw HostError.unexpected(String(localized: "This access link is missing its token. Scan the QR again."))
+        }
+        // QUIC first on channel 0x03. Access denials are terminal and must not
+        // be downgraded to a WebSocket retry; a transport failure falls back.
+        if let quic, quic.isReady {
+            do {
+                try await connectOverQuic(transport: quic, token: token, origin: origin)
+                return
+            } catch {
+                // Access denials are terminal and must not be downgraded to a
+                // WebSocket retry; a transport failure falls back.
+                if let hostError = error as? HostError {
+                    switch hostError {
+                    case .deviceRevoked:
+                        throw HostError.deviceRevoked
+                    case .forbidden, .rePairingRequired:
+                        stopSocketOnly()
+                        throw hostError
+                    default:
+                        break
+                    }
+                }
+                HostLog.session.info("ACP QUIC stream unavailable (\(error.localizedDescription, privacy: .public)); falling back to WebSocket")
+                quicStream?.close()
+                quicStream = nil
+                isOnQuic = false
+                stopSocketOnly()
+                state = .connecting
+            }
         }
         let wsURL = Self.wsURL(origin: origin, path: "/ws")
         var urlRequest = URLRequest(url: wsURL, timeoutInterval: HostTunnelSession.handshakeSeconds)
@@ -116,12 +166,64 @@ final class AcpSocket {
         }
     }
 
+    /// Open one `se-wire/1` ACP stream (channel 0x03), authenticate, and pump
+    /// its JSON frames into the same `handleFrame` path the WebSocket uses.
+    private func connectOverQuic(transport: SeQuicTransport, token: String, origin: URL) async throws {
+        let stream = try await transport.openChannel(.acp)
+        quicStream = stream
+        isOnQuic = true
+        receiveTask = Task { await self.quicReceiveLoop(stream: stream) }
+        do {
+            let data = try await request("authenticate", payload: ["token": token])
+            if let reply = try? JSONDecoder().decode(AcpAuthenticateReply.self, from: data) {
+                historyMode = reply.historyMode ?? "live_only"
+                runtimePolicy = reply.runtimePolicy ?? AcpRuntimePolicy()
+            }
+            guard state != .revoked else { throw HostError.deviceRevoked }
+            lastInboundAt = ContinuousClock.now
+            state = .connected
+            startHeartbeat()
+        } catch {
+            if case HostError.deviceRevoked = error {
+                handleDeviceRevoked(origin: origin)
+            }
+            throw error
+        }
+    }
+
+    private func quicReceiveLoop(stream: SeQuicChannelStream) async {
+        while self.quicStream === stream, !Task.isCancelled, state != .revoked {
+            do {
+                guard let frame = try await stream.receiveFrame(timeout: .seconds(3600)) else {
+                    continue
+                }
+                guard self.quicStream === stream else { return }
+                lastInboundAt = ContinuousClock.now
+                if frame.type == .text {
+                    handleFrame(frame.payload)
+                }
+            } catch {
+                guard self.quicStream === stream, state != .revoked else { return }
+                failPending(error)
+                openGate?.failOpen(HostError.network(error.localizedDescription))
+                openGate = nil
+                let wasConnected = state == .connected
+                stopSocketOnly()
+                if wasConnected {
+                    state = .failed(error.localizedDescription)
+                }
+                return
+            }
+        }
+    }
+
     func request(_ type: String, payload: [String: Any] = [:], timeoutSeconds: Double? = 45) async throws -> Data {
         guard state != .revoked else { throw HostError.deviceRevoked }
         requestSerial += 1
         let id = "ios-\(requestSerial)"
         let body: [String: Any] = ["id": id, "type": type, "payload": payload]
         let data = try WireJSON.data(from: body)
+        let text = String(data: data, encoding: .utf8) ?? ""
         return try await withCheckedThrowingContinuation { continuation in
             pending[id] = continuation
             if let timeoutSeconds {
@@ -132,7 +234,26 @@ final class AcpSocket {
                     waiting.resume(throwing: HostError.network(String(localized: "The host did not finish the agent request. Try again, or start the agent on the desktop.")))
                 }
             }
-            task?.send(.string(String(data: data, encoding: .utf8) ?? "")) { [weak self] error in
+            if isOnQuic {
+                guard let stream = quicStream else {
+                    self.pending.removeValue(forKey: id)?.resume(
+                        throwing: HostError.network(String(localized: "Disconnected from the host."))
+                    )
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    do {
+                        try await stream.sendText(text)
+                    } catch {
+                        guard let self, self.quicStream === stream else { return }
+                        self.pending.removeValue(forKey: id)?.resume(
+                            throwing: HostError.network(error.localizedDescription)
+                        )
+                    }
+                }
+                return
+            }
+            task?.send(.string(text)) { [weak self] error in
                 Task { @MainActor in
                     if let error {
                         self?.pending.removeValue(forKey: id)?.resume(throwing: HostError.network(error.localizedDescription))
@@ -160,7 +281,12 @@ final class AcpSocket {
 
     func sendControl(_ type: String) {
         guard let data = try? WireJSON.data(from: ["type": type]) else { return }
-        task?.send(.string(String(data: data, encoding: .utf8) ?? "")) { _ in }
+        let text = String(data: data, encoding: .utf8) ?? ""
+        if isOnQuic, let stream = quicStream {
+            Task { try? await stream.sendText(text) }
+            return
+        }
+        task?.send(.string(text)) { _ in }
     }
 
     func handleLifecycle(isBackground: Bool) {
@@ -174,16 +300,22 @@ final class AcpSocket {
     /// connected. Used after a resume or a path change so a stranded socket is
     /// rebuilt before the next user request has to fail.
     func isRecentlyActive(within window: Duration = .seconds(8)) -> Bool {
-        guard state == .connected, task != nil, let lastInboundAt else { return false }
+        guard state == .connected, (task != nil || quicStream != nil), let lastInboundAt else { return false }
         return lastInboundAt.duration(to: ContinuousClock.now) < window
     }
 
     func probeLiveness() async -> TransportLiveness {
-        guard state == .connected, let task else { return .dead }
+        guard state == .connected else { return .dead }
         if isRecentlyActive(within: .seconds(6)) {
             return .alive
         }
-        let result = await WebSocketLiveness.probe(task)
+        if let quic, isOnQuic {
+            let result = await quic.probeLiveness()
+            if result == .alive { lastInboundAt = ContinuousClock.now }
+            return result
+        }
+        guard let task else { return .dead }
+        let result = await WebSocketLiveness.probe(task, timeout: .seconds(2))
         if result == .alive {
             lastInboundAt = ContinuousClock.now
         }
@@ -216,6 +348,11 @@ final class AcpSocket {
         heartbeat = nil
         receiveTask?.cancel()
         receiveTask = nil
+        // Only the ACP channel closes; the transport is shared with the
+        // terminal and desktop channels.
+        let oldStream = quicStream
+        quicStream = nil
+        isOnQuic = false
         openGate?.failOpen(HostError.network(String(localized: "Disconnected from the host.")))
         openGate = nil
         for (_, continuation) in pending {
@@ -225,6 +362,7 @@ final class AcpSocket {
         let oldTask = task
         task = nil
         lastInboundAt = nil
+        oldStream?.close()
         oldTask?.cancel(with: .goingAway, reason: nil)
         session?.invalidateAndCancel()
         session = nil

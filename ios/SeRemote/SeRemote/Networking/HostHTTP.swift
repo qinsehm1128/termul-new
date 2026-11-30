@@ -7,19 +7,72 @@ struct IpcResult<T: Decodable>: Decodable {
     let code: String?
 }
 
+/// Shared, mutable binding for a session's QUIC transport. Every `HostHTTP`
+/// copy handed to a store holds the same box, so when the session wins the
+/// 3 s QUIC connect race every store starts using QUIC without being rebuilt.
+nonisolated final class HostQuicBinding: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: SeQuicTransport?
+
+    var transport: SeQuicTransport? {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+}
+
 struct HostHTTP: Sendable {
     let origin: URL
     let credentials: HostCredentials
+    /// When set and connected, envelope/desktop requests ride one multiplexed
+    /// QUIC connection. Any transport failure before the response falls back
+    /// to HTTP transparently, so callers never see a protocol change.
+    private let quicBinding: HostQuicBinding
 
-    init(origin: URL, credentials: HostCredentials) {
+    private var quic: SeQuicTransport? { quicBinding.transport }
+
+    init(origin: URL, credentials: HostCredentials, quic: SeQuicTransport? = nil) {
         self.origin = origin
         self.credentials = credentials
+        self.quicBinding = HostQuicBinding()
+        self.quicBinding.transport = quic
     }
+
+    /// Build a client that shares an existing binding (all stores see one
+    /// transport).
+    init(origin: URL, credentials: HostCredentials, binding: HostQuicBinding) {
+        self.origin = origin
+        self.credentials = credentials
+        self.quicBinding = binding
+    }
+
+    /// The same HTTP client bound to a QUIC transport. Mutates the shared
+    /// binding, so every copy of this client switches too.
+    func withQuic(_ transport: SeQuicTransport?) -> HostHTTP {
+        quicBinding.transport = transport
+        return self
+    }
+
+    /// Bind the shared transport for every copy of this client. The session
+    /// calls this once after the QUIC race; all stores see it at once.
+    nonisolated func bindQuic(_ transport: SeQuicTransport?) {
+        quicBinding.transport = transport
+    }
+
+    /// The live QUIC transport, if any (for channel owners to attach to).
+    var quicTransport: SeQuicTransport? { quicBinding.transport }
+
+    /// Whether the QUIC path is currently usable.
+    var isQuicReady: Bool { quicBinding.transport?.isReady == true }
 
     func get<T: Decodable>(_ path: String, query: [String: String] = [:]) async throws -> T {
         let result: IpcResult<T> = try await getEnvelope(path, query: query)
         return try unwrap(result)
     }
+
+    /// Idempotent GET budget. A dead Keep-Alive socket used to sit here for
+    /// the full 20 s request timeout; 8 s plus one pool-flushing retry turns a
+    /// 20 s zombie hang into a fresh connection within the same window.
+    nonisolated static let idempotentAttemptTimeout: TimeInterval = 8
 
     func getEnvelope<T: Decodable>(_ path: String, query: [String: String] = [:]) async throws -> IpcResult<T> {
         var components = URLComponents(url: url(for: path), resolvingAgainstBaseURL: false)
@@ -29,11 +82,112 @@ struct HostHTTP: Sendable {
         guard let url = components?.url else {
             throw HostError.unexpected("Invalid URL for \(path)")
         }
-        var request = URLRequest(url: url, timeoutInterval: 20)
+        var request = URLRequest(url: url, timeoutInterval: Self.idempotentAttemptTimeout)
         request.httpMethod = "GET"
         request.assumesHTTP3Capable = false
         credentials.apply(to: &request)
-        return try await decode(request)
+        return try await decodeIdempotent(request, path: requestPath(path, query: query))
+    }
+
+    /// Decode with the QUIC-first / HTTP-fallback / one-retry policy shared by
+    /// every idempotent read. A QUIC answer that is an access failure
+    /// (`deviceRevoked` / `forbidden` / `rePairingRequired`) is rethrown, never
+    /// swallowed into an HTTP retry: the token is bad either way.
+    private func decodeIdempotent<T: Decodable>(_ request: URLRequest, path: String) async throws -> IpcResult<T> {
+        if let quic, quic.isReady {
+            do {
+                let data = try await quicRpcData(method: "GET", path: path)
+                return try decodeEnvelope(data, status: 200)
+            } catch {
+                guard Self.mayFallBackToHTTP(error) else { throw error }
+                HostLog.session.info("QUIC idempotent GET \(path, privacy: .public) unavailable; using HTTP")
+            }
+        }
+        do {
+            return try await decode(request)
+        } catch {
+            guard Self.isTransientTransportFailure(error) else { throw error }
+            HostURLSession.resetPool(reason: "idempotent GET \(Self.transientCode(error))")
+            return try await decode(request)
+        }
+    }
+
+    /// Only a transport-level failure may fall back to plain HTTP. A
+    /// `HostError` access denial (and a QUIC pin/close rejection) is always
+    /// rethrown so a revocation is never hidden behind a silent downgrade.
+    nonisolated static func mayFallBackToHTTP(_ error: Error) -> Bool {
+        if error is URLError { return true }
+        if let transport = error as? SeQuicTransport.TransportError {
+            switch transport {
+            case .notReady, .timeout, .streamClosed, .cancelled, .badDescriptor:
+                return true
+            case .pinRejected, .closed:
+                return false
+            }
+        }
+        return false
+    }
+
+    /// Run one HTTP-over-QUIC exchange and classify its access failures the
+    /// same way the HTTP path does.
+    private func quicRpcData(method: String, path: String, body: Data? = nil, timeout: Duration = .seconds(20)) async throws -> Data {
+        guard let quic else { throw HostError.unexpected("QUIC transport is not attached") }
+        let response = try await quic.httpRpc(method: method, path: path, body: body, timeout: timeout)
+        if let failure = Self.responseError(statusCode: response.status, data: response.body) {
+            failure.publishAccessFailure(origin: origin)
+            throw failure
+        }
+        return response.body
+    }
+
+    /// Classify a QUIC transport error as transient so the caller can fall
+    /// back to HTTP rather than surfacing a transport-level failure.
+    nonisolated static func isTransientTransportFailure(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet:
+                return true
+            default:
+                return false
+            }
+        }
+        if let transport = error as? SeQuicTransport.TransportError {
+            switch transport {
+            case .notReady, .timeout, .streamClosed, .cancelled: return true
+            case .badDescriptor, .pinRejected, .closed: return false
+            }
+        }
+        if let hostError = error as? HostError {
+            if case .network = hostError { return true }
+        }
+        return false
+    }
+
+    nonisolated static func transientCode(_ error: Error) -> String {
+        if let urlError = error as? URLError { return "\(urlError.errorCode)" }
+        return "transport"
+    }
+
+    private func requestPath(_ path: String, query: [String: String]) -> String {
+        guard !query.isEmpty else { return path }
+        let normalized = path.hasPrefix("/") ? path : "/\(path)"
+        var components = URLComponents()
+        components.path = normalized
+        components.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
+        guard let encoded = components.url else { return normalized }
+        return encoded.path + (encoded.query.map { "?\($0)" } ?? "")
+    }
+
+    private func decodeEnvelope<T: Decodable>(_ data: Data, status: Int) throws -> IpcResult<T> {
+        if let failure = Self.responseError(statusCode: status, data: data) {
+            failure.publishAccessFailure(origin: origin)
+            throw failure
+        }
+        do {
+            return try JSONDecoder().decode(IpcResult<T>.self, from: data)
+        } catch let error as DecodingError {
+            throw HostError.unexpected(error.localizedDescription)
+        }
     }
 
     /// Desktop endpoints return raw JSON/image bytes, not an IPC envelope.
@@ -49,14 +203,41 @@ struct HostHTTP: Sendable {
     }
 
     private func desktopData(path: String, query: [String: String] = [:]) async throws -> Data {
-        var components = URLComponents(url: url(for: path), resolvingAgainstBaseURL: false)
-        components?.queryItems = query.isEmpty ? nil : query.map { URLQueryItem(name: $0.key, value: $0.value) }
-        guard let url = components?.url else { throw HostError.unexpected("Invalid desktop URL") }
-        var request = URLRequest(url: url, timeoutInterval: 20)
+        let fullPath = requestPath(path, query: query)
+        // QUIC first when it is up; an access failure is rethrown, only a
+        // transport hiccup falls through to HTTP.
+        if let quic, quic.isReady {
+            do {
+                return try await quicRpcData(method: "GET", path: fullPath)
+            } catch {
+                guard Self.mayFallBackToHTTP(error) else { throw error }
+                HostLog.session.info("QUIC desktop GET \(path, privacy: .public) unavailable; using HTTP")
+            }
+        }
+        guard let url = Self.desktopURL(origin: origin, path: path, query: query) else {
+            throw HostError.unexpected("Invalid desktop URL")
+        }
+        var request = URLRequest(url: url, timeoutInterval: Self.idempotentAttemptTimeout)
         request.httpMethod = "GET"
         request.assumesHTTP3Capable = false
         request.cachePolicy = .reloadIgnoringLocalCacheData
         credentials.apply(to: &request)
+        do {
+            return try await desktopOnce(request)
+        } catch {
+            guard Self.isTransientTransportFailure(error) else { throw error }
+            HostURLSession.resetPool(reason: "desktop GET \(Self.transientCode(error))")
+            return try await desktopOnce(request)
+        }
+    }
+
+    nonisolated static func desktopURL(origin: URL, path: String, query: [String: String]) -> URL? {
+        var components = URLComponents(url: origin.appendingPathComponent(String(path.dropFirst())), resolvingAgainstBaseURL: false)
+        components?.queryItems = query.isEmpty ? nil : query.map { URLQueryItem(name: $0.key, value: $0.value) }
+        return components?.url
+    }
+
+    private func desktopOnce(_ request: URLRequest) async throws -> Data {
         let (data, response) = try await HostURLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw HostError.network(String(localized: "The tunnel returned an unexpected response."))
@@ -148,12 +329,30 @@ struct HostHTTP: Sendable {
     }
 
     private func sendJSON<T: Decodable>(_ path: String, method: String, body: [String: Any]) async throws -> IpcResult<T> {
+        let payload = try WireJSON.data(from: body)
+        // QUIC first when ready. A POST is not idempotent, so a failure here
+        // falls back to HTTP only when the request provably never left (the
+        // transport was not ready or dropped before the stream opened).
+        if let quic, quic.isReady {
+            do {
+                let data = try await quicRpcData(method: method, path: path, body: payload)
+                return try decodeEnvelope(data, status: 200)
+            } catch let error as SeQuicTransport.TransportError {
+                guard error == .notReady || error == .cancelled else {
+                    throw HostError.network("QUIC \(method) \(path) failed")
+                }
+            } catch let error as HostError {
+                throw error
+            } catch {
+                throw HostError.network(Self.describe(error))
+            }
+        }
         var request = URLRequest(url: url(for: path), timeoutInterval: 20)
         request.httpMethod = method
         request.assumesHTTP3Capable = false
         request.setValue("application/json", forHTTPHeaderField: "content-type")
         credentials.apply(to: &request)
-        request.httpBody = try WireJSON.data(from: body)
+        request.httpBody = payload
         return try await decode(request)
     }
 

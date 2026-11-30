@@ -144,6 +144,13 @@ final class TerminalSocket {
     private var task: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
+    /// `se-wire/1` transport. When attached and connected, the terminal rides
+    /// one multiplexed QUIC stream (kind 0x04) instead of a WebSocket; any
+    /// transport failure falls back to the WebSocket path on the next connect.
+    private var quic: SeQuicTransport?
+    private var quicStream: SeQuicChannelStream?
+    /// True while the live connection is a QUIC stream rather than a socket.
+    private var isOnQuic = false
     private var pending: [String: CheckedContinuation<Data, Error>] = [:]
     private var timeoutTasks: [String: Task<Void, Never>] = [:]
     private var requestSerial = 0
@@ -171,6 +178,30 @@ final class TerminalSocket {
     /// True while a handshake is in flight. Stopping the socket now would fail
     /// every caller awaiting it with "Disconnected from the host."
     var isConnecting: Bool { connectTask != nil }
+
+    /// Hand the terminal a live QUIC transport. A connected transport is used
+    /// for the next (and current) connection; a `nil` or not-ready transport
+    /// keeps the WebSocket path, so an old host or a UDP-blocked network
+    /// changes nothing for callers.
+    func attachQuic(_ transport: SeQuicTransport?) {
+        quic = transport
+        if transport == nil || transport?.isReady != true {
+            // Not usable now: any live QUIC stream is dropped so the next
+            // connect takes the WebSocket path.
+            if isOnQuic {
+                quicStream?.close()
+                quicStream = nil
+                isOnQuic = false
+                if isConnected {
+                    stopSocketOnly()
+                    onDisconnected?()
+                }
+            }
+        }
+    }
+
+    /// Whether the next connect can use QUIC.
+    private var prefersQuic: Bool { quic?.isReady == true }
 
     /// A reply is only declared lost after `timeout` of inbound silence. While
     /// frames keep arriving the reply is queued behind them (replies and PTY
@@ -215,6 +246,33 @@ final class TerminalSocket {
         stopSocketOnly()
         guard let token = credentials.bearer, !token.isEmpty else {
             throw HostError.unexpected(String(localized: "This access link is missing its token. Scan the QR again."))
+        }
+        // QUIC first. A transport that is not ready, or whose stream fails to
+        // authenticate, falls back to the WebSocket below — callers see the
+        // same authenticated socket either way.
+        if let quic, prefersQuic {
+            do {
+                try await connectOverQuic(transport: quic, token: token)
+                return
+            } catch {
+                // Access denials are terminal and must not be downgraded to a
+                // WebSocket retry; a transport failure falls back.
+                if let hostError = error as? HostError {
+                    switch hostError {
+                    case .deviceRevoked:
+                        throw HostError.deviceRevoked
+                    case .forbidden, .rePairingRequired:
+                        stopSocketOnly()
+                        throw hostError
+                    default:
+                        break
+                    }
+                }
+                HostLog.session.info("Terminal QUIC stream unavailable (\(error.localizedDescription, privacy: .public)); falling back to WebSocket")
+                isOnQuic = false
+                quicStream = nil
+                stopSocketOnly()
+            }
         }
         var components = URLComponents(url: origin, resolvingAgainstBaseURL: false) ?? URLComponents()
         components.scheme = origin.scheme?.lowercased() == "https" ? "wss" : "ws"
@@ -263,6 +321,59 @@ final class TerminalSocket {
             HostLog.session.error("terminal WebSocket connect failed: \(error.localizedDescription, privacy: .public)")
             stopSocketOnly()
             throw isRevoked ? HostError.deviceRevoked : error
+        }
+    }
+
+    /// Open one `se-wire/1` terminal stream (kind 0x04) on the multiplexed
+    /// QUIC connection, authenticate, and pump frames into the same
+    /// `handleFrame` / `binaryOutputFrame` path the WebSocket uses.
+    private func connectOverQuic(transport: SeQuicTransport, token: String) async throws {
+        let stream = try await transport.openChannel(.terminal)
+        quicStream = stream
+        isOnQuic = true
+        receiveTask = Task { await self.quicReceiveLoop(stream: stream) }
+        do {
+            _ = try await request("authenticate", payload: ["token": token], as: EmptyPayload.self)
+            guard !isRevoked else { throw HostError.deviceRevoked }
+            isConnected = true
+            lastInboundAt = ContinuousClock.now
+            connectionGeneration &+= 1
+            startHeartbeat()
+            HostLog.session.info("terminal QUIC stream authenticated")
+            onConnected?(connectionGeneration)
+        } catch {
+            if case HostError.deviceRevoked = error, let origin {
+                handleDeviceRevoked(origin: origin)
+            }
+            throw error
+        }
+    }
+
+    private func quicReceiveLoop(stream: SeQuicChannelStream) async {
+        while self.quicStream === stream, !Task.isCancelled, !isRevoked {
+            do {
+                guard let frame = try await stream.receiveFrame(timeout: .seconds(3600)) else {
+                    continue
+                }
+                guard self.quicStream === stream else { return }
+                lastInboundAt = ContinuousClock.now
+                let data = frame.payload
+                inboundFrameCount &+= 1
+                inboundByteCount &+= data.count
+                if frame.type == .binary, let output = Self.binaryOutputFrame(from: data) {
+                    deliverOutput(output)
+                } else {
+                    handleFrame(data)
+                }
+            } catch {
+                guard self.quicStream === stream, !isRevoked else { return }
+                let wasConnected = isConnected
+                stopSocketOnly()
+                if wasConnected {
+                    onDisconnected?()
+                }
+                return
+            }
         }
     }
 
@@ -412,7 +523,7 @@ final class TerminalSocket {
     /// resend after a reconnect. Any failure after the frame was handed to
     /// the transport is `TerminalWriteUnconfirmed`: the host may have applied it.
     func write(terminalId: String, data: String) async throws {
-        guard task != nil, isConnected else {
+        guard isConnected, (task != nil || quicStream != nil) else {
             throw HostError.network(String(localized: "Disconnected from the host."))
         }
         do {
@@ -487,20 +598,31 @@ final class TerminalSocket {
     /// True when the socket is connected and received an authenticated reply or
     /// inbound frame within `window` — proving liveness without a control Ping.
     func isRecentlyActive(within window: Duration = .seconds(10)) -> Bool {
-        guard isConnected, task != nil, let lastInboundAt else { return false }
+        guard isConnected, (task != nil || quicStream != nil), let lastInboundAt else { return false }
         return lastInboundAt.duration(to: ContinuousClock.now) < window
     }
 
     func probeLiveness() async -> TransportLiveness {
-        guard isConnected, let task else { return .dead }
+        guard isConnected else { return .dead }
         if isRecentlyActive(within: .seconds(6)) {
             return .alive
         }
-        let result = await WebSocketLiveness.probe(task)
+        let result = await probeLinkNow()
         if result == .alive {
             lastInboundAt = ContinuousClock.now
         }
         return result
+    }
+
+    /// Probe the live transport directly, bypassing the "recently active"
+    /// shortcut. Used inside a waiting request so 5 s of true silence forces a
+    /// real 2 s ping instead of trusting a possibly dead link.
+    private func probeLinkNow() async -> TransportLiveness {
+        if let quic, isOnQuic {
+            return await quic.probeLiveness()
+        }
+        guard let task else { return .dead }
+        return await WebSocketLiveness.probe(task, timeout: .seconds(2))
     }
 
     func stop() {
@@ -519,6 +641,11 @@ final class TerminalSocket {
             timer.cancel()
         }
         timeoutTasks.removeAll()
+        // Drop the QUIC stream if the live connection rode one. The transport
+        // itself is shared with ACP/desktop, so only this channel is closed.
+        let oldStream = quicStream
+        quicStream = nil
+        isOnQuic = false
         openGate?.failOpen(HostError.network(String(localized: "Disconnected from the host.")))
         openGate = nil
         failPending(HostError.network(String(localized: "Disconnected from the host.")))
@@ -528,44 +655,47 @@ final class TerminalSocket {
         lastInboundAt = nil
         attachBuffers.removeAll()
         pendingGap.removeAll()
+        oldStream?.close()
         oldTask?.cancel(with: .goingAway, reason: nil)
         session?.invalidateAndCancel()
         session = nil
     }
 
-    /// Periodic WebSocket ping watchdog so a half-open TCP/tunnel link is torn
-    /// down before user typing or scrolling hangs waiting for a reply.
+    /// Periodic liveness watchdog so a half-open TCP/tunnel/QUIC link is torn
+    /// down before user typing or scrolling hangs on a dead path. A 12 s
+    /// cadence with two consecutive unknowns bounds detection at roughly 30 s
+    /// (the old 25 s x 3 took ~75 s).
     private func startHeartbeat() {
         heartbeatTask?.cancel()
         heartbeatTask = Task { @MainActor [weak self] in
             var consecutiveUnknowns = 0
             while let self, !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(25))
-                guard !Task.isCancelled, self.isConnected, let currentTask = self.task else { return }
-                if self.isRecentlyActive(within: .seconds(20)) {
+                try? await Task.sleep(for: .seconds(12))
+                guard !Task.isCancelled, self.isConnected,
+                      self.task != nil || self.quicStream != nil else { return }
+                if self.isRecentlyActive(within: .seconds(10)) {
                     consecutiveUnknowns = 0
                     continue
                 }
-                let liveness = await WebSocketLiveness.probe(currentTask, timeout: .seconds(5))
-                guard !Task.isCancelled, self.task === currentTask, self.isConnected else { return }
+                let liveness = await self.probeLiveness()
+                guard !Task.isCancelled, self.isConnected else { return }
                 switch liveness {
                 case .alive:
-                    self.lastInboundAt = ContinuousClock.now
                     consecutiveUnknowns = 0
                 case .unknown:
-                    if self.isRecentlyActive(within: .seconds(20)) {
+                    if self.isRecentlyActive(within: .seconds(10)) {
                         consecutiveUnknowns = 0
                         continue
                     }
                     consecutiveUnknowns += 1
-                    if consecutiveUnknowns >= 3 {
-                        HostLog.session.error("Terminal WebSocket ping timed out 3x with no traffic; resetting stale socket")
+                    if consecutiveUnknowns >= 2 {
+                        HostLog.session.error("Terminal liveness unknown 2x with no traffic; resetting stale transport")
                         self.stopSocketOnly()
                         self.onDisconnected?()
                         return
                     }
                 case .dead:
-                    HostLog.session.error("Terminal WebSocket ping failed; tearing down dead socket")
+                    HostLog.session.error("Terminal liveness probe failed; tearing down dead transport")
                     self.stopSocketOnly()
                     self.onDisconnected?()
                     return
@@ -587,6 +717,97 @@ final class TerminalSocket {
         let body: [String: Any] = ["id": id, "type": type, "payload": payload]
         let data = try WireJSON.data(from: body)
         let reply: Data = try await withCheckedThrowingContinuation { continuation in
+            if isOnQuic {
+                guard let stream = quicStream else {
+                    continuation.resume(
+                        throwing: HostError.network(String(localized: "Disconnected from the host."))
+                    )
+                    return
+                }
+                pending[id] = continuation
+                let timeout = Duration.seconds(timeoutSeconds)
+                let started = ContinuousClock.now
+                let framesAtStart = inboundFrameCount
+                let bytesAtStart = inboundByteCount
+                timeoutTasks[id] = Task { @MainActor [weak self] in
+                    var wait = min(timeout, .seconds(5))
+                    var unknownProbes = 0
+                    while true {
+                        try? await Task.sleep(for: wait)
+                        guard let self, !Task.isCancelled, self.pending[id] != nil else { return }
+                        let now = ContinuousClock.now
+                        let quietSince = max(self.lastInboundAt ?? started, started)
+                        let waited = started.duration(to: now)
+                        let silentFor = quietSince.duration(to: now)
+                        // 5 s silent with zero inbound frames: ask the link with
+                        // a 2 s ping instead of waiting out the full timeout.
+                        if self.inboundFrameCount &- framesAtStart == 0, silentFor >= .seconds(5) {
+                            let liveness = await self.probeLinkNow()
+                            guard !Task.isCancelled, self.pending[id] != nil else { return }
+                            if liveness == .dead, self.inboundFrameCount &- framesAtStart == 0 {
+                                unknownProbes = 2
+                            } else if liveness == .unknown, self.inboundFrameCount &- framesAtStart == 0 {
+                                unknownProbes += 1
+                            } else {
+                                unknownProbes = 0
+                            }
+                            if unknownProbes >= 2, self.quicStream === stream {
+                                guard let waiting = self.pending.removeValue(forKey: id) else { return }
+                                self.timeoutTasks.removeValue(forKey: id)
+                                let frames = self.inboundFrameCount &- framesAtStart
+                                let bytes = self.inboundByteCount &- bytesAtStart
+                                HostLog.session.error("Terminal request silent on dead QUIC transport type=\(type, privacy: .public) inboundFrames=\(frames, privacy: .public) inboundBytes=\(bytes, privacy: .public)")
+                                waiting.resume(throwing: HostError.network(String(localized: "The terminal host did not respond. Try again.")))
+                                let wasConnected = self.isConnected
+                                self.stopSocketOnly()
+                                if wasConnected {
+                                    self.onDisconnected?()
+                                }
+                                return
+                            }
+                        }
+                        let verdict = Self.timeoutVerdict(waited: waited, silentFor: silentFor, timeout: timeout)
+                        if case .keepWaiting(let more) = verdict {
+                            wait = min(more, .seconds(5))
+                            continue
+                        }
+                        guard let waiting = self.pending.removeValue(forKey: id) else { return }
+                        self.timeoutTasks.removeValue(forKey: id)
+                        let reset = verdict == .failAndResetSocket
+                        let frames = self.inboundFrameCount &- framesAtStart
+                        let bytes = self.inboundByteCount &- bytesAtStart
+                        HostLog.session.error("Terminal request timed out type=\(type, privacy: .public) waitedMs=\(Int(waited / .milliseconds(1)), privacy: .public) silentMs=\(Int(silentFor / .milliseconds(1)), privacy: .public) inboundFrames=\(frames, privacy: .public) inboundBytes=\(bytes, privacy: .public) resetSocket=\(reset, privacy: .public)")
+                        waiting.resume(throwing: HostError.network(String(localized: "The terminal host did not respond. Try again.")))
+                        if reset, self.quicStream === stream {
+                            let wasConnected = self.isConnected
+                            self.stopSocketOnly()
+                            if wasConnected {
+                                self.onDisconnected?()
+                            }
+                        }
+                        return
+                    }
+                }
+                Task { @MainActor [weak self] in
+                    do {
+                        try await stream.sendText(String(data: data, encoding: .utf8) ?? "")
+                    } catch {
+                        guard let self, self.quicStream === stream else { return }
+                        self.timeoutTasks.removeValue(forKey: id)?.cancel()
+                        let wasConnected = self.isConnected
+                        self.pending.removeValue(forKey: id)?.resume(
+                            throwing: unsentAsNetwork
+                                ? HostError.network(error.localizedDescription)
+                                : TerminalFrameNotSent(message: error.localizedDescription)
+                        )
+                        self.stopSocketOnly()
+                        if wasConnected {
+                            self.onDisconnected?()
+                        }
+                    }
+                }
+                return
+            }
             guard let currentTask = task else {
                 continuation.resume(
                     throwing: HostError.network(String(localized: "Disconnected from the host."))
@@ -599,7 +820,8 @@ final class TerminalSocket {
             let framesAtStart = inboundFrameCount
             let bytesAtStart = inboundByteCount
             timeoutTasks[id] = Task { @MainActor [weak self] in
-                var wait = timeout
+                var wait = min(timeout, .seconds(5))
+                var unknownProbes = 0
                 while true {
                     try? await Task.sleep(for: wait)
                     guard let self, !Task.isCancelled, self.pending[id] != nil else { return }
@@ -608,9 +830,36 @@ final class TerminalSocket {
                     let quietSince = max(lastInbound ?? started, started)
                     let waited = started.duration(to: now)
                     let silentFor = quietSince.duration(to: now)
+                    // 5 s silent with zero inbound frames: probe the socket with
+                    // a 2 s ping rather than waiting the full timeout.
+                    if self.inboundFrameCount &- framesAtStart == 0, silentFor >= .seconds(5) {
+                        let liveness = await self.probeLinkNow()
+                        guard !Task.isCancelled, self.pending[id] != nil else { return }
+                        if liveness == .dead, self.inboundFrameCount &- framesAtStart == 0 {
+                            unknownProbes = 2
+                        } else if liveness == .unknown, self.inboundFrameCount &- framesAtStart == 0 {
+                            unknownProbes += 1
+                        } else {
+                            unknownProbes = 0
+                        }
+                        if unknownProbes >= 2, self.task === currentTask {
+                            guard let waiting = self.pending.removeValue(forKey: id) else { return }
+                            self.timeoutTasks.removeValue(forKey: id)
+                            let frames = self.inboundFrameCount &- framesAtStart
+                            let bytes = self.inboundByteCount &- bytesAtStart
+                            HostLog.session.error("Terminal request silent on dead socket type=\(type, privacy: .public) inboundFrames=\(frames, privacy: .public) inboundBytes=\(bytes, privacy: .public)")
+                            waiting.resume(throwing: HostError.network(String(localized: "The terminal host did not respond. Try again.")))
+                            let wasConnected = self.isConnected
+                            self.stopSocketOnly()
+                            if wasConnected {
+                                self.onDisconnected?()
+                            }
+                            return
+                        }
+                    }
                     let verdict = Self.timeoutVerdict(waited: waited, silentFor: silentFor, timeout: timeout)
                     if case .keepWaiting(let more) = verdict {
-                        wait = more
+                        wait = min(more, .seconds(5))
                         continue
                     }
                     guard let waiting = self.pending.removeValue(forKey: id) else { return }

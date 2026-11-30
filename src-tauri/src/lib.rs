@@ -4233,6 +4233,8 @@ pub fn run() {
             remote::tunnel::commands::tunnel_config_get,
             remote::tunnel::commands::tunnel_config_set,
             remote::tunnel::commands::tunnel_ssh_config_hosts,
+            remote::tunnel::commands::se_relay_deploy,
+            remote::tunnel::commands::se_relay_probe,
             commands::remote_sync_projects,
             commands::list_editor_workspaces,
             commands::parse_code_workspace_file,

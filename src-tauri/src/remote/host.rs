@@ -351,6 +351,8 @@ struct RemoteServer {
     /// Restarts the tunnel provider after its child exits, on this same
     /// listener. Aborted on `stop()`/`Drop`.
     tunnel_supervisor: Option<tokio::task::JoinHandle<()>>,
+    /// In-process reverse QUIC connector for `se-relay` (no child process).
+    tunnel_relay: Option<crate::web::quic_bridge::RelayReverseConnector>,
     /// See [`NEXT_SERVER_INSTANCE`].
     instance: u64,
     /// Polls the machine's LAN address for the listener's lifetime and admits
@@ -825,6 +827,7 @@ impl RemoteServerState {
             tunnel_dead: None,
             tunnel_watchdog: None,
             tunnel_supervisor: None,
+            tunnel_relay: None,
             instance: NEXT_SERVER_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             lan_watchdog: None,
             credential_lease: Some(pending_credential.into_lease()),
@@ -931,6 +934,9 @@ impl RemoteServerState {
                     // Await completion of the abort so the child is reaped
                     // before we proceed (returns Err(Cancelled) — ignored).
                     let _ = handle.await;
+                }
+                if let Some(relay) = server.tunnel_relay.take() {
+                    relay.stop();
                 }
                 // Signal drain, then await the serve task so Axum finishes
                 // flushing before the caller proceeds (e.g. app exit →
@@ -1079,17 +1085,18 @@ impl RemoteServerState {
     /// real cloudflared binary.
     #[cfg(test)]
     pub fn attach_tunnel(&self, url: String, child: Child) -> Result<(), String> {
-        self.attach_tunnel_as(url, child, "cloudflareQuick")
+        self.attach_tunnel_as(url, Some(child), None, "cloudflareQuick")
     }
 
     /// Attach a started tunnel (URL + live child + provider id) to the running server.
     pub fn attach_tunnel_as(
         &self,
         url: String,
-        child: Child,
+        child: Option<Child>,
+        relay: Option<crate::web::quic_bridge::RelayReverseConnector>,
         provider: &str,
     ) -> Result<(), String> {
-        let mut child = Some(child);
+        let mut child = child;
         let parsed_origin = match url::Url::parse(&url) {
             Ok(origin) => origin,
             Err(_) => {
@@ -1125,25 +1132,35 @@ impl RemoteServerState {
             Some(server)
                 if !server.task_finished() && server.credential_lease.as_ref().is_some() =>
             {
-                let child = child.take().expect("child present after take");
-                // The watchdog owns the child: `wait()` for natural exit, then
-                // flag death so the next `status()` poll clears the stale URL.
-                // A dead tunnel is an availability failure, not a leak — keep
-                // the pairing generation so LAN (and a later tunnel retry) still
-                // work. Aborted on `stop()`/`Drop`.
-                let (dead_flag, watchdog) = spawn_tunnel_watchdog(child, provider);
                 server.tunnel_url = Some(public_origin);
                 server.tunnel_provider = Some(provider.to_string());
-                server.tunnel_dead = Some(dead_flag);
-                if let Some(previous) = server.tunnel_watchdog.replace(watchdog) {
-                    previous.abort();
+                if let Some(child) = child.take() {
+                    // The watchdog owns the child: `wait()` for natural exit, then
+                    // flag death so the next `status()` poll clears the stale URL.
+                    let (dead_flag, watchdog) = spawn_tunnel_watchdog(child, provider);
+                    server.tunnel_dead = Some(dead_flag);
+                    if let Some(previous) = server.tunnel_watchdog.replace(watchdog) {
+                        previous.abort();
+                    }
+                } else {
+                    server.tunnel_dead = None;
+                    if let Some(previous) = server.tunnel_watchdog.take() {
+                        previous.abort();
+                    }
                 }
+                if let Some(previous) = server.tunnel_relay.take() {
+                    previous.stop();
+                }
+                server.tunnel_relay = relay;
                 log::info!(target: "se_manager::remote::host", "operation=shared_live_host stable_code=OK");
                 Ok(())
             }
             _ => {
                 if let Some(child) = child.as_mut() {
                     let _ = child.start_kill();
+                }
+                if let Some(relay) = relay {
+                    relay.stop();
                 }
                 drop(slot);
                 self.fail_active_server("attach_race");
@@ -1205,11 +1222,17 @@ impl RemoteServerState {
         &self,
         instance: u64,
         url: &str,
-        mut child: Child,
+        mut child: Option<Child>,
+        relay: Option<crate::web::quic_bridge::RelayReverseConnector>,
         provider: &str,
     ) -> Result<(), TunnelReattachError> {
         let Ok(parsed_origin) = url::Url::parse(url) else {
-            let _ = child.start_kill();
+            if let Some(child) = child.as_mut() {
+                let _ = child.start_kill();
+            }
+            if let Some(relay) = relay {
+                relay.stop();
+            }
             return Err(TunnelReattachError::Rejected);
         };
         let mut slot = self.inner.lock().unwrap();
@@ -1218,7 +1241,12 @@ impl RemoteServerState {
                 && !server.task_finished()
                 && server.credential_lease.is_some()
         }) else {
-            let _ = child.start_kill();
+            if let Some(child) = child.as_mut() {
+                let _ = child.start_kill();
+            }
+            if let Some(relay) = relay {
+                relay.stop();
+            }
             return Err(TunnelReattachError::ServerGone);
         };
         if self
@@ -1226,16 +1254,32 @@ impl RemoteServerState {
             .set_public_origin(parsed_origin.clone())
             .is_err()
         {
-            let _ = child.start_kill();
+            if let Some(child) = child.as_mut() {
+                let _ = child.start_kill();
+            }
+            if let Some(relay) = relay {
+                relay.stop();
+            }
             return Err(TunnelReattachError::Rejected);
         }
-        let (dead_flag, watchdog) = spawn_tunnel_watchdog(child, provider);
         server.tunnel_url = Some(published_origin(parsed_origin));
         server.tunnel_provider = Some(provider.to_string());
-        server.tunnel_dead = Some(dead_flag);
-        if let Some(previous) = server.tunnel_watchdog.replace(watchdog) {
-            previous.abort();
+        if let Some(child) = child.take() {
+            let (dead_flag, watchdog) = spawn_tunnel_watchdog(child, provider);
+            server.tunnel_dead = Some(dead_flag);
+            if let Some(previous) = server.tunnel_watchdog.replace(watchdog) {
+                previous.abort();
+            }
+        } else {
+            server.tunnel_dead = None;
+            if let Some(previous) = server.tunnel_watchdog.take() {
+                previous.abort();
+            }
         }
+        if let Some(previous) = server.tunnel_relay.take() {
+            previous.stop();
+        }
+        server.tunnel_relay = relay;
         Ok(())
     }
 }
@@ -1332,7 +1376,7 @@ async fn run_tunnel_supervisor<F, Fut>(
             return;
         };
         let provider = tunnel.provider.as_str();
-        match state.reattach_tunnel(instance, &tunnel.url, tunnel.child, provider) {
+        match state.reattach_tunnel(instance, &tunnel.url, tunnel.child, tunnel.relay, provider) {
             Ok(()) => {
                 attached_at = tokio::time::Instant::now();
                 log::info!(
@@ -2349,7 +2393,8 @@ mod tests {
                     .map_err(|error| error.to_string())?;
                 Ok(crate::remote::tunnel::StartedTunnel {
                     url: "https://second.trycloudflare.com".to_string(),
-                    child,
+                    child: Some(child),
+                    relay: None,
                     provider: crate::remote::tunnel::TunnelProviderKind::SshReverse,
                 })
             }
@@ -2441,7 +2486,8 @@ mod tests {
             state.reattach_tunnel(
                 stale_instance,
                 "https://late.trycloudflare.com",
-                child,
+                Some(child),
+                None,
                 "sshReverse"
             ),
             Err(TunnelReattachError::ServerGone)

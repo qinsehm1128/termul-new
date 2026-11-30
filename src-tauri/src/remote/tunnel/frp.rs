@@ -62,7 +62,8 @@ pub async fn start_frp_tunnel(
     );
     Ok(StartedTunnel {
         url,
-        child,
+        child: Some(child),
+        relay: None,
         provider: TunnelProviderKind::Frp,
     })
 }

@@ -10,6 +10,7 @@ pub mod cloudflare_named;
 pub mod commands;
 pub mod config;
 pub mod frp;
+pub mod se_relay;
 mod process;
 mod sidecar;
 pub mod ssh_reverse;
@@ -23,7 +24,10 @@ pub use config::{TunnelConfig, TunnelConfigStore, TunnelProviderKind};
 /// A live tunnel: public Origin (no credential fragment) plus the sidecar child.
 pub struct StartedTunnel {
     pub url: String,
-    pub child: Child,
+    /// Provider child process. `None` for the in-process `se-relay` connector.
+    pub child: Option<Child>,
+    /// In-process reverse QUIC connector (only for `se-relay`).
+    pub relay: Option<crate::web::quic_bridge::RelayReverseConnector>,
     pub provider: TunnelProviderKind,
 }
 
@@ -40,7 +44,8 @@ pub async fn start_configured_tunnel(
             let tunnel = cloudflared::start_quick_tunnel(local_port).await?;
             Ok(StartedTunnel {
                 url: tunnel.url,
-                child: tunnel.child,
+                child: Some(tunnel.child),
+                relay: None,
                 provider: TunnelProviderKind::CloudflareQuick,
             })
         }
@@ -50,6 +55,16 @@ pub async fn start_configured_tunnel(
         TunnelProviderKind::Frp => frp::start_frp_tunnel(local_port, config, store).await,
         TunnelProviderKind::SshReverse => {
             ssh_reverse::start_ssh_reverse_tunnel(local_port, config, store).await
+        }
+        TunnelProviderKind::SeRelay => {
+            let url = config.public_origin()?;
+            let connector = se_relay::start_in_process_connector(config, store, local_port).await?;
+            Ok(StartedTunnel {
+                url,
+                child: None,
+                relay: Some(connector),
+                provider: TunnelProviderKind::SeRelay,
+            })
         }
     }
 }

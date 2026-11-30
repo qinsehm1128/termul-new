@@ -14,6 +14,8 @@ use crate::acp::atomic_file;
 /// Default loopback port for named Cloudflare tunnels so the operator can
 /// point a remotely-managed ingress at a stable `http://127.0.0.1:18787`.
 pub const DEFAULT_NAMED_LOCAL_PORT: u16 = 18787;
+/// Default single UDP+TCP port used by standalone `se-relay` deployments.
+pub const DEFAULT_SE_RELAY_PORT: u16 = 8443;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +25,7 @@ pub enum TunnelProviderKind {
     CloudflareNamed,
     Frp,
     SshReverse,
+    SeRelay,
 }
 
 impl TunnelProviderKind {
@@ -33,6 +36,7 @@ impl TunnelProviderKind {
             Self::CloudflareNamed => "cloudflareNamed",
             Self::Frp => "frp",
             Self::SshReverse => "sshReverse",
+            Self::SeRelay => "seRelay",
         }
     }
 }
@@ -74,6 +78,21 @@ pub struct TunnelConfig {
     pub ssh_identity_file: Option<String>,
     #[serde(default)]
     pub ssh_public_https: bool,
+    /// Optional saved Se Manager SSH profile ID for one-click `se-relay` deploy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub se_relay_ssh_profile_id: Option<String>,
+    /// Public UDP/QUIC + TCP fallback port listened on by `se-relay` on the VPS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub se_relay_port: Option<u16>,
+    /// Optional public domain/hostname override (defaults to `ssh_host`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub se_relay_public_hostname: Option<String>,
+    /// Pinned 64-char hex SPKI SHA-256 of the deployed `se-relay` certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub se_relay_spki_sha256: Option<String>,
+    /// Deployed `se-relay` version recorded after successful auto-deploy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub se_relay_deployed_version: Option<String>,
     #[serde(default = "default_desktop_view_enabled")]
     pub desktop_view_enabled: bool,
     #[serde(default)]
@@ -102,6 +121,11 @@ impl Default for TunnelConfig {
             ssh_public_hostname: None,
             ssh_identity_file: None,
             ssh_public_https: false,
+            se_relay_ssh_profile_id: None,
+            se_relay_port: None,
+            se_relay_public_hostname: None,
+            se_relay_spki_sha256: None,
+            se_relay_deployed_version: None,
             desktop_view_enabled: true,
             desktop_control_enabled: false,
         }
@@ -119,7 +143,8 @@ impl TunnelConfig {
             ),
             TunnelProviderKind::CloudflareQuick
             | TunnelProviderKind::Frp
-            | TunnelProviderKind::SshReverse => None,
+            | TunnelProviderKind::SshReverse
+            | TunnelProviderKind::SeRelay => None,
         }
     }
 
@@ -192,6 +217,34 @@ impl TunnelConfig {
                 normalize_public_http_origin(&self.ssh_public_host()?, self.ssh_public_https)?;
                 Ok(())
             }
+            TunnelProviderKind::SeRelay => {
+                let host = self
+                    .ssh_host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Relay SSH host is required".to_string())?;
+                if host.contains('/') || host.contains(' ') {
+                    return Err("Relay SSH host must be a host or IP, not a URL".to_string());
+                }
+                if self.ssh_port == Some(0) {
+                    return Err("SSH port must be 1..=65535".to_string());
+                }
+                let user = self
+                    .ssh_user
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Relay SSH user is required".to_string())?;
+                if user.contains(' ') || user.contains('@') {
+                    return Err("Relay SSH user must be a login name".to_string());
+                }
+                if self.se_relay_port == Some(0) {
+                    return Err("Relay port must be 1..=65535".to_string());
+                }
+                normalize_public_http_origin(&self.se_relay_public_host()?, self.ssh_public_https)?;
+                Ok(())
+            }
         }
     }
 
@@ -234,7 +287,39 @@ impl TunnelConfig {
             TunnelProviderKind::SshReverse => {
                 normalize_public_http_origin(&self.ssh_public_host()?, self.ssh_public_https)
             }
+            TunnelProviderKind::SeRelay => {
+                normalize_public_http_origin(&self.se_relay_public_host()?, self.ssh_public_https)
+            }
         }
+    }
+
+    #[must_use]
+    pub fn effective_se_relay_port(&self) -> u16 {
+        self.se_relay_port
+            .filter(|p| *p > 0)
+            .unwrap_or(DEFAULT_SE_RELAY_PORT)
+    }
+
+    pub fn se_relay_public_host(&self) -> Result<String, String> {
+        let port = self.effective_se_relay_port();
+        if let Some(host) = self
+            .se_relay_public_hostname
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if host.contains("://") || host.contains(':') {
+                return Ok(host.to_string());
+            }
+            return Ok(format!("{host}:{port}"));
+        }
+        let host = self
+            .ssh_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Relay SSH host is required".to_string())?;
+        Ok(format!("{host}:{port}"))
     }
 
     fn ssh_public_host(&self) -> Result<String, String> {
@@ -283,6 +368,12 @@ pub struct TunnelConfigView {
     pub ssh_public_https: bool,
     pub ssh_private_key_set: bool,
     pub ssh_password_set: bool,
+    pub se_relay_ssh_profile_id: Option<String>,
+    pub se_relay_port: Option<u16>,
+    pub se_relay_public_hostname: Option<String>,
+    pub se_relay_spki_sha256: Option<String>,
+    pub se_relay_deployed_version: Option<String>,
+    pub se_relay_secret_set: bool,
 }
 
 /// Partial update from the renderer. `None` on a secret field means "leave as-is";
@@ -327,6 +418,12 @@ pub struct TunnelConfigUpdate {
     pub ssh_private_key: Option<String>,
     #[serde(default)]
     pub ssh_password: Option<String>,
+    #[serde(default)]
+    pub se_relay_ssh_profile_id: Option<String>,
+    #[serde(default)]
+    pub se_relay_port: Option<u16>,
+    #[serde(default)]
+    pub se_relay_public_hostname: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -340,6 +437,9 @@ struct TunnelSecrets {
     ssh_private_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ssh_password: Option<String>,
+    /// Shared 256-bit secret authenticating the Mac host against its deployed `se-relay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    se_relay_secret: Option<String>,
     /// Desktop pairing bearer. Reused while remote access stays wanted.
     /// Never returned to the renderer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,6 +547,9 @@ impl TunnelConfigStore {
         if let Some(https) = update.ssh_public_https {
             config.ssh_public_https = https;
         }
+        config.se_relay_ssh_profile_id = empty_to_none(update.se_relay_ssh_profile_id);
+        config.se_relay_port = update.se_relay_port.filter(|p| *p > 0);
+        config.se_relay_public_hostname = empty_to_none(update.se_relay_public_hostname);
         self.apply_secret_update(
             update.cloudflare_named_token,
             update.frp_token,
@@ -485,7 +588,54 @@ impl TunnelConfigStore {
             ssh_public_https: config.ssh_public_https,
             ssh_private_key_set: token_is_set(secrets.ssh_private_key.as_deref()),
             ssh_password_set: token_is_set(secrets.ssh_password.as_deref()),
+            se_relay_ssh_profile_id: config.se_relay_ssh_profile_id,
+            se_relay_port: config.se_relay_port,
+            se_relay_public_hostname: config.se_relay_public_hostname,
+            se_relay_spki_sha256: config.se_relay_spki_sha256,
+            se_relay_deployed_version: config.se_relay_deployed_version,
+            se_relay_secret_set: token_is_set(secrets.se_relay_secret.as_deref()),
         })
+    }
+
+    pub fn se_relay_secret(&self) -> Result<Option<String>, String> {
+        Ok(empty_to_none(self.load_secrets()?.se_relay_secret))
+    }
+
+    /// Return the persisted 256-bit `se-relay` shared secret or mint and store a new one.
+    pub fn ensure_se_relay_secret(&self) -> Result<String, String> {
+        if let Some(existing) = self.se_relay_secret()? {
+            return Ok(existing);
+        }
+        let mut raw = [0u8; 32];
+        getrandom::getrandom(&mut raw)
+            .map_err(|e| format!("failed to generate se-relay secret: {e}"))?;
+        let secret = hex_encode(&raw);
+        let mut secrets = self.load_secrets()?;
+        secrets.se_relay_secret = Some(secret.clone());
+        write_secrets(&self.secrets_path, &secrets)?;
+        let mut guard = self
+            .secrets
+            .lock()
+            .map_err(|_| "tunnel secret cache is unavailable".to_string())?;
+        *guard = Some(secrets);
+        Ok(secret)
+    }
+
+    /// Persist the deployed `se-relay` certificate SPKI pin and version after SSH deploy.
+    pub fn record_se_relay_deployment(
+        &self,
+        spki_sha256: String,
+        version: String,
+    ) -> Result<TunnelConfig, String> {
+        let _guard = self
+            .config_update
+            .lock()
+            .map_err(|_| "tunnel config lock poisoned".to_string())?;
+        let mut config = self.load()?;
+        config.se_relay_spki_sha256 = empty_to_none(Some(spki_sha256));
+        config.se_relay_deployed_version = empty_to_none(Some(version));
+        self.save(&config)?;
+        Ok(config)
     }
 
     pub fn named_token(&self) -> Result<String, String> {
@@ -591,6 +741,15 @@ fn empty_to_none(value: Option<String>) -> Option<String> {
             Some(trimmed)
         }
     })
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 fn token_is_set(value: Option<&str>) -> bool {
@@ -845,6 +1004,12 @@ mod tests {
             ssh_public_https: false,
             ssh_private_key_set: false,
             ssh_password_set: false,
+            se_relay_ssh_profile_id: None,
+            se_relay_port: None,
+            se_relay_public_hostname: None,
+            se_relay_spki_sha256: None,
+            se_relay_deployed_version: None,
+            se_relay_secret_set: false,
         };
         let json = serde_json::to_string(&view).unwrap();
         assert!(!json.contains("eyJ"));
@@ -887,6 +1052,9 @@ mod tests {
                 ssh_public_https: None,
                 ssh_private_key: None,
                 ssh_password: Some("ssh-pass".to_string()),
+                se_relay_ssh_profile_id: None,
+                se_relay_port: None,
+                se_relay_public_hostname: None,
             })
             .unwrap();
         let view = store.view().unwrap();
@@ -918,4 +1086,90 @@ mod tests {
         store.set_pairing_token(None).unwrap();
         assert_eq!(store.pairing_token().unwrap(), None);
     }
+    #[test]
+    fn se_relay_validation_requires_public_host_or_ssh_host() {
+        let mut config = TunnelConfig {
+            provider: TunnelProviderKind::SeRelay,
+            ..TunnelConfig::default()
+        };
+        assert!(config.validate_for_start().is_err());
+        config.ssh_host = Some("vps.example.com".to_string());
+        config.ssh_user = Some("deploy".to_string());
+        assert!(config.validate_for_start().is_ok());
+        config.se_relay_ssh_profile_id = Some("profile-1".to_string());
+        assert!(config.validate_for_start().is_ok());
+        config.se_relay_port = Some(0);
+        assert!(config.validate_for_start().is_err());
+    }
+
+    #[test]
+    fn se_relay_public_origin_uses_override_and_default_port() {
+        let config = TunnelConfig {
+            provider: TunnelProviderKind::SeRelay,
+            se_relay_public_hostname: Some("https://relay.example.com/".to_string()),
+            ..TunnelConfig::default()
+        };
+        assert_eq!(
+            config.public_origin().unwrap(),
+            "https://relay.example.com",
+            "an explicit https URL keeps its own effective port"
+        );
+        assert_eq!(config.effective_se_relay_port(), DEFAULT_SE_RELAY_PORT);
+        let mut plain = TunnelConfig {
+            provider: TunnelProviderKind::SeRelay,
+            se_relay_public_hostname: Some("relay.example.com".to_string()),
+            ..TunnelConfig::default()
+        };
+        assert_eq!(
+            plain.public_origin().unwrap(),
+            "http://relay.example.com:8443"
+        );
+        plain.se_relay_port = Some(9443);
+        assert_eq!(
+            plain.public_origin().unwrap(),
+            "http://relay.example.com:9443"
+        );
+        let config = TunnelConfig {
+            provider: TunnelProviderKind::SeRelay,
+            ssh_host: Some("203.0.113.9".to_string()),
+            se_relay_port: Some(9443),
+            ..TunnelConfig::default()
+        };
+        assert_eq!(config.public_origin().unwrap(), "http://203.0.113.9:9443");
+    }
+
+    #[test]
+    fn se_relay_secret_is_persisted_once_and_never_exposed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TunnelConfigStore::for_path(dir.path().join("config.json"));
+        let first = store.ensure_se_relay_secret().unwrap();
+        let second = store.ensure_se_relay_secret().unwrap();
+        assert_eq!(first, second, "the secret must be reused, not re-minted");
+        assert_eq!(first.len(), 64, "256-bit secret encoded as lowercase hex");
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let view = store.view().unwrap();
+        assert!(view.se_relay_secret_set);
+        assert!(!serde_json::to_string(&view).unwrap().contains(&first));
+        let secrets = std::fs::read_to_string(dir.path().join("secrets.json")).unwrap();
+        assert!(secrets.contains(&first));
+    }
+
+    #[test]
+    fn se_relay_deployment_metadata_records_spki_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TunnelConfigStore::for_path(dir.path().join("config.json"));
+        let pin = "c".repeat(64);
+        store
+            .record_se_relay_deployment(pin.clone(), "0.1.0".to_string())
+            .unwrap();
+        let reloaded = TunnelConfigStore::for_path(dir.path().join("config.json"))
+            .load()
+            .unwrap();
+        assert_eq!(reloaded.se_relay_spki_sha256.as_deref(), Some(pin.as_str()));
+        assert_eq!(reloaded.se_relay_deployed_version.as_deref(), Some("0.1.0"));
+        let view = store.view().unwrap();
+        assert_eq!(view.se_relay_spki_sha256.as_deref(), Some(pin.as_str()));
+        assert_eq!(view.se_relay_deployed_version.as_deref(), Some("0.1.0"));
+    }
+
 }

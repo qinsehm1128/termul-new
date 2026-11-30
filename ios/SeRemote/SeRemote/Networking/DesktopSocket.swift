@@ -63,8 +63,32 @@ final class DesktopSocket {
     private var visible = false
     private var backgrounded = false
     private var generation = 0
+    /// `se-wire/1` channel 0x05 + unreliable datagrams. When attached and
+    /// connected, control/keyframe JSON and video ride QUIC; pointer moves use
+    /// `0x11` datagrams. Any transport failure falls back to the WebSocket.
+    @ObservationIgnored private var quic: SeQuicTransport?
+    @ObservationIgnored private var quicStream: SeQuicChannelStream?
+    @ObservationIgnored private var isOnQuic = false
+    @ObservationIgnored private var quicReceiveTask: Task<Void, Error>?
+    @ObservationIgnored private var datagramObserver: UUID?
 
     func configure(http: HostHTTP) { self.http = http }
+
+    /// Hand the desktop channel a live QUIC transport. A nil or not-ready
+    /// transport keeps the WebSocket path. A runtime transport loss is handled
+    /// by the QUIC receive loop (which triggers the normal reconnect), so this
+    /// never force-reopens a closing socket.
+    func attachQuic(_ transport: SeQuicTransport?) {
+        quic = transport
+        if transport == nil || transport?.isReady != true {
+            if isOnQuic || quicReceiveTask != nil {
+                disposeQuicChannel()
+                if !visible, state != .revoked {
+                    state = .idle
+                }
+            }
+        }
+    }
 
     /// Whether an owner has asked this socket to stream. `close()` clears it,
     /// and only for this instance: sockets never share lifecycle state.
@@ -204,9 +228,15 @@ final class DesktopSocket {
     }
 
     private func flushPointer() {
-        if let pointer = pointerCoalescer.take() {
-            enqueue(pointer.json)
+        guard let pointer = pointerCoalescer.take() else { return }
+        // High-frequency pointer moves ride QUIC unreliable datagrams (0x11)
+        // when available; everything else stays ordered on the control stream.
+        if isOnQuic, let quic, case .pointer = pointer,
+           let data = try? WireJSON.data(from: pointer.json) {
+            quic.sendDatagramPointer(data)
+            return
         }
+        enqueue(pointer.json)
     }
 
     private func disconnect() {
@@ -229,6 +259,15 @@ final class DesktopSocket {
         sendTask = nil
         heartbeatTask?.cancel()
         heartbeatTask = nil
+        quicReceiveTask?.cancel()
+        quicReceiveTask = nil
+        quicStream?.close()
+        quicStream = nil
+        isOnQuic = false
+        if let datagramObserver {
+            quic?.removeObserver(datagramObserver)
+            self.datagramObserver = nil
+        }
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
         gate = nil
@@ -242,7 +281,13 @@ final class DesktopSocket {
             state = attempt == 0 && image == nil ? .connecting : .reconnecting
             do {
                 try await connect(epoch: epoch)
-                guard generation == epoch, let socket else { return }
+                guard generation == epoch else { return }
+                if isOnQuic {
+                    guard let receiveLoop = quicReceiveTask else { return }
+                    try await receiveLoop.value
+                    return
+                }
+                guard let socket else { return }
                 while !Task.isCancelled, generation == epoch {
                     let message = try await socket.receive()
                     guard generation == epoch else { return }
@@ -313,6 +358,22 @@ final class DesktopSocket {
             selectedDisplay = displays.first(where: \.isPrimary)?.id ?? displays.first?.id
         }
         guard let display = selectedDisplay else { throw HostError.ipc("", "DISPLAY_NOT_FOUND") }
+        // QUIC first on channel 0x05. An access denial from the server is
+        // rethrown; only a transport-level failure falls back to the socket.
+        if let quic, quic.isReady {
+            do {
+                try await connectOverQuic(quic, http: http, display: display, epoch: epoch)
+                return
+            } catch let error as HostError {
+                disposeQuicChannel()
+                throw error
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                HostLog.session.info("Desktop QUIC stream unavailable (\(error.localizedDescription, privacy: .public)); falling back to WebSocket")
+                disposeQuicChannel()
+            }
+        }
         var components = URLComponents(url: http.origin, resolvingAgainstBaseURL: false)
         components?.scheme = http.origin.scheme == "https" ? "wss" : "ws"
         components?.path = "/remote/desktop/stream"
@@ -362,6 +423,115 @@ final class DesktopSocket {
         startStream(display: activeDisplay)
         startHeartbeat(socket: socket, epoch: epoch)
         issue = nil
+    }
+
+    /// Open one `se-wire/1` desktop stream (channel 0x05), authenticate, and
+    /// stream control/keyframe JSON plus binary frames over it. Desktop video
+    /// chunks and pointer moves additionally use QUIC datagrams.
+    private func connectOverQuic(_ transport: SeQuicTransport, http: HostHTTP, display: String, epoch: Int) async throws {
+        let stream = try await transport.openChannel(.desktop)
+        guard generation == epoch else { throw CancellationError() }
+        quicStream = stream
+        isOnQuic = true
+        subscribeDatagrams(transport)
+        let id = UUID().uuidString
+        let auth: [String: Any] = [
+            "id": id,
+            "type": "authenticate",
+            "payload": ["token": http.credentials.bearer ?? ""]
+        ]
+        try await stream.sendText(jsonText(auth))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while true {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else {
+                throw HostError.network(String(localized: "Desktop connection interrupted."))
+            }
+            guard let frame = try await stream.receiveFrame(timeout: remaining) else { continue }
+            guard frame.type == .text, let object = SeWireJSON.object(from: frame.payload) else { continue }
+            if let code = object["code"] as? String {
+                try throwFailure(code: code, capability: object["capability"] as? String)
+            }
+            if object["id"] as? String == id, object["success"] as? Bool == true { break }
+        }
+        guard generation == epoch else { throw CancellationError() }
+        configureFrames(display: display, newStream: true)
+        await frameConfiguration?.value
+        guard generation == epoch else { throw CancellationError() }
+        authenticated = true
+        startStream(display: display)
+        quicReceiveTask = Task { [weak self] in
+            guard let self else { return }
+            try await self.quicReceiveLoop(stream: stream, epoch: epoch)
+        }
+        issue = nil
+    }
+
+    private func quicReceiveLoop(stream: SeQuicChannelStream, epoch: Int) async throws {
+        while !Task.isCancelled, generation == epoch, self.quicStream === stream {
+            let frame: SeWireFrame
+            do {
+                guard let next = try await stream.receiveFrame(timeout: .seconds(3600)) else { continue }
+                frame = next
+            } catch {
+                throw HostError.network(String(localized: "Desktop connection interrupted."))
+            }
+            guard self.quicStream === stream, generation == epoch else { return }
+            switch frame.type {
+            case .binary:
+                frameWorker.submit(frame.payload, generation: frameGeneration)
+            case .text:
+                try await handleControlJSON(frame.payload, epoch: epoch)
+            case .ping:
+                do { try await stream.sendFrame(.pong, payload: frame.payload) }
+                catch { throw HostError.network(String(localized: "Desktop connection interrupted.")) }
+            case .pong:
+                continue
+            case .close:
+                let object = SeWireJSON.object(from: frame.payload)
+                let code = object?["code"] as? String ?? "CLOSED"
+                if code == "DEVICE_REVOKED" {
+                    publishRevocation()
+                    return
+                }
+                throw HostError.ipc(object?["message"] as? String ?? "", code)
+            }
+        }
+    }
+
+    /// Reassembled datagram frames (kind 0x10) go through the same decode
+    /// pipeline as streamed binary frames.
+    private func subscribeDatagrams(_ transport: SeQuicTransport) {
+        if let datagramObserver {
+            transport.removeObserver(datagramObserver)
+        }
+        datagramObserver = transport.observeDatagramFrames { [weak self] data in
+            Task { @MainActor in
+                guard let self, self.isOnQuic, self.authenticated else { return }
+                self.frameWorker.submit(data, generation: self.frameGeneration)
+            }
+        }
+    }
+
+    /// Drop the QUIC channel but leave the socket path (and lifecycle) intact.
+    private func disposeQuicChannel() {
+        quicReceiveTask?.cancel()
+        quicReceiveTask = nil
+        quicStream?.close()
+        quicStream = nil
+        isOnQuic = false
+        if let datagramObserver {
+            quic?.removeObserver(datagramObserver)
+            self.datagramObserver = nil
+        }
+    }
+
+    private func jsonText(_ object: [String: Any]) throws -> String {
+        let data = try WireJSON.data(from: object)
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw HostError.network(String(localized: "Desktop connection interrupted."))
+        }
+        return text
     }
 
     /// Sends `start` plus the first keyframe request. H.264 fields are only
@@ -435,39 +605,46 @@ final class DesktopSocket {
         case .data(let data):
             frameWorker.submit(data, generation: frameGeneration)
         case .string(let text):
-            guard let data = text.data(using: .utf8), let object = try? WireJSON.object(from: data) else { return }
-            switch object["type"] as? String {
-            case "meta":
-                if let list = object["displays"], let bytes = try? JSONSerialization.data(withJSONObject: list),
-                   let parsed = try? JSONDecoder().decode([DesktopDisplay].self, from: bytes) { displays = parsed }
-                // Old hosts omit codec; their stream is always JPEG.
-                let metaCodec = DesktopCodec(wire: object["codec"] as? String)
-                if metaCodec != activeCodec {
-                    activeCodec = metaCodec
-                    if metaCodec == .jpeg { h264Disabled = true }
-                }
-                if let display = object["display"] as? String {
-                    await frameWorker.acknowledge(display, generation: frameGeneration)
-                }
-            case "control_state":
-                controlEnabled = object["enabled"] as? Bool ?? false
-                if !controlEnabled { setControlActive(false) }
-            case "error":
-                let code = object["code"] as? String ?? "CAPTURE_FAILED"
-                let capability = object["capability"] as? String
-                lastServerError = (code, capability)
-                if code == "DEVICE_REVOKED" { publishRevocation(); return }
-                if let failure = HostError.accessFailure(code: code, capability: capability), let http {
-                    failure.publishAccessFailure(origin: http.origin)
-                }
-                issue = DesktopIssue(code: code, capability: capability)
-                setControlActive(false)
-                if !["CONTROL_DISABLED", "INPUT_PERMISSION_REQUIRED"].contains(code), capability != "screen.control" {
-                    state = .idle
-                }
-            default: break
-            }
+            guard let data = text.data(using: .utf8) else { return }
+            try await handleControlJSON(data, epoch: epoch)
         @unknown default: break
+        }
+    }
+
+    /// Control frames shared by the WebSocket and QUIC paths: `meta`,
+    /// `control_state` and `error` are identical JSON either way.
+    private func handleControlJSON(_ data: Data, epoch: Int) async throws {
+        guard let object = try? WireJSON.object(from: data) else { return }
+        switch object["type"] as? String {
+        case "meta":
+            if let list = object["displays"], let bytes = try? JSONSerialization.data(withJSONObject: list),
+               let parsed = try? JSONDecoder().decode([DesktopDisplay].self, from: bytes) { displays = parsed }
+            // Old hosts omit codec; their stream is always JPEG.
+            let metaCodec = DesktopCodec(wire: object["codec"] as? String)
+            if metaCodec != activeCodec {
+                activeCodec = metaCodec
+                if metaCodec == .jpeg { h264Disabled = true }
+            }
+            if let display = object["display"] as? String {
+                await frameWorker.acknowledge(display, generation: frameGeneration)
+            }
+        case "control_state":
+            controlEnabled = object["enabled"] as? Bool ?? false
+            if !controlEnabled { setControlActive(false) }
+        case "error":
+            let code = object["code"] as? String ?? "CAPTURE_FAILED"
+            let capability = object["capability"] as? String
+            lastServerError = (code, capability)
+            if code == "DEVICE_REVOKED" { publishRevocation(); return }
+            if let failure = HostError.accessFailure(code: code, capability: capability), let http {
+                failure.publishAccessFailure(origin: http.origin)
+            }
+            issue = DesktopIssue(code: code, capability: capability)
+            setControlActive(false)
+            if !["CONTROL_DISABLED", "INPUT_PERMISSION_REQUIRED"].contains(code), capability != "screen.control" {
+                state = .idle
+            }
+        default: break
         }
     }
 
@@ -486,7 +663,7 @@ final class DesktopSocket {
     }
 
     private func enqueue(_ object: [String: Any]) {
-        guard authenticated, let socket else { return }
+        guard authenticated else { return }
         // Serialize writes so pointer -> button and modifier down -> key -> up retain their order.
         guard let data = try? WireJSON.data(from: object), let text = String(data: data, encoding: .utf8) else { return }
         let previous = sendTask
@@ -494,6 +671,13 @@ final class DesktopSocket {
         sendTask = Task { [weak self] in
             await previous?.value
             guard !Task.isCancelled, let self, self.generation == epoch else { return }
+            if self.isOnQuic {
+                guard let stream = self.quicStream else { return }
+                do { try await stream.sendText(text) }
+                catch { self.disposeQuicChannel() }
+                return
+            }
+            guard let socket = self.socket else { return }
             do { try await socket.send(.string(text)) }
             catch { socket.cancel(with: .goingAway, reason: nil) }
         }
