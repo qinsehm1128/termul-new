@@ -1,6 +1,7 @@
 {
   "manager": {
     "title": "Plugins",
+    "open": "Open",
     "install": "Install plugin",
     "enable": "Enable",
     "disable": "Disable",
@@ -79,7 +80,8 @@
     "invalid": "The plugin returned an invalid panel. No controls were loaded.",
     "loading": "Loading…",
     "retry": "Retry",
-    "unavailable": "This plugin panel is unavailable."
+    "unavailable": "This plugin panel is unavailable.",
+    "backToPlugins": "All plugins"
   },
   "feedback": {
     "attribution": "Plugin: {{name}}",

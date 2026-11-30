@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { type PluginWebSession, pluginApi } from '../plugin-api'
@@ -14,6 +14,7 @@ interface Props {
   generation: string | null
   available: boolean
   crashed?: boolean
+  backControl?: ReactNode
 }
 
 export function PluginWebView({
@@ -22,7 +23,8 @@ export function PluginWebView({
   title,
   generation,
   available,
-  crashed = false
+  crashed = false,
+  backControl
 }: Props): React.JSX.Element {
   const { t } = useTranslation('plugins')
   const iframe = useRef<HTMLIFrameElement>(null)
@@ -146,9 +148,10 @@ export function PluginWebView({
       aria-label={title}
       aria-busy={state === 'loading'}
     >
-      <header className="flex shrink-0 items-center gap-3 border-b px-4 py-2">
+      <header className="flex shrink-0 items-center gap-2 border-b px-3 py-2 sm:gap-3 sm:px-4">
+        {backControl}
         <h2 className="min-w-0 flex-1 truncate text-sm font-medium">{title}</h2>
-        <span className="text-xs text-muted-foreground" title={t('web.trust')}>
+        <span className="hidden text-xs text-muted-foreground sm:inline" title={t('web.trust')}>
           {t('web.trust')}
         </span>
         <Button

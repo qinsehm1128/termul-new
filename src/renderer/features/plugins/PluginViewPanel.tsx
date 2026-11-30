@@ -3,7 +3,7 @@ import {
   type ViewSnapshot,
   validateActionForView
 } from '@shared/types/plugin.types'
-import { useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { logFrontendError } from '@/lib/log-api'
@@ -16,6 +16,7 @@ import { PluginWebView } from './web/PluginWebView'
 export interface PluginViewPanelProps {
   pluginId: string
   viewId: string
+  backControl?: ReactNode
 }
 
 interface PanelState {

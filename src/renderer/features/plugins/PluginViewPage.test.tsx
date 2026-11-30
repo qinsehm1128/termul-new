@@ -55,6 +55,10 @@ describe('PluginViewPage', () => {
       </MemoryRouter>
     )
     expect(screen.getByTestId('plugin-panel')).toHaveTextContent('org.termul.example:counter')
+    expect(screen.getByRole('link', { name: 'view.backToPlugins' })).toHaveAttribute(
+      'href',
+      '/plugins'
+    )
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 

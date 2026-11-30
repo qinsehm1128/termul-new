@@ -90,7 +90,7 @@ export default function PluginsPage(): React.JSX.Element {
 
   return (
     <div className="flex h-full flex-col overflow-auto bg-background">
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border px-6 py-4">
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-6 sm:py-4">
         <div>
           <div className="flex items-center gap-2">
             <Puzzle size={16} className="text-primary" aria-hidden="true" />
@@ -111,7 +111,7 @@ export default function PluginsPage(): React.JSX.Element {
           )}
         </div>
       </header>
-      <div className="mx-auto w-full max-w-6xl space-y-4 p-6">
+      <div className="mx-auto w-full max-w-6xl space-y-4 p-4 sm:p-6">
         <>
           {!desktop && (
             <p role="status" className="text-sm text-muted-foreground">
@@ -214,6 +214,7 @@ export default function PluginsPage(): React.JSX.Element {
                 <PluginList
                   plugins={filtered}
                   selectedId={selected?.id}
+                  connected={connected}
                   disabled={disabled}
                   manageable={desktop}
                   onSelect={setSelectedId}

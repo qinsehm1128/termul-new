@@ -301,6 +301,14 @@ describe('PluginsPage', () => {
     expect(screen.queryByRole('switch')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'manager.reload' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'manager.uninstall' })).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'manager.open Demo plugin' })).toHaveAttribute(
+      'href',
+      `/plugins/${plugin.id}/views/main`
+    )
+    expect(screen.getByRole('link', { name: 'manager.open Demo panel' })).toHaveAttribute(
+      'href',
+      `/plugins/${plugin.id}/views/main`
+    )
     openTab('contributions')
     expect(screen.getByRole('link', { name: 'Demo panel' })).toHaveAttribute(
       'href',
@@ -310,6 +318,21 @@ describe('PluginsPage', () => {
     for (const action of Object.values(actions)) expect(action).not.toHaveBeenCalled()
     expect(fetch).not.toHaveBeenCalled()
     fetch.mockRestore()
+  })
+
+  it('exposes direct open links in list and detail header without opening Contributions', () => {
+    show()
+    expect(screen.getByRole('link', { name: 'manager.open Demo plugin' })).toHaveAttribute(
+      'href',
+      `/plugins/${plugin.id}/views/main`
+    )
+    expect(screen.getByRole('link', { name: 'manager.open Demo panel' })).toHaveAttribute(
+      'href',
+      `/plugins/${plugin.id}/views/main`
+    )
+    act(() => usePluginsStore.setState({ connected: false }))
+    expect(screen.queryByRole('link', { name: 'manager.open Demo plugin' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'manager.open Demo panel' })).toBeDisabled()
   })
 
   it('selects another plugin and reconciles selection after removal', () => {

@@ -24,7 +24,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { useShallow } from 'zustand/shallow'
 import { CliSessionPanel } from '@/components/cli-sessions/CliSessionPanel'
 import { ListEmptyState, ListRow, ListRowMeta, pathBasename } from '@/components/lists'
@@ -43,11 +43,14 @@ import { ProjectSwitcherDrawer } from '@/features/agent-session/chat/ProjectSwit
 import { ExecutionTargetPicker } from '@/features/agent-session/conversation/ExecutionTargetPicker'
 import { useAcpStore } from '@/features/agent-session/stores/acp-store'
 import { useConversationStore } from '@/features/agent-session/stores/conversation-store'
+import { isPluginExecutable, pluginViewPath } from '@/features/plugins/manager/PluginList'
+import { getPluginViewIcon } from '@/features/plugins/view-icons'
 import { CompanionTerminalGeometryContext } from '@/hooks/use-companion-terminal-geometry'
 import { useOskViewport } from '@/hooks/use-osk-viewport'
 import { logFrontendError } from '@/lib/log-api'
 import { isTauriContext } from '@/lib/tauri-runtime'
 import { cn } from '@/lib/utils'
+import { usePluginsStore } from '@/stores/plugins-store'
 import { useActiveProject, useProjectStore } from '@/stores/project-store'
 import { useTerminalStore } from '@/stores/terminal-store'
 import { getAllLeafPanes, useWorkspaceStore } from '@/stores/workspace-store'
@@ -132,9 +135,23 @@ export function MobileChatShell({
   const osk = useOskViewport()
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState('')
+  const location = useLocation()
   const navigate = useNavigate()
   const activeProject = useActiveProject()
   const projects = useProjectStore((state) => state.projects)
+  const plugins = usePluginsStore((state) => state.plugins)
+  const pluginsConnected = usePluginsStore((state) => state.connected)
+  const activePluginViews = useMemo(
+    () =>
+      plugins.flatMap((plugin) =>
+        isPluginExecutable(plugin, pluginsConnected)
+          ? plugin.manifest.contributes.views.map((view) => ({ plugin, view }))
+          : []
+      ),
+    [plugins, pluginsConnected]
+  )
+  const isPluginRoute =
+    location.pathname === '/plugins' || location.pathname.startsWith('/plugins/')
   const activeGroupName = useProjectStore((state) =>
     state.activeGroupId
       ? (state.groups.find((group) => group.id === state.activeGroupId)?.name ?? null)
@@ -295,9 +312,10 @@ export function MobileChatShell({
 
   const closeOverflow = (): void => setOverflowOpen(false)
 
-  const showPaneChildren = surface === 'chat' || (surface === 'terminal' && terminalTabs.length > 0)
-  const showTerminalEmpty = surface === 'terminal' && terminalTabs.length === 0
-  const showFiles = surface === 'files'
+  const showPaneChildren =
+    isPluginRoute || surface === 'chat' || (surface === 'terminal' && terminalTabs.length > 0)
+  const showTerminalEmpty = !isPluginRoute && surface === 'terminal' && terminalTabs.length === 0
+  const showFiles = !isPluginRoute && surface === 'files'
   const companionGeometry = useMemo(
     () => ({
       surfaceActive: surface === 'terminal',
@@ -530,6 +548,21 @@ export function MobileChatShell({
               >
                 <Puzzle size={16} />
               </OverflowItem>
+              {activePluginViews.map(({ plugin, view }) => {
+                const Icon = getPluginViewIcon(view.icon)
+                return (
+                  <OverflowItem
+                    key={`${plugin.id}/${view.id}`}
+                    label={view.title}
+                    onSelect={() => {
+                      closeOverflow()
+                      navigate(pluginViewPath(plugin.id, view.id))
+                    }}
+                  >
+                    <Icon size={16} />
+                  </OverflowItem>
+                )
+              })}
               {isWeb ? (
                 <>
                   <OverflowItem

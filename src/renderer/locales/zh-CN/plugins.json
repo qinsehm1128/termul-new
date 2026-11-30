@@ -1,6 +1,7 @@
 {
   "manager": {
     "title": "插件",
+    "open": "打开",
     "install": "安装插件",
     "enable": "启用",
     "disable": "停用",
@@ -79,7 +80,8 @@
     "invalid": "插件返回了无效的面板，未加载任何控件。",
     "loading": "正在加载…",
     "retry": "重试",
-    "unavailable": "此插件面板暂不可用。"
+    "unavailable": "此插件面板暂不可用。",
+    "backToPlugins": "返回插件"
   },
   "feedback": {
     "attribution": "插件：{{name}}",

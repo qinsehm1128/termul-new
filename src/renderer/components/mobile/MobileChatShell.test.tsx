@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useConversationStore } from '@/features/agent-session/stores/conversation-store'
+import { usePluginsStore } from '@/stores/plugins-store'
 import { useTerminalStore } from '@/stores/terminal-store'
 import { MobileChatShell } from './MobileChatShell'
 
@@ -553,6 +554,61 @@ describe('MobileChatShell', () => {
     openOverflow()
     fireEvent.click(screen.getByLabelText('Plugins'))
     expect(mockNavigate).toHaveBeenCalledWith('/plugins')
+  })
+
+  it('lists active plugin views in the overflow sheet and keeps plugin routes visible', () => {
+    tauriRef.current = false
+    usePluginsStore.setState({
+      connected: true,
+      plugins: [
+        {
+          id: 'org.qincode.board',
+          desiredEnabled: true,
+          state: 'active',
+          generation: 'g1',
+          sha256: 'a'.repeat(64),
+          lastError: null,
+          manifest: {
+            schemaVersion: 1,
+            id: 'org.qincode.board',
+            name: 'qin-code 看板',
+            version: '0.2.3',
+            abi: { min: 1, max: 1 },
+            services: { provides: [], requires: [] },
+            contributes: {
+              commands: [],
+              configuration: { title: '', properties: {} },
+              views: [
+                {
+                  id: 'qin-board',
+                  title: 'qin-code 看板',
+                  kind: 'web',
+                  entry: 'index.html',
+                  location: 'sidebar',
+                  icon: 'list-checks'
+                }
+              ]
+            }
+          }
+        }
+      ]
+    })
+    try {
+      render(
+        <MemoryRouter initialEntries={['/plugins']}>
+          <MobileChatShell onNewChat={vi.fn()} canNewChat>
+            <div>plugins page body</div>
+          </MobileChatShell>
+        </MemoryRouter>
+      )
+
+      expect(screen.getByText('plugins page body')).toBeVisible()
+      openOverflow()
+      fireEvent.click(screen.getByLabelText('qin-code 看板'))
+      expect(mockNavigate).toHaveBeenCalledWith('/plugins/org.qincode.board/views/qin-board')
+    } finally {
+      usePluginsStore.setState({ plugins: [], connected: false })
+    }
   })
 
   it('navigates to /snapshots from the drawer', () => {

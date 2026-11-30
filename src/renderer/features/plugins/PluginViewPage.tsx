@@ -1,5 +1,6 @@
+import { ArrowLeft } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { useParams } from 'react-router-dom'
+import { Link, useParams } from 'react-router-dom'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { Button } from '@/components/ui/button'
 import { usePluginsStore } from '@/stores/plugins-store'
@@ -14,6 +15,13 @@ export function PluginViewPage(): React.JSX.Element {
         .find((plugin) => plugin.id === pluginId)
         ?.manifest.contributes.views.find((view) => view.id === viewId)?.kind === 'web'
   )
+  const backControl = (
+    <Button asChild variant="ghost" size="icon" className="size-8 shrink-0">
+      <Link to="/plugins" aria-label={t('view.backToPlugins')}>
+        <ArrowLeft size={16} aria-hidden="true" />
+      </Link>
+    </Button>
+  )
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-auto bg-background text-foreground">
@@ -25,21 +33,37 @@ export function PluginViewPage(): React.JSX.Element {
         }
       >
         {pluginId && viewId ? (
-          <ErrorBoundary
-            key={`${pluginId}/${viewId}`}
-            fallback={(_error, retry) => (
-              <div className="flex flex-col gap-3">
-                <p role="alert" className="text-destructive">
-                  {t('errors.generic')}
-                </p>
-                <Button variant="outline" onClick={retry}>
-                  {t('view.retry')}
+          <>
+            {!isWeb ? (
+              <div className="mb-3 flex items-center">
+                <Button asChild variant="ghost" size="sm" className="-ml-2 gap-1.5">
+                  <Link to="/plugins">
+                    <ArrowLeft size={15} aria-hidden="true" />
+                    {t('view.backToPlugins')}
+                  </Link>
                 </Button>
               </div>
-            )}
-          >
-            <PluginViewPanel pluginId={pluginId} viewId={viewId} />
-          </ErrorBoundary>
+            ) : null}
+            <ErrorBoundary
+              key={`${pluginId}/${viewId}`}
+              fallback={(_error, retry) => (
+                <div className="flex flex-col gap-3">
+                  <p role="alert" className="text-destructive">
+                    {t('errors.generic')}
+                  </p>
+                  <Button variant="outline" onClick={retry}>
+                    {t('view.retry')}
+                  </Button>
+                </div>
+              )}
+            >
+              <PluginViewPanel
+                pluginId={pluginId}
+                viewId={viewId}
+                backControl={isWeb ? backControl : undefined}
+              />
+            </ErrorBoundary>
+          </>
         ) : (
           <p role="alert" className="text-destructive">
             {t('view.unavailable')}

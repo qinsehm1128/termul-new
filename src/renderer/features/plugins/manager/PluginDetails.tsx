@@ -1,13 +1,14 @@
 import type { PluginInfo } from '@shared/types/plugin.types'
-import { RefreshCw, ShieldAlert, Trash2, Upload } from 'lucide-react'
+import { ExternalLink, RefreshCw, ShieldAlert, Trash2, Upload } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { Link } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PluginSettingsForm } from '@/features/plugins/PluginSettingsForm'
 import { getPluginViewIcon } from '@/features/plugins/view-icons'
 import { PluginContributions } from './PluginContributions'
-import { lifecyclePending, PluginStatus } from './PluginList'
+import { isPluginExecutable, lifecyclePending, PluginStatus, pluginViewPath } from './PluginList'
 import { PluginProcesses } from './PluginProcesses'
 import { PluginServices } from './PluginServices'
 
@@ -54,21 +55,59 @@ export function PluginDetails({
     [t('manager.packagePath'), t('manager.notExposed')],
     ['SHA-256', plugin.sha256]
   ]
+  const views = plugin.manifest.contributes.views
+  const executable = isPluginExecutable(plugin, connected)
   return (
     <section aria-label={t('manager.details')} className="min-w-0 flex-1">
-      <div className="flex items-start gap-3 border-b border-border p-5">
-        <span className="flex size-11 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/40 text-primary">
-          <Icon size={22} aria-hidden="true" />
-        </span>
-        <div className="min-w-0 space-y-1.5">
-          <h2 className="break-words text-base font-medium">{plugin.manifest.name}</h2>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-muted-foreground">
-              {t('manager.version')} {plugin.manifest.version}
-            </span>
-            <PluginStatus plugin={plugin} />
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border p-4 sm:p-5">
+        <div className="flex min-w-0 items-start gap-3">
+          <span className="flex size-11 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/40 text-primary">
+            <Icon size={22} aria-hidden="true" />
+          </span>
+          <div className="min-w-0 space-y-1.5">
+            <h2 className="break-words text-base font-medium">{plugin.manifest.name}</h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs text-muted-foreground">
+                {t('manager.version')} {plugin.manifest.version}
+              </span>
+              <PluginStatus plugin={plugin} />
+            </div>
           </div>
         </div>
+        {views.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {views.map((view, index) => {
+              const label = views.length === 1 ? t('manager.open') : view.title
+              const ariaLabel = `${t('manager.open')} ${view.title}`
+              return executable ? (
+                <Button
+                  key={view.id}
+                  asChild
+                  size="sm"
+                  variant={index === 0 ? 'default' : 'outline'}
+                >
+                  <Link to={pluginViewPath(plugin.id, view.id)} aria-label={ariaLabel}>
+                    <ExternalLink size={14} aria-hidden="true" />
+                    {label}
+                  </Link>
+                </Button>
+              ) : (
+                <Button
+                  key={view.id}
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled
+                  aria-label={ariaLabel}
+                  title={t('inspector.viewUnavailable')}
+                >
+                  <ExternalLink size={14} aria-hidden="true" />
+                  {label}
+                </Button>
+              )
+            })}
+          </div>
+        ) : null}
       </div>
       <Tabs
         value={tab}

@@ -1,12 +1,23 @@
 import type { PluginInfo } from '@shared/types/plugin.types'
+import { ExternalLink } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
+import { Link } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { getPluginViewIcon } from '@/features/plugins/view-icons'
 import { cn } from '@/lib/utils'
 
 export function lifecyclePending(plugin: PluginInfo): boolean {
   return ['pending', 'activating', 'reloading'].includes(plugin.state)
+}
+
+export function isPluginExecutable(plugin: PluginInfo, connected: boolean): boolean {
+  return connected && plugin.state === 'active' && plugin.desiredEnabled && !!plugin.generation
+}
+
+export function pluginViewPath(pluginId: string, viewId: string): string {
+  return `/plugins/${encodeURIComponent(pluginId)}/views/${encodeURIComponent(viewId)}`
 }
 
 export function PluginStatus({ plugin }: { plugin: PluginInfo }): React.JSX.Element {
@@ -21,6 +32,7 @@ export function PluginStatus({ plugin }: { plugin: PluginInfo }): React.JSX.Elem
 interface PluginListProps {
   plugins: PluginInfo[]
   selectedId?: string
+  connected?: boolean
   disabled: boolean
   /** The browser/phone client can open views but cannot change host state. */
   manageable?: boolean
@@ -31,6 +43,7 @@ interface PluginListProps {
 export function PluginList({
   plugins,
   selectedId,
+  connected = true,
   disabled,
   manageable = true,
   onSelect,
@@ -40,14 +53,16 @@ export function PluginList({
   return (
     <ul aria-label={t('manager.installed')} className="divide-y divide-border/60">
       {plugins.map((plugin) => {
-        const Icon = getPluginViewIcon(
-          plugin.manifest.contributes.views.find((view) => view.location === 'sidebar')?.icon
-        )
+        const primaryView =
+          plugin.manifest.contributes.views.find((view) => view.location === 'sidebar') ??
+          plugin.manifest.contributes.views[0]
+        const Icon = getPluginViewIcon(primaryView?.icon)
         const selected = selectedId === plugin.id
+        const canOpen = Boolean(primaryView) && isPluginExecutable(plugin, connected)
         return (
           <li
             key={plugin.id}
-            className={cn('flex items-center gap-3 pr-4', selected && 'bg-accent/60')}
+            className={cn('flex items-center gap-2 pr-3', selected && 'bg-accent/60')}
           >
             <button
               type="button"
@@ -72,6 +87,17 @@ export function PluginList({
                 </span>
               </span>
             </button>
+            {canOpen && primaryView ? (
+              <Button asChild size="sm" variant={manageable ? 'secondary' : 'default'}>
+                <Link
+                  to={pluginViewPath(plugin.id, primaryView.id)}
+                  aria-label={`${t('manager.open')} ${plugin.manifest.name}`}
+                >
+                  <ExternalLink size={13} aria-hidden="true" />
+                  {t('manager.open')}
+                </Link>
+              </Button>
+            ) : null}
             {manageable ? (
               <Switch
                 checked={plugin.desiredEnabled}
