@@ -153,6 +153,7 @@ export function createChatModel(): ChatModel {
   let pendingInputDelta = ''
   let tools = new Map<string, Extract<ChatItem, { kind: 'tool' }>>()
   let liveTail: ChatItem[] = []
+  const snapshotCache = new Map<number, { rev: number; clone: ChatItem }>()
 
   const touch = <T extends ChatItem>(item: T): T => {
     item.rev = (item.rev || 0) + 1
@@ -588,14 +589,29 @@ export function createChatModel(): ChatModel {
     get state() {
       return s
     },
-    snapshot: () => ({
-      ...s,
-      items: s.items.slice(),
-      permissions: s.permissions.slice(),
-      routes: s.routes.slice(),
-      usage: s.usage ? { ...s.usage } : null,
-      bgTask: s.bgTask ? { ...s.bgTask } : null
-    }),
+    snapshot: () => {
+      const items = s.items.map((it) => {
+        const cached = snapshotCache.get(it.id)
+        if (cached && cached.rev === it.rev) return cached.clone
+        const clone = { ...it } as ChatItem
+        snapshotCache.set(it.id, { rev: it.rev, clone })
+        return clone
+      })
+      if (snapshotCache.size > s.items.length + 64) {
+        const alive = new Set(s.items.map((it) => it.id))
+        for (const id of snapshotCache.keys()) {
+          if (!alive.has(id)) snapshotCache.delete(id)
+        }
+      }
+      return {
+        ...s,
+        items,
+        permissions: s.permissions.slice(),
+        routes: s.routes.slice(),
+        usage: s.usage ? { ...s.usage } : null,
+        bgTask: s.bgTask ? { ...s.bgTask } : null
+      }
+    },
     apply,
     loadHistory,
     clearItems,

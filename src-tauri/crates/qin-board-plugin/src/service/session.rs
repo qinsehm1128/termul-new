@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 use tungstenite::{Message, WebSocket};
 
-const POLL: Duration = Duration::from_millis(40);
+const POLL: Duration = Duration::from_millis(16);
 pub const SERVER_NAME: &str = "qin-board-service";
 
 enum Event {

@@ -234,6 +234,30 @@ describe('qin-board v0.2 core contracts', () => {
     }
   })
 
+  it('produces fresh immutable item references on streaming deltas so React.memo re-renders live', () => {
+    const m = createChatModel()
+    m.addUser('hello')
+    m.apply({ ev: 'message_accepted' })
+    const s0 = m.snapshot()
+    m.apply({ ev: 'text_delta', text: '你' })
+    const s1 = m.snapshot()
+    m.apply({ ev: 'text_delta', text: '好' })
+    const s2 = m.snapshot()
+    m.apply({ ev: 'turn_done' })
+    const s3 = m.snapshot()
+
+    // Untouched historical user message keeps referential equality for React.memo
+    expect(s1.items[0]).toBe(s0.items[0])
+    expect(s2.items[0]).toBe(s1.items[0])
+    // Actively streaming assistant item gets fresh object references on every delta and on turn_done
+    expect(s1.items[1]).not.toBe(s2.items[1])
+    expect(s1.items[1].kind === 'assistant' && s1.items[1].text).toBe('你')
+    expect(s2.items[1].kind === 'assistant' && s2.items[1].text).toBe('你好')
+    expect(s2.items[1].kind === 'assistant' && s2.items[1].streaming).toBe(true)
+    expect(s3.items[1]).not.toBe(s2.items[1])
+    expect(s3.items[1].kind === 'assistant' && s3.items[1].streaming).toBe(false)
+  })
+
   it('builds slash sections for /model and /effort', () => {
     const modelSec = buildSlashSections('/model opus', {
       models: ['claude-opus-4-6', 'gpt-5.4'],
