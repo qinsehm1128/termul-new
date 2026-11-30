@@ -10,6 +10,8 @@ case "$(uname -s)" in
   Linux) library=libqin_board_plugin.so ;;
   *) echo "unsupported platform: $(uname -s)" >&2; exit 1 ;;
 esac
+readonly ui_dist="$target_dir/qin-board/ui-dist"
+CARGO_TARGET_DIR="$target_dir" bunx vite build --config "$crate/vite.config.ts"
 command cargo build --manifest-path src-tauri/Cargo.toml --target-dir "$target_dir" \
   -p qin-board-plugin --release --lib --bins
 triple="$(command rustc -vV | awk '/^host:/ {print $2}')"
@@ -17,6 +19,6 @@ triple="$(command rustc -vV | awk '/^host:/ {print $2}')"
   --manifest "$crate/src/manifest.json" \
   --target "$triple" \
   --native "$target_dir/release/$library" \
-  --ui "$crate/ui" \
+  --ui "$ui_dist" \
   --service "$target_dir/release/qin-board-service" \
   --out "$out"

@@ -1,0 +1,252 @@
+import { describe, expect, it } from 'vitest'
+import { createApi } from '../api'
+import {
+  buildModel,
+  DEFAULT_COMMANDER_CONFIG,
+  isCommander,
+  normalizeCommanderConfig,
+  sessionPresence,
+  shouldKeepHeadlessOnDetach
+} from '../board-model'
+import { createChatModel, groupChatItems } from '../chat-model'
+import { buildSlashSections } from '../slash'
+import type { Transport } from '../transport'
+
+function makeMockTransport() {
+  const listeners = new Map<string, Set<(...args: any[]) => void>>()
+  const sent: Array<{ chan: string; frame: any }> = []
+  const closed: string[] = []
+  const transport: Transport = {
+    state: 'open',
+    detail: null,
+    on(kind, fn) {
+      if (!listeners.has(kind)) listeners.set(kind, new Set())
+      listeners.get(kind)!.add(fn)
+      return () => listeners.get(kind)?.delete(fn)
+    },
+    async start() {},
+    async refetch() {},
+    async reconnectNow() {},
+    async openChan() {
+      return null
+    },
+    closeChan(chan) {
+      closed.push(chan)
+    },
+    send(chan, frame) {
+      sent.push({ chan, frame })
+      const emit = (reply: any) => {
+        queueMicrotask(() => {
+          listeners.get('frame')?.forEach((fn) => fn(chan, reply))
+        })
+      }
+      if (frame.req === 'create_session') {
+        emit({
+          v: 1,
+          reply_to: frame.id,
+          ev: 'attached',
+          session: {
+            session_id: 'ses_cmd_1',
+            title: frame.title,
+            working_dir: frame.working_dir,
+            model: frame.model,
+            status: 'idle'
+          }
+        })
+      } else if (frame.req === 'attach_session') {
+        emit({
+          v: 1,
+          reply_to: frame.id,
+          ev: 'attached',
+          session: { session_id: frame.session_id, status: 'idle' }
+        })
+      } else if (frame.req === 'get_runtime_info') {
+        emit({
+          v: 1,
+          reply_to: frame.id,
+          ev: 'runtime_info',
+          provider: 'anthropic',
+          model: 'claude-opus-4-6',
+          reasoning_effort: 'high',
+          permission_mode: 'auto',
+          routes: [
+            { model: 'claude-opus-4-6', provider: 'anthropic', available: true, detail: 'direct' },
+            { model: 'gpt-5.4', provider: 'openai', available: true, detail: 'direct' }
+          ]
+        })
+      } else {
+        emit({ v: 1, reply_to: frame.id, ev: 'ok' })
+      }
+      return true
+    },
+    async listSlash() {
+      return { skills: [], commands: [] }
+    },
+    dispose() {}
+  }
+  return { transport, sent, closed }
+}
+
+describe('qin-board v0.2 core contracts', () => {
+  it('normalizes commander config safely', () => {
+    expect(normalizeCommanderConfig(null)).toEqual(DEFAULT_COMMANDER_CONFIG)
+    expect(
+      normalizeCommanderConfig({
+        title: '  My Hub ',
+        model: 'claude-opus-4-6',
+        reasoningEffort: 'xhigh',
+        permissionMode: 'ask',
+        workingDir: '/work/termul'
+      })
+    ).toEqual({
+      title: 'My Hub',
+      model: 'claude-opus-4-6',
+      reasoningEffort: 'xhigh',
+      permissionMode: 'ask',
+      workingDir: '/work/termul'
+    })
+  })
+
+  it('pins live commander and classifies presence accurately', () => {
+    const sessions = [
+      {
+        session_id: 'cmd-1',
+        title: 'Hub Commander',
+        working_dir: '/work/a',
+        kind: 'root',
+        role: 'hub-commander',
+        is_commander: true,
+        managed_headless: true,
+        is_headless: true,
+        live: true,
+        attached_clients: 0,
+        last_active_ms: 2000,
+        state: 'idle'
+      },
+      {
+        session_id: 'tui-1',
+        title: 'Frontend',
+        working_dir: '/work/a',
+        kind: 'root',
+        live: true,
+        attached_clients: 1,
+        last_active_ms: 3000,
+        state: 'streaming'
+      },
+      {
+        session_id: 'old-1',
+        title: 'Old Task',
+        working_dir: '/work/b',
+        kind: 'root',
+        live: false,
+        attached_clients: 0,
+        last_active_ms: 1000,
+        state: 'idle'
+      }
+    ]
+    expect(isCommander(sessions[0])).toBe(true)
+    expect(shouldKeepHeadlessOnDetach(sessions[0])).toBe(true)
+    expect(shouldKeepHeadlessOnDetach(sessions[1])).toBe(false)
+    expect(sessionPresence(sessions[0]).label).toBe('无头托管')
+    expect(sessionPresence(sessions[1]).label).toBe('前端在线')
+    expect(sessionPresence(sessions[2]).label).toBe('离线历史')
+
+    const model = buildModel(sessions, { filter: 'all', projectPath: '/work/a' })
+    expect(model.commander?.root.session_id).toBe('cmd-1')
+    expect(model.groups.flatMap((g) => g.cards.map((c) => c.root.session_id))).toEqual(['tui-1', 'old-1'])
+  })
+
+  it('sends full commander config on createSession and keep_headless_on_detach on attach', async () => {
+    const { transport, sent, closed } = makeMockTransport()
+    const api = createApi(transport)
+
+    const cat = await api.listCatalogModels()
+    expect(cat.models).toEqual(['claude-opus-4-6', 'gpt-5.4'])
+    expect(cat.current).toBe('claude-opus-4-6')
+
+    const created = await api.createSession({
+      workingDir: '/work/termul',
+      title: 'Hub Commander',
+      role: 'hub-commander',
+      managedHeadless: true,
+      isCommander: true,
+      model: 'claude-opus-4-6',
+      reasoningEffort: 'high',
+      permissionMode: 'auto'
+    })
+    expect(created.session_id).toBe('ses_cmd_1')
+    const createReq = sent.find((s) => s.frame.req === 'create_session')
+    expect(createReq?.frame).toMatchObject({
+      working_dir: '/work/termul',
+      title: 'Hub Commander',
+      role: 'hub-commander',
+      managed_headless: true,
+      is_commander: true,
+      model: 'claude-opus-4-6',
+      reasoning_effort: 'high',
+      permission_mode: 'auto'
+    })
+    expect(closed).toContain(createReq?.chan)
+
+    await api.openSession('ses_cmd_1', '/work/termul', { keepHeadlessOnDetach: true })
+    const attachReq = sent.find((s) => s.frame.req === 'attach_session')
+    expect(attachReq?.frame.keep_headless_on_detach).toBe(true)
+
+    await api.setModel('ses_cmd_1', 'gpt-5.4')
+    await api.setReasoningEffort('ses_cmd_1', 'xhigh')
+    await api.setPermissionMode('ses_cmd_1', 'ask')
+    expect(sent.map((s) => s.frame.req)).toContain('set_model')
+    expect(sent.map((s) => s.frame.req)).toContain('set_reasoning_effort')
+    expect(sent.map((s) => s.frame.req)).toContain('set_permission_mode')
+  })
+
+  it('groups reasoning and tool calls and tracks runtime metadata in chat model', () => {
+    const m = createChatModel()
+    m.addUser('检查所有项目')
+    m.apply({ ev: 'reasoning_delta', text: '先列出项目' })
+    m.apply({ ev: 'reasoning_done', duration_secs: 2.1 })
+    m.apply({ ev: 'tool_start', call_id: 'c1', name: 'bash' })
+    m.apply({ ev: 'tool_input_delta', call_id: 'c1', delta: '{"command":"ls"}' })
+    m.apply({ ev: 'tool_done', call_id: 'c1', name: 'bash', output: 'ok' })
+    m.apply({ ev: 'text_delta', text: '全部正常。' })
+    m.apply({ ev: 'token_usage', input: 1200, output: 300 })
+    m.apply({
+      ev: 'runtime_info',
+      model: 'claude-opus-4-6',
+      reasoning_effort: 'high',
+      permission_mode: 'auto',
+      routes: []
+    })
+    m.apply({ ev: 'turn_done' })
+
+    const snap = m.snapshot()
+    expect(snap.model).toBe('claude-opus-4-6')
+    expect(snap.effort).toBe('high')
+    expect(snap.permissionMode).toBe('auto')
+    expect(snap.usage).toEqual({ input: 1200, output: 300, cacheRead: undefined })
+
+    const grouped = groupChatItems(snap.items)
+    expect(grouped.map((g) => g.kind)).toEqual(['item', 'activity', 'item'])
+    if (grouped[1].kind === 'activity') {
+      expect(grouped[1].items.map((it) => it.kind)).toEqual(['reasoning', 'tool'])
+    }
+  })
+
+  it('builds slash sections for /model and /effort', () => {
+    const modelSec = buildSlashSections('/model opus', {
+      models: ['claude-opus-4-6', 'gpt-5.4'],
+      currentModel: 'claude-opus-4-6',
+      skills: [],
+      commands: []
+    })
+    expect(modelSec[0].items.map((i) => i.value)).toEqual(['claude-opus-4-6'])
+
+    const effSec = buildSlashSections('/effort hi', {
+      models: [],
+      currentEffort: 'high',
+      skills: [],
+      commands: []
+    })
+    expect(effSec[0].items.some((i) => i.value === 'high')).toBe(true)
+  })
+})

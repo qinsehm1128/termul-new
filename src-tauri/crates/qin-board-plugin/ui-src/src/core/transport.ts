@@ -1,0 +1,414 @@
+import type { ConnectionState, SlashCatalogItem } from './types'
+
+const ENDPOINT_TRIES = 15
+const ENDPOINT_DELAY_MS = 1000
+const BACKOFF_CAP_MS = 10000
+const READY_TIMEOUT_MS = 8000
+const CHAN_OPEN_TIMEOUT_MS = 12000
+const PING_EVERY_MS = 15000
+const SILENCE_LIMIT_MS = 40000
+
+export interface EndpointInfo {
+  port: number
+  token: string
+}
+
+export interface Transport {
+  readonly state: ConnectionState
+  readonly detail: Record<string, unknown> | null
+  on: (kind: 'state' | 'frame' | 'chanClosed' | 'connected', fn: (...args: any[]) => void) => () => void
+  start: () => Promise<void>
+  refetch: () => Promise<void>
+  reconnectNow: () => Promise<void>
+  openChan: (chan: string) => Promise<any>
+  closeChan: (chan: string) => void
+  send: (chan: string, frame: Record<string, unknown>) => boolean
+  listSlash: (workingDir?: string | null) => Promise<{ skills: SlashCatalogItem[]; commands: SlashCatalogItem[] }>
+  dispose: () => void
+}
+
+export function backoffDelay(attempt: number): number {
+  const n = Math.max(0, attempt | 0)
+  return Math.min(1000 * 2 ** n, BACKOFF_CAP_MS)
+}
+
+function validEndpoint(res: any): res is EndpointInfo {
+  return (
+    !!res &&
+    res.ready === true &&
+    Number.isInteger(res.port) &&
+    res.port > 0 &&
+    res.port < 65536 &&
+    typeof res.token === 'string' &&
+    res.token.length > 0 &&
+    res.token.length <= 512
+  )
+}
+
+async function fetchEndpoint(
+  invoke: (cmd: string, args: Record<string, unknown>) => Promise<any>,
+  opts: { tries: number; delayMs: number; isCancelled: () => boolean; sleep: (ms: number) => Promise<void> }
+): Promise<EndpointInfo> {
+  let last = '服务未就绪'
+  for (let i = 0; i < opts.tries; i++) {
+    if (opts.isCancelled()) throw Object.assign(new Error('cancelled'), { cancelled: true })
+    try {
+      const res = await invoke('endpoint', {})
+      if (validEndpoint(res)) return { port: res.port, token: res.token }
+      last = res && res.error ? String(res.error) : '服务未就绪'
+    } catch (error: any) {
+      last = (error && error.message) || String(error)
+    }
+    if (i < opts.tries - 1) await opts.sleep(opts.delayMs)
+  }
+  if (opts.isCancelled()) throw Object.assign(new Error('cancelled'), { cancelled: true })
+  throw Object.assign(new Error(last), { code: 'endpoint_unavailable' })
+}
+
+export function createTransport(deps: {
+  invoke: (cmd: string, args: Record<string, unknown>) => Promise<any>
+  WebSocketImpl?: typeof WebSocket
+}): Transport {
+  const invoke = deps.invoke
+  const WS = deps.WebSocketImpl || window.WebSocket
+  const listeners = {
+    state: new Set<(...args: any[]) => void>(),
+    frame: new Set<(...args: any[]) => void>(),
+    chanClosed: new Set<(...args: any[]) => void>(),
+    connected: new Set<(...args: any[]) => void>()
+  }
+
+  let state: ConnectionState = 'idle'
+  let detail: Record<string, unknown> | null = null
+  let gen = 0
+  let ws: WebSocket | null = null
+  let endpoint: EndpointInfo | null = null
+  let attempt = 0
+  let everConnected = false
+  let backoffTimer: number | null = null
+  let readyTimer: number | null = null
+  let pingTimer: number | null = null
+  let lastSeen = 0
+
+  interface ChanEntry {
+    open: boolean
+    hello: any
+    waiters: Array<{ resolve: (v: any) => void; reject: (e: any) => void }>
+    timer: number | null
+  }
+  const chans = new Map<string, ChanEntry>()
+  const slashWaiters = new Map<
+    string,
+    { resolve: (v: { skills: SlashCatalogItem[]; commands: SlashCatalogItem[] }) => void; timer: number }
+  >()
+  let slashSeq = 0
+
+  const emit = (kind: keyof typeof listeners, ...args: any[]) => {
+    listeners[kind].forEach((fn) => {
+      try {
+        fn(...args)
+      } catch (e) {
+        console.error(e)
+      }
+    })
+  }
+
+  function setState(next: ConnectionState, info?: Record<string, unknown>) {
+    state = next
+    detail = info || null
+    emit('state', state, detail)
+  }
+
+  function clearTimers() {
+    if (backoffTimer != null) {
+      window.clearTimeout(backoffTimer)
+      backoffTimer = null
+    }
+    if (readyTimer != null) {
+      window.clearTimeout(readyTimer)
+      readyTimer = null
+    }
+    if (pingTimer != null) {
+      window.clearTimeout(pingTimer)
+      pingTimer = null
+    }
+  }
+
+  function dropChans(reason: string) {
+    const sList = Array.from(slashWaiters.values())
+    slashWaiters.clear()
+    sList.forEach((w) => {
+      window.clearTimeout(w.timer)
+      w.resolve({ skills: [], commands: [] })
+    })
+    const list = Array.from(chans.entries())
+    chans.clear()
+    list.forEach(([chan, c]) => {
+      if (c.timer != null) window.clearTimeout(c.timer)
+      c.waiters.forEach((w) => w.reject(Object.assign(new Error(reason), { code: 'chan_closed' })))
+      emit('chanClosed', chan, reason, { local: false })
+    })
+  }
+
+  function teardownSocket(reason?: string) {
+    clearTimers()
+    if (ws) {
+      const old = ws
+      ws = null
+      old.onopen = old.onmessage = old.onclose = old.onerror = null
+      try {
+        old.close()
+      } catch {
+        // already closed
+      }
+    }
+    dropChans(reason || '连接已断开')
+  }
+
+  function rawSend(obj: Record<string, unknown>): boolean {
+    if (!ws || ws.readyState !== 1) return false
+    ws.send(JSON.stringify(obj))
+    return true
+  }
+
+  function schedulePing(my: number) {
+    if (pingTimer != null) window.clearTimeout(pingTimer)
+    pingTimer = window.setTimeout(() => {
+      if (my !== gen || state !== 'open') return
+      if (Date.now() - lastSeen > SILENCE_LIMIT_MS) {
+        try {
+          ws?.close()
+        } catch {
+          // noop
+        }
+        return
+      }
+      rawSend({ op: 'ping' })
+      schedulePing(my)
+    }, PING_EVERY_MS)
+  }
+
+  function scheduleReconnect(my: number, reason: string) {
+    if (my !== gen || state === 'disposed') return
+    const delay = backoffDelay(attempt)
+    attempt += 1
+    setState('backoff', { delay, attempt, error: reason })
+    backoffTimer = window.setTimeout(() => {
+      if (my === gen) void connect({ refetch: false })
+    }, delay)
+  }
+
+  function handleMessage(msg: any, my: number) {
+    switch (msg.op) {
+      case 'ready':
+        if (readyTimer != null) {
+          window.clearTimeout(readyTimer)
+          readyTimer = null
+        }
+        attempt = 0
+        setState('open')
+        schedulePing(my)
+        emit('connected', { reconnected: everConnected })
+        everConnected = true
+        break
+      case 'opened': {
+        const c = chans.get(msg.chan)
+        if (!c) return
+        if (c.timer != null) {
+          window.clearTimeout(c.timer)
+          c.timer = null
+        }
+        c.open = true
+        c.hello = msg.hello || null
+        const waiters = c.waiters.splice(0)
+        waiters.forEach((w) => w.resolve(c.hello))
+        break
+      }
+      case 'closed': {
+        const c = chans.get(msg.chan)
+        chans.delete(msg.chan)
+        const reason = msg.reason || '通道已关闭'
+        if (c) {
+          if (c.timer != null) window.clearTimeout(c.timer)
+          c.waiters.forEach((w) => w.reject(Object.assign(new Error(reason), { code: 'chan_closed' })))
+        }
+        emit('chanClosed', msg.chan, reason, { local: false })
+        break
+      }
+      case 'frame':
+        emit('frame', msg.chan, msg.frame)
+        break
+      case 'slash': {
+        const w = slashWaiters.get(msg.id)
+        if (!w) return
+        slashWaiters.delete(msg.id)
+        window.clearTimeout(w.timer)
+        w.resolve({
+          skills: Array.isArray(msg.skills) ? msg.skills : [],
+          commands: Array.isArray(msg.commands) ? msg.commands : []
+        })
+        break
+      }
+      default:
+        break
+    }
+  }
+
+  function openSocket(my: number) {
+    if (!endpoint) return
+    setState('connecting', { attempt })
+    let sock: WebSocket
+    try {
+      sock = new WS(`ws://127.0.0.1:${endpoint.port}/?token=${encodeURIComponent(endpoint.token)}`)
+    } catch (error: any) {
+      scheduleReconnect(my, (error && error.message) || 'WebSocket 创建失败')
+      return
+    }
+    ws = sock
+    readyTimer = window.setTimeout(() => {
+      if (my === gen && state !== 'open') {
+        try {
+          sock.close()
+        } catch {
+          // noop
+        }
+      }
+    }, READY_TIMEOUT_MS)
+    sock.onmessage = (event) => {
+      if (my !== gen) return
+      lastSeen = Date.now()
+      try {
+        const msg = JSON.parse(String(event.data))
+        if (msg && typeof msg === 'object') handleMessage(msg, my)
+      } catch {
+        // ignore malformed frames
+      }
+    }
+    sock.onclose = () => {
+      if (my !== gen || ws !== sock) return
+      ws = null
+      clearTimers()
+      scheduleReconnect(my, '连接已断开')
+      dropChans('连接已断开')
+    }
+    sock.onerror = () => {
+      // onclose follows
+    }
+  }
+
+  async function connect(opts: { refetch: boolean }) {
+    const my = ++gen
+    const fresh = opts.refetch || !endpoint
+    setState(fresh ? 'endpoint' : 'connecting')
+    teardownSocket('重新连接')
+    try {
+      endpoint = await fetchEndpoint(invoke, {
+        tries: fresh ? ENDPOINT_TRIES : 1,
+        delayMs: ENDPOINT_DELAY_MS,
+        isCancelled: () => my !== gen,
+        sleep: (ms) => new Promise((resolve) => window.setTimeout(resolve, ms))
+      })
+    } catch (error: any) {
+      if (my !== gen) return
+      if (fresh) {
+        setState('failed', { error: error.message })
+        return
+      }
+      scheduleReconnect(my, error.message)
+      return
+    }
+    if (my !== gen) return
+    openSocket(my)
+  }
+
+  function openChan(chan: string): Promise<any> {
+    if (state !== 'open') {
+      return Promise.reject(Object.assign(new Error('服务未连接'), { code: 'not_connected' }))
+    }
+    const existing = chans.get(chan)
+    if (existing) {
+      if (existing.open) return Promise.resolve(existing.hello)
+      return new Promise((resolve, reject) => existing.waiters.push({ resolve, reject }))
+    }
+    const entry: ChanEntry = { open: false, hello: null, waiters: [], timer: null }
+    chans.set(chan, entry)
+    return new Promise((resolve, reject) => {
+      entry.waiters.push({ resolve, reject })
+      entry.timer = window.setTimeout(() => {
+        if (chans.get(chan) !== entry || entry.open) return
+        chans.delete(chan)
+        rawSend({ op: 'close', chan })
+        entry.waiters.forEach((w) => w.reject(Object.assign(new Error('连接 qin-code 超时'), { code: 'timeout' })))
+      }, CHAN_OPEN_TIMEOUT_MS)
+      if (!rawSend({ op: 'open', chan })) {
+        if (entry.timer != null) window.clearTimeout(entry.timer)
+        chans.delete(chan)
+        reject(Object.assign(new Error('服务未连接'), { code: 'not_connected' }))
+      }
+    })
+  }
+
+  function closeChan(chan: string) {
+    const existing = chans.get(chan)
+    chans.delete(chan)
+    if (existing) {
+      if (existing.timer != null) window.clearTimeout(existing.timer)
+      existing.waiters.forEach((w) => w.reject(Object.assign(new Error('通道已关闭'), { code: 'chan_closed' })))
+    }
+    rawSend({ op: 'close', chan })
+    emit('chanClosed', chan, '已关闭', { local: true })
+  }
+
+  function listSlash(workingDir?: string | null) {
+    if (state !== 'open') return Promise.resolve({ skills: [], commands: [] })
+    const id = `slash_${++slashSeq}`
+    return new Promise<{ skills: SlashCatalogItem[]; commands: SlashCatalogItem[] }>((resolve) => {
+      const timer = window.setTimeout(() => {
+        slashWaiters.delete(id)
+        resolve({ skills: [], commands: [] })
+      }, 4000)
+      slashWaiters.set(id, { resolve, timer })
+      const payload: Record<string, unknown> = { op: 'slash', id }
+      if (workingDir) payload.working_dir = workingDir
+      if (!rawSend(payload)) {
+        slashWaiters.delete(id)
+        window.clearTimeout(timer)
+        resolve({ skills: [], commands: [] })
+      }
+    })
+  }
+
+  return {
+    get state() {
+      return state
+    },
+    get detail() {
+      return detail
+    },
+    on(kind, fn) {
+      listeners[kind].add(fn)
+      return () => listeners[kind].delete(fn)
+    },
+    start: () => {
+      attempt = 0
+      return connect({ refetch: true })
+    },
+    refetch: () => {
+      attempt = 0
+      return connect({ refetch: true })
+    },
+    reconnectNow: () => {
+      attempt = 0
+      return connect({ refetch: false })
+    },
+    openChan,
+    closeChan,
+    send: (chan, frame) => rawSend({ op: 'send', chan, frame }),
+    listSlash,
+    dispose: () => {
+      gen += 1
+      setState('disposed')
+      teardownSocket('视图已关闭')
+    }
+  }
+}

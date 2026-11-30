@@ -1,0 +1,1030 @@
+import { ArrowLeft, RefreshCw, Search } from 'lucide-react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createApi, isUpgradeError, type ApiClient } from '@qb/core/api'
+import {
+  buildModel,
+  DEFAULT_COMMANDER_CONFIG,
+  isCommander,
+  normalizeCommanderConfig,
+  projectDir,
+  shouldKeepHeadlessOnDetach
+} from '@qb/core/board-model'
+import { createChatModel, type ChatModel, type ChatState } from '@qb/core/chat-model'
+import { createRefresher, type Refresher } from '@qb/core/refresh'
+import { createTransport, type Transport } from '@qb/core/transport'
+import type {
+  BoardPrefs,
+  BoardReply,
+  BoardSession,
+  CommanderConfig,
+  ConnectionState,
+  ModelRouteInfo,
+  PermissionMode,
+  SlashCatalogItem,
+  TodoItem
+} from '@qb/core/types'
+import { cn, errorMessage, relTime } from '@qb/core/utils'
+import { BoardView } from './components/BoardView'
+import { ChatView } from './components/ChatView'
+import { CommanderSettingsDialog } from './components/CommanderSettingsDialog'
+
+const PREFS_KEY = 'qin-board.prefs'
+const BOARD_PERIOD_MS = 10000
+const TODO_PERIOD_MS = 10000
+const BUSY_STATUS = /generat|stream|tool|think|running|busy|working|processing/i
+
+function makeRequestId(): string {
+  return `qin-board-${typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`}`
+}
+
+export function App() {
+  const se = window.se
+  const [standaloneError, setStandaloneError] = useState<string | null>(
+    !se || !se.ready ? '请从 Se 打开此插件视图' : null
+  )
+  const [page, setPage] = useState<'board' | 'chat'>('board')
+  const [connState, setConnState] = useState<ConnectionState>('idle')
+  const [boardData, setBoardData] = useState<BoardReply | null>(null)
+  const [problem, setProblem] = useState<{ kind: string; text?: string | null } | null>({
+    kind: 'connecting',
+    text: '连接中…'
+  })
+  const [lastRefresh, setLastRefresh] = useState<number | null>(null)
+  const [query, setQuery] = useState('')
+  const [projectPath, setProjectPath] = useState<string | null>(null)
+  const [prefs, setPrefs] = useState<BoardPrefs>({
+    dir: null,
+    filter: 'all',
+    todoOpen: true,
+    commander: { ...DEFAULT_COMMANDER_CONFIG }
+  })
+  const [commanderLaunching, setCommanderLaunching] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [toastMsg, setToastMsg] = useState<string | null>(null)
+
+  // Global & session model catalog
+  const [catalogModels, setCatalogModels] = useState<string[]>([])
+  const [catalogRoutes, setCatalogRoutes] = useState<ModelRouteInfo[]>([])
+
+  // Active chat state
+  const [activeSession, setActiveSession] = useState<BoardSession | null>(null)
+  const [linkState, setLinkState] = useState<'idle' | 'attaching' | 'ready' | 'error'>('idle')
+  const [linkError, setLinkError] = useState<string | null>(null)
+  const [chatState, setChatState] = useState<ChatState>(() => createChatModel().snapshot())
+  const [sessionModels, setSessionModels] = useState<string[]>([])
+  const [slashCatalog, setSlashCatalog] = useState<{ skills: SlashCatalogItem[]; commands: SlashCatalogItem[] }>({
+    skills: [],
+    commands: []
+  })
+  const [todos, setTodos] = useState<TodoItem[] | null>(null)
+  const [todoError, setTodoError] = useState<string | null>(null)
+
+  // Mutable refs for async callbacks
+  const disposedRef = useRef(false)
+  const transportRef = useRef<Transport | null>(null)
+  const apiRef = useRef<ApiClient | null>(null)
+  const boardRefresherRef = useRef<Refresher | null>(null)
+  const todoRefresherRef = useRef<Refresher | null>(null)
+  const chatModelRef = useRef<ChatModel>(createChatModel())
+  const chatGenRef = useRef(0)
+  const chatOffRef = useRef<(() => void) | null>(null)
+  const activeSessionRef = useRef<BoardSession | null>(null)
+  const pageRef = useRef<'board' | 'chat'>('board')
+  const followProjectRef = useRef(true)
+  const projectPathRef = useRef<string | null>(null)
+  const prefsRef = useRef<BoardPrefs>(prefs)
+  const prefsRevRef = useRef<number | null>(null)
+  const prefsTimerRef = useRef<number | null>(null)
+  const toastTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    pageRef.current = page
+  }, [page])
+  useEffect(() => {
+    activeSessionRef.current = activeSession
+  }, [activeSession])
+  useEffect(() => {
+    prefsRef.current = prefs
+  }, [prefs])
+  useEffect(() => {
+    projectPathRef.current = projectPath
+  }, [projectPath])
+
+  const notify = useCallback((msg: string) => {
+    setToastMsg(msg)
+    if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current)
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 4500)
+  }, [])
+
+  const syncChatSnapshot = useCallback(() => {
+    setChatState(chatModelRef.current.snapshot())
+  }, [])
+
+  const savePrefs = useCallback(
+    (next: BoardPrefs) => {
+      prefsRef.current = next
+      setPrefs(next)
+      if (!se) return
+      if (prefsTimerRef.current != null) window.clearTimeout(prefsTimerRef.current)
+      prefsTimerRef.current = window.setTimeout(async () => {
+        if (prefsRevRef.current == null || disposedRef.current) return
+        try {
+          const res = await se.storage.set({
+            requestId: makeRequestId(),
+            scope: 'profile',
+            key: PREFS_KEY,
+            value: {
+              dir: prefsRef.current.dir,
+              filter: prefsRef.current.filter,
+              todoOpen: prefsRef.current.todoOpen,
+              commander: prefsRef.current.commander
+            },
+            expectedRevision: prefsRevRef.current
+          })
+          if (res && Number.isSafeInteger(res.revision)) prefsRevRef.current = res.revision!
+        } catch {
+          // ignore storage conflict on concurrent tabs
+        }
+      }, 350)
+    },
+    [se]
+  )
+
+  const refreshCatalogModels = useCallback(async () => {
+    const api = apiRef.current
+    if (!api) return
+    try {
+      const cat = await api.listCatalogModels()
+      if (disposedRef.current) return
+      if (cat.models.length) setCatalogModels((prev) => Array.from(new Set([...cat.models, ...prev])))
+      if (cat.routes.length) setCatalogRoutes(cat.routes)
+    } catch {
+      // daemon may not support stateless list yet
+    }
+  }, [])
+
+  const loadTodosForActive = useCallback(async () => {
+    const api = apiRef.current
+    const s = activeSessionRef.current
+    if (!api || !s) return
+    try {
+      const items = await api.getTodos(s.session_id)
+      if (disposedRef.current || activeSessionRef.current?.session_id !== s.session_id) return
+      setTodos(items)
+      setTodoError(null)
+      setLastRefresh(Date.now())
+    } catch (error) {
+      if (disposedRef.current || activeSessionRef.current?.session_id !== s.session_id) return
+      setTodoError(errorMessage(error))
+    }
+  }, [])
+
+  const loadBoard = useCallback(async () => {
+    const api = apiRef.current
+    if (!api) return
+    try {
+      const reply = await api.listBoard()
+      if (disposedRef.current) return
+      setProblem(null)
+      setLastRefresh(Date.now())
+      setBoardData(reply)
+
+      // Collect seen models from sessions as fallback hints
+      const seenModels = reply.sessions.map((s) => s.model).filter((m): m is string => !!m)
+      if (seenModels.length) {
+        setCatalogModels((prev) => Array.from(new Set([...prev, ...seenModels])))
+      }
+
+      if (followProjectRef.current && projectPathRef.current) {
+        followProjectRef.current = false
+        const m = buildModel(reply.sessions, {
+          filter: prefsRef.current.filter,
+          dir: prefsRef.current.dir,
+          projectPath: projectPathRef.current
+        })
+        const matched = projectDir(m.dirs, projectPathRef.current)
+        if (matched && matched !== prefsRef.current.dir) {
+          savePrefs({ ...prefsRef.current, dir: matched })
+        }
+      }
+
+      if (activeSessionRef.current) {
+        const fresh = reply.sessions.find((s) => s.session_id === activeSessionRef.current?.session_id)
+        if (fresh) setActiveSession(fresh)
+      }
+    } catch (error: any) {
+      if (disposedRef.current) return
+      if (isUpgradeError(error)) setProblem({ kind: 'upgrade', text: null })
+      else if (error?.code === 'not_connected') setProblem({ kind: 'connecting', text: null })
+      else setProblem({ kind: 'qin', text: errorMessage(error) })
+      throw error
+    }
+  }, [savePrefs])
+
+  const leaveChat = useCallback(() => {
+    chatGenRef.current += 1
+    if (chatOffRef.current) {
+      chatOffRef.current()
+      chatOffRef.current = null
+    }
+    const cur = activeSessionRef.current
+    if (cur && apiRef.current) {
+      apiRef.current.closeSession(cur.session_id)
+    }
+    activeSessionRef.current = null
+    setActiveSession(null)
+    setLinkState('idle')
+    setLinkError(null)
+    setTodos(null)
+    setTodoError(null)
+  }, [])
+
+  const attachSession = useCallback(
+    async (session: BoardSession, opts?: { initialApplyConfig?: CommanderConfig }) => {
+      const api = apiRef.current
+      if (!api) return
+      const myGen = ++chatGenRef.current
+      if (chatOffRef.current) {
+        chatOffRef.current()
+        chatOffRef.current = null
+      }
+      const prev = activeSessionRef.current
+      if (prev && prev.session_id !== session.session_id) {
+        api.closeSession(prev.session_id)
+      }
+
+      activeSessionRef.current = session
+      setActiveSession(session)
+      chatModelRef.current = createChatModel()
+      if (session.model) chatModelRef.current.state.model = session.model
+      if (session.permission_mode === 'auto' || session.permission_mode === 'ask') {
+        chatModelRef.current.state.permissionMode = session.permission_mode
+      }
+      if (session.title) chatModelRef.current.state.title = session.title
+      syncChatSnapshot()
+
+      setLinkState('attaching')
+      setLinkError(null)
+      setTodos(null)
+      setTodoError(null)
+      setPage('chat')
+
+      const chan = api.sessionChan(session.session_id)
+      chatOffRef.current = api.onEvents(chan, (frame) => {
+        if (myGen !== chatGenRef.current) return
+        if (chatModelRef.current.apply(frame)) {
+          syncChatSnapshot()
+        }
+        if (frame && (frame.ev === 'turn_done' || frame.ev === 'interrupted')) {
+          void todoRefresherRef.current?.trigger('turn')
+        }
+        if (frame && frame.ev === 'session_close_requested') {
+          setLinkState('error')
+          setLinkError(frame.reason || '会话已关闭')
+        }
+      })
+
+      try {
+        const keepHeadlessOnDetach = shouldKeepHeadlessOnDetach(session)
+        const attached = await api.openSession(session.session_id, session.working_dir || null, {
+          keepHeadlessOnDetach
+        })
+        if (myGen !== chatGenRef.current) return
+        if (attached?.title && !chatModelRef.current.state.title) {
+          chatModelRef.current.state.title = attached.title
+        }
+        if (attached && typeof attached.status === 'string') {
+          chatModelRef.current.state.busy = BUSY_STATUS.test(attached.status)
+        }
+        syncChatSnapshot()
+
+        // Apply initial config fallback if daemon didn't support fields on create_session
+        const initCfg = opts?.initialApplyConfig
+        if (initCfg) {
+          if (initCfg.model && chatModelRef.current.state.model !== initCfg.model) {
+            await api.setModel(session.session_id, initCfg.model).catch(() => {})
+          }
+          if (initCfg.reasoningEffort && initCfg.reasoningEffort !== 'default') {
+            await api.setReasoningEffort(session.session_id, initCfg.reasoningEffort).catch(() => {})
+          }
+          if (initCfg.permissionMode) {
+            await api.setPermissionMode(session.session_id, initCfg.permissionMode).catch(() => {})
+          }
+        }
+
+        const [histRes, modelsRes, runtimeRes, slashRes] = await Promise.allSettled([
+          api.history(session.session_id),
+          api.listModels(session.session_id),
+          api.getRuntimeInfo(session.session_id),
+          api.listSlash(session.working_dir || null)
+        ])
+        if (myGen !== chatGenRef.current) return
+
+        if (histRes.status === 'fulfilled') {
+          chatModelRef.current.loadHistory(histRes.value.messages, { keepLive: true })
+        }
+        if (modelsRes.status === 'fulfilled') {
+          const list = modelsRes.value.models
+          setSessionModels(list)
+          if (list.length) setCatalogModels((prevList) => Array.from(new Set([...list, ...prevList])))
+          if (modelsRes.value.current) chatModelRef.current.state.model = modelsRes.value.current
+        }
+        if (runtimeRes.status === 'fulfilled') {
+          const rt = runtimeRes.value
+          chatModelRef.current.apply({ ev: 'runtime_info', ...rt })
+          if (rt.routes.length) setCatalogRoutes(rt.routes)
+        }
+        if (slashRes.status === 'fulfilled') {
+          setSlashCatalog(slashRes.value)
+        }
+
+        syncChatSnapshot()
+        setLinkState('ready')
+        void todoRefresherRef.current?.sync('enter')
+      } catch (error) {
+        if (myGen !== chatGenRef.current) return
+        setLinkState('error')
+        setLinkError(errorMessage(error))
+      }
+    },
+    [syncChatSnapshot]
+  )
+
+  const openSession = useCallback(
+    (session: BoardSession) => {
+      const full = boardData?.sessions.find((s) => s.session_id === session.session_id) || session
+      void attachSession(full)
+    },
+    [boardData, attachSession]
+  )
+
+  const openCommander = useCallback(
+    async (existing: BoardSession | null) => {
+      if (existing && existing.session_id) {
+        openSession(existing)
+        return
+      }
+      if (commanderLaunching || !apiRef.current) return
+      setCommanderLaunching(true)
+      try {
+        const cfg = prefsRef.current.commander
+        const workingDir = cfg.workingDir || projectPathRef.current || prefsRef.current.dir || null
+        const created = await apiRef.current.createSession({
+          workingDir,
+          title: cfg.title || 'Hub Commander',
+          role: 'hub-commander',
+          managedHeadless: true,
+          isCommander: true,
+          model: cfg.model,
+          reasoningEffort: cfg.reasoningEffort,
+          permissionMode: cfg.permissionMode
+        })
+        if (disposedRef.current) return
+        if (!created || !created.session_id) {
+          notify('启动主总控失败：未返回会话 ID')
+          return
+        }
+        const meta: BoardSession = {
+          session_id: created.session_id,
+          title: created.title || cfg.title || 'Hub Commander',
+          working_dir: created.working_dir || workingDir || '',
+          kind: 'root',
+          role: 'hub-commander',
+          is_commander: true,
+          managed_headless: true,
+          is_headless: true,
+          live: true,
+          state: 'idle',
+          model: cfg.model || created.model || null,
+          permission_mode: cfg.permissionMode
+        }
+        void attachSession(meta, { initialApplyConfig: cfg })
+        void boardRefresherRef.current?.trigger('manual')
+      } catch (error) {
+        if (!disposedRef.current) notify(`启动主总控失败：${errorMessage(error)}`)
+      } finally {
+        if (!disposedRef.current) setCommanderLaunching(false)
+      }
+    },
+    [commanderLaunching, openSession, attachSession, notify]
+  )
+
+  const backToBoard = useCallback(() => {
+    leaveChat()
+    setPage('board')
+    boardRefresherRef.current?.sync('back')
+  }, [leaveChat])
+
+  // Boot host integration
+  useEffect(() => {
+    if (!se || !se.ready) return
+    disposedRef.current = false
+    const cleanups: Array<() => void> = []
+
+    const transport = createTransport({ invoke: (cmd, args) => se.invoke(cmd, args) })
+    const api = createApi(transport)
+    transportRef.current = transport
+    apiRef.current = api
+
+    const boardRefresher = createRefresher({
+      intervalMs: BOARD_PERIOD_MS,
+      isActive: () =>
+        !disposedRef.current &&
+        pageRef.current === 'board' &&
+        document.visibilityState === 'visible' &&
+        transport.state === 'open',
+      load: () => loadBoard()
+    })
+    const todoRefresher = createRefresher({
+      intervalMs: TODO_PERIOD_MS,
+      isActive: () =>
+        !disposedRef.current &&
+        pageRef.current === 'chat' &&
+        document.visibilityState === 'visible' &&
+        transport.state === 'open' &&
+        !!activeSessionRef.current,
+      load: () => loadTodosForActive()
+    })
+    boardRefresherRef.current = boardRefresher
+    todoRefresherRef.current = todoRefresher
+
+    cleanups.push(
+      transport.on('state', (st: ConnectionState, info: any) => {
+        setConnState(st)
+        if (st === 'failed') setProblem({ kind: 'down', text: info?.error || '服务未就绪' })
+        boardRefresher.sync('transport')
+        todoRefresher.sync('transport')
+      })
+    )
+    cleanups.push(
+      transport.on('connected', () => {
+        void refreshCatalogModels()
+        boardRefresher.sync('connected')
+        if (pageRef.current === 'chat' && activeSessionRef.current) {
+          void attachSession(activeSessionRef.current)
+        }
+      })
+    )
+    cleanups.push(
+      transport.on('chanClosed', (chan: string, reason: string, info: any) => {
+        if (info?.local) return
+        const cur = activeSessionRef.current
+        if (cur && chan === api.sessionChan(cur.session_id) && transport.state === 'open') {
+          setLinkState('error')
+          setLinkError(reason || '会话连接断开')
+        }
+      })
+    )
+
+    const onVisibility = () => {
+      boardRefresher.sync('visible')
+      todoRefresher.sync('visible')
+      if (document.visibilityState === 'visible' && transport.state === 'backoff') {
+        void transport.reconnectNow()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    cleanups.push(() => document.removeEventListener('visibilitychange', onVisibility))
+
+    const readProject = async () => {
+      try {
+        const snap = await se.context.snapshot({ scope: 'activeProject' })
+        const next = snap?.context?.activeProject?.path ?? null
+        if (next !== projectPathRef.current) {
+          followProjectRef.current = true
+          setProjectPath(next)
+        }
+      } catch {
+        // optional
+      }
+    }
+
+    const loadPrefs = async () => {
+      try {
+        const res = await se.storage.get({ requestId: makeRequestId(), scope: 'profile', key: PREFS_KEY })
+        if (!res || !Number.isSafeInteger(res.revision)) return
+        prefsRevRef.current = res.revision!
+        const v = res.value as Record<string, unknown> | null
+        if (v && typeof v === 'object') {
+          const loaded: BoardPrefs = {
+            dir: typeof v.dir === 'string' || v.dir === null ? (v.dir as string | null) : null,
+            filter: v.filter === 'active' || v.filter === 'all' ? v.filter : 'all',
+            todoOpen: typeof v.todoOpen === 'boolean' ? v.todoOpen : true,
+            commander: normalizeCommanderConfig(v.commander)
+          }
+          prefsRef.current = loaded
+          setPrefs(loaded)
+        }
+      } catch {
+        prefsRevRef.current = null
+      }
+    }
+
+    ;(async () => {
+      try {
+        await se.ready
+      } catch (error) {
+        if (!disposedRef.current) setStandaloneError(errorMessage(error))
+        return
+      }
+      if (disposedRef.current) return
+
+      try {
+        const theme = await se.theme.get()
+        if (theme?.appearance) document.documentElement.dataset.appearance = theme.appearance
+        cleanups.push(
+          se.theme.onChange((t) => {
+            if (t?.appearance) document.documentElement.dataset.appearance = t.appearance
+          })
+        )
+      } catch {
+        // default dark
+      }
+
+      cleanups.push(
+        se.onInvalidate((ev) => {
+          if (ev?.code && ev.code !== 'PLUGIN_UI_INVALIDATED') {
+            setProblem({ kind: 'revoked', text: '视图已失效，请重新打开' })
+            transport.dispose()
+            return
+          }
+          void transport.refetch()
+        })
+      )
+      cleanups.push(se.onResyncRequired(() => void transport.refetch()))
+      cleanups.push(
+        se.context.onEvent('project', () => {
+          followProjectRef.current = true
+          void readProject()
+        })
+      )
+
+      await loadPrefs()
+      if (disposedRef.current) return
+      await readProject()
+      if (disposedRef.current) return
+      void transport.start()
+    })()
+
+    return () => {
+      disposedRef.current = true
+      boardRefresher.dispose()
+      todoRefresher.dispose()
+      if (chatOffRef.current) chatOffRef.current()
+      if (prefsTimerRef.current != null) window.clearTimeout(prefsTimerRef.current)
+      if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current)
+      transport.dispose()
+      cleanups.forEach((fn) => {
+        try {
+          fn()
+        } catch {
+          // noop
+        }
+      })
+    }
+  }, [se, loadBoard, loadTodosForActive, refreshCatalogModels, attachSession])
+
+  const boardModel = useMemo(
+    () =>
+      boardData
+        ? buildModel(boardData.sessions, {
+            filter: prefs.filter,
+            query,
+            dir: prefs.dir,
+            projectPath
+          })
+        : null,
+    [boardData, prefs.filter, prefs.dir, query, projectPath]
+  )
+
+  const mergedModels = useMemo(
+    () => Array.from(new Set([...sessionModels, ...catalogModels])),
+    [sessionModels, catalogModels]
+  )
+
+  const mergedRoutes = useMemo(
+    () => (chatState.routes.length ? chatState.routes : catalogRoutes),
+    [chatState.routes, catalogRoutes]
+  )
+
+  // Chat actions
+  const handleSend = useCallback(
+    async (text: string) => {
+      const api = apiRef.current
+      const s = activeSessionRef.current
+      if (!api || !s) return
+      const isSoft = chatModelRef.current.state.busy
+      chatModelRef.current.addUser(text, { soft: isSoft })
+      syncChatSnapshot()
+      try {
+        if (isSoft) await api.softInterrupt(s.session_id, text, false)
+        else await api.send(s.session_id, text)
+      } catch (error) {
+        chatModelRef.current.notice(`发送失败：${errorMessage(error)}`, 'error')
+        syncChatSnapshot()
+      }
+    },
+    [syncChatSnapshot]
+  )
+
+  const handleStop = useCallback(async () => {
+    const api = apiRef.current
+    const s = activeSessionRef.current
+    if (!api || !s) return
+    try {
+      await api.cancel(s.session_id)
+    } catch (error) {
+      notify(`停止失败：${errorMessage(error)}`)
+    }
+  }, [notify])
+
+  const handleRespondPermission = useCallback(
+    async (requestId: string, decision: 'allow_once' | 'allow_always' | 'deny') => {
+      const api = apiRef.current
+      const s = activeSessionRef.current
+      if (!api || !s) return
+      chatModelRef.current.resolvePermission(requestId)
+      syncChatSnapshot()
+      try {
+        await api.respondPermission(s.session_id, requestId, decision)
+      } catch (error) {
+        notify(`审批提交失败：${errorMessage(error)}`)
+      }
+    },
+    [syncChatSnapshot, notify]
+  )
+
+  const handleSelectModel = useCallback(
+    async (model: string) => {
+      const api = apiRef.current
+      const s = activeSessionRef.current
+      if (!api || !s) return
+      try {
+        await api.setModel(s.session_id, model)
+        chatModelRef.current.state.model = model
+        syncChatSnapshot()
+        if (isCommander(s)) {
+          savePrefs({ ...prefsRef.current, commander: { ...prefsRef.current.commander, model } })
+        }
+        notify(`已切换模型：${model}`)
+      } catch (error) {
+        notify(`切换模型失败：${errorMessage(error)}`)
+      }
+    },
+    [syncChatSnapshot, savePrefs, notify]
+  )
+
+  const handleSelectEffort = useCallback(
+    async (effort: string) => {
+      const api = apiRef.current
+      const s = activeSessionRef.current
+      if (!api || !s) return
+      try {
+        await api.setReasoningEffort(s.session_id, effort)
+        chatModelRef.current.state.effort = effort
+        syncChatSnapshot()
+        if (isCommander(s)) {
+          savePrefs({
+            ...prefsRef.current,
+            commander: { ...prefsRef.current.commander, reasoningEffort: effort as CommanderConfig['reasoningEffort'] }
+          })
+        }
+        notify(`思考强度已设为：${effort}`)
+      } catch (error) {
+        notify(`设置思考强度失败：${errorMessage(error)}`)
+      }
+    },
+    [syncChatSnapshot, savePrefs, notify]
+  )
+
+  const handleTogglePermission = useCallback(
+    async (mode: PermissionMode) => {
+      const api = apiRef.current
+      const s = activeSessionRef.current
+      if (!api || !s) return
+      chatModelRef.current.state.permissionMode = mode
+      syncChatSnapshot()
+      if (isCommander(s)) {
+        savePrefs({ ...prefsRef.current, commander: { ...prefsRef.current.commander, permissionMode: mode } })
+      }
+      try {
+        await api.setPermissionMode(s.session_id, mode)
+        notify(`权限模式已切换为：${mode === 'auto' ? '自动免审批' : '需人工审批'}`)
+      } catch (error: any) {
+        if (isUpgradeError(error)) {
+          notify(`已保存偏好（${mode === 'auto' ? '自动' : '审批'}），等待守护进程支持热切`)
+        } else {
+          notify(`切换权限模式失败：${errorMessage(error)}`)
+        }
+      }
+    },
+    [syncChatSnapshot, savePrefs, notify]
+  )
+
+  const handleCompact = useCallback(async () => {
+    const api = apiRef.current
+    const s = activeSessionRef.current
+    if (!api || !s) return
+    try {
+      const msg = await api.compact(s.session_id)
+      notify(msg)
+    } catch (error) {
+      notify(`压缩失败：${errorMessage(error)}`)
+    }
+  }, [notify])
+
+  const handleClear = useCallback(async () => {
+    const api = apiRef.current
+    const s = activeSessionRef.current
+    if (!api || !s) return
+    try {
+      await api.clear(s.session_id)
+      chatModelRef.current.clearItems()
+      syncChatSnapshot()
+      notify('已清空对话历史')
+    } catch (error) {
+      notify(`清空失败：${errorMessage(error)}`)
+    }
+  }, [syncChatSnapshot, notify])
+
+  const handleRename = useCallback(async () => {
+    const api = apiRef.current
+    const s = activeSessionRef.current
+    if (!api || !s) return
+    const next = window.prompt('重命名会话', chatModelRef.current.state.title || s.title || '')
+    if (next == null) return
+    try {
+      await api.renameSession(s.session_id, next)
+      chatModelRef.current.state.title = next.trim() || null
+      syncChatSnapshot()
+      notify('会话名称已更新')
+    } catch (error) {
+      notify(`重命名失败：${errorMessage(error)}`)
+    }
+  }, [syncChatSnapshot, notify])
+
+  const handleSaveCommanderConfig = useCallback(
+    async (nextCfg: CommanderConfig) => {
+      savePrefs({ ...prefsRef.current, commander: nextCfg })
+      const api = apiRef.current
+      const liveCmd =
+        (activeSessionRef.current && isCommander(activeSessionRef.current) ? activeSessionRef.current : null) ||
+        boardModel?.commander?.root ||
+        null
+
+      if (api && liveCmd && activeSessionRef.current?.session_id === liveCmd.session_id) {
+        const sid = liveCmd.session_id
+        if (nextCfg.model) {
+          await api.setModel(sid, nextCfg.model).catch(() => {})
+          chatModelRef.current.state.model = nextCfg.model
+        }
+        if (nextCfg.reasoningEffort && nextCfg.reasoningEffort !== 'default') {
+          await api.setReasoningEffort(sid, nextCfg.reasoningEffort).catch(() => {})
+          chatModelRef.current.state.effort = nextCfg.reasoningEffort
+        }
+        await api.setPermissionMode(sid, nextCfg.permissionMode).catch(() => {})
+        chatModelRef.current.state.permissionMode = nextCfg.permissionMode
+        if (nextCfg.title && nextCfg.title !== chatModelRef.current.state.title) {
+          await api.renameSession(sid, nextCfg.title).catch(() => {})
+          chatModelRef.current.state.title = nextCfg.title
+        }
+        syncChatSnapshot()
+        notify('主总控配置已保存并应用')
+      } else {
+        notify('主总控配置已保存')
+      }
+    },
+    [savePrefs, boardModel, syncChatSnapshot, notify]
+  )
+
+  const handleRestartService = useCallback(async () => {
+    if (!se) return
+    notify('正在重启看板服务…')
+    try {
+      await se.invoke('restart-service', {})
+    } catch (error) {
+      notify(`重启失败：${errorMessage(error)}`)
+    }
+    setProblem({ kind: 'connecting', text: '连接中…' })
+    void transportRef.current?.start()
+  }, [se, notify])
+
+  const handleRefresh = useCallback(() => {
+    const tr = transportRef.current
+    if (!tr) return
+    if (tr.state === 'failed') {
+      void tr.start()
+      return
+    }
+    if (tr.state === 'backoff') {
+      void tr.reconnectNow()
+      return
+    }
+    if (pageRef.current === 'board') {
+      void boardRefresherRef.current?.trigger('manual')
+      void refreshCatalogModels()
+    } else if (activeSessionRef.current) {
+      void attachSession(activeSessionRef.current)
+      void todoRefresherRef.current?.trigger('manual')
+    }
+  }, [refreshCatalogModels, attachSession])
+
+  const connBadge = useMemo(() => {
+    if (standaloneError) return { tone: 'fail', text: '未连接宿主' }
+    if (connState === 'disposed') return { tone: 'fail', text: '已失效' }
+    if (connState === 'failed') return { tone: 'fail', text: '服务未就绪' }
+    if (connState === 'open') {
+      if (problem?.kind === 'upgrade') return { tone: 'wait', text: '需要升级' }
+      if (problem?.kind === 'qin') return { tone: 'fail', text: 'qin-code 未运行' }
+      return { tone: 'run', text: '已连接' }
+    }
+    if (connState === 'backoff') return { tone: 'wait', text: '重连中' }
+    return { tone: 'wait', text: '连接中' }
+  }, [standaloneError, connState, problem])
+
+  const activePermissionMode: PermissionMode =
+    chatState.permissionMode ||
+    (activeSession?.permission_mode === 'ask' ? 'ask' : null) ||
+    (activeSession && isCommander(activeSession) ? prefs.commander.permissionMode : 'auto')
+
+  const parentSession = useMemo(() => {
+    if (!activeSession || activeSession.kind !== 'teammate' || !activeSession.parent_session_id) return null
+    return boardData?.sessions.find((s) => s.session_id === activeSession.parent_session_id) || null
+  }, [activeSession, boardData])
+
+  if (standaloneError) {
+    return (
+      <div className="flex h-full w-full items-center justify-center p-6 text-center text-[13px] text-muted-foreground">
+        {standaloneError}
+      </div>
+    )
+  }
+
+  return (
+    <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
+      {/* Top Navigation Bar */}
+      <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border/60 bg-card/65 px-3.5">
+        <div className="flex items-center gap-2.5">
+          {page === 'chat' ? (
+            <button
+              type="button"
+              onClick={backToBoard}
+              className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+              title="返回看板"
+              aria-label="返回看板"
+            >
+              <ArrowLeft className="size-4" />
+            </button>
+          ) : null}
+          <span className="text-[13.5px] font-semibold tracking-tight">qin-code</span>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-secondary/45 px-2 py-0.5 text-[11px] text-muted-foreground">
+            <span
+              className={cn(
+                'inline-block size-1.5 rounded-full',
+                connBadge.tone === 'run'
+                  ? 'bg-[var(--qb-run)]'
+                  : connBadge.tone === 'wait'
+                    ? 'bg-[var(--qb-wait)]'
+                    : 'bg-destructive'
+              )}
+            />
+            <span>{connBadge.text}</span>
+          </span>
+        </div>
+
+        {page === 'board' ? (
+          <div className="flex min-w-0 flex-1 items-center justify-center gap-2">
+            <div className="relative flex w-full max-w-xs items-center">
+              <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
+              <input
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="搜索会话、目录、任务"
+                aria-label="搜索会话"
+                className="h-7 w-full rounded-lg border border-border/70 bg-background/60 pl-8 pr-2.5 text-[12px] text-foreground outline-none placeholder:text-muted-foreground focus:border-primary/60"
+              />
+            </div>
+            <div className="inline-flex rounded-lg border border-border/70 bg-background/50 p-0.5 text-[11.5px]" role="group">
+              <button
+                type="button"
+                aria-pressed={prefs.filter === 'active'}
+                onClick={() => savePrefs({ ...prefs, filter: 'active' })}
+                className={cn(
+                  'rounded-md px-2.5 py-0.5 transition-colors',
+                  prefs.filter === 'active' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'
+                )}
+              >
+                活跃
+              </button>
+              <button
+                type="button"
+                aria-pressed={prefs.filter === 'all'}
+                onClick={() => savePrefs({ ...prefs, filter: 'all' })}
+                className={cn(
+                  'rounded-md px-2.5 py-0.5 transition-colors',
+                  prefs.filter === 'all' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'
+                )}
+              >
+                全部
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex-1" />
+        )}
+
+        <div className="flex items-center gap-2">
+          {lastRefresh ? (
+            <span className="hidden text-[11px] text-muted-foreground sm:inline">{relTime(lastRefresh)}</span>
+          ) : null}
+          <button
+            type="button"
+            onClick={handleRefresh}
+            className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+            title="刷新"
+            aria-label="刷新"
+          >
+            <RefreshCw className="size-3.5" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      {page === 'board' || !activeSession ? (
+        <BoardView
+          model={boardModel}
+          problem={problem}
+          commanderConfig={prefs.commander}
+          commanderLaunching={commanderLaunching}
+          onSelectDir={(dir) => {
+            followProjectRef.current = false
+            savePrefs({ ...prefs, dir })
+          }}
+          onOpenSession={openSession}
+          onOpenCommander={(existing) => void openCommander(existing)}
+          onOpenCommanderSettings={() => {
+            void refreshCatalogModels()
+            setSettingsOpen(true)
+          }}
+          onRestartService={() => void handleRestartService()}
+          onRetry={handleRefresh}
+        />
+      ) : (
+        <ChatView
+          meta={activeSession}
+          chatState={chatState}
+          linkState={linkState}
+          linkError={linkError}
+          models={mergedModels}
+          routes={mergedRoutes}
+          permissionMode={activePermissionMode}
+          skills={slashCatalog.skills}
+          commands={slashCatalog.commands}
+          todos={todos}
+          todoError={todoError}
+          todoOpen={prefs.todoOpen}
+          parentSession={parentSession}
+          onToggleTodo={() => savePrefs({ ...prefs, todoOpen: !prefs.todoOpen })}
+          onOpenParent={openSession}
+          onOpenCommanderSettings={() => {
+            void refreshCatalogModels()
+            setSettingsOpen(true)
+          }}
+          onSend={(text) => void handleSend(text)}
+          onStop={() => void handleStop()}
+          onRespondPermission={(reqId, dec) => void handleRespondPermission(reqId, dec)}
+          onSelectModel={(m) => void handleSelectModel(m)}
+          onSelectEffort={(eff) => void handleSelectEffort(eff)}
+          onTogglePermission={(mode) => void handleTogglePermission(mode)}
+          onCompact={() => void handleCompact()}
+          onClear={() => void handleClear()}
+          onRename={() => void handleRename()}
+        />
+      )}
+
+      {/* Commander Settings Modal */}
+      <CommanderSettingsDialog
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        config={prefs.commander}
+        models={mergedModels}
+        routes={mergedRoutes}
+        hasLiveCommander={!!(boardModel?.commander?.root.live || (activeSession && isCommander(activeSession)))}
+        activeProjectPath={projectPath}
+        onSave={handleSaveCommanderConfig}
+      />
+
+      {/* Toast */}
+      {toastMsg ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-full border border-border bg-popover/95 px-4 py-1.5 text-[12px] text-popover-foreground shadow-xl"
+        >
+          {toastMsg}
+        </div>
+      ) : null}
+    </div>
+  )
+}

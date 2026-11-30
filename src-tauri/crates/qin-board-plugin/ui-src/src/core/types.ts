@@ -1,0 +1,234 @@
+export type ConnectionState =
+  | 'idle'
+  | 'endpoint'
+  | 'connecting'
+  | 'open'
+  | 'backoff'
+  | 'failed'
+  | 'disposed'
+
+export type PermissionMode = 'auto' | 'ask'
+
+export type ReasoningEffort =
+  | 'default'
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+
+export interface BoardSession {
+  session_id: string
+  title?: string | null
+  working_dir?: string | null
+  kind: 'root' | 'teammate' | string
+  parent_session_id?: string | null
+  friendly_name?: string | null
+  role?: string | null
+  state: string
+  live: boolean
+  attached_clients?: number
+  streaming_since_ms?: number | null
+  last_active_ms?: number | null
+  model?: string | null
+  current_task?: string | null
+  todo_done?: number
+  todo_total?: number
+  output_tail?: string | null
+  is_headless?: boolean
+  managed_headless?: boolean
+  is_commander?: boolean
+  permission_mode?: string | null
+}
+
+export interface BoardReply {
+  generated_at_ms?: number
+  sessions: BoardSession[]
+}
+
+export interface TodoItem {
+  id?: string
+  content: string
+  status: 'pending' | 'in_progress' | 'completed' | 'cancelled' | string
+  priority?: string
+}
+
+export interface ModelRouteInfo {
+  model: string
+  provider: string
+  api_method?: string
+  available: boolean
+  detail?: string
+}
+
+export interface RuntimeInfo {
+  session_id?: string
+  provider?: string | null
+  model?: string | null
+  reasoning_effort?: string | null
+  permission_mode?: string | null
+  routes: ModelRouteInfo[]
+}
+
+export interface ModelsCatalog {
+  models: string[]
+  current?: string | null
+  routes: ModelRouteInfo[]
+}
+
+export interface CommanderConfig {
+  title: string
+  model: string | null
+  reasoningEffort: ReasoningEffort
+  permissionMode: PermissionMode
+  workingDir: string | null
+}
+
+export interface BoardPrefs {
+  dir: string | null
+  filter: 'active' | 'all'
+  todoOpen: boolean
+  commander: CommanderConfig
+}
+
+export interface SlashCatalogItem {
+  kind: 'command' | 'skill'
+  name: string
+  description?: string
+  source?: string
+  aliases?: string[]
+  agent?: string
+}
+
+export interface SlashEntry {
+  kind: 'model' | 'effort' | 'permission' | 'action' | 'command' | 'skill'
+  key: string
+  title: string
+  sub?: string
+  badge?: string
+  active?: boolean
+  insert?: string
+  value?: string
+  action?: string
+}
+
+export interface SlashSection {
+  title: string
+  items: SlashEntry[]
+}
+
+export interface PermissionRequestItem {
+  request_id: string
+  tool_name: string
+  description: string
+}
+
+export interface BackgroundTaskItem {
+  taskId: string
+  label: string
+  summary: string
+  percent?: number | null
+}
+
+export interface UsageTotals {
+  input: number
+  output: number
+  cacheRead?: number
+}
+
+export type ChatItem =
+  | {
+      id: number
+      rev: number
+      kind: 'user'
+      text: string
+      pending?: boolean
+      soft?: boolean
+      role?: string | null
+    }
+  | {
+      id: number
+      rev: number
+      kind: 'assistant'
+      text: string
+      streaming: boolean
+    }
+  | {
+      id: number
+      rev: number
+      kind: 'reasoning'
+      text: string
+      done: boolean
+      secs: number | null
+      open: boolean
+    }
+  | {
+      id: number
+      rev: number
+      kind: 'tool'
+      callId: string | null
+      name: string
+      input: string
+      output: string | null
+      error: string | null
+      duration: string | null
+      status: 'pending' | 'running' | 'done' | 'error' | 'stopped'
+      open: boolean
+    }
+  | {
+      id: number
+      rev: number
+      kind: 'data'
+      subtype: string
+      label: string
+      summary: string
+      badge: string
+      meta: string
+      detail: string
+      open: boolean
+    }
+  | {
+      id: number
+      rev: number
+      kind: 'notice'
+      text: string
+      tone: 'info' | 'muted' | 'error'
+    }
+
+export interface SeHostBridge {
+  ready: Promise<void>
+  invoke: (cmd: string, args: Record<string, unknown>) => Promise<any>
+  theme: {
+    get: () => Promise<{ appearance?: 'dark' | 'light' } | null>
+    onChange: (cb: (theme: { appearance?: 'dark' | 'light' } | null) => void) => () => void
+  }
+  storage: {
+    get: (req: { requestId: string; scope: string; key: string }) => Promise<{
+      revision?: number
+      value?: unknown
+    } | null>
+    set: (req: {
+      requestId: string
+      scope: string
+      key: string
+      value: unknown
+      expectedRevision: number
+    }) => Promise<{ revision?: number } | null>
+  }
+  context: {
+    snapshot: (req: { scope: string }) => Promise<{
+      context?: { activeProject?: { path?: string } | null } | null
+    } | null>
+    onEvent: (id: string, cb: () => void) => () => void
+  }
+  onInvalidate: (cb: (ev: { code?: string } | null) => void) => () => void
+  onResyncRequired: (cb: () => void) => () => void
+}
+
+declare global {
+  interface Window {
+    se?: SeHostBridge
+  }
+}
