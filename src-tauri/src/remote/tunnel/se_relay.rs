@@ -357,14 +357,17 @@ fn connect_session(target: &SshTarget) -> Result<Session, String> {
                 passphrase.as_deref().filter(|value| !value.is_empty()),
             )
             .map_err(|error| format!("SSH key authentication failed: {error}"))?,
-        SshAuth::InlineKey { key, passphrase } => session
-            .userauth_pubkey_memory(
-                &target.username,
-                None,
-                key,
-                passphrase.as_deref().filter(|value| !value.is_empty()),
-            )
-            .map_err(|error| format!("SSH inline key authentication failed: {error}"))?,
+        SshAuth::InlineKey { key, passphrase } => {
+            let temp_key = TempKeyFile::write(key)?;
+            session
+                .userauth_pubkey_file(
+                    &target.username,
+                    None,
+                    temp_key.path(),
+                    passphrase.as_deref().filter(|value| !value.is_empty()),
+                )
+                .map_err(|error| format!("SSH inline key authentication failed: {error}"))?;
+        }
         SshAuth::Agent => session
             .userauth_agent(&target.username)
             .map_err(|error| format!("SSH agent authentication failed: {error}"))?,
@@ -375,13 +378,82 @@ fn connect_session(target: &SshTarget) -> Result<Session, String> {
     Ok(session)
 }
 
+/// Ephemeral private-key file used so `ssh2::Session::userauth_pubkey_file`
+/// works identically across macOS/Linux (OpenSSL) and Windows (WinCNG, where
+/// `userauth_pubkey_memory` is unavailable).
+struct TempKeyFile {
+    path: PathBuf,
+    len: usize,
+}
+
+impl TempKeyFile {
+    fn write(key: &str) -> Result<Self, String> {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut last_err = None;
+        for attempt in 0..8u32 {
+            let nonce = uuid::Uuid::new_v4().simple();
+            let path = dir.join(format!("se-relay-key-{pid}-{nonce}-{attempt}.pem"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(mut file) => {
+                    let bytes = key.as_bytes();
+                    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(format!("Failed to write temporary SSH key file: {error}"));
+                    }
+                    return Ok(Self {
+                        path,
+                        len: bytes.len(),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(error);
+                }
+                Err(error) => {
+                    return Err(format!("Failed to create temporary SSH key file: {error}"));
+                }
+            }
+        }
+        Err(format!(
+            "Failed to allocate unique temporary SSH key file: {}",
+            last_err
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "unknown error".to_string())
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempKeyFile {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+                let zeros = vec![0u8; self.len];
+                let _ = file.write_all(&zeros);
+                let _ = file.sync_all();
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Accept-new host-key policy: verify an existing entry, append an unknown one,
 /// and reject a mismatch loudly.
 fn verify_accept_new_host(session: &Session, host: &str, port: u16) -> Result<(), String> {
     let Some((key, key_type)) = session.host_key() else {
         return Ok(());
     };
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
         return Ok(());
     };
     let path = PathBuf::from(home).join(".ssh").join("known_hosts");
@@ -1051,5 +1123,24 @@ mod tests {
         client_ep.close(quinn::VarInt::from_u32(0), b"done");
         connector.stop();
         http_task.abort();
+    }
+
+    #[test]
+    fn temp_key_file_writes_restrictive_mode_and_cleans_up_on_drop() {
+        let key_body =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----\n";
+        let path = {
+            let file = TempKeyFile::write(key_body).expect("temp key file");
+            let p = file.path().to_path_buf();
+            assert_eq!(std::fs::read_to_string(&p).expect("read"), key_body);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&p).expect("meta").permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+            p
+        };
+        assert!(!path.exists(), "temp key file must be removed on drop");
     }
 }

@@ -1153,8 +1153,6 @@ async fn dispatch_relay_stream(
     authority: Arc<RemoteAccessAuthority>,
     http_local_port: u16,
 ) -> Result<(), String> {
-    use tokio::io::AsyncReadExt;
-
     let kind = read_channel_header(&mut recv)
         .await
         .map_err(|error| format!("bad relay channel header: {error}"))?;
