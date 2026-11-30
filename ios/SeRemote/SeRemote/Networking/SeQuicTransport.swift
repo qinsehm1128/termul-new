@@ -87,6 +87,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     private var generation = 0
     private var readyWaiters: [CheckedContinuation<Void, Error>] = []
     private var controlStream: SeQuicStreamCore?
+    private var controlReaderTask: Task<Void, Never>?
     private var livenessTask: Task<Void, Never>?
     private var lastInboundAt: ContinuousClock.Instant?
     private var datagramSequence: UInt32 = 0
@@ -193,11 +194,13 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         let oldGroup = group
         let oldDatagram = datagramConnection
         let streams = Array(openStreams.values)
+        let reader = controlReaderTask
         let liveness = livenessTask
         group = nil
         datagramConnection = nil
         controlStream = nil
         openStreams.removeAll()
+        controlReaderTask = nil
         livenessTask = nil
         let waiters = readyWaiters
         readyWaiters.removeAll()
@@ -206,6 +209,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         reassembler.reset()
         if state != .revoked { state = newState }
         DispatchQueue.global().async {
+            reader?.cancel()
             liveness?.cancel()
             for stream in streams { stream.cancel() }
             oldDatagram?.cancel()
@@ -216,15 +220,16 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     }
 
     private func fail(token: Int, message: String, state newState: State) {
-        let outcome = lock.withLock { () -> (group: NWConnectionGroup?, datagram: NWConnection?, streams: [SeQuicStreamCore], liveness: Task<Void, Never>?,
+        let outcome = lock.withLock { () -> (group: NWConnectionGroup?, datagram: NWConnection?, streams: [SeQuicStreamCore], reader: Task<Void, Never>?, liveness: Task<Void, Never>?,
                                              waiters: [CheckedContinuation<Void, Error>], pings: [CheckedContinuation<Void, Error>])? in
             guard generation == token else { return nil }
-            let captured = (group: group, datagram: datagramConnection, streams: Array(openStreams.values), liveness: livenessTask,
+            let captured = (group: group, datagram: datagramConnection, streams: Array(openStreams.values), reader: controlReaderTask, liveness: livenessTask,
                             waiters: readyWaiters, pings: Array(pendingPings.values))
             group = nil
             datagramConnection = nil
             controlStream = nil
             openStreams.removeAll()
+            controlReaderTask = nil
             livenessTask = nil
             readyWaiters.removeAll()
             pendingPings.removeAll()
@@ -233,6 +238,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             return captured
         }
         guard let tornDown = outcome else { return }
+        tornDown.reader?.cancel()
         tornDown.liveness?.cancel()
         for stream in tornDown.streams { stream.cancel() }
         tornDown.datagram?.cancel()
@@ -448,6 +454,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
                 let type = object["type"] as? String
                 if type == "auth_ok" {
                     touchActivity()
+                    startControlReader(core: core, token: token)
                     startLiveness(core: core, token: token)
                     emit(.authOk)
                     return
@@ -465,6 +472,35 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
                 continue
             }
         }
+    }
+
+    /// Continuously drain frames on the authenticated control stream so
+    /// server `Pong` replies, inbound `Ping` probes, and `DEVICE_REVOKED`
+    /// close notices are delivered promptly.
+    private func startControlReader(core: SeQuicStreamCore, token: Int) {
+        let previous: Task<Void, Never>? = lock.withLock {
+            let old = controlReaderTask
+            controlReaderTask = nil
+            return old
+        }
+        previous?.cancel()
+        let task = Task { [weak self] in
+            for await frame in core.frames {
+                guard let self, !Task.isCancelled else { return }
+                guard self.currentGeneration() == token else { return }
+                self.handleControlFrame(frame, from: core)
+            }
+            guard let self, !Task.isCancelled else { return }
+            if self.currentGeneration() == token {
+                self.fail(token: token, message: "control stream closed", state: .failed("control stream closed"))
+            }
+        }
+        let installed: Bool = lock.withLock {
+            guard generation == token else { return false }
+            controlReaderTask = task
+            return true
+        }
+        if !installed { task.cancel() }
     }
 
     /// 10 s ping / 2 s pong watchdog on the control stream.
@@ -538,7 +574,8 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
                 group.cancelAll()
             } catch {
                 group.cancelAll()
-                lock.withLock { _ = pendingPings.removeValue(forKey: nonce) }
+                let pending = lock.withLock { pendingPings.removeValue(forKey: nonce) }
+                pending?.resume(throwing: error)
                 throw error
             }
         }

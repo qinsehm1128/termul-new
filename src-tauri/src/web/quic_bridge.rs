@@ -601,11 +601,23 @@ async fn handle_http_rpc(
         }
     }
 
+    let normalized_path = if meta.path.starts_with('/') {
+        meta.path.clone()
+    } else {
+        format!("/{}", meta.path)
+    };
     let mut builder = axum::http::Request::builder()
         .method(meta.method.as_str())
-        .uri(meta.path.as_str());
+        .uri(normalized_path.as_str());
+    let mut has_host = false;
     for (key, value) in &meta.headers {
+        if key.eq_ignore_ascii_case("host") {
+            has_host = true;
+        }
         builder = builder.header(key.as_str(), value.as_str());
+    }
+    if !has_host {
+        builder = builder.header("host", format!("127.0.0.1:{}", ctx.http_port));
     }
     let _ = &session;
     let mut request = builder
@@ -679,36 +691,46 @@ async fn handle_ws_bridge(
         }
         return Err("channel opened before authentication".to_string());
     };
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
+
     let url = format!("ws://127.0.0.1:{}{}", ctx.http_port, path);
-    let mut builder = tokio_tungstenite::tungstenite::http::Request::builder()
-        .uri(url.as_str())
-        .header("origin", format!("http://127.0.0.1:{}", ctx.http_port))
-        .header("authorization", format!("Bearer {}", session.token));
-    for subprotocol in subprotocols {
-        builder = builder.header("sec-websocket-protocol", *subprotocol);
-    }
-    let request = builder
-        .body(())
+    let mut request = url
+        .into_client_request()
         .map_err(|error| format!("ws bridge request build failed: {error}"))?;
+    let origin_value = HeaderValue::from_str(&format!("http://127.0.0.1:{}", ctx.http_port))
+        .map_err(|error| format!("ws bridge origin header failed: {error}"))?;
+    request
+        .headers_mut()
+        .insert(HeaderName::from_static("origin"), origin_value);
+    let auth_value = HeaderValue::from_str(&format!("Bearer {}", session.token))
+        .map_err(|error| format!("ws bridge auth header failed: {error}"))?;
+    request
+        .headers_mut()
+        .insert(HeaderName::from_static("authorization"), auth_value);
+    for subprotocol in subprotocols {
+        if let Ok(value) = HeaderValue::from_str(subprotocol) {
+            request
+                .headers_mut()
+                .append(HeaderName::from_static("sec-websocket-protocol"), value);
+        }
+    }
     let (ws_stream, _response) = tokio_tungstenite::connect_async(request)
         .await
-        .map_err(|error| format!("ws bridge connect failed: {error}"))?;
-
-    // The ACP/terminal protocols authenticate in their first JSON frame; the
-    // Authorization header already covered admission, and this frame keeps
-    // first-frame-authenticated handlers satisfied as well.
-    let auth_frame = serde_json::json!({
-        "id": "se-quic-bridge-auth",
-        "type": "authenticate",
-        "payload": { "token": session.token },
-    });
-    let mut ws_stream = ws_stream;
-    ws_stream
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            auth_frame.to_string().into(),
-        ))
-        .await
-        .map_err(|error| format!("ws bridge authenticate failed: {error}"))?;
+        .map_err(|error| {
+            warn!(
+                target: "se_manager::web::quic_bridge",
+                path = path,
+                %error,
+                "QUIC WS bridge local connect failed"
+            );
+            format!("ws bridge connect failed: {error}")
+        })?;
+    info!(
+        target: "se_manager::web::quic_bridge",
+        path = path,
+        "QUIC channel bridged to local WebSocket"
+    );
 
     pump_ws_quic(send, recv, ws_stream, ctx, input_rx).await
 }

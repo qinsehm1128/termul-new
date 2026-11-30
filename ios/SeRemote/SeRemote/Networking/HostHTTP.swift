@@ -169,8 +169,8 @@ struct HostHTTP: Sendable {
     }
 
     private func requestPath(_ path: String, query: [String: String]) -> String {
-        guard !query.isEmpty else { return path }
         let normalized = path.hasPrefix("/") ? path : "/\(path)"
+        guard !query.isEmpty else { return normalized }
         var components = URLComponents()
         components.path = normalized
         components.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
