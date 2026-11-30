@@ -44,6 +44,11 @@ import { AgentLauncher } from '@/features/agent-session/agents/AgentLauncher'
 import { ConversationSidebar } from '@/features/agent-session/conversation/ConversationSidebar'
 import { useAcpStore } from '@/features/agent-session/stores/acp-store'
 import { useConversationStore } from '@/features/agent-session/stores/conversation-store'
+import {
+  PluginWebViewKeepAliveLayer,
+  PluginWebViewKeepAliveProvider,
+  useHasActiveKeptPluginWebView
+} from '@/features/plugins/web/PluginWebViewKeepAlive'
 import { closeQuickTab, isQuickTerminalPath } from '@/features/quick-terminal/quick-tab-close'
 import { useQuickTerminalStore } from '@/features/quick-terminal/quick-terminal-store'
 import {
@@ -2373,7 +2378,8 @@ export default function WorkspaceLayout(): React.JSX.Element {
   }
 
   const workspaceMain = (
-    <>
+    <PluginWebViewKeepAliveProvider>
+      <PluginWebViewKeepAliveLayer />
       {activeSSHProfile ? (
         <Suspense fallback={<ShellSkeleton />}>
           <SSHWorkspace profile={sshProfileWithPassword!} conn={sshConn} />
@@ -2442,19 +2448,12 @@ export default function WorkspaceLayout(): React.JSX.Element {
               </motion.div>
             </>
           ) : (
-            <>
-              {isQuickTerminalRoute ? <TerminalSwitcherBar /> : null}
-              <div className="relative flex-1 overflow-hidden bg-background">
-                <div className="h-full w-full">
-                  <Outlet />
-                </div>
-              </div>
-            </>
+            <NonWorkspaceOutlet isQuickTerminalRoute={isQuickTerminalRoute} />
           )}
           {!isMobileWebShell && <StatusBar project={activeProject} />}
         </>
       )}
-    </>
+    </PluginWebViewKeepAliveProvider>
   )
 
   const appModals = (
@@ -2982,5 +2981,25 @@ export default function WorkspaceLayout(): React.JSX.Element {
       {/* Modals */}
       {appModals}
     </div>
+  )
+}
+
+function NonWorkspaceOutlet({
+  isQuickTerminalRoute
+}: {
+  isQuickTerminalRoute: boolean
+}): React.JSX.Element {
+  const keptWebViewActive = useHasActiveKeptPluginWebView()
+  return (
+    <>
+      {isQuickTerminalRoute ? <TerminalSwitcherBar /> : null}
+      <div
+        className={keptWebViewActive ? 'hidden' : 'relative flex-1 overflow-hidden bg-background'}
+      >
+        <div className="h-full w-full">
+          <Outlet />
+        </div>
+      </div>
+    </>
   )
 }

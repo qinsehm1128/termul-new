@@ -5,16 +5,21 @@ import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { Button } from '@/components/ui/button'
 import { usePluginsStore } from '@/stores/plugins-store'
 import { PluginViewPanel } from './PluginViewPanel'
+import { usePluginWebViewKeptAlive } from './web/PluginWebViewKeepAlive'
 
-export function PluginViewPage(): React.JSX.Element {
+export function PluginViewPage(): React.JSX.Element | null {
   const { pluginId, viewId } = useParams<{ pluginId: string; viewId: string }>()
   const { t } = useTranslation('plugins')
+  const keptAlive = usePluginWebViewKeptAlive(pluginId, viewId)
   const isWeb = usePluginsStore(
     (state) =>
       state.plugins
         .find((plugin) => plugin.id === pluginId)
         ?.manifest.contributes.views.find((view) => view.id === viewId)?.kind === 'web'
   )
+  if (keptAlive) {
+    return null
+  }
   const backControl = (
     <Button asChild variant="ghost" size="icon" className="size-8 shrink-0">
       <Link to="/plugins" aria-label={t('view.backToPlugins')}>
