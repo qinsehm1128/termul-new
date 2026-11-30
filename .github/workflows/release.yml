@@ -849,7 +849,7 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
-          cargo build --locked --release -p se-relay --bin se-relay \
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --release -p se-relay --bin se-relay \
             --target x86_64-unknown-linux-musl
 
       - name: Stage se-relay binary + checksum
