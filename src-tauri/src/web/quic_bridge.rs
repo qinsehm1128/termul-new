@@ -120,10 +120,27 @@ impl DatagramSink {
     }
 }
 
+/// Resolve the loopback/interface address to dial when bridging QUIC streams to
+/// the local Axum HTTP/WebSocket listener.
+///
+/// Wildcard binds (`0.0.0.0` / `::`) dial loopback (`127.0.0.1` / `::1`);
+/// interface-pinned binds such as Tailscale (`100.64.x.y`) must dial that exact
+/// bound IP because loopback does not listen on that port.
+fn resolve_local_http_addr(bound: SocketAddr) -> SocketAddr {
+    if bound.ip().is_unspecified() {
+        match bound {
+            SocketAddr::V4(_) => SocketAddr::from(([127, 0, 0, 1], bound.port())),
+            SocketAddr::V6(_) => SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], bound.port())),
+        }
+    } else {
+        bound
+    }
+}
+
 /// Shared context for one stream carrier (a whole direct QUIC connection, or
 /// one relayed client within the reverse tunnel).
 struct StreamCtx {
-    http_port: u16,
+    http_addr: SocketAddr,
     app: Router,
     authority: Arc<RemoteAccessAuthority>,
     auth: AuthState,
@@ -311,8 +328,8 @@ pub fn start_quic_server(
         "QUIC se-wire/1 server listening on udp://{local_addr}"
     );
 
-    let http_port = http_local_addr.port();
-    tokio::spawn(run_accept_loop(endpoint, app, authority, http_port, shutdown));
+    let http_addr = resolve_local_http_addr(http_local_addr);
+    tokio::spawn(run_accept_loop(endpoint, app, authority, http_addr, shutdown));
     Ok(handle)
 }
 
@@ -320,7 +337,7 @@ async fn run_accept_loop(
     endpoint: quinn::Endpoint,
     app: Router,
     authority: Arc<RemoteAccessAuthority>,
-    http_port: u16,
+    http_addr: SocketAddr,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
     tokio::pin!(shutdown);
@@ -342,14 +359,14 @@ async fn run_accept_loop(
                             return;
                         }
                     };
-                    serve_se_wire_connection(connection, http_port, app, authority).await;
+                    serve_se_wire_connection_at(connection, http_addr, app, authority).await;
                 });
             }
         }
     }
 }
 
-/// Serve one direct `se-wire/1` connection until it closes.
+/// Serve one direct `se-wire/1` connection until it closes (loopback HTTP port).
 ///
 /// Also used for relay-proxied client handling (through [`dispatch_stream`]):
 /// every stream is authenticated against the shared [`RemoteAccessAuthority`]
@@ -360,8 +377,23 @@ pub async fn serve_se_wire_connection(
     app: Router,
     authority: Arc<RemoteAccessAuthority>,
 ) {
+    serve_se_wire_connection_at(
+        conn,
+        SocketAddr::from(([127, 0, 0, 1], http_port)),
+        app,
+        authority,
+    )
+    .await;
+}
+
+async fn serve_se_wire_connection_at(
+    conn: Connection,
+    http_addr: SocketAddr,
+    app: Router,
+    authority: Arc<RemoteAccessAuthority>,
+) {
     let ctx = Arc::new(StreamCtx {
-        http_port,
+        http_addr,
         app,
         authority,
         auth: AuthState::default(),
@@ -617,7 +649,7 @@ async fn handle_http_rpc(
         builder = builder.header(key.as_str(), value.as_str());
     }
     if !has_host {
-        builder = builder.header("host", format!("127.0.0.1:{}", ctx.http_port));
+        builder = builder.header("host", ctx.http_addr.to_string());
     }
     let _ = &session;
     let mut request = builder
@@ -694,11 +726,11 @@ async fn handle_ws_bridge(
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
 
-    let url = format!("ws://127.0.0.1:{}{}", ctx.http_port, path);
+    let url = format!("ws://{}{}", ctx.http_addr, path);
     let mut request = url
         .into_client_request()
         .map_err(|error| format!("ws bridge request build failed: {error}"))?;
-    let origin_value = HeaderValue::from_str(&format!("http://127.0.0.1:{}", ctx.http_port))
+    let origin_value = HeaderValue::from_str(&format!("http://{}", ctx.http_addr))
         .map_err(|error| format!("ws bridge origin header failed: {error}"))?;
     request
         .headers_mut()
@@ -1166,7 +1198,7 @@ async fn dispatch_relay_stream(
                     .or_insert_with(|| {
                         Arc::new(RelayClientEntry {
                             ctx: Arc::new(StreamCtx {
-                                http_port: http_local_port,
+                                http_addr: SocketAddr::from(([127, 0, 0, 1], http_local_port)),
                                 app: app.clone(),
                                 authority: Arc::clone(&authority),
                                 auth: AuthState::default(),
@@ -1612,5 +1644,21 @@ mod tests {
             "retired generation handle must remain isolated"
         );
         let _ = tx2.send(());
+    }
+
+    #[test]
+    fn resolve_local_http_addr_preserves_tailnet_ip_and_maps_wildcard_to_loopback() {
+        assert_eq!(
+            resolve_local_http_addr("100.64.0.4:55662".parse().unwrap()),
+            "100.64.0.4:55662".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            resolve_local_http_addr("0.0.0.0:55662".parse().unwrap()),
+            "127.0.0.1:55662".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            resolve_local_http_addr("[::]:55662".parse().unwrap()),
+            "[::1]:55662".parse::<SocketAddr>().unwrap()
+        );
     }
 }
