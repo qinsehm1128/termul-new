@@ -303,12 +303,19 @@ fn deploy_blocking(
 
     write_remote_config(&session, &remote_home, &public_host, &target.host, port, &secret)?;
 
-    let spki_output = run_command(
+    let spki_res = run_command_detailed(
         &session,
-        "~/.se-relay/se-relay --config ~/.se-relay/config.json --print-spki 2>/dev/null",
+        "~/.se-relay/se-relay --config ~/.se-relay/config.json --print-spki",
     )?;
-    let spki_sha256 = extract_spki(&spki_output).ok_or_else(|| {
-        "se-relay did not print a 64-character SPKI SHA-256; check the remote logs".to_string()
+    let spki_sha256 = extract_spki(&spki_res.stdout).ok_or_else(|| {
+        let msg = format_print_spki_error(&spki_res);
+        log::warn!(
+            target: "se_manager::remote::tunnel::se_relay",
+            "operation=se_relay_print_spki status=error exit_status={} detail={}",
+            spki_res.exit_status,
+            msg
+        );
+        msg
     })?;
 
     let service_manager = install_service(&session, &remote_home, port)?;
@@ -508,7 +515,13 @@ fn verify_accept_new_host(session: &Session, host: &str, port: u16) -> Result<()
     Ok(())
 }
 
-fn run_command(session: &Session, command: &str) -> Result<String, String> {
+struct CommandOutput {
+    stdout: String,
+    stderr: String,
+    exit_status: i32,
+}
+
+fn run_command_detailed(session: &Session, command: &str) -> Result<CommandOutput, String> {
     let mut channel = session
         .channel_session()
         .map_err(|error| format!("SSH command channel failed: {error}"))?;
@@ -527,14 +540,58 @@ fn run_command(session: &Session, command: &str) -> Result<String, String> {
     channel
         .wait_close()
         .map_err(|error| format!("SSH command wait failed: {error}"))?;
+    let exit_status = channel.exit_status().unwrap_or(-1);
     if !stderr.trim().is_empty() {
         log::debug!(
             target: "se_manager::remote::tunnel::se_relay",
-            "remote command stderr: {}",
+            "remote command exit={} stderr: {}",
+            exit_status,
             stderr.trim()
         );
     }
-    Ok(stdout)
+    Ok(CommandOutput {
+        stdout,
+        stderr,
+        exit_status,
+    })
+}
+
+fn run_command(session: &Session, command: &str) -> Result<String, String> {
+    Ok(run_command_detailed(session, command)?.stdout)
+}
+
+fn format_print_spki_error(output: &CommandOutput) -> String {
+    let stderr_summary: String = output
+        .stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let stderr_summary = truncate_summary(&stderr_summary, 280);
+    let stdout_summary = truncate_summary(output.stdout.trim(), 160);
+
+    let mut detail_parts = vec![format!("exit {}", output.exit_status)];
+    if !stderr_summary.is_empty() {
+        detail_parts.push(format!("stderr: {stderr_summary}"));
+    } else if !stdout_summary.is_empty() {
+        detail_parts.push(format!("stdout: {stdout_summary}"));
+    }
+    format!(
+        "se-relay did not print a 64-character SPKI SHA-256 ({}); check the remote logs",
+        detail_parts.join("; ")
+    )
+}
+
+fn truncate_summary(input: &str, max_chars: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn upload_binary(session: &Session, binary: &[u8]) -> Result<(), String> {
@@ -790,12 +847,98 @@ fn locate_relay_binary_in(
     None
 }
 
+const ELF_PT_INTERP: u32 = 3;
+
+/// Verify that `bytes` is a valid Linux ELF executable without a `PT_INTERP`
+/// dynamic interpreter segment (i.e. statically linked, portable across Debian/Ubuntu/Alpine).
+fn verify_static_elf_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 64 || !bytes.starts_with(b"\x7fELF") {
+        return Err("se-relay artifact is not a valid Linux ELF binary".to_string());
+    }
+    let ei_class = bytes[4];
+    let ei_data = bytes[5];
+    let is_le = match ei_data {
+        1 => true,
+        2 => false,
+        other => return Err(format!("se-relay ELF has unsupported endianness {other}")),
+    };
+    let read_u16 = |off: usize| -> Result<u16, String> {
+        let slice: [u8; 2] = bytes
+            .get(off..off + 2)
+            .ok_or_else(|| "truncated ELF header".to_string())?
+            .try_into()
+            .unwrap();
+        Ok(if is_le {
+            u16::from_le_bytes(slice)
+        } else {
+            u16::from_be_bytes(slice)
+        })
+    };
+    let read_u32 = |off: usize| -> Result<u32, String> {
+        let slice: [u8; 4] = bytes
+            .get(off..off + 4)
+            .ok_or_else(|| "truncated ELF program header".to_string())?
+            .try_into()
+            .unwrap();
+        Ok(if is_le {
+            u32::from_le_bytes(slice)
+        } else {
+            u32::from_be_bytes(slice)
+        })
+    };
+    let read_u64 = |off: usize| -> Result<u64, String> {
+        let slice: [u8; 8] = bytes
+            .get(off..off + 8)
+            .ok_or_else(|| "truncated ELF64 header".to_string())?
+            .try_into()
+            .unwrap();
+        Ok(if is_le {
+            u64::from_le_bytes(slice)
+        } else {
+            u64::from_be_bytes(slice)
+        })
+    };
+
+    let (e_phoff, e_phentsize, e_phnum) = match ei_class {
+        2 => (
+            usize::try_from(read_u64(32)?).map_err(|_| "ELF64 phoff overflow".to_string())?,
+            usize::from(read_u16(54)?),
+            usize::from(read_u16(56)?),
+        ),
+        1 => (
+            usize::try_from(read_u32(28)?).map_err(|_| "ELF32 phoff overflow".to_string())?,
+            usize::from(read_u16(42)?),
+            usize::from(read_u16(44)?),
+        ),
+        other => return Err(format!("se-relay ELF has unsupported class {other}")),
+    };
+
+    if e_phnum > 0 && e_phentsize < 4 {
+        return Err(format!("se-relay ELF has invalid phentsize {e_phentsize}"));
+    }
+    for i in 0..e_phnum {
+        let off = e_phoff
+            .checked_add(
+                i.checked_mul(e_phentsize)
+                    .ok_or_else(|| "ELF program header table overflow".to_string())?,
+            )
+            .ok_or_else(|| "ELF program header offset overflow".to_string())?;
+        let p_type = read_u32(off)?;
+        if p_type == ELF_PT_INTERP {
+            return Err(
+                "se-relay binary is dynamically linked (contains PT_INTERP); a static musl binary is required"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn is_valid_local_elf(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(bytes) = std::fs::read(path) else {
         return false;
     };
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
+    verify_static_elf_bytes(&bytes).is_ok()
 }
 
 fn parse_sha256_file(contents: &str) -> Result<String, String> {
@@ -825,9 +968,7 @@ fn verify_relay_binary_bytes(bytes: &[u8], expected_sha256: &str) -> Result<(), 
             MAX_RELAY_BINARY_BYTES
         ));
     }
-    if !bytes.starts_with(b"\x7fELF") {
-        return Err("downloaded se-relay artifact is not a valid Linux ELF binary".to_string());
-    }
+    verify_static_elf_bytes(bytes)?;
     let actual = hex::encode(Sha256::digest(bytes));
     if !actual.eq_ignore_ascii_case(expected_sha256) {
         return Err(format!(
@@ -1423,6 +1564,26 @@ mod tests {
         assert!(!path.exists(), "temp key file must be removed on drop");
     }
 
+    fn make_fake_elf64(with_interp: bool) -> Vec<u8> {
+        let mut buf = vec![0u8; 64 + 56 * 2];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        // e_phoff = 64
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        // e_phentsize = 56
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        // e_phnum = 2
+        buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        // phdr[0]: PT_LOAD (1)
+        buf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        // phdr[1]: PT_INTERP (3) when with_interp else PT_LOAD (1)
+        let second_type: u32 = if with_interp { ELF_PT_INTERP } else { 1 };
+        buf[64 + 56..64 + 60].copy_from_slice(&second_type.to_le_bytes());
+        buf
+    }
+
     #[test]
     fn locate_relay_binary_prefers_env_then_bundled_then_cache() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1435,11 +1596,12 @@ mod tests {
         std::fs::create_dir_all(&bundled_dir).unwrap();
         std::fs::create_dir_all(&versioned_cache).unwrap();
 
-        let elf_payload = b"\x7fELF\x02\x01\x01\x00fake-se-relay";
+        let static_elf = make_fake_elf64(false);
+        let dynamic_elf = make_fake_elf64(true);
         let cached_bin = versioned_cache.join("se-relay-linux-x86_64");
-        std::fs::write(&cached_bin, elf_payload).unwrap();
-        // A non-ELF placeholder file in bundled_dir must be ignored.
-        std::fs::write(bundled_dir.join("se-relay-linux-x86_64"), b"not-an-elf").unwrap();
+        std::fs::write(&cached_bin, &static_elf).unwrap();
+        // A dynamically linked ELF (with PT_INTERP) in bundled_dir must be ignored.
+        std::fs::write(bundled_dir.join("se-relay-linux-x86_64"), &dynamic_elf).unwrap();
 
         let found_cache = locate_relay_binary_in(
             "x86_64",
@@ -1451,9 +1613,9 @@ mod tests {
         );
         assert_eq!(found_cache.as_deref(), Some(cached_bin.as_path()));
 
-        // Valid bundled ELF beats user cache.
+        // Valid static bundled ELF beats user cache.
         let bundled_bin = bundled_dir.join("se-relay-linux-x86_64");
-        std::fs::write(&bundled_bin, elf_payload).unwrap();
+        std::fs::write(&bundled_bin, &static_elf).unwrap();
         let found_bundled = locate_relay_binary_in(
             "x86_64",
             None,
@@ -1466,7 +1628,7 @@ mod tests {
 
         // Explicit SE_RELAY_BIN_DIR override beats bundled resource.
         let env_bin = env_dir.join("se-relay-linux-x86_64");
-        std::fs::write(&env_bin, elf_payload).unwrap();
+        std::fs::write(&env_bin, &static_elf).unwrap();
         let found_env = locate_relay_binary_in(
             "x86_64",
             Some(&env_dir),
@@ -1479,33 +1641,56 @@ mod tests {
     }
 
     #[test]
-    fn parse_sha256_file_and_verify_relay_binary_bytes_enforce_elf_and_digest() {
-        let payload = b"\x7fELF\x02\x01\x01\x00test-relay-binary";
-        let digest = hex::encode(Sha256::digest(payload));
+    fn parse_sha256_file_and_verify_relay_binary_bytes_enforce_static_elf_and_digest() {
+        let payload = make_fake_elf64(false);
+        let digest = hex::encode(Sha256::digest(&payload));
         let parsed = parse_sha256_file(&format!("{digest}  se-relay-linux-x86_64\n"))
             .expect("valid sha256 line");
         assert_eq!(parsed, digest);
         assert!(parse_sha256_file("not-a-hash").is_err());
 
-        assert!(verify_relay_binary_bytes(payload, &digest).is_ok());
-        assert!(verify_relay_binary_bytes(payload, &"0".repeat(64)).is_err());
+        assert!(verify_relay_binary_bytes(&payload, &digest).is_ok());
+        assert!(verify_relay_binary_bytes(&payload, &"0".repeat(64)).is_err());
         assert!(verify_relay_binary_bytes(b"<html>404</html>", &digest).is_err());
         assert!(verify_relay_binary_bytes(b"", &digest).is_err());
+
+        // Dynamically linked ELF with PT_INTERP must be rejected even with matching digest.
+        let dyn_payload = make_fake_elf64(true);
+        let dyn_digest = hex::encode(Sha256::digest(&dyn_payload));
+        let err = verify_relay_binary_bytes(&dyn_payload, &dyn_digest).unwrap_err();
+        assert!(err.contains("PT_INTERP"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn format_print_spki_error_includes_exit_code_and_stderr_summary() {
+        let err = format_print_spki_error(&CommandOutput {
+            stdout: String::new(),
+            stderr: "bash: line 1: /root/.se-relay/se-relay: cannot execute: required file not found\n"
+                .to_string(),
+            exit_status: 127,
+        });
+        assert!(err.contains("exit 127"), "{err}");
+        assert!(err.contains("required file not found"), "{err}");
     }
 
     #[tokio::test]
     async fn download_and_verify_relay_binary_caches_verified_elf_and_rejects_tampered_or_missing() {
         use axum::{routing::get, Router};
 
-        let valid_elf: &'static [u8] = b"\x7fELF\x02\x01\x01\x00loopback-se-relay-bytes";
-        let valid_sha = hex::encode(Sha256::digest(valid_elf));
+        let valid_elf = make_fake_elf64(false);
+        let valid_sha = hex::encode(Sha256::digest(&valid_elf));
         let sha_body_ok = format!("{valid_sha}  se-relay-linux-x86_64\n");
         let sha_body_bad = format!("{}  se-relay-linux-x86_64\n", "f".repeat(64));
 
+        let valid_elf_good = valid_elf.clone();
+        let valid_elf_tampered = valid_elf.clone();
         let app = Router::new()
             .route(
                 "/good/se-relay-linux-x86_64",
-                get(move || async move { valid_elf }),
+                get(move || {
+                    let body = valid_elf_good.clone();
+                    async move { body }
+                }),
             )
             .route(
                 "/good/se-relay-linux-x86_64.sha256",
@@ -1516,7 +1701,10 @@ mod tests {
             )
             .route(
                 "/tampered/se-relay-linux-x86_64",
-                get(move || async move { valid_elf }),
+                get(move || {
+                    let body = valid_elf_tampered.clone();
+                    async move { body }
+                }),
             )
             .route(
                 "/tampered/se-relay-linux-x86_64.sha256",

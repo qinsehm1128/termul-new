@@ -447,7 +447,7 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import hashlib, os, pathlib, sys
+          import hashlib, os, pathlib, struct, sys
           root = pathlib.Path("src-tauri/resources/se-relay")
           binary = root / "se-relay-linux-x86_64"
           checksum_file = root / "se-relay-linux-x86_64.sha256"
@@ -456,8 +456,25 @@ jobs:
           if not checksum_file.is_file():
               sys.exit(f"Missing se-relay checksum file: {checksum_file}")
           data = binary.read_bytes()
-          if not data.startswith(b"\x7fELF"):
+          if len(data) < 64 or not data.startswith(b"\x7fELF"):
               sys.exit(f"Unexpected non-ELF se-relay payload in {binary}")
+          ei_class, ei_data = data[4], data[5]
+          endian = "<" if ei_data == 1 else ">" if ei_data == 2 else sys.exit(f"bad ELF endian {ei_data}")
+          if ei_class == 2:
+              e_phoff, = struct.unpack_from(f"{endian}Q", data, 32)
+              e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", data, 54)
+          elif ei_class == 1:
+              e_phoff, = struct.unpack_from(f"{endian}I", data, 28)
+              e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", data, 42)
+          else:
+              sys.exit(f"bad ELF class {ei_class}")
+          for i in range(e_phnum):
+              off = e_phoff + i * e_phentsize
+              if off + 4 > len(data):
+                  sys.exit("truncated ELF program header table")
+              p_type, = struct.unpack_from(f"{endian}I", data, off)
+              if p_type == 3:
+                  sys.exit(f"{binary} must be statically linked (found PT_INTERP)")
           expected = checksum_file.read_text(encoding="utf-8").strip().split()[0].lower()
           actual = hashlib.sha256(data).hexdigest().lower()
           if len(expected) != 64 or expected != actual:
@@ -467,7 +484,7 @@ jobs:
           # SFTP deploy sets 0755 on the remote Linux VPS.
           if os.name != "nt":
               os.chmod(binary, 0o644)
-          print(f"Verified bundled se-relay-linux-x86_64 ({len(data)} bytes, sha256={actual})")
+          print(f"Verified static bundled se-relay-linux-x86_64 ({len(data)} bytes, sha256={actual})")
           PY
 
       - name: Build platform artifacts locally
@@ -560,16 +577,36 @@ jobs:
           fi
           bundled="${apps[0]}/Contents/Resources/se-relay-bin/se-relay-linux-x86_64"
           python3 - "$bundled" "src-tauri/resources/se-relay/se-relay-linux-x86_64.sha256" <<'PY'
-          import hashlib, pathlib, sys
+          import hashlib, pathlib, struct, sys
           bundled = pathlib.Path(sys.argv[1])
           checksum = pathlib.Path(sys.argv[2])
           if not bundled.is_file() or bundled.stat().st_size == 0:
               sys.exit(f"se-relay binary missing from macOS app bundle: {bundled}")
+          data = bundled.read_bytes()
+          if len(data) < 64 or not data.startswith(b"\x7fELF"):
+              sys.exit(f"bundled se-relay is not an ELF binary: {bundled}")
+          ei_class, ei_data = data[4], data[5]
+          endian = "<" if ei_data == 1 else ">" if ei_data == 2 else sys.exit(f"bad ELF endian {ei_data}")
+          if ei_class == 2:
+              e_phoff, = struct.unpack_from(f"{endian}Q", data, 32)
+              e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", data, 54)
+          elif ei_class == 1:
+              e_phoff, = struct.unpack_from(f"{endian}I", data, 28)
+              e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", data, 42)
+          else:
+              sys.exit(f"bad ELF class {ei_class}")
+          for i in range(e_phnum):
+              off = e_phoff + i * e_phentsize
+              if off + 4 > len(data):
+                  sys.exit("truncated ELF program header table")
+              p_type, = struct.unpack_from(f"{endian}I", data, off)
+              if p_type == 3:
+                  sys.exit(f"bundled se-relay must be statically linked (found PT_INTERP): {bundled}")
           expected = checksum.read_text(encoding="utf-8").strip().split()[0].lower()
-          actual = hashlib.sha256(bundled.read_bytes()).hexdigest().lower()
+          actual = hashlib.sha256(data).hexdigest().lower()
           if expected != actual:
               sys.exit(f"bundled se-relay sha256 mismatch: expected={expected} actual={actual}")
-          print(f"Verified macOS app bundle contains {bundled} (sha256={actual})")
+          print(f"Verified static macOS app bundle contains {bundled} (sha256={actual})")
           PY
 
       - name: Verify macOS bundle library portability and signing
@@ -908,6 +945,7 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static -C relocation-model=static -C link-arg=-static"
         run: |
           cargo build --manifest-path src-tauri/Cargo.toml --locked --release -p se-relay --bin se-relay \
             --target x86_64-unknown-linux-musl
@@ -915,9 +953,36 @@ jobs:
       - name: Stage se-relay binary + checksum
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p se-relay-collected
           cp src-tauri/target/x86_64-unknown-linux-musl/release/se-relay \
             se-relay-collected/se-relay-linux-x86_64
+          file se-relay-collected/se-relay-linux-x86_64
+          readelf -l se-relay-collected/se-relay-linux-x86_64
+          python3 - "se-relay-collected/se-relay-linux-x86_64" <<'PY'
+          import pathlib, struct, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          if len(data) < 64 or not data.startswith(b"\x7fELF"):
+              sys.exit("se-relay is missing ELF header")
+          ei_class, ei_data = data[4], data[5]
+          endian = "<" if ei_data == 1 else ">" if ei_data == 2 else sys.exit(f"bad ELF endian {ei_data}")
+          if ei_class == 2:
+              e_phoff, = struct.unpack_from(f"{endian}Q", data, 32)
+              e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", data, 54)
+          elif ei_class == 1:
+              e_phoff, = struct.unpack_from(f"{endian}I", data, 28)
+              e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", data, 42)
+          else:
+              sys.exit(f"bad ELF class {ei_class}")
+          for i in range(e_phnum):
+              off = e_phoff + i * e_phentsize
+              if off + 4 > len(data):
+                  sys.exit("truncated ELF program header table")
+              p_type, = struct.unpack_from(f"{endian}I", data, off)
+              if p_type == 3:
+                  sys.exit("se-relay must be statically linked (found PT_INTERP dynamic interpreter)")
+          print(f"Verified static ELF without PT_INTERP ({len(data)} bytes, phnum={e_phnum})")
+          PY
           (cd se-relay-collected && sha256sum se-relay-linux-x86_64 > se-relay-linux-x86_64.sha256)
           ls -la se-relay-collected
 
