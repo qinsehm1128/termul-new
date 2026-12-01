@@ -1,5 +1,13 @@
 import type { Transport } from './transport'
-import type { BoardReply, ModelsCatalog, PermissionMode, RuntimeInfo, SlashCatalogItem, TodoItem } from './types'
+import type {
+  AskAnswerPayload,
+  BoardReply,
+  ModelsCatalog,
+  PermissionMode,
+  RuntimeInfo,
+  SlashCatalogItem,
+  TodoItem
+} from './types'
 
 const CONTROL = 'control'
 const DEFAULT_TIMEOUT_MS = 15000
@@ -38,6 +46,7 @@ export interface ApiClient {
   rewindUndo: (sessionId: string) => Promise<{ messages: any[]; images: any[] }>
   cancel: (sessionId: string) => Promise<void>
   respondPermission: (sessionId: string, requestId: string, decision: 'allow_once' | 'allow' | 'allow_always' | 'deny') => Promise<void>
+  respondAsk: (sessionId: string, requestId: string, answers: AskAnswerPayload[], cancelled?: boolean) => Promise<void>
   listModels: (sessionId: string) => Promise<{ models: string[]; current: string | null }>
   getRuntimeInfo: (sessionId: string) => Promise<RuntimeInfo>
   setModel: (sessionId: string, model: string) => Promise<void>
@@ -483,6 +492,33 @@ export function createApi(transport: Transport): ApiClient {
         sessionChan(sessionId),
         { req: 'permission_response', session_id: sessionId, request_id: requestId, decision: wireDecision },
         15000
+      )
+    },
+    async respondAsk(sessionId, requestId, answers, cancelled = false) {
+      await sendWithRetry(
+        sessionId,
+        (id) => ({
+          v: 1,
+          id,
+          req: 'ask_response',
+          session_id: sessionId,
+          request_id: requestId,
+          answers,
+          cancelled
+        }),
+        (chan, id, frame) =>
+          new Promise((resolve, reject) => {
+            const timer = window.setTimeout(() => {
+              pending.delete(id)
+              reject(Object.assign(new Error('提交回答超时'), { code: 'timeout' }))
+            }, 15000)
+            pending.set(id, { chan, resolve, reject, timer })
+            if (!transport.send(chan, frame)) {
+              pending.delete(id)
+              window.clearTimeout(timer)
+              reject(Object.assign(new Error('服务未连接'), { code: 'not_connected' }))
+            }
+          })
       )
     },
     async listModels(sessionId) {

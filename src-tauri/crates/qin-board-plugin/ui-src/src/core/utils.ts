@@ -72,6 +72,10 @@ export function stateInfo(state?: string | null): { tone: StateTone; label: stri
     case 'permission':
     case 'awaiting_permission':
       return { tone: 'wait', label: '待审批' }
+    case 'waiting_ask':
+    case 'awaiting_ask':
+    case 'ask':
+      return { tone: 'wait', label: '待回答' }
     case 'waiting':
     case 'awaiting':
       return { tone: 'wait', label: '等待中' }

@@ -18,6 +18,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { type ChatState, groupChatItems } from '@qb/core/chat-model'
 import { isCommander } from '@qb/core/board-model'
 import type {
+  AskAnswerPayload,
   BoardSession,
   ModelRouteInfo,
   PermissionMode,
@@ -26,6 +27,7 @@ import type {
   TodoItem
 } from '@qb/core/types'
 import { basename, cn, stateInfo } from '@qb/core/utils'
+import { AskCard } from './ai/AskCard'
 import { ChainOfThought } from './ai/ChainOfThought'
 import { MessageItem } from './ai/MessageItem'
 import { PromptComposer } from './ai/PromptComposer'
@@ -145,6 +147,7 @@ export function ChatView({
   onUndoRewind,
   onNotice,
   onRespondPermission,
+  onRespondAsk,
   onSelectModel,
   onSelectEffort,
   onTogglePermission,
@@ -177,6 +180,7 @@ export function ChatView({
   onUndoRewind: () => void
   onNotice: (message: string) => void
   onRespondPermission: (requestId: string, decision: 'allow_once' | 'allow_always' | 'deny') => void
+  onRespondAsk: (requestId: string, answers: AskAnswerPayload[], cancelled: boolean) => void
   onSelectModel: (model: string) => void
   onSelectEffort: (effort: string) => void
   onTogglePermission: (mode: PermissionMode) => void
@@ -198,6 +202,9 @@ export function ChatView({
     [chatState.items]
   )
   const info = useMemo(() => {
+    if (chatState.asks.length > 0) {
+      return stateInfo('waiting_ask')
+    }
     if (chatState.busy) {
       return stateInfo(chatState.status && chatState.status !== 'idle' && chatState.status !== 'attached' ? chatState.status : 'streaming')
     }
@@ -208,7 +215,7 @@ export function ChatView({
       return stateInfo(chatState.status)
     }
     return stateInfo(meta.state)
-  }, [chatState.busy, chatState.status, chatState.bgTasks.length, meta.state])
+  }, [chatState.asks.length, chatState.busy, chatState.status, chatState.bgTasks.length, meta.state])
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
@@ -455,7 +462,7 @@ export function ChatView({
               )
             )}
 
-            {thinkingLabel ? (
+            {thinkingLabel && chatState.asks.length === 0 ? (
               <div className="flex items-center gap-2 py-1 text-[12px] text-muted-foreground">
                 <Loader2 className="size-3.5 animate-spin text-primary" />
                 <span className="qb-shimmer font-medium">{thinkingLabel}</span>
@@ -463,6 +470,20 @@ export function ChatView({
             ) : null}
           </div>
         </div>
+
+        {/* Interactive Ask Prompt Cards */}
+        {chatState.asks.length > 0 ? (
+          <div className="shrink-0 space-y-2 border-t border-border/60 bg-background/95 px-4 py-3">
+            {chatState.asks.map((ask) => (
+              <AskCard
+                key={ask.request_id}
+                ask={ask}
+                onSubmit={(requestId, answers) => onRespondAsk(requestId, answers, false)}
+                onCancel={(requestId) => onRespondAsk(requestId, [], true)}
+              />
+            ))}
+          </div>
+        ) : null}
 
         {/* Jump to bottom */}
         {!follow ? (

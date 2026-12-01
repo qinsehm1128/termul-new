@@ -125,6 +125,25 @@ export interface PermissionRequestItem {
   description: string
 }
 
+export interface AskQuestionItem {
+  key: string
+  question: string
+  options: string[]
+  multi: boolean
+}
+
+export interface AskRequestItem {
+  request_id: string
+  tool_call_id?: string | null
+  questions: AskQuestionItem[]
+}
+
+export interface AskAnswerPayload {
+  key: string
+  answers: string[]
+  images?: Array<{ media_type: string; data: string }>
+}
+
 export interface BackgroundTaskItem {
   taskId: string
   label: string

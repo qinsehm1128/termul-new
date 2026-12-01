@@ -623,4 +623,39 @@ describe('qin-board protocol fixes: send_message, rewind, states, and background
     const lastAssistant = model.snapshot().items.filter((i) => i.kind === 'assistant').pop()
     expect(lastAssistant?.kind === 'assistant' && lastAssistant.streaming).toBe(false)
   })
+
+  it('tracks interactive ask_request cards, dismisses on tool_done, and sends ask_response frames', async () => {
+    const { transport, sent, emit } = makeManualTransport()
+    const api = createApi(transport)
+    const model = createChatModel()
+
+    model.apply({
+      ev: 'ask_request',
+      request_id: 'ask-42',
+      tool_call_id: 'call-ask-1',
+      questions: [
+        { key: 'env', question: '部署到哪个环境？', options: ['staging', 'prod'], multi: false },
+        { key: 'note', question: '补充备注', options: [], multi: false }
+      ]
+    })
+    expect(model.snapshot().asks).toHaveLength(1)
+    expect(model.snapshot().asks[0].questions).toHaveLength(2)
+    expect(stateInfo('waiting_ask')).toEqual({ tone: 'wait', label: '待回答' })
+
+    const replyP = api.respondAsk('ses-ask', 'ask-42', [{ key: 'env', answers: ['prod'] }], false)
+    expect(sent[0].frame).toMatchObject({
+      v: 1,
+      req: 'ask_response',
+      session_id: 'ses-ask',
+      request_id: 'ask-42',
+      answers: [{ key: 'env', answers: ['prod'] }],
+      cancelled: false
+    })
+    emit('frame', 's:ses-ask', { ev: 'ok', reply_to: sent[0].frame.id })
+    await expect(replyP).resolves.toBeUndefined()
+
+    // Answering from another window (TUI) completes the ask tool and clears the card automatically.
+    model.apply({ ev: 'tool_done', call_id: 'call-ask-1', name: 'ask', output: 'prod' })
+    expect(model.snapshot().asks).toHaveLength(0)
+  })
 })

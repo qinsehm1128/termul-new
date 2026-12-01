@@ -1,5 +1,7 @@
 import { extractMessageBlocks } from './slash'
 import type {
+  AskQuestionItem,
+  AskRequestItem,
   BackgroundTaskItem,
   ChatImageRef,
   ChatItem,
@@ -85,6 +87,14 @@ export function toolSummary(input: string): string {
     for (const key of PARTIAL_KEYS) {
       if (typeof obj[key] === 'string' && obj[key].trim()) return compactArg(obj[key], key)
     }
+    if (Array.isArray(obj.questions) && obj.questions.length) {
+      const firstQ = obj.questions[0]?.question
+      if (typeof firstQ === 'string' && firstQ.trim()) {
+        const countSuffix = obj.questions.length > 1 ? ` (共 ${obj.questions.length} 题)` : ''
+        return `${compactArg(firstQ, 'prompt')}${countSuffix}`
+      }
+      return `交互提问 (${obj.questions.length} 题)`
+    }
     if (Array.isArray(obj.todos)) return `更新 ${obj.todos.length} 项任务`
     if (Array.isArray(obj.tasks)) return `派发 ${obj.tasks.length} 个子任务`
     return ''
@@ -104,6 +114,7 @@ export interface ChatState {
   items: ChatItem[]
   busy: boolean
   permissions: PermissionRequestItem[]
+  asks: AskRequestItem[]
   status: string | null
   statusDetail: string | null
   phase: string | null
@@ -137,6 +148,7 @@ export interface ChatModel {
   clearPendingSoft: () => number
   notice: (text: string, tone?: 'info' | 'muted' | 'error') => void
   resolvePermission: (requestId: string) => void
+  resolveAsk: (requestId: string) => void
   endTurn: () => void
 }
 
@@ -147,6 +159,7 @@ export function createChatModel(): ChatModel {
     items: [],
     busy: false,
     permissions: [],
+    asks: [],
     status: null,
     statusDetail: null,
     phase: null,
@@ -222,6 +235,7 @@ export function createChatModel(): ChatModel {
     lastLiveTool = null
     pendingInputDelta = ''
     liveTail = []
+    s.asks = []
     s.rev += 1
   }
 
@@ -499,6 +513,10 @@ export function createChatModel(): ChatModel {
         t.error = ev.error ? String(ev.error) : null
         t.status = t.error ? 'error' : 'done'
         if (lastLiveTool === t) lastLiveTool = null
+        if (ev.call_id && s.asks.length) {
+          const cid = String(ev.call_id)
+          s.asks = s.asks.filter((a) => a.tool_call_id !== cid)
+        }
         touch(t)
         return true
       }
@@ -634,6 +652,40 @@ export function createChatModel(): ChatModel {
         })
         s.rev += 1
         return true
+      case 'ask_request': {
+        if (!ev.request_id || !Array.isArray(ev.questions) || !ev.questions.length) return false
+        const reqId = String(ev.request_id)
+        if (s.asks.some((a) => a.request_id === reqId)) return false
+        const questions: AskQuestionItem[] = ev.questions
+          .map((q: any, idx: number) => ({
+            key: typeof q?.key === 'string' && q.key.trim() ? q.key.trim() : `q${idx + 1}`,
+            question: typeof q?.question === 'string' ? q.question.trim() : '',
+            options: Array.isArray(q?.options)
+              ? q.options.map((opt: any) => String(opt ?? '').trim()).filter(Boolean)
+              : [],
+            multi: !!q?.multi
+          }))
+          .filter((q: AskQuestionItem) => !!q.question)
+        if (!questions.length) return false
+        s.asks.push({
+          request_id: reqId,
+          tool_call_id: typeof ev.tool_call_id === 'string' && ev.tool_call_id ? ev.tool_call_id : null,
+          questions
+        })
+        s.phase = null
+        s.rev += 1
+        return true
+      }
+      case 'ask_resolved': {
+        if (!ev.request_id) return false
+        const before = s.asks.length
+        s.asks = s.asks.filter((a) => a.request_id !== String(ev.request_id))
+        if (s.asks.length !== before) {
+          s.rev += 1
+          return true
+        }
+        return false
+      }
       case 'session_status': {
         const st = typeof ev.status === 'string' ? ev.status : ''
         s.status = st || null
@@ -725,6 +777,12 @@ export function createChatModel(): ChatModel {
     if (s.permissions.length !== before) s.rev += 1
   }
 
+  function resolveAsk(requestId: string) {
+    const before = s.asks.length
+    s.asks = s.asks.filter((a) => a.request_id !== requestId)
+    if (s.asks.length !== before) s.rev += 1
+  }
+
   return {
     get state() {
       return s
@@ -747,6 +805,10 @@ export function createChatModel(): ChatModel {
         ...s,
         items,
         permissions: s.permissions.slice(),
+        asks: s.asks.map((a) => ({
+          ...a,
+          questions: a.questions.map((q) => ({ ...q, options: q.options.slice() }))
+        })),
         routes: s.routes.slice(),
         usage: s.usage ? { ...s.usage } : null,
         bgTask: s.bgTask ? { ...s.bgTask } : null,
@@ -761,6 +823,7 @@ export function createChatModel(): ChatModel {
     clearPendingSoft,
     notice,
     resolvePermission,
+    resolveAsk,
     endTurn
   }
 }

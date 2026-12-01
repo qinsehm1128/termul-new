@@ -14,6 +14,7 @@ import { createChatModel, type ChatModel, type ChatState } from '@qb/core/chat-m
 import { createRefresher, type Refresher } from '@qb/core/refresh'
 import { createTransport, type Transport } from '@qb/core/transport'
 import type {
+  AskAnswerPayload,
   BoardPrefs,
   BoardReply,
   BoardSession,
@@ -246,13 +247,13 @@ export function App() {
     reconcileBusyInFlightRef.current = true
     const sid = cur.session_id
     try {
-      const reply = await api.listBoard()
+      const reply = await api.listBoard(500)
       if (disposedRef.current || activeSessionRef.current?.session_id !== sid) return
       const fresh = reply.sessions.find((item) => item.session_id === sid)
       if (!fresh) return
       setActiveSession(fresh)
       const quietMs = Date.now() - lastStreamEventAtRef.current
-      if (chatModelRef.current.state.busy && !isActive(fresh) && quietMs >= 700) {
+      if (chatModelRef.current.state.busy && !isActive(fresh) && quietMs >= 450) {
         chatModelRef.current.endTurn()
         syncChatSnapshot()
       }
@@ -365,7 +366,7 @@ export function App() {
           // `qin-code api-bridge` omits `turn_done` for turns started by another
           // window (TUI/teammate) or via `soft_interrupt`, and some providers omit
           // `stop_reason` on `message_end`. Reconcile with the daemon shortly after.
-          scheduleReconcile(600)
+          scheduleReconcile(700)
         }
         if (frame && (frame.ev === 'turn_done' || frame.ev === 'interrupted')) {
           void todoRefresherRef.current?.trigger('turn')
@@ -903,6 +904,32 @@ export function App() {
     [syncChatSnapshot, notify]
   )
 
+  const handleRespondAsk = useCallback(
+    async (requestId: string, answers: AskAnswerPayload[], cancelled: boolean) => {
+      const api = apiRef.current
+      const s = activeSessionRef.current
+      if (!api || !s) return
+      const backup = chatModelRef.current.state.asks.find((a) => a.request_id === requestId) || null
+      chatModelRef.current.resolveAsk(requestId)
+      syncChatSnapshot()
+      try {
+        await api.respondAsk(s.session_id, requestId, answers, cancelled)
+      } catch (error) {
+        if (backup) {
+          chatModelRef.current.apply({
+            ev: 'ask_request',
+            request_id: backup.request_id,
+            tool_call_id: backup.tool_call_id,
+            questions: backup.questions
+          })
+          syncChatSnapshot()
+        }
+        notify(`提交回答失败：${errorMessage(error)}`)
+      }
+    },
+    [syncChatSnapshot, notify]
+  )
+
   const handleSelectModel = useCallback(
     async (model: string) => {
       const api = apiRef.current
@@ -1249,6 +1276,7 @@ export function App() {
           canUndoRewind={canUndoRewind}
           externalDraft={composerDraft}
           onRespondPermission={(reqId, dec) => void handleRespondPermission(reqId, dec)}
+          onRespondAsk={(reqId, answers, cancelled) => void handleRespondAsk(reqId, answers, cancelled)}
           onSelectModel={(m) => void handleSelectModel(m)}
           onSelectEffort={(eff) => void handleSelectEffort(eff)}
           onTogglePermission={(mode) => void handleTogglePermission(mode)}
