@@ -505,7 +505,9 @@ export function App() {
       setCommanderLaunching(true)
       try {
         const cfg = prefsRef.current.commander
-        const workingDir = cfg.workingDir || projectPathRef.current || prefsRef.current.dir || null
+        // Keep Hub Commander anchored to neutral `~/.qin-code/hub/` by default;
+        // only forward `workingDir` when explicitly configured by the user.
+        const workingDir = cfg.workingDir || null
         const created = await apiRef.current.createSession({
           workingDir,
           title: cfg.title || 'Hub Commander',
