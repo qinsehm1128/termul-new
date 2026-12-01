@@ -686,18 +686,52 @@ fn extract_spki(output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn build_systemd_unit(remote_home: &str, run_as_user: Option<&str>, is_user_service: bool) -> String {
+    let wanted_by = if is_user_service {
+        "default.target"
+    } else {
+        "multi-user.target"
+    };
+    let user_line = match run_as_user {
+        Some(user) if !user.is_empty() => format!("User={user}\n"),
+        _ => String::new(),
+    };
+    format!(
+        "[Unit]\nDescription=Se Relay\nAfter=network-online.target\n\n\
+         [Service]\nType=simple\n{user_line}ExecStart={remote_home}/.se-relay/se-relay --config {remote_home}/.se-relay/config.json\n\
+         Restart=always\nRestartSec=3\n\n[Install]\nWantedBy={wanted_by}\n"
+    )
+}
+
+fn ensure_linger_ready(remote_user: &str, linger_value: &str) -> Result<(), String> {
+    if linger_value.trim().eq_ignore_ascii_case("yes") {
+        return Ok(());
+    }
+    let user = if remote_user.trim().is_empty() {
+        "$USER"
+    } else {
+        remote_user.trim()
+    };
+    Err(format!(
+        "Remote user '{user}' has systemd linger disabled (Linger={}), so systemd --user would stop se-relay ~10s after SSH disconnects. \
+         Run `sudo loginctl enable-linger {user}` on the server (or use root / passwordless sudo) and click Save & Deploy again.",
+        if linger_value.trim().is_empty() {
+            "no"
+        } else {
+            linger_value.trim()
+        }
+    ))
+}
+
 fn install_service(session: &Session, remote_home: &str, port: u16) -> Result<ServiceManager, String> {
     let uid = run_command(session, "id -u")?.trim().to_string();
+    let remote_user = run_command(session, "id -un")?.trim().to_string();
     let has_systemctl = run_command(session, "command -v systemctl >/dev/null 2>&1 && echo yes || true")?
         .trim()
         == "yes";
 
     if uid == "0" && has_systemctl {
-        let unit = format!(
-            "[Unit]\nDescription=Se Relay\nAfter=network-online.target\n\n\
-             [Service]\nType=simple\nExecStart={remote_home}/.se-relay/se-relay --config {remote_home}/.se-relay/config.json\n\
-             Restart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n"
-        );
+        let unit = build_systemd_unit(remote_home, None, false);
         write_remote_file(session, "/etc/systemd/system/se-relay.service", unit.as_bytes(), 0o644)?;
         run_command(
             session,
@@ -713,16 +747,80 @@ fn install_service(session: &Session, remote_home: &str, port: u16) -> Result<Se
         return Ok(ServiceManager::SystemdSystem);
     }
 
+    // Non-root with passwordless sudo: prefer a system-level unit running as
+    // `remote_user` so se-relay survives SSH logout and reboot without relying
+    // on per-user logind linger.
+    let has_passwordless_sudo = has_systemctl
+        && run_command(session, "sudo -n true >/dev/null 2>&1 && echo yes || true")?
+            .trim()
+            == "yes";
+    if has_passwordless_sudo {
+        let unit = build_systemd_unit(remote_home, Some(&remote_user), false);
+        let staging_path = format!("{remote_home}/.se-relay/se-relay.service.tmp");
+        write_remote_file(session, &staging_path, unit.as_bytes(), 0o644)?;
+        let _ = run_command(
+            session,
+            "systemctl --user disable --now se-relay.service >/dev/null 2>&1 || true",
+        );
+        run_command(
+            session,
+            &format!(
+                "sudo -n install -m 0644 {} /etc/systemd/system/se-relay.service && \
+                 rm -f {} && \
+                 sudo -n systemctl daemon-reload && \
+                 sudo -n systemctl enable se-relay.service && \
+                 sudo -n systemctl restart se-relay.service",
+                shell_single_quote(&staging_path),
+                shell_single_quote(&staging_path),
+            ),
+        )?;
+        let ufw = run_command(
+            session,
+            "command -v ufw >/dev/null 2>&1 && sudo -n ufw status 2>/dev/null || true",
+        )?;
+        if ufw.contains("Status: active") {
+            let _ = run_command(
+                session,
+                &format!("sudo -n ufw allow {port}/udp && sudo -n ufw allow {port}/tcp"),
+            );
+        }
+        log::info!(
+            target: "se_manager::remote::tunnel::se_relay",
+            "operation=se_relay_install_service mode=systemd_system_via_sudo user={remote_user}"
+        );
+        return Ok(ServiceManager::SystemdSystem);
+    }
+
     let user_systemctl = run_command(
         session,
         "systemctl --user show-environment >/dev/null 2>&1 && echo yes || true",
     )?;
     if user_systemctl.trim() == "yes" {
-        let unit = format!(
-            "[Unit]\nDescription=Se Relay\nAfter=network-online.target\n\n\
-             [Service]\nType=simple\nExecStart={remote_home}/.se-relay/se-relay --config {remote_home}/.se-relay/config.json\n\
-             Restart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n"
-        );
+        let quoted_user = shell_single_quote(&remote_user);
+        let mut linger = run_command(
+            session,
+            &format!("loginctl show-user {quoted_user} -p Linger --value 2>/dev/null || true"),
+        )?
+        .trim()
+        .to_string();
+        if !linger.eq_ignore_ascii_case("yes") {
+            let _ = run_command(
+                session,
+                &format!(
+                    "loginctl enable-linger {quoted_user} >/dev/null 2>&1 || \
+                     sudo -n loginctl enable-linger {quoted_user} >/dev/null 2>&1 || true"
+                ),
+            );
+            linger = run_command(
+                session,
+                &format!("loginctl show-user {quoted_user} -p Linger --value 2>/dev/null || true"),
+            )?
+            .trim()
+            .to_string();
+        }
+        ensure_linger_ready(&remote_user, &linger)?;
+
+        let unit = build_systemd_unit(remote_home, None, true);
         let _ = run_command(session, "mkdir -p ~/.config/systemd/user");
         let path = format!("{remote_home}/.config/systemd/user/se-relay.service");
         write_remote_file(session, &path, unit.as_bytes(), 0o644)?;
@@ -730,6 +828,10 @@ fn install_service(session: &Session, remote_home: &str, port: u16) -> Result<Se
             session,
             "systemctl --user daemon-reload && systemctl --user enable se-relay.service && systemctl --user restart se-relay.service",
         )?;
+        log::info!(
+            target: "se_manager::remote::tunnel::se_relay",
+            "operation=se_relay_install_service mode=systemd_user linger=yes user={remote_user}"
+        );
         return Ok(ServiceManager::SystemdUser);
     }
 
@@ -739,6 +841,10 @@ fn install_service(session: &Session, remote_home: &str, port: u16) -> Result<Se
                   > ~/.se-relay/se-relay.log 2>&1 & echo $! > ~/.se-relay/se-relay.pid";
     run_command(session, &format!("sh -c '{script}'"))?;
     Ok(ServiceManager::Nohup)
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
 fn write_remote_file(
@@ -1671,6 +1777,35 @@ mod tests {
         });
         assert!(err.contains("exit 127"), "{err}");
         assert!(err.contains("required file not found"), "{err}");
+    }
+
+    #[test]
+    fn build_systemd_unit_sets_user_and_target_correctly() {
+        let root_unit = build_systemd_unit("/root", None, false);
+        assert!(root_unit.contains("WantedBy=multi-user.target"));
+        assert!(!root_unit.contains("User="));
+
+        let sudo_unit = build_systemd_unit("/home/hunk", Some("hunk"), false);
+        assert!(sudo_unit.contains("User=hunk\n"));
+        assert!(sudo_unit.contains("WantedBy=multi-user.target"));
+        assert!(sudo_unit.contains("/home/hunk/.se-relay/se-relay"));
+
+        let user_unit = build_systemd_unit("/home/hunk", None, true);
+        assert!(!user_unit.contains("User="));
+        assert!(user_unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn ensure_linger_ready_accepts_yes_and_gives_actionable_error_on_no() {
+        assert!(ensure_linger_ready("hunk", "yes\n").is_ok());
+        assert!(ensure_linger_ready("hunk", "YES").is_ok());
+
+        let err = ensure_linger_ready("hunk", "no").unwrap_err();
+        assert!(err.contains("Linger=no"), "{err}");
+        assert!(err.contains("sudo loginctl enable-linger hunk"), "{err}");
+
+        let empty_err = ensure_linger_ready("hunk", "").unwrap_err();
+        assert!(empty_err.contains("Linger=no"), "{empty_err}");
     }
 
     #[tokio::test]
