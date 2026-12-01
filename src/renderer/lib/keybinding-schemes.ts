@@ -64,7 +64,9 @@ export const BUILTIN_KEYBINDING_SCHEMES: readonly KeybindingScheme[] = [
       ...TERMINAL_STYLE_MAC_BINDINGS,
       // Ghostty's Linux/Windows defaults.
       splitRight: { mac: 'cmd+d', other: 'ctrl+shift+o' },
-      splitDown: { mac: 'cmd+shift+d', other: 'ctrl+shift+e' },
+      // Not ctrl+shift+e: that is the built-in terminal switcher on every
+      // platform, and two global actions may not share one press.
+      splitDown: { mac: 'cmd+shift+d', other: 'ctrl+shift+d' },
       focusPaneLeft: { mac: 'cmd+alt+arrowleft', other: 'ctrl+alt+arrowleft' },
       focusPaneRight: { mac: 'cmd+alt+arrowright', other: 'ctrl+alt+arrowright' },
       focusPaneUp: { mac: 'cmd+alt+arrowup', other: 'ctrl+alt+arrowup' },

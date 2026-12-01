@@ -26,6 +26,7 @@ Se Manager is a project-aware desktop workspace built with Tauri 2. The GitHub r
 - [Architecture](./architecture.md) - Detailed technical architecture
 - [Source Tree Analysis](./source-tree-analysis.md) - Annotated directory structure
 - [Component Inventory](./component-inventory.md) - Catalog of major UI and workspace components
+- [快捷键参考文档](./keyboard-shortcuts.md) - 全量可自定义快捷键对照表、平台透传规则、内置与 JSON 键位方案说明
 - [会话列表与终端列表盘点](./list-ui-inventory.md) - 会话、CLI 会话、终端列表的现状盘点与已锁定的实现顺序
 - [优化借鉴目录](./borrowing/README.md) - 外部参考项目(grok-bot / ThinkRail / NyaTerm)的对抗性评估与借鉴方案总入口,含合并优先级视图
   - [grok-bot 借鉴报告与方案](./borrowing/grok-bot-borrowing-plan.md) - 用量仪表盘(ACP+终端 CLI+定价匹配)、MCP 反向桥、composing 脉冲的调研证据与分阶段方案

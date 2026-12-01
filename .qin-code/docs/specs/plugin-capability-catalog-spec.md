@@ -790,7 +790,7 @@ All of these persist through `persistenceApi` (`src/renderer/lib/persistence-api
 | theme.set | theme-picker-store.ts:15-58 (`applyColorTheme` :47, :53) + hooks/use-color-theme.ts:19-44 | W | theme selection | none | OPEN | renderer | Resolves light/dark effective id. |
 | theme.list | theme-picker-store.ts:4-14 (state) | R | theme catalog | none | OPEN | renderer | Built-ins plus custom list. |
 | theme.custom.write | lib/persistence-api.ts:26 (`themes/custom`) | W | themes/custom doc | per-call | OPEN | renderer | Import/delete a user theme rewrites the list; validate the token schema before writing. |
-| shortcuts.set | keyboard-shortcuts-store.ts:45 (`updateShortcut`) | W | shortcuts doc | none | OPEN | renderer | Single binding override. |
+| shortcuts.set | keyboard-shortcuts-store.ts:45 (`updateShortcut`) | W | shortcuts doc | none | OPEN | renderer | Single binding override or unbind (`""`) across all 59 categorized built-in actions (`ShortcutCategory`) and plugin shortcuts. |
 | shortcuts.reset | keyboard-shortcuts-store.ts:46 / :47 | W | shortcuts doc | none | OPEN | renderer | One or all. |
 | shortcuts.scheme.apply | keyboard-shortcuts-store.ts:51 (`applyScheme`) | W | shortcuts doc | none | OPEN | renderer | Switches the whole scheme. |
 | shortcuts.plugin.register | keyboard-shortcuts-store.ts:33 / :38 | W | plugin shortcut table | none | OPEN | renderer | Plugin-declared bindings with generation fencing; plugin-facing already. |

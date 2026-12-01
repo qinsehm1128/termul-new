@@ -184,6 +184,21 @@
     "conflict": "Conflicts with \"{{label}}\".",
     "useAnyway": "Use anyway",
     "unbound": "Not set",
+    "unbind": "Unbind",
+    "unbindAria": "Unbind {{label}} shortcut",
+    "searchPlaceholder": "Search shortcuts…",
+    "noMatches": "No shortcuts match.",
+    "openAllSettings": "Open all settings",
+    "categories": {
+      "terminal": "Terminal",
+      "panes": "Panes",
+      "workspace": "Workspace",
+      "navigation": "Navigation",
+      "editor": "Editor",
+      "worktree": "Worktrees",
+      "appearance": "Appearance",
+      "plugins": "Plugins"
+    },
     "reservedConflict": "Same key as {{label}}, which Se keeps fixed",
     "reserved": {
       "projectSwitch": "project switching (⌘1–9)",
@@ -213,7 +228,7 @@
       },
       "newTerminal": {
         "label": "New Terminal",
-        "description": "Open a new shell in the active pane"
+        "description": "Create a new terminal in the active pane"
       },
       "newBrowserTab": { "label": "New Browser Tab", "description": "Create a new browser tab" },
       "nextTerminal": {
@@ -309,6 +324,73 @@
       "colorThemePicker": {
         "label": "Change Color Theme",
         "description": "Open the color theme picker with live preview"
+      },
+      "agentLauncher": {
+        "label": "Agent Launcher",
+        "description": "Open the agent launcher to start a new agent session"
+      },
+      "launchAgent": {
+        "label": "Launch Agent",
+        "description": "Launch the configured agent in the active terminal"
+      },
+      "toggleTerminalList": {
+        "label": "Toggle Terminal List",
+        "description": "Show or hide the terminal list panel"
+      },
+      "recoverTerminals": {
+        "label": "Recover Terminals",
+        "description": "Restore lost terminal sessions"
+      },
+      "reloadAndRecover": {
+        "label": "Reload & Recover",
+        "description": "Reload the app and recover running terminals"
+      },
+      "saveSnapshot": {
+        "label": "Save Snapshot",
+        "description": "Save the current workspace layout as a snapshot"
+      },
+      "openProjectSettings": {
+        "label": "Project Settings",
+        "description": "Open the settings for the active project"
+      },
+      "openAppPreferences": {
+        "label": "App Preferences",
+        "description": "Open the app preferences window"
+      },
+      "openShortcutMenu": {
+        "label": "Keyboard Shortcuts",
+        "description": "Open the keyboard shortcuts panel"
+      },
+      "openWorkspace": {
+        "label": "Workspace",
+        "description": "Switch to the terminal workspace"
+      },
+      "openConversations": {
+        "label": "Conversations",
+        "description": "Open the conversations list"
+      },
+      "openTerminalBoard": {
+        "label": "Terminal Board",
+        "description": "Open the terminal board overview"
+      },
+      "openQuickTerminals": {
+        "label": "Quick Terminals",
+        "description": "Open the quick terminal switcher"
+      },
+      "openPlugins": { "label": "Plugins", "description": "Manage installed plugins" },
+      "openSnapshots": {
+        "label": "Snapshots",
+        "description": "Browse saved workspace snapshots"
+      },
+      "openScheduledTasks": {
+        "label": "Scheduled Tasks",
+        "description": "Open scheduled tasks"
+      },
+      "openSkills": { "label": "Skills", "description": "Open the skills center" },
+      "openMcp": { "label": "MCP Servers", "description": "Manage MCP servers" },
+      "openAiChannels": {
+        "label": "AI Channels",
+        "description": "Manage host-routed AI providers and fallback routes"
       }
     }
   },

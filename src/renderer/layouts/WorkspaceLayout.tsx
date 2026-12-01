@@ -77,6 +77,7 @@ import { useRecentCommandsLoader } from '@/hooks/use-recent-commands'
 import { useSessionWorkspaceSync } from '@/hooks/use-session-workspace-sync'
 import { useCreateSnapshot, useSnapshotLoader } from '@/hooks/use-snapshots'
 import { useSSHConnection } from '@/hooks/use-ssh-connection'
+import { recoverTerminals, reloadAndRecover } from '@/hooks/use-terminal-recovery'
 import { useWorkspaceActiveTabSync } from '@/hooks/use-workspace-active-tab-sync'
 import { useWorktreeShortcuts } from '@/hooks/use-worktree-shortcuts'
 import { isProjectTerminalRestoreInProgress, saveTerminalLayout } from '@/hooks/useTerminalAutoSave'
@@ -1891,10 +1892,27 @@ export default function WorkspaceLayout(): React.JSX.Element {
         return
       }
 
-      // Ctrl+T: show the agent launcher prompt overlay in the active pane.
-      // The launcher is an overlay — existing tabs are preserved underneath.
-      // When the agent is launched, a new tab is added to the same pane.
+      // Ctrl+T / ⌘T creates a real default-shell terminal in the active pane —
+      // the same path as the tab bar's "+" button. Agent Launcher keeps its own
+      // dedicated shortcut (agentLauncher / ⌘⇧T) below.
       if (matchesShortcut(e, getActiveKey('newTerminal'))) {
+        // A route with no project has no workspace to create a terminal in.
+        if (!isWorkspaceRoute && !activeProjectId) return
+        e.preventDefault()
+        e.stopPropagation()
+        // The launcher overlay would cover the new terminal; close it first.
+        useWorkspaceStore.getState().hideAgentLauncher()
+        // From preferences/settings/another activity view, land on the workspace
+        // so the spawned tab is visible. The pane tree lives in the store, so
+        // handleAddTerminal can spawn before React re-renders the route.
+        if (!isWorkspaceRoute) navigate('/')
+        handleAddTerminal(undefined)
+        return
+      }
+
+      // Ctrl+Shift+T / ⌘⇧T toggles the agent launcher overlay in the active pane.
+      // The launcher is an overlay — existing tabs are preserved underneath.
+      if (matchesShortcut(e, getActiveKey('agentLauncher'))) {
         if (!isWorkspaceRoute) return
         e.preventDefault()
         e.stopPropagation()
@@ -1908,6 +1926,87 @@ export default function WorkspaceLayout(): React.JSX.Element {
             useWorkspaceStore.getState().showAgentLauncher(paneId)
           }
         }
+        return
+      }
+
+      // Launch the default CLI agent in the active pane (command-bar action).
+      if (matchesShortcut(e, getActiveKey('launchAgent'))) {
+        e.preventDefault()
+        e.stopPropagation()
+        void handleLaunchAgent()
+        return
+      }
+
+      // Terminal list panel toggle — the same callback the title-bar list uses.
+      if (matchesShortcut(e, getActiveKey('toggleTerminalList'))) {
+        e.preventDefault()
+        e.stopPropagation()
+        handleToggleTerminalList()
+        return
+      }
+
+      // Workspace snapshot modal (Command Palette "Save Snapshot" action).
+      if (matchesShortcut(e, getActiveKey('saveSnapshot'))) {
+        e.preventDefault()
+        e.stopPropagation()
+        handleOpenSnapshotModal()
+        return
+      }
+
+      // Settings routes.
+      if (matchesShortcut(e, getActiveKey('openProjectSettings'))) {
+        e.preventDefault()
+        e.stopPropagation()
+        handleOpenProjectSettings()
+        return
+      }
+      if (matchesShortcut(e, getActiveKey('openAppPreferences'))) {
+        e.preventDefault()
+        e.stopPropagation()
+        handleOpenAppPreferences()
+        return
+      }
+      if (matchesShortcut(e, getActiveKey('openShortcutMenu'))) {
+        e.preventDefault()
+        e.stopPropagation()
+        setIsShortcutMenuOpen((open) => !open)
+        return
+      }
+
+      // Terminal recovery — in-place recovery works in the desktop app and in
+      // the browser build alike, so neither shortcut is Tauri-gated.
+      if (matchesShortcut(e, getActiveKey('recoverTerminals'))) {
+        e.preventDefault()
+        e.stopPropagation()
+        void recoverTerminals()
+        return
+      }
+      if (matchesShortcut(e, getActiveKey('reloadAndRecover'))) {
+        e.preventDefault()
+        e.stopPropagation()
+        reloadAndRecover()
+        return
+      }
+
+      // Activity-rail navigation. Unbound by default so a user can opt in
+      // without a default key stealing anything from the shell.
+      const navigationRoutes: Array<[string, string]> = [
+        ['openWorkspace', '/'],
+        ['openConversations', '/conversations'],
+        ['openTerminalBoard', '/terminals'],
+        ['openQuickTerminals', '/quick-terminals'],
+        ['openPlugins', '/plugins'],
+        ['openSnapshots', '/snapshots'],
+        ['openScheduledTasks', '/scheduled-tasks'],
+        ['openSkills', '/skills'],
+        ['openMcp', '/mcp'],
+        ['openAiChannels', '/ai-channels']
+      ]
+      for (const [id, path] of navigationRoutes) {
+        if (!matchesShortcut(e, getActiveKey(id))) continue
+        e.preventDefault()
+        e.stopPropagation()
+        navigate(path)
         return
       }
 
@@ -2037,6 +2136,12 @@ export default function WorkspaceLayout(): React.JSX.Element {
     handleOpenThemePicker,
     closeActiveTab,
     isAgentLauncherOpen,
+    handleAddTerminal,
+    handleLaunchAgent,
+    handleToggleTerminalList,
+    handleOpenSnapshotModal,
+    handleOpenProjectSettings,
+    handleOpenAppPreferences,
     navigate
   ])
 

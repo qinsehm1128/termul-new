@@ -1,4 +1,4 @@
-import { RotateCcw } from 'lucide-react'
+import { RotateCcw, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { beginShortcutCapture, endShortcutCapture } from '@/lib/shortcut-capture'
@@ -20,6 +20,111 @@ interface ShortcutRecorderProps {
   variant?: 'default' | 'compact'
   /** Conflicts of the saved key, from `detectShortcutConflicts`. */
   conflicts?: ShortcutConflict[]
+}
+
+// Canonical shortcut categories, shared with the settings type. Kept locally so
+// this component compiles whether or not `KeyboardShortcut.category` exists.
+export const SHORTCUT_CATEGORIES = [
+  'terminal',
+  'panes',
+  'workspace',
+  'navigation',
+  'editor',
+  'worktree',
+  'appearance',
+  'plugins'
+] as const
+
+export type ShortcutCategoryId = (typeof SHORTCUT_CATEGORIES)[number]
+
+const CATEGORY_BY_ID: Record<string, ShortcutCategoryId> = {
+  // terminal
+  newTerminal: 'terminal',
+  agentLauncher: 'terminal',
+  launchAgent: 'terminal',
+  newBrowserTab: 'terminal',
+  closeTab: 'terminal',
+  nextTerminal: 'terminal',
+  prevTerminal: 'terminal',
+  terminalSwitcher: 'terminal',
+  lastTerminal: 'terminal',
+  toggleTerminalList: 'terminal',
+  terminalSearch: 'terminal',
+  commandHistory: 'terminal',
+  clearTerminal: 'terminal',
+  recoverTerminals: 'terminal',
+  reloadAndRecover: 'terminal',
+  // panes
+  splitRight: 'panes',
+  splitDown: 'panes',
+  focusPaneLeft: 'panes',
+  focusPaneRight: 'panes',
+  focusPaneUp: 'panes',
+  focusPaneDown: 'panes',
+  focusPaneNext: 'panes',
+  focusPanePrev: 'panes',
+  togglePaneZoom: 'panes',
+  // workspace
+  commandPalette: 'workspace',
+  commandPaletteAlt: 'workspace',
+  newProject: 'workspace',
+  saveSnapshot: 'workspace',
+  openProjectSettings: 'workspace',
+  openAppPreferences: 'workspace',
+  openShortcutMenu: 'workspace',
+  sidebarToggle: 'workspace',
+  toggleFileExplorer: 'workspace',
+  toggleCliSessionPanel: 'workspace',
+  // navigation
+  openWorkspace: 'navigation',
+  openConversations: 'navigation',
+  openTerminalBoard: 'navigation',
+  openQuickTerminals: 'navigation',
+  openPlugins: 'navigation',
+  openSnapshots: 'navigation',
+  openScheduledTasks: 'navigation',
+  openSkills: 'navigation',
+  openMcp: 'navigation',
+  openAiChannels: 'navigation',
+  // editor
+  saveFile: 'editor',
+  fileExplorerRename: 'editor',
+  fileExplorerDelete: 'editor',
+  // worktree
+  worktreeCreate: 'worktree',
+  worktreeSwitchNext: 'worktree',
+  worktreeSwitchPrev: 'worktree',
+  worktreeOpenTerminal: 'worktree',
+  worktreeMergeToMain: 'worktree',
+  worktreeSyncMain: 'worktree',
+  worktreeArchive: 'worktree',
+  worktreeSwitchRoot: 'worktree',
+  // appearance
+  colorThemePicker: 'appearance',
+  zoomIn: 'appearance',
+  zoomOut: 'appearance',
+  zoomReset: 'appearance'
+}
+
+function isShortcutCategory(value: unknown): value is ShortcutCategoryId {
+  return typeof value === 'string' && (SHORTCUT_CATEGORIES as readonly string[]).includes(value)
+}
+
+/** Category for a shortcut id when the config carries no explicit category. */
+export function inferShortcutCategory(id?: string): ShortcutCategoryId {
+  if (typeof id !== 'string' || id.length === 0) return 'workspace'
+  if (id.startsWith('plugin:')) return 'plugins'
+  return CATEGORY_BY_ID[id] ?? 'workspace'
+}
+
+/**
+ * Category of a shortcut: the explicit `category` field once the settings type
+ * provides it, otherwise inferred from the id.
+ */
+export function shortcutCategory(shortcut?: KeyboardShortcut | null): ShortcutCategoryId {
+  if (!shortcut) return 'workspace'
+  const declared = (shortcut as { category?: unknown }).category
+  return isShortcutCategory(declared) ? declared : inferShortcutCategory(shortcut.id)
 }
 
 export function ShortcutRecorder({
@@ -139,6 +244,18 @@ export function ShortcutRecorder({
     [onReset, shortcut.id]
   )
 
+  const handleUnbind = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation()
+      setIsRecording(false)
+      setPendingKey(null)
+      setConflict(null)
+      setReservedConflict(null)
+      onUpdate(shortcut.id, '')
+    },
+    [onUpdate, shortcut.id]
+  )
+
   const handleKeyboardActivate = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
       if (!isRecording && (e.key === 'Enter' || e.key === ' ')) {
@@ -191,6 +308,18 @@ export function ShortcutRecorder({
               aria-label={t('shortcuts.resetAria', { label: shortcutLabel })}
             >
               <RotateCcw size={13} />
+            </button>
+          )}
+
+          {activeKey.length > 0 && (
+            <button
+              type="button"
+              onClick={handleUnbind}
+              className="shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+              title={t('shortcuts.unbind')}
+              aria-label={t('shortcuts.unbindAria', { label: shortcutLabel })}
+            >
+              <X size={13} />
             </button>
           )}
 
@@ -264,30 +393,44 @@ export function ShortcutRecorder({
         </div>
         <p className="text-xs text-muted-foreground mb-2">{shortcutDescription}</p>
 
-        <div
-          ref={inputRef}
-          tabIndex={0}
-          role="button"
-          data-shortcut-recorder="true"
-          aria-label={t('shortcuts.recordAria', { label: shortcutLabel })}
-          onClick={handleClick}
-          onBlur={handleBlur}
-          onKeyDown={handleKeyboardActivate}
-          className={`
-            px-3 py-2 rounded-md border text-sm font-mono cursor-pointer transition-all
-            ${
-              isRecording
-                ? 'border-primary bg-primary/10 ring-2 ring-primary/30'
-                : 'border-border bg-secondary/50 hover:bg-secondary'
-            }
-            ${conflict || reservedConflict ? 'border-red-500' : savedConflictMessages.length > 0 ? 'border-amber-500' : ''}
-            ${isCustomized ? 'text-primary' : 'text-foreground'}
-          `}
-        >
-          {isRecording && !pendingKey ? (
-            <span className="text-muted-foreground">{t('shortcuts.pressKeys')}</span>
-          ) : (
-            keyLabel
+        <div className="flex items-center gap-1.5">
+          <div
+            ref={inputRef}
+            tabIndex={0}
+            role="button"
+            data-shortcut-recorder="true"
+            aria-label={t('shortcuts.recordAria', { label: shortcutLabel })}
+            onClick={handleClick}
+            onBlur={handleBlur}
+            onKeyDown={handleKeyboardActivate}
+            className={`
+              min-w-0 flex-1 rounded-md border px-3 py-2 text-sm font-mono cursor-pointer transition-all
+              ${
+                isRecording
+                  ? 'border-primary bg-primary/10 ring-2 ring-primary/30'
+                  : 'border-border bg-secondary/50 hover:bg-secondary'
+              }
+              ${conflict || reservedConflict ? 'border-red-500' : savedConflictMessages.length > 0 ? 'border-amber-500' : ''}
+              ${isCustomized ? 'text-primary' : 'text-foreground'}
+            `}
+          >
+            {isRecording && !pendingKey ? (
+              <span className="text-muted-foreground">{t('shortcuts.pressKeys')}</span>
+            ) : (
+              keyLabel
+            )}
+          </div>
+
+          {activeKey.length > 0 && (
+            <button
+              type="button"
+              onClick={handleUnbind}
+              className="shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+              title={t('shortcuts.unbind')}
+              aria-label={t('shortcuts.unbindAria', { label: shortcutLabel })}
+            >
+              <X size={14} />
+            </button>
           )}
         </div>
 

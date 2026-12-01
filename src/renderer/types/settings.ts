@@ -462,8 +462,21 @@ export const APP_SETTINGS_KEY = 'settings/app'
 export type ShortcutScope = 'global' | 'terminal' | 'fileExplorer'
 
 // Keyboard shortcut definition
+
+/** Grouping used by the shortcuts UI; plugin-contributed entries leave it unset. */
+export type ShortcutCategory =
+  | 'terminal'
+  | 'panes'
+  | 'workspace'
+  | 'navigation'
+  | 'editor'
+  | 'worktree'
+  | 'appearance'
+  | 'plugins'
+
 export interface KeyboardShortcut {
   id: string
+  category?: ShortcutCategory
   label: string
   description: string
   defaultKey: string // Normalized format: "ctrl+k", "ctrl+shift+p"; '' = unbound
@@ -478,66 +491,119 @@ export type KeyboardShortcutsConfig = Record<string, KeyboardShortcut>
 export const DEFAULT_KEYBOARD_SHORTCUTS: KeyboardShortcutsConfig = {
   commandPalette: {
     id: 'commandPalette',
+    category: 'workspace',
     label: 'Command Palette',
     description: 'Open the command palette for quick actions',
     defaultKey: 'ctrl+k'
   },
   commandPaletteAlt: {
     id: 'commandPaletteAlt',
+    category: 'workspace',
     label: 'Command Palette (Alt)',
     description: 'Open command palette (VS Code style)',
     defaultKey: 'ctrl+shift+p'
   },
   terminalSearch: {
     id: 'terminalSearch',
+    category: 'terminal',
     label: 'Terminal Search',
     description: 'Search within terminal output',
     defaultKey: 'ctrl+f'
   },
   commandHistory: {
     id: 'commandHistory',
+    category: 'terminal',
     label: 'Command History',
     description: 'Search command history',
     defaultKey: 'ctrl+r'
   },
   newProject: {
     id: 'newProject',
+    category: 'workspace',
     label: 'New Project',
     description: 'Create a new project',
     defaultKey: 'ctrl+n'
   },
+  saveSnapshot: {
+    id: 'saveSnapshot',
+    category: 'workspace',
+    label: 'Save Workspace Snapshot',
+    description: 'Save a snapshot of the current workspace layout',
+    defaultKey: ''
+  },
+  openProjectSettings: {
+    id: 'openProjectSettings',
+    category: 'workspace',
+    label: 'Project Settings',
+    description: 'Open settings for the active project',
+    defaultKey: ''
+  },
+  openAppPreferences: {
+    id: 'openAppPreferences',
+    category: 'workspace',
+    label: 'App Preferences',
+    description: 'Open global application preferences',
+    defaultKey: 'ctrl+,'
+  },
+  openShortcutMenu: {
+    id: 'openShortcutMenu',
+    category: 'workspace',
+    label: 'Keyboard Shortcuts',
+    description: 'Open the quick keyboard shortcuts menu',
+    defaultKey: 'ctrl+/'
+  },
   newTerminal: {
     id: 'newTerminal',
-    label: 'Agent Launcher',
-    description: 'Show the agent launcher prompt in the active pane',
+    category: 'terminal',
+    label: 'New Terminal',
+    description: 'Create a new terminal in the active pane',
     defaultKey: 'ctrl+t'
+  },
+  agentLauncher: {
+    id: 'agentLauncher',
+    category: 'terminal',
+    label: 'Agent Launcher',
+    description: 'Show or hide the agent launcher in the active pane',
+    defaultKey: 'ctrl+shift+t'
+  },
+  launchAgent: {
+    id: 'launchAgent',
+    category: 'terminal',
+    label: 'Launch Agent',
+    description: 'Open the CLI agent launcher picker',
+    defaultKey: ''
   },
   newBrowserTab: {
     id: 'newBrowserTab',
+    category: 'terminal',
     label: 'New Browser Tab',
     description: 'Create a new browser tab',
     defaultKey: 'ctrl+shift+n'
   },
   nextTerminal: {
     id: 'nextTerminal',
+    category: 'terminal',
     label: 'Next Tab',
     description: 'Switch to next tab (terminal or editor) using the Tauri-safe fallback',
     defaultKey: 'ctrl+pagedown'
   },
   prevTerminal: {
     id: 'prevTerminal',
+    category: 'terminal',
     label: 'Previous Tab',
     description: 'Switch to previous tab (terminal or editor) using the Tauri-safe fallback',
     defaultKey: 'ctrl+pageup'
   },
   terminalSwitcher: {
     id: 'terminalSwitcher',
+    category: 'terminal',
     label: 'Switch Terminal',
     description: 'Search every terminal by name or project and jump to it',
     defaultKey: 'ctrl+shift+e'
   },
   lastTerminal: {
     id: 'lastTerminal',
+    category: 'terminal',
     label: 'Last Terminal',
     description: 'Jump back to the previously active terminal, wherever it lives',
     // Not ctrl+tab: on macOS the store aliases ctrl+X config to ⌘+X, and ⌘⇧Tab
@@ -547,54 +613,63 @@ export const DEFAULT_KEYBOARD_SHORTCUTS: KeyboardShortcutsConfig = {
   },
   zoomIn: {
     id: 'zoomIn',
+    category: 'appearance',
     label: 'Zoom In',
     description: 'Zoom in the entire UI',
     defaultKey: 'ctrl+='
   },
   zoomOut: {
     id: 'zoomOut',
+    category: 'appearance',
     label: 'Zoom Out',
     description: 'Zoom out the entire UI',
     defaultKey: 'ctrl+-'
   },
   zoomReset: {
     id: 'zoomReset',
+    category: 'appearance',
     label: 'Reset Zoom',
     description: 'Reset the whole-UI zoom to 100%',
     defaultKey: 'ctrl+0'
   },
   sidebarToggle: {
     id: 'sidebarToggle',
+    category: 'workspace',
     label: 'Toggle Sidebar',
     description: 'Show or hide the project sidebar',
     defaultKey: 'ctrl+shift+b'
   },
   closeTab: {
     id: 'closeTab',
+    category: 'terminal',
     label: 'Close Tab',
     description: 'Close the active tab (terminal, editor, or browser)',
     defaultKey: 'ctrl+w'
   },
   saveFile: {
     id: 'saveFile',
+    category: 'editor',
     label: 'Save File',
     description: 'Save the current editor file',
     defaultKey: 'ctrl+s'
   },
   toggleFileExplorer: {
     id: 'toggleFileExplorer',
+    category: 'workspace',
     label: 'Toggle File Explorer',
     description: 'Show or hide the file explorer panel',
     defaultKey: 'ctrl+b'
   },
   toggleCliSessionPanel: {
     id: 'toggleCliSessionPanel',
+    category: 'workspace',
     label: 'Toggle CLI Sessions',
     description: 'Show or hide the CLI session vault panel',
     defaultKey: 'ctrl+shift+h'
   },
   fileExplorerRename: {
     id: 'fileExplorerRename',
+    category: 'editor',
     label: 'Rename File',
     description: 'Rename selected file',
     defaultKey: 'f2',
@@ -602,6 +677,7 @@ export const DEFAULT_KEYBOARD_SHORTCUTS: KeyboardShortcutsConfig = {
   },
   fileExplorerDelete: {
     id: 'fileExplorerDelete',
+    category: 'editor',
     label: 'Delete Files',
     description: 'Delete selected files',
     defaultKey: 'delete',
@@ -612,120 +688,230 @@ export const DEFAULT_KEYBOARD_SHORTCUTS: KeyboardShortcutsConfig = {
   // on Windows/Linux ctrl+d is the shell's EOF and must reach the terminal.
   splitRight: {
     id: 'splitRight',
+    category: 'panes',
     label: 'Split Right',
     description: 'Open a new terminal in a pane to the right',
     defaultKey: 'cmd+d'
   },
   splitDown: {
     id: 'splitDown',
+    category: 'panes',
     label: 'Split Down',
     description: 'Open a new terminal in a pane below',
     defaultKey: 'cmd+shift+d'
   },
   focusPaneLeft: {
     id: 'focusPaneLeft',
+    category: 'panes',
     label: 'Focus Pane Left',
     description: 'Move focus to the pane on the left',
     defaultKey: 'cmd+alt+arrowleft'
   },
   focusPaneRight: {
     id: 'focusPaneRight',
+    category: 'panes',
     label: 'Focus Pane Right',
     description: 'Move focus to the pane on the right',
     defaultKey: 'cmd+alt+arrowright'
   },
   focusPaneUp: {
     id: 'focusPaneUp',
+    category: 'panes',
     label: 'Focus Pane Above',
     description: 'Move focus to the pane above',
     defaultKey: 'cmd+alt+arrowup'
   },
   focusPaneDown: {
     id: 'focusPaneDown',
+    category: 'panes',
     label: 'Focus Pane Below',
     description: 'Move focus to the pane below',
     defaultKey: 'cmd+alt+arrowdown'
   },
   focusPaneNext: {
     id: 'focusPaneNext',
+    category: 'panes',
     label: 'Next Pane',
     description: 'Move focus to the next pane',
     defaultKey: 'cmd+]'
   },
   focusPanePrev: {
     id: 'focusPanePrev',
+    category: 'panes',
     label: 'Previous Pane',
     description: 'Move focus to the previous pane',
     defaultKey: 'cmd+['
   },
   togglePaneZoom: {
     id: 'togglePaneZoom',
+    category: 'panes',
     label: 'Maximize Pane',
     description: 'Maximize the active pane or restore the split layout',
     defaultKey: 'cmd+shift+enter'
   },
   clearTerminal: {
     id: 'clearTerminal',
+    category: 'terminal',
     label: 'Clear Terminal',
     description: 'Clear the focused terminal screen and scrollback',
     defaultKey: '',
     scope: 'terminal'
   },
+  toggleTerminalList: {
+    id: 'toggleTerminalList',
+    category: 'terminal',
+    label: 'Toggle Terminal List',
+    description: 'Show or hide the terminal list panel',
+    defaultKey: ''
+  },
+  recoverTerminals: {
+    id: 'recoverTerminals',
+    category: 'terminal',
+    label: 'Recover Terminals',
+    description: 'Reconnect and recover unresponsive terminals',
+    defaultKey: ''
+  },
+  reloadAndRecover: {
+    id: 'reloadAndRecover',
+    category: 'terminal',
+    label: 'Reload & Recover',
+    description: 'Reload the window and recover active terminals',
+    defaultKey: ''
+  },
 
   // Worktree shortcuts
   worktreeCreate: {
     id: 'worktreeCreate',
+    category: 'worktree',
     label: 'Create Worktree',
     description: 'Open the new worktree creation modal',
     defaultKey: 'ctrl+shift+alt+n'
   },
   worktreeSwitchNext: {
     id: 'worktreeSwitchNext',
+    category: 'worktree',
     label: 'Switch to Next Worktree',
     description: 'Cycle to the next worktree in the sidebar',
     defaultKey: 'ctrl+shift+arrowdown'
   },
   worktreeSwitchPrev: {
     id: 'worktreeSwitchPrev',
+    category: 'worktree',
     label: 'Switch to Previous Worktree',
     description: 'Cycle to the previous worktree in the sidebar',
     defaultKey: 'ctrl+shift+arrowup'
   },
   worktreeOpenTerminal: {
     id: 'worktreeOpenTerminal',
+    category: 'worktree',
     label: 'Open Terminal in Worktree',
     description: 'Spawn a new terminal in the active worktree',
     defaultKey: 'ctrl+shift+alt+t'
   },
   worktreeMergeToMain: {
     id: 'worktreeMergeToMain',
+    category: 'worktree',
     label: 'Merge Worktree to Main',
     description: 'Start merge workflow: worktree branch to main',
     defaultKey: 'ctrl+shift+m'
   },
   worktreeSyncMain: {
     id: 'worktreeSyncMain',
+    category: 'worktree',
     label: 'Sync Main into Worktree',
     description: 'Start merge workflow: main into worktree branch',
     defaultKey: 'ctrl+shift+alt+s'
   },
   worktreeArchive: {
     id: 'worktreeArchive',
+    category: 'worktree',
     label: 'Archive Active Worktree',
     description: 'Archive the current active worktree',
     defaultKey: 'ctrl+shift+a'
   },
   worktreeSwitchRoot: {
     id: 'worktreeSwitchRoot',
+    category: 'worktree',
     label: 'Switch to Project Root',
     description: 'Switch active context to the project root directory',
     defaultKey: 'ctrl+shift+home'
   },
   colorThemePicker: {
     id: 'colorThemePicker',
+    category: 'appearance',
     label: 'Change Color Theme',
     description: 'Open the color theme picker with live preview',
     defaultKey: 'ctrl+alt+t'
+  },
+  openWorkspace: {
+    id: 'openWorkspace',
+    category: 'navigation',
+    label: 'Workspace',
+    description: 'Switch to the main terminal workspace',
+    defaultKey: ''
+  },
+  openConversations: {
+    id: 'openConversations',
+    category: 'navigation',
+    label: 'Conversations',
+    description: 'Open the conversations view',
+    defaultKey: ''
+  },
+  openTerminalBoard: {
+    id: 'openTerminalBoard',
+    category: 'navigation',
+    label: 'Terminal Board',
+    description: 'Open the cross-project terminal board',
+    defaultKey: ''
+  },
+  openQuickTerminals: {
+    id: 'openQuickTerminals',
+    category: 'navigation',
+    label: 'Quick Terminals',
+    description: 'Open quick terminals',
+    defaultKey: ''
+  },
+  openPlugins: {
+    id: 'openPlugins',
+    category: 'navigation',
+    label: 'Plugins',
+    description: 'Open the plugins manager',
+    defaultKey: ''
+  },
+  openSnapshots: {
+    id: 'openSnapshots',
+    category: 'navigation',
+    label: 'Snapshots',
+    description: 'Open workspace snapshots',
+    defaultKey: ''
+  },
+  openScheduledTasks: {
+    id: 'openScheduledTasks',
+    category: 'navigation',
+    label: 'Scheduled Tasks',
+    description: 'Open scheduled tasks',
+    defaultKey: ''
+  },
+  openSkills: {
+    id: 'openSkills',
+    category: 'navigation',
+    label: 'Skills',
+    description: 'Open the skills hub',
+    defaultKey: ''
+  },
+  openMcp: {
+    id: 'openMcp',
+    category: 'navigation',
+    label: 'MCP Servers',
+    description: 'Open MCP server management',
+    defaultKey: ''
+  },
+  openAiChannels: {
+    id: 'openAiChannels',
+    category: 'navigation',
+    label: 'AI Channels',
+    description: 'Open AI provider channels',
+    defaultKey: ''
   }
 }
 

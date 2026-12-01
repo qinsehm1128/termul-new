@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { BUILTIN_KEYBINDING_SCHEMES, DEFAULT_SCHEME_ID } from '@/lib/keybinding-schemes'
 import { isMac as isMacPlatform } from '@/lib/platform'
-import { DEFAULT_KEYBOARD_SHORTCUTS } from '@/types/settings'
+import { DEFAULT_KEYBOARD_SHORTCUTS, type ShortcutCategory } from '@/types/settings'
 import {
   detectShortcutConflicts,
   findConflictingShortcut,
@@ -724,5 +725,107 @@ describe('shortcut conflicts', () => {
     const config = withKeys({ fileExplorerRename: 'f2' })
     expect(findConflictingShortcut(config, 'f2', 'clearTerminal')).toBeUndefined()
     expect(findConflictingShortcut(config, 'f2', 'splitRight')?.id).toBe('fileExplorerRename')
+  })
+})
+
+describe('built-in shortcut defaults and categories', () => {
+  const ALL_CATEGORIES: ShortcutCategory[] = [
+    'terminal',
+    'panes',
+    'workspace',
+    'navigation',
+    'editor',
+    'worktree',
+    'appearance',
+    'plugins'
+  ]
+
+  it('binds ⌘T / Ctrl+T to a real New Terminal action', () => {
+    const shortcut = DEFAULT_KEYBOARD_SHORTCUTS.newTerminal
+    expect(shortcut.defaultKey).toBe('ctrl+t')
+    expect(shortcut.label).toBe('New Terminal')
+    expect(shortcut.description).toBe('Create a new terminal in the active pane')
+    expect(shortcut.category).toBe('terminal')
+  })
+
+  it('gives the Agent Launcher its own dedicated ⌘⇧T / Ctrl+Shift+T shortcut', () => {
+    const shortcut = DEFAULT_KEYBOARD_SHORTCUTS.agentLauncher
+    expect(shortcut.defaultKey).toBe('ctrl+shift+t')
+    expect(shortcut.label).toBe('Agent Launcher')
+    expect(shortcut.description).toBe('Show or hide the agent launcher in the active pane')
+    expect(shortcut.category).toBe('terminal')
+  })
+
+  it('gives every built-in shortcut an id, a label, a description and a valid category', () => {
+    for (const [id, shortcut] of Object.entries(DEFAULT_KEYBOARD_SHORTCUTS)) {
+      expect(shortcut.id).toBe(id)
+      expect(shortcut.label.length).toBeGreaterThan(0)
+      expect(shortcut.description.length).toBeGreaterThan(0)
+      expect(ALL_CATEGORIES).toContain(shortcut.category)
+    }
+  })
+
+  it('groups the built-in actions into the documented categories', () => {
+    const byCategory = (category: ShortcutCategory) =>
+      Object.values(DEFAULT_KEYBOARD_SHORTCUTS).filter((shortcut) => shortcut.category === category)
+
+    expect(byCategory('terminal')).toHaveLength(15)
+    expect(byCategory('panes')).toHaveLength(9)
+    expect(byCategory('workspace')).toHaveLength(10)
+    expect(byCategory('navigation')).toHaveLength(10)
+    expect(byCategory('editor')).toHaveLength(3)
+    expect(byCategory('worktree')).toHaveLength(8)
+    expect(byCategory('appearance')).toHaveLength(4)
+    // No built-in plugins category yet; plugin-contributed shortcuts leave it unset.
+    expect(byCategory('plugins')).toHaveLength(0)
+  })
+})
+
+// The built-in defaults must never ship two actions on the same physical press,
+// under any bundled keybinding scheme, on either platform. Forcing `isMac` both
+// ways exercises the ⌘/Ctrl alias rule everywhere instead of only on macOS CI.
+describe('default conflict matrix', () => {
+  const SCHEME_IDS = [DEFAULT_SCHEME_ID, 'iterm2', 'ghostty'] as const
+
+  async function conflictsForPlatform(mac: boolean): Promise<Record<string, unknown>> {
+    vi.resetModules()
+    vi.doMock('@/lib/platform', async () => {
+      const actual = await vi.importActual<typeof import('@/lib/platform')>('@/lib/platform')
+      return { ...actual, isMac: mac }
+    })
+    try {
+      const schemes = await import('@/lib/keybinding-schemes')
+      const store = await import('./keyboard-shortcuts-store')
+      const result: Record<string, unknown> = {}
+      for (const schemeId of SCHEME_IDS) {
+        const shortcuts = schemes.buildSchemeShortcuts(
+          schemes.resolveSchemeBindings(schemeId, schemes.BUILTIN_KEYBINDING_SCHEMES, mac),
+          {}
+        )
+        result[schemeId] = store.detectShortcutConflicts(shortcuts)
+      }
+      return result
+    } finally {
+      vi.doUnmock('@/lib/platform')
+      vi.resetModules()
+    }
+  }
+
+  it.each([
+    true,
+    false
+  ])('reports zero conflicts on macOS=%s under every bundled scheme', async (mac) => {
+    const conflicts = await conflictsForPlatform(mac)
+    for (const schemeId of SCHEME_IDS) {
+      expect(conflicts[schemeId]).toEqual({})
+    }
+  })
+
+  it('keeps the built-in schemes message-free for every action they name', () => {
+    for (const scheme of BUILTIN_KEYBINDING_SCHEMES) {
+      for (const actionId of Object.keys(scheme.bindings)) {
+        expect(DEFAULT_KEYBOARD_SHORTCUTS).toHaveProperty(actionId)
+      }
+    }
   })
 })

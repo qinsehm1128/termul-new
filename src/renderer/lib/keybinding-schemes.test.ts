@@ -26,7 +26,9 @@ describe('resolveSchemeBindings', () => {
   it("uses Ghostty's Linux split keys off macOS", () => {
     const bindings = resolveSchemeBindings('ghostty', BUILTIN_KEYBINDING_SCHEMES, false)
     expect(bindings.splitRight).toBe('ctrl+shift+o')
-    expect(bindings.splitDown).toBe('ctrl+shift+e')
+    // Ctrl+Shift+E belongs to the built-in terminal switcher, so Ghostty's
+    // split-down slot keeps the ⇧D mnemonic instead.
+    expect(bindings.splitDown).toBe('ctrl+shift+d')
   })
 
   it('layers a scheme over the one it extends', () => {

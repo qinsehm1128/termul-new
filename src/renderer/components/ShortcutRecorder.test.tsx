@@ -27,7 +27,9 @@ describe('ShortcutRecorder', () => {
         onReset={vi.fn()}
       />
     )
-    expect(screen.getByRole('button', { name: /Clear Terminal/ })).toHaveTextContent('Not set')
+    expect(
+      screen.getByRole('button', { name: 'Record Clear Terminal shortcut' })
+    ).toHaveTextContent('Not set')
   })
 
   it('shows the conflicts of the saved key', () => {
@@ -61,7 +63,7 @@ describe('ShortcutRecorder', () => {
         onReset={vi.fn()}
       />
     )
-    fireEvent.click(screen.getByRole('button', { name: /Split Right/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Record Split Right shortcut' }))
     fireEvent.keyDown(window, { key: '3', code: 'Digit3', ctrlKey: true })
 
     expect(onUpdate).not.toHaveBeenCalled()
@@ -70,5 +72,52 @@ describe('ShortcutRecorder', () => {
     ).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Use anyway' }))
     expect(onUpdate).toHaveBeenCalledWith('splitRight', 'ctrl+3')
+  })
+
+  it('unbinds a bound shortcut from the one-click X button', () => {
+    const shortcuts = config()
+    const onUpdate = vi.fn()
+    render(
+      <ShortcutRecorder
+        shortcut={shortcuts.splitRight}
+        allShortcuts={shortcuts}
+        onUpdate={onUpdate}
+        onReset={vi.fn()}
+      />
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unbind Split Right shortcut' }))
+    expect(onUpdate).toHaveBeenCalledWith('splitRight', '')
+  })
+
+  it('offers the same one-click unbind in the compact variant', () => {
+    const shortcuts = config()
+    const onUpdate = vi.fn()
+    render(
+      <ShortcutRecorder
+        shortcut={shortcuts.splitRight}
+        allShortcuts={shortcuts}
+        onUpdate={onUpdate}
+        onReset={vi.fn()}
+        variant="compact"
+      />
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unbind Split Right shortcut' }))
+    expect(onUpdate).toHaveBeenCalledWith('splitRight', '')
+  })
+
+  it('hides the unbind button once the shortcut is unbound', () => {
+    const shortcuts = config({ clearTerminal: '' })
+    render(
+      <ShortcutRecorder
+        shortcut={shortcuts.clearTerminal}
+        allShortcuts={shortcuts}
+        onUpdate={vi.fn()}
+        onReset={vi.fn()}
+      />
+    )
+
+    expect(screen.queryByRole('button', { name: /Unbind/ })).not.toBeInTheDocument()
   })
 })

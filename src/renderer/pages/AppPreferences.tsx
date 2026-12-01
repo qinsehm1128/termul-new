@@ -15,6 +15,7 @@ import {
   Monitor,
   Palette,
   RotateCcw,
+  Search,
   ShieldCheck,
   Sliders,
   Terminal,
@@ -26,7 +27,12 @@ import { useTranslation } from 'react-i18next'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { ConfirmDialog } from '@/components/ConfirmDialog'
 import { KeybindingSchemePicker } from '@/components/KeybindingSchemePicker'
-import { ShortcutRecorder } from '@/components/ShortcutRecorder'
+import {
+  SHORTCUT_CATEGORIES,
+  type ShortcutCategoryId,
+  ShortcutRecorder,
+  shortcutCategory
+} from '@/components/ShortcutRecorder'
 import { AcpAgentsSettings } from '@/components/settings/AcpAgentsSettings'
 import { AgentHookSessionsPanel } from '@/components/settings/AgentHookSessionsPanel'
 import { AgentHooksSettings } from '@/components/settings/AgentHooksSettings'
@@ -110,6 +116,7 @@ import {
 } from '@/stores/app-settings-store'
 import {
   detectShortcutConflicts,
+  formatKeyForDisplay,
   useKeyboardShortcutsStore
 } from '@/stores/keyboard-shortcuts-store'
 import { useProjectStore } from '@/stores/project-store'
@@ -126,6 +133,7 @@ import {
   type DocumentOpenTarget,
   EDITOR_AUTO_SAVE_DELAY_OPTIONS,
   FONT_FAMILY_OPTIONS,
+  type KeyboardShortcut,
   LOG_RETENTION_OPTIONS,
   MAX_TERMINALS_OPTIONS,
   normalizeTerminalUrlOpenMode,
@@ -533,6 +541,7 @@ export default function AppPreferences(): React.JSX.Element {
   const [availableShells, setAvailableShells] = useState<DetectedShells | null>(null)
   const [isResetDialogOpen, setIsResetDialogOpen] = useState(false)
   const [isResetShortcutsDialogOpen, setIsResetShortcutsDialogOpen] = useState(false)
+  const [shortcutQuery, setShortcutQuery] = useState('')
 
   // Keyboard shortcuts
   const shortcuts = useKeyboardShortcutsStore((state) => state.shortcuts)
@@ -542,6 +551,46 @@ export default function AppPreferences(): React.JSX.Element {
     () => ({ ...detectShortcutConflicts(shortcuts), ...pluginConflicts }),
     [shortcuts, pluginConflicts]
   )
+  const shortcutGroups = useMemo(() => {
+    const query = shortcutQuery.trim().toLowerCase()
+    const groups = new Map<ShortcutCategoryId, KeyboardShortcut[]>()
+    for (const category of SHORTCUT_CATEGORIES) groups.set(category, [])
+    for (const stored of Object.values(shortcuts)) {
+      const plugin = pluginShortcuts[stored.id]
+      const shortcut: KeyboardShortcut = plugin
+        ? {
+            ...stored,
+            label: `${stored.label} — ${plugin.pluginName}`,
+            description: `${plugin.pluginId} · ${plugin.bindingId}`
+          }
+        : stored
+      if (query) {
+        const label = tShell(`shortcuts.items.${shortcut.id}.label`, {
+          defaultValue: shortcut.label
+        })
+        const description = tShell(`shortcuts.items.${shortcut.id}.description`, {
+          defaultValue: shortcut.description
+        })
+        const activeKey = shortcut.customKey ?? shortcut.defaultKey
+        const haystack = [
+          label,
+          description,
+          shortcut.id,
+          activeKey,
+          shortcut.defaultKey,
+          formatKeyForDisplay(activeKey)
+        ]
+          .join(' ')
+          .toLowerCase()
+        if (!haystack.includes(query)) continue
+      }
+      groups.get(shortcutCategory(shortcut))?.push(shortcut)
+    }
+    return SHORTCUT_CATEGORIES.map((category) => ({
+      category,
+      items: groups.get(category) ?? []
+    })).filter((group) => group.items.length > 0)
+  }, [pluginShortcuts, shortcutQuery, shortcuts, tShell])
   const updateShortcut = useUpdateShortcut()
   const resetShortcut = useResetShortcut()
   const resetAllShortcuts = useResetAllShortcuts()
@@ -2047,24 +2096,50 @@ export default function AppPreferences(): React.JSX.Element {
               </div>
               <div className="w-2/3 space-y-4">
                 <KeybindingSchemePicker />
-                {Object.values(shortcuts).map((shortcut) => (
-                  <ShortcutRecorder
-                    key={shortcut.id}
-                    shortcut={
-                      pluginShortcuts[shortcut.id]
-                        ? {
-                            ...shortcut,
-                            label: `${shortcut.label} — ${pluginShortcuts[shortcut.id].pluginName}`,
-                            description: `${pluginShortcuts[shortcut.id].pluginId} · ${pluginShortcuts[shortcut.id].bindingId}`
-                          }
-                        : shortcut
-                    }
-                    allShortcuts={shortcuts}
-                    onUpdate={updateShortcut}
-                    onReset={resetShortcut}
-                    conflicts={shortcutConflicts[shortcut.id]}
+                <div className="relative">
+                  <Search
+                    size={14}
+                    className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
                   />
-                ))}
+                  <input
+                    type="search"
+                    value={shortcutQuery}
+                    onChange={(event) => setShortcutQuery(event.target.value)}
+                    placeholder={tShell('shortcuts.searchPlaceholder')}
+                    aria-label={tShell('shortcuts.searchPlaceholder')}
+                    className="w-full rounded-md border border-border bg-secondary/30 py-1.5 pl-8 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+                  />
+                </div>
+                {shortcutGroups.length === 0 ? (
+                  <div className="rounded-md border border-dashed border-border px-3 py-6 text-center text-sm text-muted-foreground">
+                    {tShell('shortcuts.noMatches')}
+                  </div>
+                ) : (
+                  <div className="space-y-6">
+                    {shortcutGroups.map(({ category, items }) => (
+                      <div key={category} className="space-y-3">
+                        <div className="flex items-center justify-between">
+                          <h3 className="text-2xs font-semibold uppercase tracking-wide text-muted-foreground">
+                            {tShell(`shortcuts.categories.${category}`)}
+                          </h3>
+                          <span className="text-2xs text-muted-foreground">{items.length}</span>
+                        </div>
+                        <div className="space-y-4">
+                          {items.map((shortcut) => (
+                            <ShortcutRecorder
+                              key={shortcut.id}
+                              shortcut={shortcut}
+                              allShortcuts={shortcuts}
+                              onUpdate={updateShortcut}
+                              onReset={resetShortcut}
+                              conflicts={shortcutConflicts[shortcut.id]}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </SettingsSection>

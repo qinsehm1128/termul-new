@@ -45,10 +45,22 @@ import type { Project, ProjectColor } from '@/types/project'
 
 type CommandShortcutId =
   | 'newTerminal'
+  | 'agentLauncher'
+  | 'launchAgent'
   | 'newBrowserTab'
   | 'commandHistory'
   | 'colorThemePicker'
   | 'toggleCliSessionPanel'
+  | 'saveSnapshot'
+  | 'openProjectSettings'
+  | 'openAppPreferences'
+  | 'openAiChannels'
+  | 'openQuickTerminals'
+  | 'openTerminalBoard'
+  | 'openPlugins'
+  | 'openShortcutMenu'
+  | 'recoverTerminals'
+  | 'reloadAndRecover'
 
 interface CommandPaletteProps {
   isOpen: boolean
@@ -174,6 +186,7 @@ export function CommandPalette({
               label: t('commandPalette.newTerminal'),
               description: t('commandPalette.newTerminalDescription'),
               keywords: ['shell', 'console', 'pty', 'workspace'],
+              shortcut: getShortcutLabel?.('newTerminal'),
               execute: onAddTerminal
             }
           ]
@@ -187,7 +200,7 @@ export function CommandPalette({
               label: t('commandPalette.agentLauncher'),
               description: t('commandPalette.agentLauncherDescription'),
               keywords: ['agent', 'ai', 'claude', 'codex', 'prompt', 'launcher'],
-              shortcut: getShortcutLabel?.('newTerminal'),
+              shortcut: getShortcutLabel?.('agentLauncher'),
               execute: onShowAgentLauncher
             }
           ]
@@ -201,6 +214,7 @@ export function CommandPalette({
               label: t('commandPalette.launchAgent'),
               description: t('commandPalette.launchAgentDescription'),
               keywords: ['agent', 'ai', 'claude', 'codex', 'gemini', 'cursor', 'opencode', 'cli'],
+              shortcut: getShortcutLabel?.('launchAgent'),
               execute: onLaunchAgent
             }
           ]
@@ -228,6 +242,7 @@ export function CommandPalette({
               label: t('commandPalette.saveSnapshot'),
               description: t('commandPalette.saveSnapshotDescription'),
               keywords: ['snapshot', 'checkpoint', 'layout', 'save'],
+              shortcut: getShortcutLabel?.('saveSnapshot'),
               execute: onSaveSnapshot
             }
           ]
@@ -241,6 +256,7 @@ export function CommandPalette({
               label: t('commandPalette.projectSettings'),
               description: t('commandPalette.projectSettingsDescription'),
               keywords: ['settings', 'project', 'configure', 'config'],
+              shortcut: getShortcutLabel?.('openProjectSettings'),
               execute: onOpenProjectSettings
             }
           ]
@@ -254,6 +270,7 @@ export function CommandPalette({
               label: t('commandPalette.appPreferences'),
               description: t('commandPalette.appPreferencesDescription'),
               keywords: ['preferences', 'prefs', 'settings', 'app', 'global'],
+              shortcut: getShortcutLabel?.('openAppPreferences'),
               execute: onOpenAppPreferences
             }
           ]
@@ -265,6 +282,7 @@ export function CommandPalette({
         label: t('activityRail.aiChannels'),
         description: t('shortcuts.items.aiChannels.description'),
         keywords: ['ai', 'channels', 'provider', 'model', 'fallback'],
+        shortcut: getShortcutLabel?.('openAiChannels'),
         execute: () => navigateToPath('/ai-channels')
       },
       {
@@ -274,6 +292,7 @@ export function CommandPalette({
         label: t('commandPalette.quickTerminals'),
         description: t('commandPalette.quickTerminalsDescription'),
         keywords: ['quick', 'terminal', 'shell', 'folder', '快捷终端'],
+        shortcut: getShortcutLabel?.('openQuickTerminals'),
         execute: () => navigateToPath('/quick-terminals')
       },
       {
@@ -283,6 +302,7 @@ export function CommandPalette({
         label: t('commandPalette.terminalBoard'),
         description: t('commandPalette.terminalBoardDescription'),
         keywords: ['terminal', 'board', 'pty', 'group', 'project'],
+        shortcut: getShortcutLabel?.('openTerminalBoard'),
         execute: () => navigateToPath('/terminals')
       },
       {
@@ -291,6 +311,7 @@ export function CommandPalette({
         icon: <Puzzle aria-hidden="true" size={16} />,
         label: tPlugins('manager.title'),
         keywords: ['plugins', 'extensions'],
+        shortcut: getShortcutLabel?.('openPlugins'),
         execute: () => navigateToPath('/plugins')
       },
       ...(isTauriContext() && pluginsConnected
@@ -397,6 +418,7 @@ export function CommandPalette({
               label: t('commandPalette.shortcutMenu'),
               description: t('commandPalette.shortcutMenuDescription'),
               keywords: ['keyboard', 'shortcuts', 'hotkeys', 'keys'],
+              shortcut: getShortcutLabel?.('openShortcutMenu'),
               execute: onOpenShortcutMenu
             }
           ]
@@ -422,6 +444,7 @@ export function CommandPalette({
         label: t('recovery.commandRecover'),
         description: t('recovery.commandRecoverDescription'),
         keywords: ['recover', 'restore', 'reconnect', 'tabs', 'terminal', '恢复', '重连'],
+        shortcut: getShortcutLabel?.('recoverTerminals'),
         execute: () => void recoverTerminals()
       },
       {
@@ -431,6 +454,7 @@ export function CommandPalette({
         label: t('recovery.commandReload'),
         description: t('recovery.commandReloadDescription'),
         keywords: ['reload', 'refresh', 'restore', 'terminal', '重载', '刷新'],
+        shortcut: getShortcutLabel?.('reloadAndRecover'),
         execute: reloadAndRecover
       }
     ],
