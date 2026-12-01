@@ -15,6 +15,11 @@ export interface CreateSessionOptions {
   permissionMode?: PermissionMode | null
 }
 
+export interface SendMessageOptions {
+  images?: Array<[string, string]>
+  noReply?: boolean
+}
+
 export interface ApiClient {
   sessionChan: (sessionId: string) => string
   onEvents: (chan: string, fn: (frame: any) => void) => () => void
@@ -26,10 +31,13 @@ export interface ApiClient {
   openSession: (sessionId: string, workingDir?: string | null, opts?: { keepHeadlessOnDetach?: boolean }) => Promise<any>
   closeSession: (sessionId: string) => void
   history: (sessionId: string) => Promise<{ messages: any[]; images: any[] }>
-  send: (sessionId: string, content: string) => Promise<void>
+  send: (sessionId: string, content: string, opts?: SendMessageOptions) => Promise<void>
   softInterrupt: (sessionId: string, content: string, urgent?: boolean) => Promise<void>
+  cancelSoftInterrupts: (sessionId: string) => Promise<void>
+  rewind: (sessionId: string, messageIndex: number) => Promise<{ messages: any[]; images: any[] }>
+  rewindUndo: (sessionId: string) => Promise<{ messages: any[]; images: any[] }>
   cancel: (sessionId: string) => Promise<void>
-  respondPermission: (sessionId: string, requestId: string, decision: 'allow_once' | 'allow_always' | 'deny') => Promise<void>
+  respondPermission: (sessionId: string, requestId: string, decision: 'allow_once' | 'allow' | 'allow_always' | 'deny') => Promise<void>
   listModels: (sessionId: string) => Promise<{ models: string[]; current: string | null }>
   getRuntimeInfo: (sessionId: string) => Promise<RuntimeInfo>
   setModel: (sessionId: string, model: string) => Promise<void>
@@ -45,6 +53,16 @@ export function isUpgradeError(error: any): boolean {
   return !!error && (error.code === 'unknown_request' || error.code === 'unsupported_version')
 }
 
+const SEND_ACCEPT_EVENTS = new Set([
+  'message_accepted',
+  'text_delta',
+  'reasoning_delta',
+  'tool_start',
+  'tool_exec',
+  'turn_done',
+  'ok'
+])
+
 export function createApi(transport: Transport): ApiClient {
   let seq = 0
   let createSeq = 1
@@ -52,9 +70,27 @@ export function createApi(transport: Transport): ApiClient {
     number,
     { chan: string; resolve: (v: any) => void; reject: (e: any) => void; timer: number }
   >()
+  const pendingSends = new Map<
+    string,
+    Array<{ id: number; resolve: () => void; reject: (e: any) => void; timer: number }>
+  >()
+  const attachMeta = new Map<string, { workingDir: string | null; keepHeadlessOnDetach: boolean }>()
   const eventSubs = new Map<string, Set<(frame: any) => void>>()
 
   const sessionChan = (sessionId: string) => `s:${sessionId}`
+
+  function settlePendingSend(chan: string, outcome: { ok: true } | { ok: false; error: any }, matchId?: number) {
+    const queue = pendingSends.get(chan)
+    if (!queue || !queue.length) return false
+    const idx = matchId != null ? queue.findIndex((item) => item.id === matchId) : 0
+    if (idx === -1) return false
+    const [entry] = queue.splice(idx, 1)
+    if (!queue.length) pendingSends.delete(chan)
+    window.clearTimeout(entry.timer)
+    if (outcome.ok) entry.resolve()
+    else entry.reject(outcome.error)
+    return true
+  }
 
   transport.on('frame', (chan: string, frame: any) => {
     if (!frame || typeof frame !== 'object') return
@@ -68,6 +104,36 @@ export function createApi(transport: Transport): ApiClient {
         p.resolve(frame)
       }
       return
+    }
+    if (typeof frame.reply_to === 'number' && pendingSends.has(chan)) {
+      const matched =
+        frame.ev === 'error'
+          ? settlePendingSend(
+              chan,
+              {
+                ok: false,
+                error: Object.assign(new Error(frame.message || frame.code || '发送失败'), {
+                  code: frame.code || 'error'
+                })
+              },
+              frame.reply_to
+            )
+          : settlePendingSend(chan, { ok: true }, frame.reply_to)
+      if (matched) return
+    }
+    // `qin-code api-bridge` acknowledges `send_message` via an unsolicited
+    // `message_accepted` event (and failures via an unsolicited `error` event)
+    // without `reply_to`. Settle the oldest in-flight send on this channel
+    // while still forwarding the event to subscribers so chat UI updates too.
+    if (pendingSends.has(chan)) {
+      if (frame.ev === 'error') {
+        settlePendingSend(chan, {
+          ok: false,
+          error: Object.assign(new Error(frame.message || frame.code || '发送失败'), { code: frame.code || 'error' })
+        })
+      } else if (typeof frame.ev === 'string' && SEND_ACCEPT_EVENTS.has(frame.ev)) {
+        settlePendingSend(chan, { ok: true })
+      }
     }
     const subs = eventSubs.get(chan)
     if (subs) {
@@ -88,6 +154,14 @@ export function createApi(transport: Transport): ApiClient {
       window.clearTimeout(p.timer)
       p.reject(Object.assign(new Error(reason || '通道已关闭'), { code: 'chan_closed' }))
     }
+    const queue = pendingSends.get(chan)
+    if (queue) {
+      pendingSends.delete(chan)
+      for (const entry of queue) {
+        window.clearTimeout(entry.timer)
+        entry.reject(Object.assign(new Error(reason || '通道已关闭'), { code: 'chan_closed' }))
+      }
+    }
   })
 
   function request(chan: string, body: Record<string, unknown>, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<any> {
@@ -107,9 +181,109 @@ export function createApi(transport: Transport): ApiClient {
     })
   }
 
+  async function ensureSessionAttached(sessionId: string): Promise<string> {
+    const chan = sessionChan(sessionId)
+    const meta = attachMeta.get(sessionId)
+    await transport.openChan(chan)
+    const body: Record<string, unknown> = { req: 'attach_session', session_id: sessionId }
+    if (meta?.workingDir) body.working_dir = meta.workingDir
+    if (meta?.keepHeadlessOnDetach) body.keep_headless_on_detach = true
+    await request(chan, body, 30000)
+    return chan
+  }
+
+  async function sendWithRetry(
+    sessionId: string,
+    buildFrame: (id: number) => Record<string, unknown>,
+    waiter: (chan: string, id: number, frame: Record<string, unknown>) => Promise<any>
+  ): Promise<any> {
+    const chan = sessionChan(sessionId)
+    const id = ++seq
+    const frame = buildFrame(id)
+    try {
+      return await waiter(chan, id, frame)
+    } catch (error: any) {
+      if (error?.code !== 'not_connected' && error?.code !== 'chan_closed') {
+        throw error
+      }
+      await ensureSessionAttached(sessionId)
+      const retryId = ++seq
+      return await waiter(chan, retryId, buildFrame(retryId))
+    }
+  }
+
+  function sendFireAndAwaitAccepted(chan: string, id: number, frame: Record<string, unknown>, timeoutMs = 30000): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        settlePendingSend(
+          chan,
+          { ok: false, error: Object.assign(new Error('消息发送超时'), { code: 'timeout' }) },
+          id
+        )
+      }, timeoutMs)
+      const queue = pendingSends.get(chan) || []
+      queue.push({ id, resolve, reject, timer })
+      pendingSends.set(chan, queue)
+      if (!transport.send(chan, frame)) {
+        settlePendingSend(
+          chan,
+          { ok: false, error: Object.assign(new Error('服务未连接'), { code: 'not_connected' }) },
+          id
+        )
+      }
+    })
+  }
+
   async function control(): Promise<string> {
     await transport.openChan(CONTROL)
     return CONTROL
+  }
+
+  async function rewindAndReload(sessionId: string, body: Record<string, unknown>): Promise<{ messages: any[]; images: any[] }> {
+    const chan = sessionChan(sessionId)
+    const cmdId = ++seq
+    const cmdFrame = { v: 1, id: cmdId, ...body }
+    let cmdError: any = null
+    // Note: current qin-code api-bridge translates daemon's `rewind`/`rewind_undo`
+    // History reply against `SimpleKind::Ok` (Ack), so it only forwards an Error
+    // frame on failure and swallows the History reply on success. Pipelining
+    // `get_history` immediately on the same FIFO socket lets us detect any Error
+    // first and receive the updated transcript without waiting for a timeout.
+    const cmdPromise = new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        pending.delete(cmdId)
+        resolve()
+      }, 15000)
+      pending.set(cmdId, {
+        chan,
+        resolve: () => resolve(),
+        reject: (err) => {
+          cmdError = err
+          reject(err)
+        },
+        timer
+      })
+      if (!transport.send(chan, cmdFrame)) {
+        pending.delete(cmdId)
+        window.clearTimeout(timer)
+        cmdError = Object.assign(new Error('服务未连接'), { code: 'not_connected' })
+        reject(cmdError)
+      }
+    })
+    cmdPromise.catch(() => {})
+    const histReply = await request(chan, { req: 'get_history', session_id: sessionId }, 20000)
+    // Cancel pending cmd waiter once the FIFO follow-up history has arrived.
+    const leftover = pending.get(cmdId)
+    if (leftover) {
+      pending.delete(cmdId)
+      window.clearTimeout(leftover.timer)
+      leftover.resolve(null)
+    }
+    if (cmdError) throw cmdError
+    return {
+      messages: Array.isArray(histReply.messages) ? histReply.messages : [],
+      images: Array.isArray(histReply.images) ? histReply.images : []
+    }
   }
 
   return {
@@ -192,6 +366,10 @@ export function createApi(transport: Transport): ApiClient {
       }
     },
     async openSession(sessionId, workingDir, oopts) {
+      attachMeta.set(sessionId, {
+        workingDir: workingDir || null,
+        keepHeadlessOnDetach: !!(oopts && oopts.keepHeadlessOnDetach === true)
+      })
       const chan = sessionChan(sessionId)
       await transport.openChan(chan)
       const body: Record<string, unknown> = { req: 'attach_session', session_id: sessionId }
@@ -201,6 +379,7 @@ export function createApi(transport: Transport): ApiClient {
       return reply.session || null
     },
     closeSession(sessionId) {
+      attachMeta.delete(sessionId)
       transport.closeChan(sessionChan(sessionId))
     },
     async history(sessionId) {
@@ -210,19 +389,99 @@ export function createApi(transport: Transport): ApiClient {
         images: Array.isArray(reply.images) ? reply.images : []
       }
     },
-    async send(sessionId, content) {
-      await request(sessionChan(sessionId), { req: 'send_message', session_id: sessionId, content }, 30000)
+    async send(sessionId, content, opts) {
+      const images = opts?.images?.length ? opts.images : undefined
+      if (opts?.noReply) {
+        await sendWithRetry(
+          sessionId,
+          (id) => ({
+            v: 1,
+            id,
+            req: 'send_message',
+            session_id: sessionId,
+            content,
+            no_reply: true,
+            ...(images ? { images } : {})
+          }),
+          (chan, id, frame) =>
+            new Promise((resolve, reject) => {
+              const timer = window.setTimeout(() => {
+                pending.delete(id)
+                reject(Object.assign(new Error('请求超时'), { code: 'timeout' }))
+              }, 30000)
+              pending.set(id, { chan, resolve, reject, timer })
+              if (!transport.send(chan, frame)) {
+                pending.delete(id)
+                window.clearTimeout(timer)
+                reject(Object.assign(new Error('服务未连接'), { code: 'not_connected' }))
+              }
+            })
+        )
+        return
+      }
+      await sendWithRetry(
+        sessionId,
+        (id) => ({
+          v: 1,
+          id,
+          req: 'send_message',
+          session_id: sessionId,
+          content,
+          ...(images ? { images } : {})
+        }),
+        (chan, id, frame) => sendFireAndAwaitAccepted(chan, id, frame, 30000)
+      )
     },
     async softInterrupt(sessionId, content, urgent = false) {
-      await request(sessionChan(sessionId), { req: 'soft_interrupt', session_id: sessionId, content, urgent }, 30000)
+      await sendWithRetry(
+        sessionId,
+        (id) => ({
+          v: 1,
+          id,
+          req: 'soft_interrupt',
+          session_id: sessionId,
+          content,
+          urgent
+        }),
+        (chan, id, frame) =>
+          new Promise((resolve, reject) => {
+            const timer = window.setTimeout(() => {
+              pending.delete(id)
+              reject(Object.assign(new Error('插队发送超时'), { code: 'timeout' }))
+            }, 30000)
+            pending.set(id, { chan, resolve, reject, timer })
+            if (!transport.send(chan, frame)) {
+              pending.delete(id)
+              window.clearTimeout(timer)
+              reject(Object.assign(new Error('服务未连接'), { code: 'not_connected' }))
+            }
+          })
+      )
+    },
+    async cancelSoftInterrupts(sessionId) {
+      await request(sessionChan(sessionId), { req: 'cancel_soft_interrupts', session_id: sessionId }, 10000)
+    },
+    async rewind(sessionId, messageIndex) {
+      return await rewindAndReload(sessionId, {
+        req: 'rewind',
+        session_id: sessionId,
+        message_index: messageIndex
+      })
+    },
+    async rewindUndo(sessionId) {
+      return await rewindAndReload(sessionId, {
+        req: 'rewind_undo',
+        session_id: sessionId
+      })
     },
     async cancel(sessionId) {
       await request(sessionChan(sessionId), { req: 'cancel', session_id: sessionId }, 10000)
     },
     async respondPermission(sessionId, requestId, decision) {
+      const wireDecision = decision === 'allow_once' ? 'allow' : decision
       await request(
         sessionChan(sessionId),
-        { req: 'permission_response', session_id: sessionId, request_id: requestId, decision },
+        { req: 'permission_response', session_id: sessionId, request_id: requestId, decision: wireDecision },
         15000
       )
     },

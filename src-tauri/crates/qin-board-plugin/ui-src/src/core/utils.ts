@@ -39,25 +39,100 @@ export function formatTokens(n?: number | null): string {
   return String(Math.round(n))
 }
 
-export function stateInfo(state?: string | null): { tone: 'run' | 'wait' | 'done' | 'fail' | 'idle'; label: string } {
-  switch (state) {
+export type StateTone = 'run' | 'wait' | 'done' | 'fail' | 'idle'
+
+export function normalizeStateKey(state?: string | null): string {
+  if (typeof state !== 'string') return ''
+  return state.trim().toLowerCase().replace(/[\s-]+/g, '_')
+}
+
+export function stateInfo(state?: string | null): { tone: StateTone; label: string } {
+  const raw = typeof state === 'string' ? state.trim() : ''
+  const key = normalizeStateKey(raw)
+  switch (key) {
     case 'streaming':
     case 'generating':
     case 'running':
+    case 'processing':
+    case 'thinking':
+    case 'active':
+    case 'in_progress':
+    case 'working':
+    case 'busy':
       return { tone: 'run', label: '运行中' }
-    case 'waiting':
+    case 'background':
+    case 'background_running':
+    case 'bg':
+    case 'bg_running':
+      return { tone: 'wait', label: '后台运行' }
     case 'tool_running':
+    case 'running_tool':
+      return { tone: 'wait', label: '执行工具' }
+    case 'waiting_permission':
+    case 'permission':
+    case 'awaiting_permission':
+      return { tone: 'wait', label: '待审批' }
+    case 'waiting':
+    case 'awaiting':
       return { tone: 'wait', label: '等待中' }
+    case 'blocked':
+      return { tone: 'wait', label: '阻塞中' }
+    case 'queued':
+    case 'spawned':
+    case 'pending':
+    case 'waiting_capacity':
+      return { tone: 'wait', label: '排队中' }
+    case 'running_stale':
+    case 'stalled':
+      return { tone: 'wait', label: '停滞等待' }
+    case 'retrying':
+    case 'rate_limited':
+      return { tone: 'wait', label: '限流重试' }
+    case 'compacting':
+      return { tone: 'wait', label: '压缩中' }
+    case 'reloading':
+      return { tone: 'wait', label: '重载中' }
+    case 'ready':
+      return { tone: 'done', label: '就绪' }
     case 'completed':
     case 'done':
+    case 'compacted':
+    case 'reloaded':
       return { tone: 'done', label: '已完成' }
+    case 'crashed':
+      return { tone: 'fail', label: '异常崩溃' }
     case 'failed':
     case 'error':
       return { tone: 'fail', label: '失败' }
     case 'stopped':
+    case 'cancelled':
+    case 'canceled':
+    case 'interrupted':
       return { tone: 'idle', label: '已停止' }
-    default:
+    case 'closed':
+      return { tone: 'idle', label: '已关闭' }
+    case 'detached':
+    case 'suspended':
+    case 'paused':
+      return { tone: 'idle', label: '后台挂起' }
+    case '':
+    case 'idle':
+    case 'attached':
       return { tone: 'idle', label: '空闲' }
+    default:
+      if (key.includes('background') || key.startsWith('bg_')) {
+        return { tone: 'wait', label: '后台运行' }
+      }
+      if (key.includes('wait') || key.includes('queue') || key.includes('retry') || key.includes('stall')) {
+        return { tone: 'wait', label: raw }
+      }
+      if (key.includes('run') || key.includes('stream') || key.includes('generat') || key.includes('process')) {
+        return { tone: 'run', label: raw }
+      }
+      if (key.includes('fail') || key.includes('err') || key.includes('crash')) {
+        return { tone: 'fail', label: raw }
+      }
+      return { tone: 'idle', label: raw }
   }
 }
 

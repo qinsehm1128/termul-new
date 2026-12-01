@@ -3,14 +3,16 @@ import { createApi } from '../api'
 import {
   buildModel,
   DEFAULT_COMMANDER_CONFIG,
+  isActive,
   isCommander,
   normalizeCommanderConfig,
   sessionPresence,
   shouldKeepHeadlessOnDetach
 } from '../board-model'
-import { createChatModel, groupChatItems } from '../chat-model'
-import { buildSlashSections } from '../slash'
+import { createChatModel, groupChatItems, translatePhase } from '../chat-model'
+import { buildSlashSections, extractMessageBlocks } from '../slash'
 import { createTransport, resolveSocketUrl, type Transport } from '../transport'
+import { stateInfo } from '../utils'
 
 // Vitest runs this suite in the `node` environment, so install the small slice of
 // the browser surface the transport and api clients touch. Delegating to
@@ -444,5 +446,157 @@ describe('transport resume probe', () => {
     vi.advanceTimersByTime(2)
     expect(MockWebSocket.instances).toHaveLength(2)
     transport.dispose()
+  })
+})
+
+function makeManualTransport() {
+  const listeners = new Map<string, Set<(...args: any[]) => void>>()
+  const sent: Array<{ chan: string; frame: any }> = []
+  const transport: Transport = {
+    state: 'open',
+    detail: null,
+    on(kind, fn) {
+      if (!listeners.has(kind)) listeners.set(kind, new Set())
+      listeners.get(kind)!.add(fn)
+      return () => listeners.get(kind)?.delete(fn)
+    },
+    async start() {},
+    async refetch() {},
+    async reconnectNow() {},
+    probeOrReconnect() {},
+    async openChan() {
+      return null
+    },
+    closeChan() {},
+    send(chan, frame) {
+      sent.push({ chan, frame })
+      return true
+    },
+    async listSlash() {
+      return { skills: [], commands: [] }
+    },
+    dispose() {}
+  }
+  const emit = (kind: string, ...args: any[]) => {
+    listeners.get(kind)?.forEach((fn) => fn(...args))
+  }
+  return { transport, sent, emit }
+}
+
+describe('qin-board protocol fixes: send_message, rewind, states, and background blocks', () => {
+  it('resolves api.send immediately on unsolicited message_accepted without reply_to and forwards images', async () => {
+    const { transport, sent, emit } = makeManualTransport()
+    const api = createApi(transport)
+
+    const sendPromise = api.send('ses-1', '看下这张截图', {
+      images: [['image/png', 'iVBORw0KGgo=']]
+    })
+    expect(sent).toHaveLength(1)
+    expect(sent[0].chan).toBe('s:ses-1')
+    expect(sent[0].frame).toMatchObject({
+      v: 1,
+      req: 'send_message',
+      session_id: 'ses-1',
+      content: '看下这张截图',
+      images: [['image/png', 'iVBORw0KGgo=']]
+    })
+
+    // Exact wire shape from qin-code api-bridge: event without `reply_to`.
+    emit('frame', 's:ses-1', { ev: 'message_accepted', session_id: 'ses-1' })
+    await expect(sendPromise).resolves.toBeUndefined()
+  })
+
+  it('rejects api.send cleanly on unsolicited error event from api-bridge', async () => {
+    const { transport, emit } = makeManualTransport()
+    const api = createApi(transport)
+
+    const sendPromise = api.send('ses-2', 'hello')
+    emit('frame', 's:ses-2', { ev: 'error', code: 'internal', message: 'session busy' })
+    await expect(sendPromise).rejects.toThrow('session busy')
+  })
+
+  it('pipelines rewind + get_history so rewind completes even when bridge omits rewind ack', async () => {
+    const { transport, sent, emit } = makeManualTransport()
+    const api = createApi(transport)
+
+    const p = api.rewind('ses-3', 2)
+    expect(sent).toHaveLength(2)
+    expect(sent[0].frame).toMatchObject({ req: 'rewind', session_id: 'ses-3', message_index: 2 })
+    expect(sent[1].frame).toMatchObject({ req: 'get_history', session_id: 'ses-3' })
+
+    emit('frame', 's:ses-3', {
+      ev: 'history',
+      reply_to: sent[1].frame.id,
+      messages: [{ role: 'user', content: 'first' }, { role: 'assistant', content: 'reply' }],
+      images: []
+    })
+    const res = await p
+    expect(res.messages).toHaveLength(2)
+  })
+
+  it('surfaces daemon rewind errors before returning pipelined history', async () => {
+    const { transport, sent, emit } = makeManualTransport()
+    const api = createApi(transport)
+
+    const p = api.rewind('ses-4', 1)
+    emit('frame', 's:ses-4', {
+      ev: 'error',
+      reply_to: sent[0].frame.id,
+      code: 'internal',
+      message: 'Cannot rewind while a turn is processing.'
+    })
+    emit('frame', 's:ses-4', {
+      ev: 'history',
+      reply_to: sent[1].frame.id,
+      messages: [],
+      images: []
+    })
+    await expect(p).rejects.toThrow('Cannot rewind while a turn is processing.')
+  })
+
+  it('parses background and all qin-code session states accurately without mislabeling unknown states as idle', () => {
+    expect(stateInfo('background')).toEqual({ tone: 'wait', label: '后台运行' })
+    expect(stateInfo('background_running')).toEqual({ tone: 'wait', label: '后台运行' })
+    expect(stateInfo('processing')).toEqual({ tone: 'run', label: '运行中' })
+    expect(stateInfo('tool_running')).toEqual({ tone: 'wait', label: '执行工具' })
+    expect(stateInfo('waiting-capacity')).toEqual({ tone: 'wait', label: '排队中' })
+    expect(stateInfo('running_stale')).toEqual({ tone: 'wait', label: '停滞等待' })
+    expect(stateInfo('rate_limited')).toEqual({ tone: 'wait', label: '限流重试' })
+    expect(stateInfo('compacting')).toEqual({ tone: 'wait', label: '压缩中' })
+    expect(stateInfo('crashed')).toEqual({ tone: 'fail', label: '异常崩溃' })
+    expect(stateInfo('detached')).toEqual({ tone: 'idle', label: '后台挂起' })
+    expect(stateInfo('custom_future_state')).toEqual({ tone: 'idle', label: 'custom_future_state' })
+
+    expect(isActive({ session_id: 'a', kind: 'root', state: 'background', live: true })).toBe(true)
+    expect(isActive({ session_id: 'b', kind: 'root', state: 'compacting', live: true })).toBe(true)
+    expect(isActive({ session_id: 'c', kind: 'root', state: 'idle', live: true })).toBe(false)
+    expect(translatePhase('authenticating')).toBe('认证中…')
+  })
+
+  it('tracks multi-background progress, compaction trigger, historyIndex, and parses background/loop blocks', () => {
+    const model = createChatModel()
+    model.loadHistory([
+      { role: 'user', content: '第一个问题' },
+      { role: 'assistant', content: '第一个回答' },
+      { role: 'user', content: '第二个问题' }
+    ])
+    const userItems = model.snapshot().items.filter((it) => it.kind === 'user')
+    expect(userItems.map((it) => it.historyIndex)).toEqual([1, 3])
+
+    model.apply({ ev: 'background_progress', task_id: 't1', label: 'cargo test', summary: '40% · running', percent: 40 })
+    model.apply({ ev: 'background_progress', task_id: 't2', label: 'vite build', summary: '80% · bundling', percent: 80 })
+    expect(model.snapshot().bgTasks).toHaveLength(2)
+    model.apply({ ev: 'background_progress', task_id: 't1', label: 'cargo test', summary: 'done', done: true })
+    expect(model.snapshot().bgTasks.map((t) => t.taskId)).toEqual(['t2'])
+
+    model.apply({ ev: 'compaction', trigger: 'background', tokens_saved: 12000 })
+    const last = model.snapshot().items[model.snapshot().items.length - 1]
+    expect(last.kind === 'notice' && last.text).toContain('后台自动压缩')
+
+    const bgBlocks = extractMessageBlocks('user', '**Background task progress** `t9` · `build` · 50% compiling')
+    expect(bgBlocks[0]).toMatchObject({ kind: 'data', subtype: 'background', label: '后台进度' })
+
+    const loopBlocks = extractMessageBlocks('user', 'Loop wake l525 (1/20): check CI\n[loop-delivery:loop-wake:l525:1]')
+    expect(loopBlocks[0]).toMatchObject({ kind: 'data', subtype: 'loop', label: '定时唤醒' })
   })
 })

@@ -138,6 +138,36 @@ export interface UsageTotals {
   cacheRead?: number
 }
 
+export interface ImageAttachment {
+  id: string
+  name: string
+  mediaType: string
+  base64: string
+  previewUrl: string
+  size: number
+}
+
+export interface FileAttachment {
+  id: string
+  name: string
+  mimeType: string
+  size: number
+  textContent: string
+}
+
+export interface SendPayload {
+  text: string
+  images?: Array<[string, string]>
+  attachments?: Array<{ name: string; previewUrl?: string; kind: 'image' | 'file'; size?: number }>
+  mode?: 'send' | 'queue' | 'urgent'
+}
+
+export interface ChatImageRef {
+  name?: string
+  mediaType: string
+  dataUrl: string
+}
+
 export type ChatItem =
   | {
       id: number
@@ -146,7 +176,11 @@ export type ChatItem =
       text: string
       pending?: boolean
       soft?: boolean
+      urgent?: boolean
       role?: string | null
+      historyIndex?: number | null
+      images?: ChatImageRef[]
+      files?: Array<{ name: string; size?: number }>
     }
   | {
       id: number
@@ -154,6 +188,8 @@ export type ChatItem =
       kind: 'assistant'
       text: string
       streaming: boolean
+      historyIndex?: number | null
+      images?: ChatImageRef[]
     }
   | {
       id: number

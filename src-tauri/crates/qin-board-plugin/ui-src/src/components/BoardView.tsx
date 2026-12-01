@@ -98,6 +98,24 @@ function SessionCard({
           <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground" title={`${title}\n${s.session_id}`}>
             {title}
           </span>
+          {info.tone !== 'idle' || (s.state && s.state !== 'idle') ? (
+            <span
+              className={cn(
+                'shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium',
+                info.tone === 'run'
+                  ? 'bg-[color-mix(in_srgb,var(--qb-run)_14%,transparent)] text-[var(--qb-run)]'
+                  : info.tone === 'wait'
+                    ? 'bg-[color-mix(in_srgb,var(--qb-wait)_15%,transparent)] text-[var(--qb-wait)]'
+                    : info.tone === 'fail'
+                      ? 'bg-destructive/15 text-destructive'
+                      : info.tone === 'done'
+                        ? 'bg-primary/12 text-primary'
+                        : 'bg-secondary/75 text-muted-foreground'
+              )}
+            >
+              {info.label}
+            </span>
+          ) : null}
           <PresenceBadge session={s} />
           {s.kind === 'teammate' ? (
             <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[10.5px] text-muted-foreground">子代理</span>
@@ -135,6 +153,20 @@ function SessionCard({
                   <StatusDot tone={subInfo.tone} />
                   <Bot className="size-3 shrink-0 text-muted-foreground" />
                   <span className="font-medium text-foreground">{name}</span>
+                  <span
+                    className={cn(
+                      'shrink-0 rounded-full px-1.5 py-0.5 text-[10px]',
+                      subInfo.tone === 'run'
+                        ? 'bg-[color-mix(in_srgb,var(--qb-run)_14%,transparent)] text-[var(--qb-run)]'
+                        : subInfo.tone === 'wait'
+                          ? 'bg-[color-mix(in_srgb,var(--qb-wait)_15%,transparent)] text-[var(--qb-wait)]'
+                          : subInfo.tone === 'fail'
+                            ? 'bg-destructive/15 text-destructive'
+                            : 'bg-secondary text-muted-foreground'
+                    )}
+                  >
+                    {subInfo.label}
+                  </span>
                   {sub.session.role ? (
                     <span className="rounded-full bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
                       {sub.session.role}

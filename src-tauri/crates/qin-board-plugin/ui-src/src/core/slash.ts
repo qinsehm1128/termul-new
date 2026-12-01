@@ -110,8 +110,107 @@ function parseRequirementCard(rawBlock: string): DraftBlock {
   }
 }
 
+const STRIPPED_XML_TAGS = [
+  'system-reminder',
+  'deferred_tools_delta',
+  'session_mode',
+  'available_teammate_models',
+  'available_teammate_agents',
+  'teammate_dispatch_guidelines',
+  'teammate_collaboration_guidelines',
+  'teammate_nesting_context'
+]
+
+function parseBackgroundTaskBlock(trimmed: string): DraftBlock | null {
+  const firstLine = trimmed.split('\n')[0]?.trim() || ''
+  const bgMatch = /^\*\*Background task(?: (progress|started|stalled))?\*\*\s+`([^`]+)`(?:\s*·\s*(.*))?$/i.exec(firstLine)
+  if (!bgMatch) return null
+  const kindWord = (bgMatch[1] || '').toLowerCase()
+  const taskId = bgMatch[2].trim()
+  const rest = (bgMatch[3] || '').trim()
+  const label =
+    kindWord === 'progress'
+      ? '后台进度'
+      : kindWord === 'started'
+        ? '后台启动'
+        : kindWord === 'stalled'
+          ? '后台停滞'
+          : '后台任务'
+  const bodyLines = trimmed
+    .split('\n')
+    .slice(1)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const summary = oneLine(rest || bodyLines[0] || taskId, 82)
+  return {
+    kind: 'data',
+    subtype: 'background',
+    label,
+    summary,
+    badge: taskId.slice(0, 12),
+    meta: '',
+    detail: trimmed,
+    open: false
+  }
+}
+
+function parseLoopWakeBlock(trimmed: string): DraftBlock | null {
+  const m = /^Loop wake\s+([^\s(]+)\s*\(([^)]+)\):\s*([\s\S]*)$/.exec(trimmed)
+  if (!m && !trimmed.includes('[loop-delivery:')) return null
+  const cleaned = trimmed.replace(/\n?\[loop-delivery:[^\]]+\]\s*/g, '').trim()
+  if (m) {
+    const loopId = m[1]
+    const step = m[2]
+    const task = cleaned.replace(/^Loop wake\s+[^\s(]+\s*\([^)]+\):\s*/, '').trim()
+    return {
+      kind: 'data',
+      subtype: 'loop',
+      label: '定时唤醒',
+      summary: oneLine(task || `${loopId} (${step})`, 78),
+      badge: `${loopId} · ${step}`,
+      meta: '',
+      detail: cleaned,
+      open: false
+    }
+  }
+  return {
+    kind: 'data',
+    subtype: 'loop',
+    label: '定时唤醒',
+    summary: oneLine(cleaned, 78),
+    badge: 'loop',
+    meta: '',
+    detail: cleaned,
+    open: false
+  }
+}
+
+function parseDispatcherPermissionBlock(trimmed: string): DraftBlock | null {
+  const m = /^<dispatcher-answer-now\b([^>]*)>([\s\S]*?)<\/dispatcher-answer-now>$/.exec(trimmed)
+  if (!m) return null
+  const attrs = m[1] || ''
+  const reqIdMatch = /request_id="([^"]+)"/.exec(attrs)
+  const body = m[2].trim()
+  return {
+    kind: 'data',
+    subtype: 'permission',
+    label: '子代理权限请求',
+    summary: oneLine(body, 82),
+    badge: reqIdMatch ? reqIdMatch[1].slice(0, 14) : 'approval',
+    meta: '',
+    detail: body,
+    open: false
+  }
+}
+
 function parsePeerOrTeammate(segment: string): DraftBlock | null {
   const trimmed = segment.trim()
+  const bg = parseBackgroundTaskBlock(trimmed)
+  if (bg) return bg
+  const disp = parseDispatcherPermissionBlock(trimmed)
+  if (disp) return disp
+  const loopWake = parseLoopWakeBlock(trimmed)
+  if (loopWake) return loopWake
   if (trimmed.startsWith('[teammate-complete]')) {
     const lines = trimmed.split('\n').slice(1).map((l) => l.trim())
     let dispatchId = ''
@@ -176,7 +275,10 @@ function parsePeerOrTeammate(segment: string): DraftBlock | null {
 
 export function extractMessageBlocks(role: string, rawText: string): DraftBlock[] {
   if (!rawText || typeof rawText !== 'string') return []
-  let text = stripTagBlocks(rawText, 'system-reminder')
+  let text = rawText
+  for (const tag of STRIPPED_XML_TAGS) {
+    text = stripTagBlocks(text, tag)
+  }
   text = text.replace(ATTACHED_IMG_RE, '')
 
   if (role === 'assistant') {

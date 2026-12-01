@@ -1,6 +1,37 @@
 import type { BoardSession, CommanderConfig, ReasoningEffort } from './types'
+import { normalizeStateKey, stateInfo } from './utils'
 
-const ACTIVE_STATES = new Set(['streaming', 'waiting'])
+const ACTIVE_STATES = new Set([
+  'streaming',
+  'generating',
+  'running',
+  'processing',
+  'thinking',
+  'active',
+  'in_progress',
+  'working',
+  'busy',
+  'background',
+  'background_running',
+  'bg',
+  'bg_running',
+  'tool_running',
+  'running_tool',
+  'waiting',
+  'waiting_permission',
+  'permission',
+  'awaiting_permission',
+  'blocked',
+  'queued',
+  'spawned',
+  'waiting_capacity',
+  'running_stale',
+  'stalled',
+  'retrying',
+  'rate_limited',
+  'compacting',
+  'reloading'
+])
 const VALID_EFFORTS = new Set<ReasoningEffort>([
   'default',
   'off',
@@ -34,7 +65,13 @@ export function normalizeCommanderConfig(raw: unknown): CommanderConfig {
   return { title, model, reasoningEffort: eff, permissionMode, workingDir }
 }
 
-export const isActive = (s?: BoardSession | null): boolean => !!s && ACTIVE_STATES.has(s.state)
+export const isActive = (s?: BoardSession | null): boolean => {
+  if (!s) return false
+  const key = normalizeStateKey(s.state)
+  if (ACTIVE_STATES.has(key)) return true
+  const tone = stateInfo(s.state).tone
+  return tone === 'run' || tone === 'wait'
+}
 export const lastActive = (s?: BoardSession | null): number =>
   s && Number.isFinite(s.last_active_ms) ? (s.last_active_ms as number) : 0
 export const normPath = (p?: string | null): string =>

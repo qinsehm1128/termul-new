@@ -16,10 +16,12 @@ import type {
   BoardPrefs,
   BoardReply,
   BoardSession,
+  ChatImageRef,
   CommanderConfig,
   ConnectionState,
   ModelRouteInfo,
   PermissionMode,
+  SendPayload,
   SlashCatalogItem,
   TodoItem
 } from '@qb/core/types'
@@ -31,7 +33,8 @@ import { CommanderSettingsDialog } from './components/CommanderSettingsDialog'
 const PREFS_KEY = 'qin-board.prefs'
 const BOARD_PERIOD_MS = 10000
 const TODO_PERIOD_MS = 10000
-const BUSY_STATUS = /generat|stream|tool|think|running|busy|working|processing/i
+const BUSY_STATUS =
+  /generat|stream|tool|think|running|busy|working|processing|background|compact|retry|reload|queue|spawn|block|wait|stall/i
 
 function makeRequestId(): string {
   return `qin-board-${typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`}`
@@ -85,6 +88,9 @@ export function App() {
   })
   const [todos, setTodos] = useState<TodoItem[] | null>(null)
   const [todoError, setTodoError] = useState<string | null>(null)
+  const [canUndoRewind, setCanUndoRewind] = useState(false)
+  const [composerDraft, setComposerDraft] = useState<{ seq: number; text: string } | null>(null)
+  const draftSeqRef = useRef(0)
 
   // Mutable refs for async callbacks
   const disposedRef = useRef(false)
@@ -244,6 +250,7 @@ export function App() {
     setLinkError(null)
     setTodos(null)
     setTodoError(null)
+    setCanUndoRewind(false)
   }, [])
 
   const attachSession = useCallback(
@@ -676,24 +683,110 @@ export function App() {
   )
 
   // Chat actions
+  const restoreDraft = useCallback((text: string) => {
+    draftSeqRef.current += 1
+    setComposerDraft({ seq: draftSeqRef.current, text })
+  }, [])
+
   const handleSend = useCallback(
-    async (text: string) => {
+    async (payload: SendPayload) => {
       const api = apiRef.current
       const s = activeSessionRef.current
       if (!api || !s) return
-      const isSoft = chatModelRef.current.state.busy
-      chatModelRef.current.addUser(text, { soft: isSoft })
+      const text = payload.text
+      const isBusy = chatModelRef.current.state.busy
+      const mode = payload.mode || (isBusy ? 'queue' : 'send')
+      const isSoft = mode === 'queue' || mode === 'urgent' || isBusy
+      const isUrgent = mode === 'urgent'
+
+      const imageRefs: ChatImageRef[] = (payload.attachments || [])
+        .filter((a) => a.kind === 'image' && a.previewUrl)
+        .map((a) => ({ name: a.name, mediaType: 'image/*', dataUrl: a.previewUrl! }))
+      const fileRefs = (payload.attachments || [])
+        .filter((a) => a.kind === 'file')
+        .map((a) => ({ name: a.name, size: a.size }))
+
+      setCanUndoRewind(false)
+      const itemId = chatModelRef.current.addUser(text, {
+        soft: isSoft,
+        urgent: isUrgent,
+        images: imageRefs,
+        files: fileRefs
+      })
       syncChatSnapshot()
       try {
-        if (isSoft) await api.softInterrupt(s.session_id, text, false)
-        else await api.send(s.session_id, text)
+        if (isSoft) {
+          await api.softInterrupt(s.session_id, text, isUrgent)
+        } else {
+          await api.send(s.session_id, text, { images: payload.images })
+        }
       } catch (error) {
+        chatModelRef.current.removePendingUser(itemId)
+        restoreDraft(text)
         chatModelRef.current.notice(`发送失败：${errorMessage(error)}`, 'error')
         syncChatSnapshot()
       }
     },
-    [syncChatSnapshot]
+    [syncChatSnapshot, restoreDraft]
   )
+
+  const handleCancelSoftInterrupts = useCallback(async () => {
+    const api = apiRef.current
+    const s = activeSessionRef.current
+    if (!api || !s) return
+    try {
+      await api.cancelSoftInterrupts(s.session_id)
+      const cleared = chatModelRef.current.clearPendingSoft()
+      syncChatSnapshot()
+      notify(cleared > 0 ? `已撤回 ${cleared} 条排队插队消息` : '已清空排队插队')
+    } catch (error) {
+      notify(`撤回插队失败：${errorMessage(error)}`)
+    }
+  }, [syncChatSnapshot, notify])
+
+  const handleRewind = useCallback(
+    async (historyIndex: number, withdrawnText: string) => {
+      const api = apiRef.current
+      const s = activeSessionRef.current
+      if (!api || !s) return
+      if (chatModelRef.current.state.busy) {
+        notify('当前正在生成回复，请先停止后再撤回')
+        return
+      }
+      try {
+        if (historyIndex <= 1) {
+          await api.clear(s.session_id)
+          chatModelRef.current.clearItems()
+          setCanUndoRewind(false)
+        } else {
+          const hist = await api.rewind(s.session_id, historyIndex - 1)
+          chatModelRef.current.loadHistory(hist.messages, { keepLive: false })
+          setCanUndoRewind(true)
+        }
+        syncChatSnapshot()
+        if (withdrawnText) restoreDraft(withdrawnText)
+        notify('已撤回消息并回填到输入框')
+      } catch (error) {
+        notify(`撤回失败：${errorMessage(error)}`)
+      }
+    },
+    [syncChatSnapshot, restoreDraft, notify]
+  )
+
+  const handleUndoRewind = useCallback(async () => {
+    const api = apiRef.current
+    const s = activeSessionRef.current
+    if (!api || !s) return
+    try {
+      const hist = await api.rewindUndo(s.session_id)
+      chatModelRef.current.loadHistory(hist.messages, { keepLive: false })
+      setCanUndoRewind(false)
+      syncChatSnapshot()
+      notify('已恢复刚才撤回的对话')
+    } catch (error) {
+      notify(`恢复撤回失败：${errorMessage(error)}`)
+    }
+  }, [syncChatSnapshot, notify])
 
   const handleStop = useCallback(async () => {
     const api = apiRef.current
@@ -1059,8 +1152,14 @@ export function App() {
             void refreshCatalogModels()
             setSettingsOpen(true)
           }}
-          onSend={(text) => void handleSend(text)}
+          onSend={(payload) => void handleSend(payload)}
           onStop={() => void handleStop()}
+          onCancelSoftInterrupts={() => void handleCancelSoftInterrupts()}
+          onRewind={(idx, txt) => void handleRewind(idx, txt)}
+          onUndoRewind={() => void handleUndoRewind()}
+          onNotice={notify}
+          canUndoRewind={canUndoRewind}
+          externalDraft={composerDraft}
           onRespondPermission={(reqId, dec) => void handleRespondPermission(reqId, dec)}
           onSelectModel={(m) => void handleSelectModel(m)}
           onSelectEffort={(eff) => void handleSelectEffort(eff)}

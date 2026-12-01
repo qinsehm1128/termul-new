@@ -1,25 +1,77 @@
 import * as Popover from '@radix-ui/react-popover'
 import {
   ArrowUp,
+  FileText,
   Minimize2,
   MoreHorizontal,
+  Paperclip,
   Pencil,
   Settings2,
   Slash,
   Square,
-  Trash2
+  Trash2,
+  X,
+  Zap
 } from 'lucide-react'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { buildSlashSections } from '@qb/core/slash'
 import type {
+  FileAttachment,
+  ImageAttachment,
   ModelRouteInfo,
   PermissionMode,
+  SendPayload,
   SlashCatalogItem,
   SlashEntry,
   UsageTotals
 } from '@qb/core/types'
 import { cn, formatTokens } from '@qb/core/utils'
 import { EffortPicker, ModelPicker, PermissionToggle } from './ModelEffortControls'
+
+const MAX_IMAGES = 6
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+const MAX_FILES = 5
+const MAX_FILE_BYTES = 512 * 1024
+const TEXT_EXT_RE =
+  /\.(txt|md|markdown|json|jsonl|ts|tsx|js|jsx|mjs|cjs|rs|py|swift|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|css|scss|less|html|htm|xml|svg|yml|yaml|toml|ini|conf|cfg|env|csv|tsv|log|sh|bash|zsh|fish|sql|graphql|proto|dockerfile|makefile)$/i
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`
+}
+
+function isLikelyTextFile(file: File): boolean {
+  if (file.type.startsWith('text/')) return true
+  if (
+    file.type === 'application/json' ||
+    file.type === 'application/xml' ||
+    file.type === 'application/javascript' ||
+    file.type === 'application/x-yaml' ||
+    file.type === 'application/toml'
+  ) {
+    return true
+  }
+  return TEXT_EXT_RE.test(file.name)
+}
+
+function readAsDataUrl(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(new Error('读取图片失败'))
+    reader.readAsDataURL(file)
+  })
+}
+
+function readAsText(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(new Error('读取文件失败'))
+    reader.readAsText(file)
+  })
+}
 
 export interface PromptComposerProps {
   disabled: boolean
@@ -33,8 +85,12 @@ export interface PromptComposerProps {
   usage: UsageTotals | null
   skills: SlashCatalogItem[]
   commands: SlashCatalogItem[]
-  onSend: (text: string) => void
+  pendingSoftCount?: number
+  externalDraft?: { seq: number; text: string } | null
+  onSend: (payload: SendPayload) => void
   onStop: () => void
+  onCancelSoftInterrupts?: () => void
+  onNotice?: (message: string) => void
   onSelectModel: (model: string) => void
   onSelectEffort: (effort: string) => void
   onTogglePermission: (mode: PermissionMode) => void
@@ -56,8 +112,12 @@ export function PromptComposer({
   usage,
   skills,
   commands,
+  pendingSoftCount = 0,
+  externalDraft,
   onSend,
   onStop,
+  onCancelSoftInterrupts,
+  onNotice,
   onSelectModel,
   onSelectEffort,
   onTogglePermission,
@@ -67,10 +127,23 @@ export function PromptComposer({
   onOpenCommanderSettings
 }: PromptComposerProps) {
   const [text, setText] = useState('')
+  const [images, setImages] = useState<ImageAttachment[]>([])
+  const [files, setFiles] = useState<FileAttachment[]>([])
+  const [dragging, setDragging] = useState(false)
   const [slashDismissed, setSlashDismissed] = useState(false)
   const [slashIdx, setSlashIdx] = useState(0)
   const [moreOpen, setMoreOpen] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const lastDraftSeqRef = useRef<number>(0)
+
+  useEffect(() => {
+    if (!externalDraft || externalDraft.seq === lastDraftSeqRef.current) return
+    lastDraftSeqRef.current = externalDraft.seq
+    setText(externalDraft.text)
+    setSlashDismissed(true)
+    textareaRef.current?.focus()
+  }, [externalDraft])
 
   const sections = useMemo(() => {
     if (disabled || slashDismissed || !text.startsWith('/')) return []
@@ -100,6 +173,101 @@ export function PromptComposer({
   useEffect(() => {
     autoResize()
   }, [text, autoResize])
+
+  const ingestFiles = useCallback(
+    async (incoming: File[]) => {
+      if (!incoming.length || disabled) return
+      const nextImgs: ImageAttachment[] = []
+      const nextFiles: FileAttachment[] = []
+
+      for (const file of incoming) {
+        if (file.type.startsWith('image/')) {
+          if (images.length + nextImgs.length >= MAX_IMAGES) {
+            onNotice?.(`单次最多附加 ${MAX_IMAGES} 张图片`)
+            break
+          }
+          if (file.size > MAX_IMAGE_BYTES) {
+            onNotice?.(`图片 ${file.name || ''} 超过 10MB 上限`)
+            continue
+          }
+          try {
+            const dataUrl = await readAsDataUrl(file)
+            const comma = dataUrl.indexOf(',')
+            if (comma === -1) continue
+            const base64 = dataUrl.slice(comma + 1)
+            nextImgs.push({
+              id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+              name: file.name || `image-${Date.now()}.png`,
+              mediaType: file.type || 'image/png',
+              base64,
+              previewUrl: dataUrl,
+              size: file.size
+            })
+          } catch {
+            onNotice?.(`读取图片 ${file.name || ''} 失败`)
+          }
+          continue
+        }
+
+        if (files.length + nextFiles.length >= MAX_FILES) {
+          onNotice?.(`单次最多附加 ${MAX_FILES} 个文件`)
+          break
+        }
+        if (file.size > MAX_FILE_BYTES) {
+          onNotice?.(`文件 ${file.name} 超过 512KB，请缩小后重试`)
+          continue
+        }
+        if (!isLikelyTextFile(file)) {
+          onNotice?.(`暂不支持直接附加二进制文件 ${file.name}（支持图片与代码/文本文件）`)
+          continue
+        }
+        try {
+          const content = await readAsText(file)
+          nextFiles.push({
+            id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+            name: file.name || 'attachment.txt',
+            mimeType: file.type || 'text/plain',
+            size: file.size,
+            textContent: content
+          })
+        } catch {
+          onNotice?.(`读取文件 ${file.name} 失败`)
+        }
+      }
+
+      if (nextImgs.length) setImages((prev) => [...prev, ...nextImgs])
+      if (nextFiles.length) setFiles((prev) => [...prev, ...nextFiles])
+    },
+    [disabled, images.length, files.length, onNotice]
+  )
+
+  const handlePaste = useCallback(
+    (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      const items = Array.from(e.clipboardData?.items || [])
+      const pastedFiles: File[] = []
+      for (const item of items) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile()
+          if (f) pastedFiles.push(f)
+        }
+      }
+      if (pastedFiles.length > 0) {
+        e.preventDefault()
+        void ingestFiles(pastedFiles)
+      }
+    },
+    [ingestFiles]
+  )
+
+  const handleDrop = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      e.preventDefault()
+      setDragging(false)
+      const dropped = Array.from(e.dataTransfer?.files || [])
+      if (dropped.length > 0) void ingestFiles(dropped)
+    },
+    [ingestFiles]
+  )
 
   const applySlashEntry = useCallback(
     (entry: SlashEntry) => {
@@ -134,39 +302,75 @@ export function PromptComposer({
     [onSelectModel, onSelectEffort, onCompact, onClear]
   )
 
-  const submit = useCallback(() => {
-    const trimmed = text.trim()
-    if (!trimmed || disabled) return
-    if (trimmed === '/compact') {
-      setText('')
-      onCompact()
-      return
-    }
-    if (trimmed === '/clear') {
-      setText('')
-      onClear()
-      return
-    }
-    if (trimmed.startsWith('/model ')) {
-      const target = trimmed.slice(7).trim()
-      if (target) {
-        setText('')
-        onSelectModel(target)
+  const hasContent = Boolean(text.trim() || images.length > 0 || files.length > 0)
+
+  const submitWithMode = useCallback(
+    (explicitMode?: 'send' | 'queue' | 'urgent') => {
+      const trimmed = text.trim()
+      if (disabled || (!trimmed && images.length === 0 && files.length === 0)) return
+
+      if (!images.length && !files.length) {
+        if (trimmed === '/compact') {
+          setText('')
+          onCompact()
+          return
+        }
+        if (trimmed === '/clear') {
+          setText('')
+          onClear()
+          return
+        }
+        if (trimmed.startsWith('/model ')) {
+          const target = trimmed.slice(7).trim()
+          if (target) {
+            setText('')
+            onSelectModel(target)
+            return
+          }
+        }
+        if (trimmed.startsWith('/effort ') || trimmed.startsWith('/thinking ')) {
+          const target = trimmed.replace(/^\/(?:effort|thinking)\s+/, '').trim()
+          if (target) {
+            setText('')
+            onSelectEffort(target)
+            return
+          }
+        }
+      }
+
+      const mode: 'send' | 'queue' | 'urgent' = explicitMode || (busy ? 'queue' : 'send')
+      if (busy && images.length > 0) {
+        onNotice?.('当前轮次运行中，附带图片请等待完成或先点击停止后再发送')
         return
       }
-    }
-    if (trimmed.startsWith('/effort ') || trimmed.startsWith('/thinking ')) {
-      const target = trimmed.replace(/^\/(?:effort|thinking)\s+/, '').trim()
-      if (target) {
-        setText('')
-        onSelectEffort(target)
-        return
+
+      const fileBlocks = files.map((f) => `[Attached file: ${f.name}]\n\`\`\`\n${f.textContent}\n\`\`\``)
+      const combinedText = [trimmed, ...fileBlocks].filter(Boolean).join('\n\n')
+      const finalText = combinedText || (images.length > 0 ? '请查看附带的图片。' : '')
+
+      const payload: SendPayload = {
+        text: finalText,
+        images: images.length ? images.map((img) => [img.mediaType, img.base64]) : undefined,
+        attachments: [
+          ...images.map((img) => ({
+            name: img.name,
+            previewUrl: img.previewUrl,
+            kind: 'image' as const,
+            size: img.size
+          })),
+          ...files.map((f) => ({ name: f.name, kind: 'file' as const, size: f.size }))
+        ],
+        mode
       }
-    }
-    setText('')
-    setSlashDismissed(false)
-    onSend(trimmed)
-  }, [text, disabled, onCompact, onClear, onSelectModel, onSelectEffort, onSend])
+
+      setText('')
+      setImages([])
+      setFiles([])
+      setSlashDismissed(false)
+      onSend(payload)
+    },
+    [text, images, files, disabled, busy, onCompact, onClear, onSelectModel, onSelectEffort, onSend, onNotice]
+  )
 
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -202,12 +406,17 @@ export function PromptComposer({
           }
         }
       }
+      if (e.key === 'Enter' && e.altKey && busy) {
+        e.preventDefault()
+        submitWithMode('urgent')
+        return
+      }
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault()
-        submit()
+        submitWithMode()
       }
     },
-    [flatEntries, slashIdx, applySlashEntry, submit]
+    [flatEntries, slashIdx, applySlashEntry, submitWithMode, busy]
   )
 
   let cursor = 0
@@ -260,13 +469,74 @@ export function PromptComposer({
           </div>
         ) : null}
 
-        <div className="rounded-2xl border border-border/80 bg-card shadow-sm transition-colors focus-within:border-primary/60 focus-within:ring-2 focus-within:ring-primary/15">
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept="image/*,.txt,.md,.json,.jsonl,.ts,.tsx,.js,.jsx,.rs,.py,.swift,.go,.java,.c,.cpp,.h,.css,.html,.xml,.yml,.yaml,.toml,.csv,.log,.sh,.sql"
+          className="hidden"
+          onChange={(e) => {
+            const picked = Array.from(e.target.files || [])
+            e.target.value = ''
+            if (picked.length > 0) void ingestFiles(picked)
+          }}
+        />
+
+        <div
+          onDragOver={(e) => {
+            e.preventDefault()
+            if (!disabled) setDragging(true)
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={handleDrop}
+          className={cn(
+            'rounded-2xl border bg-card shadow-sm transition-colors focus-within:border-primary/60 focus-within:ring-2 focus-within:ring-primary/15',
+            dragging ? 'border-primary ring-2 ring-primary/25' : 'border-border/80'
+          )}
+        >
+          {images.length > 0 || files.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 border-b border-border/40 px-3 pt-2.5 pb-2">
+              {images.map((img) => (
+                <div key={img.id} className="group relative overflow-hidden rounded-lg border border-border/70 bg-secondary/40">
+                  <img src={img.previewUrl} alt={img.name} className="size-12 object-cover" />
+                  <button
+                    type="button"
+                    onClick={() => setImages((prev) => prev.filter((item) => item.id !== img.id))}
+                    className="absolute right-0.5 top-0.5 inline-flex size-4 items-center justify-center rounded-full bg-background/85 text-foreground shadow hover:bg-destructive hover:text-destructive-foreground"
+                    aria-label={`移除 ${img.name}`}
+                  >
+                    <X className="size-3" />
+                  </button>
+                </div>
+              ))}
+              {files.map((f) => (
+                <span
+                  key={f.id}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-secondary/45 px-2 py-1 text-[11.5px] text-foreground"
+                >
+                  <FileText className="size-3.5 shrink-0 text-primary" />
+                  <span className="max-w-[140px] truncate">{f.name}</span>
+                  <span className="text-[10.5px] text-muted-foreground">{formatSize(f.size)}</span>
+                  <button
+                    type="button"
+                    onClick={() => setFiles((prev) => prev.filter((item) => item.id !== f.id))}
+                    className="ml-0.5 text-muted-foreground hover:text-destructive"
+                    aria-label={`移除 ${f.name}`}
+                  >
+                    <X className="size-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : null}
+
           <div className="px-3.5 pt-2.5 pb-1.5">
             <textarea
               ref={textareaRef}
               rows={1}
               value={text}
               disabled={disabled}
+              onPaste={handlePaste}
               onChange={(e) => {
                 setText(e.target.value)
                 setSlashDismissed(false)
@@ -274,10 +544,10 @@ export function PromptComposer({
               onKeyDown={onKeyDown}
               placeholder={
                 busy
-                  ? '输入追问以排队插队，或按停止中止当前轮次…'
+                  ? '输入消息：Enter 插队 · Alt+Enter 立即打断'
                   : isCommander
-                    ? '向主总控下达跨项目任务，或输入 / 呼出命令…'
-                    : '输入消息，或输入 / 切换模型与调用技能…'
+                    ? '向主总控下达任务，可粘贴图片或拖入文件，/ 呼出命令…'
+                    : '输入消息，可粘贴图片或拖入文件，/ 切换模型与技能…'
               }
               aria-label="消息输入框"
               className="max-h-44 min-h-[26px] w-full resize-none bg-transparent text-[13.5px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-50"
@@ -286,6 +556,17 @@ export function PromptComposer({
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/40 px-2.5 py-1.5">
             <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex size-9 items-center justify-center rounded-lg border border-border/70 bg-secondary/40 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-40 sm:size-7"
+                title="附加图片或文件（也支持直接粘贴图片）"
+                aria-label="附加图片或文件"
+              >
+                <Paperclip className="size-3.5" />
+              </button>
+
               <button
                 type="button"
                 disabled={disabled}
@@ -395,6 +676,18 @@ export function PromptComposer({
                 </Popover.Portal>
               </Popover.Root>
 
+              {pendingSoftCount > 0 && onCancelSoftInterrupts ? (
+                <button
+                  type="button"
+                  onClick={onCancelSoftInterrupts}
+                  className="inline-flex h-9 items-center gap-1 rounded-lg border border-border/70 bg-secondary/60 px-2 text-[11.5px] text-muted-foreground hover:bg-secondary hover:text-foreground sm:h-7"
+                  title="撤回全部排队中的插队消息"
+                >
+                  <X className="size-3" />
+                  <span>撤回插队({pendingSoftCount})</span>
+                </button>
+              ) : null}
+
               {busy ? (
                 <button
                   type="button"
@@ -407,15 +700,28 @@ export function PromptComposer({
                 </button>
               ) : null}
 
+              {busy && hasContent ? (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => submitWithMode('urgent')}
+                  className="inline-flex h-9 items-center gap-1 rounded-lg border border-[color-mix(in_srgb,var(--qb-wait)_50%,transparent)] bg-[color-mix(in_srgb,var(--qb-wait)_16%,transparent)] px-2.5 text-[12px] font-medium text-[var(--qb-wait)] transition-opacity hover:opacity-90 disabled:opacity-35 sm:h-7"
+                  title="立即打断当前步骤并插入此消息 (Alt+Enter)"
+                >
+                  <Zap className="size-3.5" />
+                  <span>打断</span>
+                </button>
+              ) : null}
+
               <button
                 type="button"
-                disabled={disabled || !text.trim()}
-                onClick={submit}
+                disabled={disabled || !hasContent}
+                onClick={() => submitWithMode()}
                 className="inline-flex h-9 items-center gap-1 rounded-lg bg-primary px-2.5 text-[12px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-35 sm:h-7"
-                title={busy ? '排队追加发送' : '发送 (Enter)'}
+                title={busy ? '排队插队（安全点注入）' : '发送 (Enter)'}
               >
                 <ArrowUp className="size-3.5" />
-                <span>{busy ? '追加' : '发送'}</span>
+                <span>{busy ? '插队' : '发送'}</span>
               </button>
             </div>
           </div>

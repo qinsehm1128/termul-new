@@ -1,6 +1,7 @@
 import { extractMessageBlocks } from './slash'
 import type {
   BackgroundTaskItem,
+  ChatImageRef,
   ChatItem,
   ModelRouteInfo,
   PermissionMode,
@@ -8,8 +9,9 @@ import type {
   UsageTotals
 } from './types'
 
-const BUSY_STATUS = /generat|stream|tool|think|running|busy|working|processing/i
-const IDLE_STATUS = /^(idle|ready|done|completed|stopped|failed|error|closed|attached)$/i
+const BUSY_STATUS =
+  /generat|stream|tool|think|running|busy|working|processing|background|compact|retry|reload|queue|spawn|block|wait|stall/i
+const IDLE_STATUS = /^(idle|ready|done|completed|stopped|failed|error|closed|attached|detached|suspended|paused|crashed|cancelled|canceled|interrupted)$/i
 const TIMING_HEADER = /^\[tool timing:[^\]]*?\bduration=([^\s\]]+)\]\s*/
 const PARTIAL_KEYS = ['intent', 'command', 'file_path', 'path', 'pattern', 'query', 'url', 'name', 'description', 'prompt']
 
@@ -24,6 +26,7 @@ export function translatePhase(phase?: string | null): string | null {
   if (typeof phase !== 'string' || !phase.trim()) return null
   const p = phase.trim().toLowerCase()
   if (p === 'streaming') return null
+  if (p === 'authenticating') return '认证中…'
   if (p === 'connecting') return '连接模型…'
   if (p === 'sending request') return '发送请求…'
   if (p === 'waiting for response' || p === 'waiting') return '等待响应…'
@@ -105,6 +108,7 @@ export interface ChatState {
   statusDetail: string | null
   phase: string | null
   bgTask: BackgroundTaskItem | null
+  bgTasks: BackgroundTaskItem[]
   provider: string | null
   model: string | null
   effort: string | null
@@ -115,13 +119,22 @@ export interface ChatState {
   rev: number
 }
 
+export interface AddUserOptions {
+  soft?: boolean
+  urgent?: boolean
+  images?: ChatImageRef[]
+  files?: Array<{ name: string; size?: number }>
+}
+
 export interface ChatModel {
   readonly state: ChatState
   snapshot: () => ChatState
   apply: (ev: any) => boolean
   loadHistory: (messages: any[], opts?: { keepLive?: boolean }) => void
   clearItems: () => void
-  addUser: (text: string, opts?: { soft?: boolean }) => void
+  addUser: (text: string, opts?: AddUserOptions) => number
+  removePendingUser: (itemId: number) => void
+  clearPendingSoft: () => number
   notice: (text: string, tone?: 'info' | 'muted' | 'error') => void
   resolvePermission: (requestId: string) => void
   endTurn: () => void
@@ -129,6 +142,7 @@ export interface ChatModel {
 
 export function createChatModel(): ChatModel {
   let seq = 0
+  let historyMsgCount = 0
   const s: ChatState = {
     items: [],
     busy: false,
@@ -137,6 +151,7 @@ export function createChatModel(): ChatModel {
     statusDetail: null,
     phase: null,
     bgTask: null,
+    bgTasks: [],
     provider: null,
     model: null,
     effort: null,
@@ -269,6 +284,7 @@ export function createChatModel(): ChatModel {
     curText = null
     curReason = null
     lastLiveTool = null
+    historyMsgCount = 0
 
     list.forEach((m, idx) => {
       if (!m || typeof m !== 'object') return
@@ -283,8 +299,14 @@ export function createChatModel(): ChatModel {
         t.status = 'done'
         return
       }
+      const msgHistoryIdx = m.role === 'user' || m.role === 'assistant' ? ++historyMsgCount : null
       const blocks = extractMessageBlocks(m.role, text)
-      blocks.forEach((blk) => add(blk, false))
+      blocks.forEach((blk) => {
+        if ((blk.kind === 'user' || blk.kind === 'assistant') && msgHistoryIdx != null) {
+          ;(blk as any).historyIndex = msgHistoryIdx
+        }
+        add(blk, false)
+      })
       if (m.role === 'assistant') {
         const calls = Array.isArray(m.tool_calls) ? m.tool_calls : []
         calls.forEach((raw: unknown) => {
@@ -319,19 +341,64 @@ export function createChatModel(): ChatModel {
     s.items = []
     tools = new Map()
     liveTail = []
+    historyMsgCount = 0
+    s.bgTasks = []
+    s.bgTask = null
     s.rev += 1
   }
 
-  function addUser(text: string, opts?: { soft?: boolean }) {
+  function addUser(text: string, opts?: AddUserOptions): number {
     const soft = !!opts?.soft
+    const urgent = !!opts?.urgent
     if (!soft) {
       endText()
       endReason()
       lastLiveTool = null
       pendingInputDelta = ''
     }
+    const nextHistoryIdx = ++historyMsgCount
     s.busy = true
-    add({ kind: 'user', text, pending: true, soft }, true)
+    const item = add(
+      {
+        kind: 'user',
+        text,
+        pending: true,
+        soft,
+        urgent,
+        historyIndex: nextHistoryIdx,
+        ...(opts?.images?.length ? { images: opts.images } : {}),
+        ...(opts?.files?.length ? { files: opts.files } : {})
+      },
+      true
+    )
+    return item.id
+  }
+
+  function removePendingUser(itemId: number) {
+    const idx = s.items.findIndex((it) => it.id === itemId && it.kind === 'user' && it.pending)
+    if (idx === -1) return
+    const removed = s.items[idx]
+    s.items.splice(idx, 1)
+    liveTail = liveTail.filter((it) => it.id !== itemId)
+    if (removed.kind === 'user' && removed.historyIndex === historyMsgCount && historyMsgCount > 0) {
+      historyMsgCount -= 1
+    }
+    if (!removed.soft && !curText && !curReason && !lastLiveTool) {
+      s.busy = false
+    }
+    s.rev += 1
+  }
+
+  function clearPendingSoft(): number {
+    const removedIds = new Set<number>()
+    s.items.forEach((it) => {
+      if (it.kind === 'user' && it.soft && it.pending) removedIds.add(it.id)
+    })
+    if (!removedIds.size) return 0
+    s.items = s.items.filter((it) => !removedIds.has(it.id))
+    liveTail = liveTail.filter((it) => !removedIds.has(it.id))
+    s.rev += 1
+    return removedIds.size
   }
 
   function notice(text: string, tone: 'info' | 'muted' | 'error' = 'info') {
@@ -452,12 +519,55 @@ export function createChatModel(): ChatModel {
         s.phase = translatePhase(ev.phase)
         s.rev += 1
         return true
-      case 'background_progress':
-        s.bgTask = ev.done
-          ? null
-          : { taskId: ev.task_id, label: ev.label || '', summary: ev.summary || '', percent: ev.percent }
+      case 'background_progress': {
+        const taskId = String(ev.task_id || ev.label || 'bg')
+        if (ev.done) {
+          s.bgTasks = s.bgTasks.filter((t) => t.taskId !== taskId)
+        } else {
+          const nextItem: BackgroundTaskItem = {
+            taskId,
+            label: ev.label || '后台任务',
+            summary: ev.summary || '',
+            percent: typeof ev.percent === 'number' && Number.isFinite(ev.percent) ? ev.percent : null
+          }
+          const idx = s.bgTasks.findIndex((t) => t.taskId === taskId)
+          if (idx === -1) s.bgTasks = [...s.bgTasks, nextItem]
+          else {
+            const copy = s.bgTasks.slice()
+            copy[idx] = nextItem
+            s.bgTasks = copy
+          }
+        }
+        s.bgTask = s.bgTasks.length ? s.bgTasks[s.bgTasks.length - 1] : null
         s.rev += 1
         return true
+      }
+      case 'side_pane_images': {
+        const imgs = Array.isArray(ev.images) ? ev.images : []
+        const refs: ChatImageRef[] = imgs
+          .map((img: any) => {
+            const mediaType = typeof img?.media_type === 'string' ? img.media_type : 'image/png'
+            const data = typeof img?.data === 'string' ? img.data : typeof img?.base64 === 'string' ? img.base64 : ''
+            if (!data) return null
+            return {
+              name: typeof img?.label === 'string' ? img.label : undefined,
+              mediaType,
+              dataUrl: data.startsWith('data:') ? data : `data:${mediaType};base64,${data}`
+            }
+          })
+          .filter(Boolean) as ChatImageRef[]
+        if (!refs.length) return false
+        if (!curText) {
+          curText = add(
+            { kind: 'assistant', text: '', streaming: false, historyIndex: ++historyMsgCount, images: refs },
+            true
+          ) as any
+        } else {
+          curText.images = [...(curText.images || []), ...refs]
+          touch(curText)
+        }
+        return true
+      }
       case 'message_end':
         endText()
         endReason()
@@ -558,9 +668,21 @@ export function createChatModel(): ChatModel {
         s.rev += 1
         return true
       case 'compacted':
-      case 'compaction':
-        notice('上下文已压缩', 'muted')
+      case 'compaction': {
+        const trigger = typeof ev.trigger === 'string' ? ev.trigger.trim().toLowerCase() : ''
+        const triggerLabel =
+          trigger === 'background'
+            ? '后台自动压缩'
+            : trigger === 'hard_compact'
+              ? '强制压缩'
+              : trigger === 'auto_recovery'
+                ? '自动恢复压缩'
+                : '上下文已压缩'
+        const saved = Number(ev.tokens_saved)
+        const suffix = Number.isFinite(saved) && saved > 0 ? `（节省 ${Math.round(saved).toLocaleString()} tokens）` : ''
+        notice(`${triggerLabel}${suffix}`, 'muted')
         return true
+      }
       case 'retry_after':
         notice(`${Math.round(Number(ev.retry_after_secs) || 0)} 秒后重试`, 'muted')
         return true
@@ -572,6 +694,7 @@ export function createChatModel(): ChatModel {
         notice(ev.message || '出错了', 'error')
         return true
       case 'reloading':
+        s.status = 'reloading'
         notice('qin-code 正在重载', 'muted')
         return true
       default:
@@ -609,13 +732,16 @@ export function createChatModel(): ChatModel {
         permissions: s.permissions.slice(),
         routes: s.routes.slice(),
         usage: s.usage ? { ...s.usage } : null,
-        bgTask: s.bgTask ? { ...s.bgTask } : null
+        bgTask: s.bgTask ? { ...s.bgTask } : null,
+        bgTasks: s.bgTasks.map((t) => ({ ...t }))
       }
     },
     apply,
     loadHistory,
     clearItems,
     addUser,
+    removePendingUser,
+    clearPendingSoft,
     notice,
     resolvePermission,
     endTurn

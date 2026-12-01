@@ -1,4 +1,5 @@
 import {
+  Activity,
   ArrowDown,
   CheckCircle2,
   Circle,
@@ -6,6 +7,7 @@ import {
   Folder,
   ListTodo,
   Loader2,
+  RotateCcw,
   Settings2,
   ShieldAlert,
   Sparkles,
@@ -19,6 +21,7 @@ import type {
   BoardSession,
   ModelRouteInfo,
   PermissionMode,
+  SendPayload,
   SlashCatalogItem,
   TodoItem
 } from '@qb/core/types'
@@ -137,13 +140,19 @@ export function ChatView({
   onOpenCommanderSettings,
   onSend,
   onStop,
+  onCancelSoftInterrupts,
+  onRewind,
+  onUndoRewind,
+  onNotice,
   onRespondPermission,
   onSelectModel,
   onSelectEffort,
   onTogglePermission,
   onCompact,
   onClear,
-  onRename
+  onRename,
+  canUndoRewind = false,
+  externalDraft = null
 }: {
   meta: BoardSession
   chatState: ChatState
@@ -161,8 +170,12 @@ export function ChatView({
   onToggleTodo: () => void
   onOpenParent: (parent: BoardSession) => void
   onOpenCommanderSettings: () => void
-  onSend: (text: string) => void
+  onSend: (payload: SendPayload) => void
   onStop: () => void
+  onCancelSoftInterrupts: () => void
+  onRewind: (historyIndex: number, text: string) => void
+  onUndoRewind: () => void
+  onNotice: (message: string) => void
   onRespondPermission: (requestId: string, decision: 'allow_once' | 'allow_always' | 'deny') => void
   onSelectModel: (model: string) => void
   onSelectEffort: (effort: string) => void
@@ -170,6 +183,8 @@ export function ChatView({
   onCompact: () => void
   onClear: () => void
   onRename: () => void
+  canUndoRewind?: boolean
+  externalDraft?: { seq: number; text: string } | null
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const [follow, setFollow] = useState(true)
@@ -178,10 +193,22 @@ export function ChatView({
   const isSub = meta.kind === 'teammate'
 
   const displayEntries = useMemo(() => groupChatItems(chatState.items), [chatState.items])
-  const info = useMemo(
-    () => stateInfo(chatState.busy ? 'streaming' : meta.state),
-    [chatState.busy, meta.state]
+  const pendingSoftCount = useMemo(
+    () => chatState.items.filter((it) => it.kind === 'user' && it.soft && it.pending).length,
+    [chatState.items]
   )
+  const info = useMemo(() => {
+    if (chatState.busy) {
+      return stateInfo(chatState.status && chatState.status !== 'idle' && chatState.status !== 'attached' ? chatState.status : 'streaming')
+    }
+    if (chatState.bgTasks.length > 0) {
+      return stateInfo('background')
+    }
+    if (chatState.status && chatState.status !== 'attached') {
+      return stateInfo(chatState.status)
+    }
+    return stateInfo(meta.state)
+  }, [chatState.busy, chatState.status, chatState.bgTasks.length, meta.state])
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
@@ -255,7 +282,11 @@ export function ChatView({
                     ? 'bg-[var(--qb-run)] qb-dot-pulse'
                     : info.tone === 'wait'
                       ? 'bg-[var(--qb-wait)]'
-                      : 'bg-[var(--qb-idle)]'
+                      : info.tone === 'done'
+                        ? 'bg-primary/80'
+                        : info.tone === 'fail'
+                          ? 'bg-destructive'
+                          : 'bg-[var(--qb-idle)]'
                 )}
               />
               <span>{info.label}</span>
@@ -362,6 +393,45 @@ export function ChatView({
           </div>
         ) : null}
 
+        {/* Undo Rewind Bar */}
+        {canUndoRewind ? (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/50 bg-secondary/35 px-4 py-1.5 text-[12px] text-muted-foreground">
+            <span>已撤回消息，可修改后重新发送</span>
+            <button
+              type="button"
+              onClick={onUndoRewind}
+              className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-card px-2 py-0.5 text-[11.5px] font-medium text-foreground hover:bg-secondary"
+            >
+              <RotateCcw className="size-3" />
+              <span>撤销撤回</span>
+            </button>
+          </div>
+        ) : null}
+
+        {/* Active Background Tasks Strip */}
+        {chatState.bgTasks.length > 0 ? (
+          <div className="shrink-0 space-y-1.5 border-b border-border/50 bg-[color-mix(in_srgb,var(--qb-wait)_6%,transparent)] px-4 py-2">
+            {chatState.bgTasks.map((task) => (
+              <div key={task.taskId} className="mx-auto flex max-w-3xl items-center gap-2.5 text-[11.5px]">
+                <Activity className="size-3.5 shrink-0 text-[var(--qb-wait)]" />
+                <span className="shrink-0 font-medium text-foreground">{task.label || '后台任务'}</span>
+                {task.summary ? <span className="min-w-0 flex-1 truncate text-muted-foreground">{task.summary}</span> : <span className="flex-1" />}
+                {typeof task.percent === 'number' && Number.isFinite(task.percent) ? (
+                  <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground">
+                    <span className="h-1.5 w-16 overflow-hidden rounded-full bg-secondary">
+                      <span
+                        className="block h-full rounded-full bg-[var(--qb-wait)] transition-all"
+                        style={{ width: `${Math.max(0, Math.min(100, Math.round(task.percent)))}%` }}
+                      />
+                    </span>
+                    <span>{Math.round(task.percent)}%</span>
+                  </span>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        ) : null}
+
         {/* Transcript Stream */}
         <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
           <div className="mx-auto flex max-w-3xl flex-col gap-3.5">
@@ -375,7 +445,13 @@ export function ChatView({
               entry.kind === 'activity' ? (
                 <ChainOfThought key={entry.key} items={entry.items} />
               ) : (
-                <MessageItem key={entry.key} item={entry.item} />
+                <MessageItem
+                  key={entry.key}
+                  item={entry.item}
+                  busy={chatState.busy}
+                  onRewind={onRewind}
+                  onCancelSoft={onCancelSoftInterrupts}
+                />
               )
             )}
 
@@ -413,8 +489,12 @@ export function ChatView({
           usage={chatState.usage}
           skills={skills}
           commands={commands}
+          pendingSoftCount={pendingSoftCount}
+          externalDraft={externalDraft}
           onSend={onSend}
           onStop={onStop}
+          onCancelSoftInterrupts={onCancelSoftInterrupts}
+          onNotice={onNotice}
           onSelectModel={onSelectModel}
           onSelectEffort={onSelectEffort}
           onTogglePermission={onTogglePermission}
