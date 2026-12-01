@@ -6,7 +6,8 @@
   },
   "bundle": {
     "resources": {
-      "resources/agent-hook-adapters/": "agent-hook-adapters/"
+      "resources/agent-hook-adapters/": "agent-hook-adapters/",
+      "resources/se-relay/": "se-relay-bin/"
     },
     "createUpdaterArtifacts": true,
     "windows": {

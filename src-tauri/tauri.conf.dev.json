@@ -3,7 +3,8 @@
   "identifier": "com.se-manager.app.dev",
   "bundle": {
     "resources": {
-      "resources/agent-hook-adapters/": "agent-hook-adapters/"
+      "resources/agent-hook-adapters/": "agent-hook-adapters/",
+      "resources/se-relay/": "se-relay-bin/"
     }
   }
 }

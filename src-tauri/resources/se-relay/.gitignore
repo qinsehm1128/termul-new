@@ -1,0 +1,2 @@
+# Keep README.md and .gitignore tracked; ignore locally built or downloaded se-relay binaries.
+se-relay-linux-*

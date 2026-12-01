@@ -199,8 +199,17 @@ pub async fn deploy_se_relay(
     let secret = store.ensure_se_relay_secret()?;
     let relay_config = config.clone();
 
+    let rt_handle = tokio::runtime::Handle::current();
     let deployed = tokio::task::spawn_blocking(move || {
-        deploy_blocking(target, public_host, port, secret, relay_config, resource_dir)
+        deploy_blocking(
+            target,
+            public_host,
+            port,
+            secret,
+            relay_config,
+            resource_dir,
+            rt_handle,
+        )
     })
     .await
     .map_err(|error| format!("se-relay deploy task failed: {error}"))??;
@@ -245,6 +254,7 @@ fn deploy_blocking(
     secret: String,
     _config: TunnelConfig,
     resource_dir: Option<PathBuf>,
+    rt_handle: tokio::runtime::Handle,
 ) -> Result<(SeRelayDeployResult, PathBuf), String> {
     let session = connect_session(&target)?;
 
@@ -265,12 +275,7 @@ fn deploy_blocking(
         }
     };
 
-    let local_binary = locate_relay_binary(arch, resource_dir.as_deref()).ok_or_else(|| {
-        format!(
-            "No local se-relay-linux-{arch} binary found. Build it with \
-             `scripts/build-se-relay.sh` (or set SE_RELAY_BIN_DIR to the directory containing it)."
-        )
-    })?;
+    let local_binary = resolve_or_download_relay_binary(arch, resource_dir.as_deref(), &rt_handle)?;
     let binary = std::fs::read(&local_binary)
         .map_err(|error| format!("failed to read {}: {error}", local_binary.display()))?;
     let local_sha = hex::encode(Sha256::digest(&binary));
@@ -711,32 +716,306 @@ fn write_remote_file(
     Ok(())
 }
 
+const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/qinsehm1128/termul-new/releases";
+const MAX_RELAY_BINARY_BYTES: usize = 64 * 1024 * 1024;
+const RELAY_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn user_relay_cache_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".se-manager").join("se-relay"))
+}
+
+fn versioned_relay_cache_dir(cache_root: &Path, version: &str) -> PathBuf {
+    let tag = version.trim().trim_start_matches('v');
+    cache_root.join(format!("v{tag}"))
+}
+
 /// Find a matching local Linux `se-relay` binary.
+///
+/// Priority order:
+/// 1. `SE_RELAY_BIN_DIR` developer override
+/// 2. Bundled app resources (`resource_dir/se-relay/` then `resource_dir/`)
+/// 3. Version-pinned user cache (`~/.se-manager/se-relay/v<version>/`) and flat cache
+/// 4. Repo-relative dev paths (`src-tauri/resources/se-relay/`, `resources/se-relay/`)
 fn locate_relay_binary(arch: &str, resource_dir: Option<&Path>) -> Option<PathBuf> {
+    let env_dir = std::env::var_os("SE_RELAY_BIN_DIR").map(PathBuf::from);
+    let cache_root = user_relay_cache_root();
+    locate_relay_binary_in(
+        arch,
+        env_dir.as_deref(),
+        resource_dir,
+        cache_root.as_deref(),
+        env!("CARGO_PKG_VERSION"),
+        true,
+    )
+}
+
+fn locate_relay_binary_in(
+    arch: &str,
+    env_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+    cache_root: Option<&Path>,
+    app_version: &str,
+    include_repo_fallbacks: bool,
+) -> Option<PathBuf> {
     let names = [
         format!("se-relay-linux-{arch}"),
         format!("se-relay-linux-{arch}-musl"),
     ];
     let mut roots = Vec::new();
-    if let Some(dir) = std::env::var_os("SE_RELAY_BIN_DIR") {
-        roots.push(PathBuf::from(dir));
+    if let Some(dir) = env_dir {
+        roots.push(dir.to_path_buf());
     }
     if let Some(dir) = resource_dir {
+        roots.push(dir.join("se-relay-bin"));
         roots.push(dir.join("se-relay"));
         roots.push(dir.to_path_buf());
     }
-    // Repo dev path and cwd-relative fallback.
-    roots.push(PathBuf::from("src-tauri/resources/se-relay"));
-    roots.push(PathBuf::from("resources/se-relay"));
+    if let Some(cache) = cache_root {
+        roots.push(versioned_relay_cache_dir(cache, app_version));
+        roots.push(cache.to_path_buf());
+    }
+    if include_repo_fallbacks {
+        roots.push(PathBuf::from("src-tauri/resources/se-relay"));
+        roots.push(PathBuf::from("resources/se-relay"));
+    }
     for root in roots {
         for name in &names {
             let candidate = root.join(name);
-            if candidate.is_file() {
+            if is_valid_local_elf(&candidate) {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+fn is_valid_local_elf(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
+}
+
+fn parse_sha256_file(contents: &str) -> Result<String, String> {
+    let token = contents
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(token)
+    } else {
+        Err(format!(
+            "invalid se-relay checksum format (expected 64 hex chars, got {} chars)",
+            token.len()
+        ))
+    }
+}
+
+fn verify_relay_binary_bytes(bytes: &[u8], expected_sha256: &str) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("downloaded se-relay binary is empty".to_string());
+    }
+    if bytes.len() > MAX_RELAY_BINARY_BYTES {
+        return Err(format!(
+            "downloaded se-relay binary exceeds maximum allowed size ({} bytes)",
+            MAX_RELAY_BINARY_BYTES
+        ));
+    }
+    if !bytes.starts_with(b"\x7fELF") {
+        return Err("downloaded se-relay artifact is not a valid Linux ELF binary".to_string());
+    }
+    let actual = hex::encode(Sha256::digest(bytes));
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            "se-relay SHA-256 verification failed (expected {expected_sha256}, got {actual})"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_or_download_relay_binary(
+    arch: &str,
+    resource_dir: Option<&Path>,
+    rt_handle: &tokio::runtime::Handle,
+) -> Result<PathBuf, String> {
+    if let Some(found) = locate_relay_binary(arch, resource_dir) {
+        log::info!(
+            "operation=se_relay_binary_resolve source=local arch={} path={}",
+            arch,
+            found.display()
+        );
+        return Ok(found);
+    }
+
+    let app_version = env!("CARGO_PKG_VERSION");
+    let cache_root = user_relay_cache_root().ok_or_else(|| {
+        format!(
+            "No local se-relay-linux-{arch} binary found and HOME/USERPROFILE is unset for cache fallback."
+        )
+    })?;
+    let cache_dir = versioned_relay_cache_dir(&cache_root, app_version);
+    let release_bases = [
+        format!("{RELEASE_DOWNLOAD_BASE}/download/v{app_version}"),
+        format!("{RELEASE_DOWNLOAD_BASE}/latest/download"),
+    ];
+
+    log::info!(
+        "operation=se_relay_binary_resolve source=release_fallback arch={} version={}",
+        arch,
+        app_version
+    );
+    let mut last_error = String::new();
+    let mut saw_not_found = false;
+    for base in &release_bases {
+        match rt_handle.block_on(download_and_verify_relay_binary(base, arch, &cache_dir)) {
+            Ok(path) => {
+                log::info!(
+                    "operation=se_relay_binary_download status=ok arch={} path={}",
+                    arch,
+                    path.display()
+                );
+                return Ok(path);
+            }
+            Err(DownloadError::NotFound(detail)) => {
+                saw_not_found = true;
+                last_error = detail;
+            }
+            Err(DownloadError::Other(detail)) => {
+                log::warn!(
+                    "operation=se_relay_binary_download status=error arch={} base={} error={}",
+                    arch,
+                    base,
+                    detail
+                );
+                last_error = detail;
+            }
+        }
+    }
+
+    if arch == "aarch64" && saw_not_found {
+        return Err(
+            "Prebuilt Se releases currently ship se-relay-linux-x86_64 only. \
+             For an ARM64 Linux server, build se-relay-linux-aarch64 with \
+             `scripts/build-se-relay.sh --target aarch64-unknown-linux-musl` \
+             and place it in `~/.se-manager/se-relay/` (or set SE_RELAY_BIN_DIR)."
+                .to_string(),
+        );
+    }
+
+    Err(format!(
+        "No local se-relay-linux-{arch} binary found and automatic download failed ({last_error}). \
+         Build it with `scripts/build-se-relay.sh` (or set SE_RELAY_BIN_DIR to the directory containing it)."
+    ))
+}
+
+#[derive(Debug)]
+enum DownloadError {
+    NotFound(String),
+    Other(String),
+}
+
+async fn download_and_verify_relay_binary(
+    base_url: &str,
+    arch: &str,
+    cache_dir: &Path,
+) -> Result<PathBuf, DownloadError> {
+    let base = base_url.trim_end_matches('/');
+    let bin_name = format!("se-relay-linux-{arch}");
+    let sha_name = format!("{bin_name}.sha256");
+    let sha_url = format!("{base}/{sha_name}");
+    let bin_url = format!("{base}/{bin_name}");
+
+    let client = reqwest::Client::builder()
+        .timeout(RELAY_DOWNLOAD_TIMEOUT)
+        .user_agent(format!("se-manager/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| DownloadError::Other(format!("HTTP client init failed: {error}")))?;
+
+    let sha_resp = client
+        .get(&sha_url)
+        .send()
+        .await
+        .map_err(|error| DownloadError::Other(format!("failed to fetch {sha_name}: {error}")))?;
+    if sha_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(DownloadError::NotFound(format!(
+            "{sha_name} not published at {base}"
+        )));
+    }
+    if !sha_resp.status().is_success() {
+        return Err(DownloadError::Other(format!(
+            "{sha_name} returned HTTP {}",
+            sha_resp.status()
+        )));
+    }
+    let sha_text = sha_resp
+        .text()
+        .await
+        .map_err(|error| DownloadError::Other(format!("failed to read {sha_name}: {error}")))?;
+    let expected_sha = parse_sha256_file(&sha_text).map_err(DownloadError::Other)?;
+
+    let bin_resp = client
+        .get(&bin_url)
+        .send()
+        .await
+        .map_err(|error| DownloadError::Other(format!("failed to fetch {bin_name}: {error}")))?;
+    if bin_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(DownloadError::NotFound(format!(
+            "{bin_name} not published at {base}"
+        )));
+    }
+    if !bin_resp.status().is_success() {
+        return Err(DownloadError::Other(format!(
+            "{bin_name} returned HTTP {}",
+            bin_resp.status()
+        )));
+    }
+    if let Some(len) = bin_resp.content_length() {
+        if len > MAX_RELAY_BINARY_BYTES as u64 {
+            return Err(DownloadError::Other(format!(
+                "{bin_name} content-length {len} exceeds limit"
+            )));
+        }
+    }
+    let bytes = bin_resp
+        .bytes()
+        .await
+        .map_err(|error| DownloadError::Other(format!("failed to read {bin_name}: {error}")))?;
+    verify_relay_binary_bytes(&bytes, &expected_sha).map_err(DownloadError::Other)?;
+
+    std::fs::create_dir_all(cache_dir).map_err(|error| {
+        DownloadError::Other(format!("failed to create cache dir {}: {error}", cache_dir.display()))
+    })?;
+    let final_path = cache_dir.join(&bin_name);
+    let tmp_path = cache_dir.join(format!("{bin_name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    {
+        let mut file = std::fs::File::create(&tmp_path)
+            .map_err(|error| DownloadError::Other(format!("failed to create temp file: {error}")))?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| {
+                let _ = std::fs::remove_file(&tmp_path);
+                DownloadError::Other(format!("failed to write temp file: {error}"))
+            })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o644));
+    }
+    std::fs::rename(&tmp_path, &final_path).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp_path);
+        DownloadError::Other(format!("failed to finalize cached binary: {error}"))
+    })?;
+    let _ = std::fs::write(
+        cache_dir.join(&sha_name),
+        format!("{expected_sha}  {bin_name}\n"),
+    );
+
+    Ok(final_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -1142,5 +1421,174 @@ mod tests {
             p
         };
         assert!(!path.exists(), "temp key file must be removed on drop");
+    }
+
+    #[test]
+    fn locate_relay_binary_prefers_env_then_bundled_then_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env_dir = dir.path().join("env");
+        let resource_dir = dir.path().join("resources");
+        let bundled_dir = resource_dir.join("se-relay-bin");
+        let cache_root = dir.path().join("cache");
+        let versioned_cache = versioned_relay_cache_dir(&cache_root, "0.15.79");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+        std::fs::create_dir_all(&versioned_cache).unwrap();
+
+        let elf_payload = b"\x7fELF\x02\x01\x01\x00fake-se-relay";
+        let cached_bin = versioned_cache.join("se-relay-linux-x86_64");
+        std::fs::write(&cached_bin, elf_payload).unwrap();
+        // A non-ELF placeholder file in bundled_dir must be ignored.
+        std::fs::write(bundled_dir.join("se-relay-linux-x86_64"), b"not-an-elf").unwrap();
+
+        let found_cache = locate_relay_binary_in(
+            "x86_64",
+            None,
+            Some(&resource_dir),
+            Some(&cache_root),
+            "0.15.79",
+            false,
+        );
+        assert_eq!(found_cache.as_deref(), Some(cached_bin.as_path()));
+
+        // Valid bundled ELF beats user cache.
+        let bundled_bin = bundled_dir.join("se-relay-linux-x86_64");
+        std::fs::write(&bundled_bin, elf_payload).unwrap();
+        let found_bundled = locate_relay_binary_in(
+            "x86_64",
+            None,
+            Some(&resource_dir),
+            Some(&cache_root),
+            "0.15.79",
+            false,
+        );
+        assert_eq!(found_bundled.as_deref(), Some(bundled_bin.as_path()));
+
+        // Explicit SE_RELAY_BIN_DIR override beats bundled resource.
+        let env_bin = env_dir.join("se-relay-linux-x86_64");
+        std::fs::write(&env_bin, elf_payload).unwrap();
+        let found_env = locate_relay_binary_in(
+            "x86_64",
+            Some(&env_dir),
+            Some(&resource_dir),
+            Some(&cache_root),
+            "0.15.79",
+            false,
+        );
+        assert_eq!(found_env.as_deref(), Some(env_bin.as_path()));
+    }
+
+    #[test]
+    fn parse_sha256_file_and_verify_relay_binary_bytes_enforce_elf_and_digest() {
+        let payload = b"\x7fELF\x02\x01\x01\x00test-relay-binary";
+        let digest = hex::encode(Sha256::digest(payload));
+        let parsed = parse_sha256_file(&format!("{digest}  se-relay-linux-x86_64\n"))
+            .expect("valid sha256 line");
+        assert_eq!(parsed, digest);
+        assert!(parse_sha256_file("not-a-hash").is_err());
+
+        assert!(verify_relay_binary_bytes(payload, &digest).is_ok());
+        assert!(verify_relay_binary_bytes(payload, &"0".repeat(64)).is_err());
+        assert!(verify_relay_binary_bytes(b"<html>404</html>", &digest).is_err());
+        assert!(verify_relay_binary_bytes(b"", &digest).is_err());
+    }
+
+    #[tokio::test]
+    async fn download_and_verify_relay_binary_caches_verified_elf_and_rejects_tampered_or_missing() {
+        use axum::{routing::get, Router};
+
+        let valid_elf: &'static [u8] = b"\x7fELF\x02\x01\x01\x00loopback-se-relay-bytes";
+        let valid_sha = hex::encode(Sha256::digest(valid_elf));
+        let sha_body_ok = format!("{valid_sha}  se-relay-linux-x86_64\n");
+        let sha_body_bad = format!("{}  se-relay-linux-x86_64\n", "f".repeat(64));
+
+        let app = Router::new()
+            .route(
+                "/good/se-relay-linux-x86_64",
+                get(move || async move { valid_elf }),
+            )
+            .route(
+                "/good/se-relay-linux-x86_64.sha256",
+                get(move || {
+                    let body = sha_body_ok.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/tampered/se-relay-linux-x86_64",
+                get(move || async move { valid_elf }),
+            )
+            .route(
+                "/tampered/se-relay-linux-x86_64.sha256",
+                get(move || {
+                    let body = sha_body_bad.clone();
+                    async move { body }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cache = tempfile::tempdir().unwrap();
+        let good_cache = cache.path().join("good");
+        let saved = download_and_verify_relay_binary(
+            &format!("http://{addr}/good"),
+            "x86_64",
+            &good_cache,
+        )
+        .await
+        .expect("verified download should succeed");
+        assert_eq!(std::fs::read(&saved).unwrap(), valid_elf);
+        assert!(good_cache.join("se-relay-linux-x86_64.sha256").is_file());
+
+        let tampered_cache = cache.path().join("tampered");
+        let err = download_and_verify_relay_binary(
+            &format!("http://{addr}/tampered"),
+            "x86_64",
+            &tampered_cache,
+        )
+        .await;
+        assert!(matches!(err, Err(DownloadError::Other(_))));
+        assert!(!tampered_cache.join("se-relay-linux-x86_64").exists());
+
+        let missing_cache = cache.path().join("missing");
+        let missing = download_and_verify_relay_binary(
+            &format!("http://{addr}/good"),
+            "aarch64",
+            &missing_cache,
+        )
+        .await;
+        assert!(matches!(missing, Err(DownloadError::NotFound(_))));
+
+        server.abort();
+    }
+
+    #[test]
+    fn tauri_configs_bundle_se_relay_resources_and_placeholder_exists() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert!(
+            manifest_dir.join("resources/se-relay/README.md").is_file(),
+            "src-tauri/resources/se-relay/README.md must exist for clean checkouts"
+        );
+        for file in [
+            "tauri.conf.json",
+            "tauri.conf.prod.json",
+            "tauri.conf.dev.json",
+        ] {
+            let raw = std::fs::read_to_string(manifest_dir.join(file))
+                .unwrap_or_else(|e| panic!("read {file}: {e}"));
+            let json: serde_json::Value =
+                serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {file}: {e}"));
+            let mapped = json["bundle"]["resources"]["resources/se-relay/"]
+                .as_str()
+                .unwrap_or("");
+            assert_eq!(
+                mapped, "se-relay-bin/",
+                "{file} must bundle resources/se-relay/ -> se-relay-bin/"
+            );
+        }
     }
 }
