@@ -447,7 +447,7 @@ struct ChatView: View {
             HStack(spacing: 6) {
                 ForEach(quickPrompts, id: \.self) { prompt in
                     Button {
-                        draft = prompt
+                        draft = Self.applyQuickPrompt(prompt, to: draft)
                         composerFocused = true
                     } label: {
                         Text(prompt)
@@ -467,6 +467,12 @@ struct ChatView: View {
             }
             .padding(.horizontal, 2)
         }
+    }
+
+    static func applyQuickPrompt(_ prompt: String, to currentDraft: String) -> String {
+        let trimmed = currentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return prompt }
+        return "\(trimmed)\n\(prompt)"
     }
 
     private var quickPrompts: [String] {
@@ -508,7 +514,6 @@ struct ChatView: View {
                     Button {
                         let text = draft
                         draft = ""
-                        composerFocused = false
                         performSend { await session.chat.send(text, in: session.conversations.active) }
                     } label: {
                         SeIconView(icon: .send, size: 14, stroke: 1.9, color: palette.onAccent)

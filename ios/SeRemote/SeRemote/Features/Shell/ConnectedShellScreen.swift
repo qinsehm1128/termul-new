@@ -40,6 +40,9 @@ struct ConnectedShellScreen: View {
     @State private var inspectorOpenOverride: Bool?
     @State private var railCollapsed: Bool?
     @State private var workbenchRailVisibleOverride: Bool?
+    /// Window size measured ignoring `.keyboard` safe-area insets so focusing
+    /// an input never shrinks the height seen by shell orientation predicates.
+    @State private var fullWindowSize: CGSize = .zero
     @State private var openingSession = false
     @State private var selectionTask: Task<Void, Never>?
     /// Monotonic token per `open`: a run whose generation is no longer current
@@ -170,31 +173,38 @@ struct ConnectedShellScreen: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let sidebar = ShellPresentation.usesSidebar(isRegular: sizeClass == .regular, width: geometry.size.width)
-            let inlineInspector = ShellPresentation.usesInlineInspector(isRegular: sizeClass == .regular, width: geometry.size.width)
-            let portrait = geometry.size.width <= geometry.size.height
+            let shellSize = ShellPresentation.effectiveShellSize(
+                viewport: geometry.size,
+                keyboardImmune: fullWindowSize
+            )
+            let sidebar = ShellPresentation.usesSidebar(isRegular: sizeClass == .regular, width: shellSize.width)
+            let inlineInspector = ShellPresentation.usesInlineInspector(isRegular: sizeClass == .regular, width: shellSize.width)
+            let portrait = shellSize.width <= shellSize.height
             let showsHubDrawer = ShellPresentation.showsDrawerToolbarButton(
                 usesSidebar: sidebar,
                 verticalBarEdge: duoVerticalEdge,
-                width: geometry.size.width
+                width: shellSize.width
             )
             let defaultRailVisible = ShellPresentation.defaultWorkbenchRailVisible(
-                width: geometry.size.width,
+                width: shellSize.width,
                 isRegular: sizeClass == .regular
             )
+            let defaultRailCollapsed = ShellPresentation.defaultRailCollapsed(
+                width: shellSize.width,
+                height: shellSize.height
+            )
             let showsWorkbenchRail = sidebar && (workbenchRailVisibleOverride ?? defaultRailVisible)
-            let collapsed = railCollapsed ?? ShellPresentation.defaultRailCollapsed(
-                width: geometry.size.width, height: geometry.size.height)
+            let collapsed = railCollapsed ?? defaultRailCollapsed
             let defaultInspectorOpen = ShellPresentation.defaultInspectorOpen(
-                width: geometry.size.width,
-                height: geometry.size.height,
+                width: shellSize.width,
+                height: shellSize.height,
                 isRegular: sizeClass == .regular
             )
             let railWidth = showsWorkbenchRail
                 ? (collapsed ? ShellPresentation.railCollapsedWidth : ShellPresentation.railExpandedWidth)
                 : 0
             let idealInspectorWidth = ShellPresentation.inspectorColumnWidth(
-                availableWidth: geometry.size.width,
+                availableWidth: shellSize.width,
                 railWidth: railWidth
             )
             let inspectorOpen = inlineInspector && workbenchVisible && (inspectorOpenOverride ?? defaultInspectorOpen)
@@ -220,8 +230,14 @@ struct ConnectedShellScreen: View {
                 idealInspectorWidth: idealInspectorWidth
             )
             .onChange(of: portrait) { _, _ in
-                railCollapsed = nil
-                workbenchRailVisibleOverride = nil
+                railCollapsed = ShellPresentation.railCollapsedAfterOrientationChange(
+                    currentOverride: railCollapsed,
+                    newDefaultCollapsed: defaultRailCollapsed
+                )
+                workbenchRailVisibleOverride = ShellPresentation.railVisibilityAfterOrientationChange(
+                    currentOverride: workbenchRailVisibleOverride,
+                    newDefaultVisible: defaultRailVisible
+                )
                 inspectorOpenOverride = ShellPresentation.inspectorOverrideAfterOrientationChange(
                     currentOverride: inspectorOpenOverride,
                     newDefaultOpen: defaultInspectorOpen
@@ -411,6 +427,22 @@ struct ConnectedShellScreen: View {
             }
         }
         .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: landingNotice)
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear {
+                        if fullWindowSize != proxy.size {
+                            fullWindowSize = proxy.size
+                        }
+                    }
+                    .onChange(of: proxy.size) { _, newSize in
+                        if fullWindowSize != newSize {
+                            fullWindowSize = newSize
+                        }
+                    }
+            }
+            .ignoresSafeArea(.keyboard)
+        }
     }
 
     // MARK: - Pages (Native TabView for iPhone Duo vertical bar & iPad sidebar)
@@ -479,7 +511,16 @@ struct ConnectedShellScreen: View {
                                 onSelectHost: { showsHosts = true },
                                 onToggleTheme: { settings.appearance = mode.toggled.appearance },
                                 onOpenDrawer: {
-                                    if sidebar { railCollapsed = false } else { showsDrawer = true }
+                                    switch ShellPresentation.hubDrawerAction(
+                                        workbenchVisible: workbenchVisible,
+                                        usesSidebar: sidebar
+                                    ) {
+                                    case .revealWorkbenchRail:
+                                        workbenchRailVisibleOverride = true
+                                        railCollapsed = false
+                                    case .presentDrawerSheet:
+                                        showsDrawer = true
+                                    }
                                 },
                                 onOpenCommand: { showsCommand = true },
                                 onOpen: { request in Task { await open(request) } },

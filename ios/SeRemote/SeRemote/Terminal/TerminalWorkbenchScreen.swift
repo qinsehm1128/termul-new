@@ -100,7 +100,13 @@ struct TerminalWorkbenchScreen: View {
         .duoCompressionBehavior(.prefersToolbarItems)
         .navigationBarTitleDisplayMode(.inline)
         .terminalKeyboardHeight($keyboardHeight)
+        .onChange(of: keyboardHeight) { _, newHeight in
+            model.noteKeyboardHeight(isActive ? newHeight : 0)
+        }
         .onAppear(perform: syncCapabilities)
+        .onDisappear {
+            model.noteKeyboardHeight(0)
+        }
         .onChange(of: allowsInput) { _, _ in syncCapabilities() }
         .onChange(of: allowsAgentView) { _, _ in syncCapabilities() }
         .onChange(of: hasAgentInspector) { _, _ in syncCapabilities() }
@@ -108,7 +114,10 @@ struct TerminalWorkbenchScreen: View {
             if !active {
                 model.panelExpanded = false
                 model.dismissSheet()
+                model.noteKeyboardHeight(0)
                 blurToken &+= 1
+            } else {
+                model.noteKeyboardHeight(keyboardHeight)
             }
             model.setActive(active)
         }

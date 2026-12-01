@@ -261,4 +261,82 @@ struct DuoAndInspectorLayoutTests {
         #expect(Set(SidebarDestination.allCases.map(\.systemImage)).count == SidebarDestination.allCases.count)
         #expect(SidebarDestination.tools.systemImage != "folder")
     }
+
+    @Test("Keyboard-immune shell size prevents software keyboard from flipping portrait rail collapse")
+    func keyboardImmuneShellSizePreventsSidebarReopen() {
+        // iPad mini portrait (744x1133) with software keyboard shrinking viewport to 744x710.
+        let iPadFull = CGSize(width: 744, height: 1133)
+        let iPadKeyboardShrunk = CGSize(width: 744, height: 710)
+        let resolvedPad = ShellPresentation.effectiveShellSize(
+            viewport: iPadKeyboardShrunk,
+            keyboardImmune: iPadFull
+        )
+        #expect(resolvedPad == iPadFull)
+        #expect(ShellPresentation.defaultRailCollapsed(width: resolvedPad.width, height: resolvedPad.height))
+
+        // iPhone Duo inner portrait (669x951) with keyboard shrinking viewport to 669x610.
+        let duoFull = CGSize(width: 669, height: 951)
+        let duoKeyboardShrunk = CGSize(width: 669, height: 610)
+        let resolvedDuo = ShellPresentation.effectiveShellSize(
+            viewport: duoKeyboardShrunk,
+            keyboardImmune: duoFull
+        )
+        #expect(resolvedDuo == duoFull)
+        #expect(ShellPresentation.defaultRailCollapsed(width: resolvedDuo.width, height: resolvedDuo.height))
+
+        // First layout pass before background geometry reports falls back to viewport.
+        #expect(
+            ShellPresentation.effectiveShellSize(viewport: iPadFull, keyboardImmune: .zero) == iPadFull
+        )
+    }
+
+    @Test("Orientation change preserves explicit user rail collapse and rail hide")
+    func railOrientationChangePreservesUserCollapseAndHide() {
+        // Explicitly hidden rail stays hidden even when rotating into roomy landscape.
+        #expect(
+            ShellPresentation.railVisibilityAfterOrientationChange(
+                currentOverride: false,
+                newDefaultVisible: true
+            ) == false
+        )
+        // Explicitly shown rail clears when rotating into narrow Duo portrait that defaults hidden.
+        #expect(
+            ShellPresentation.railVisibilityAfterOrientationChange(
+                currentOverride: true,
+                newDefaultVisible: false
+            ) == nil
+        )
+        // Explicitly collapsed rail stays collapsed even when rotating to landscape.
+        #expect(
+            ShellPresentation.railCollapsedAfterOrientationChange(
+                currentOverride: true,
+                newDefaultCollapsed: false
+            ) == true
+        )
+        // Explicitly expanded rail clears when rotating into portrait that defaults collapsed.
+        #expect(
+            ShellPresentation.railCollapsedAfterOrientationChange(
+                currentOverride: false,
+                newDefaultCollapsed: true
+            ) == nil
+        )
+    }
+
+    @Test("Hub drawer button opens drawer sheet when workbench is hidden and reveals rail inside workbench")
+    func hubDrawerActionPolicy() {
+        #expect(ShellPresentation.hubDrawerAction(workbenchVisible: false, usesSidebar: true) == .presentDrawerSheet)
+        #expect(ShellPresentation.hubDrawerAction(workbenchVisible: false, usesSidebar: false) == .presentDrawerSheet)
+        #expect(ShellPresentation.hubDrawerAction(workbenchVisible: true, usesSidebar: true) == .revealWorkbenchRail)
+        #expect(ShellPresentation.hubDrawerAction(workbenchVisible: true, usesSidebar: false) == .presentDrawerSheet)
+    }
+
+    @Test("Chat quick prompts preserve non-empty typed drafts instead of overwriting them")
+    func chatQuickPromptPreservesDraft() {
+        #expect(ChatView.applyQuickPrompt("Run tests", to: "") == "Run tests")
+        #expect(ChatView.applyQuickPrompt("Run tests", to: "   \n") == "Run tests")
+        #expect(
+            ChatView.applyQuickPrompt("Run tests", to: "Fix the sidebar bug")
+                == "Fix the sidebar bug\nRun tests"
+        )
+    }
 }

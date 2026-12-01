@@ -49,6 +49,12 @@ final class TerminalWorkbenchModel {
         isAwaitingOpen = false
     }
 
+    /// Propagates live software-keyboard height to `WorkspaceSession` so
+    /// `terminalKeyboardVisible` stays accurate instead of remaining stale.
+    func noteKeyboardHeight(_ height: CGFloat) {
+        session.noteTerminalKeyboard(height: height)
+    }
+
     /// True while the surface is on its way: the chrome's placeholder reads
     /// this so an optimistic navigation never shows an empty-state headline.
     var showsAttaching: Bool {

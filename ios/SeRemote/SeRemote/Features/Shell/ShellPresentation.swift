@@ -78,6 +78,57 @@ enum ShellPresentation {
         return newDefaultOpen ? true : nil
     }
 
+    /// Orientation-change rule for the leading workbench rail visibility:
+    /// preserve an explicit user hide (`false`) across rotations so a hidden
+    /// sidebar never pops back open unexpectedly, while clearing an explicit
+    /// show (`true`) when rotating into a narrower posture that defaults hidden.
+    static func railVisibilityAfterOrientationChange(
+        currentOverride: Bool?,
+        newDefaultVisible: Bool
+    ) -> Bool? {
+        guard let currentOverride else { return nil }
+        if !currentOverride { return false }
+        return newDefaultVisible ? true : nil
+    }
+
+    /// Orientation-change rule for the leading workbench rail collapse state:
+    /// preserve an explicit user collapse (`true`) across rotations so a
+    /// collapsed sidebar never expands unexpectedly, while clearing an explicit
+    /// expand (`false`) when rotating into a portrait posture that defaults collapsed.
+    static func railCollapsedAfterOrientationChange(
+        currentOverride: Bool?,
+        newDefaultCollapsed: Bool
+    ) -> Bool? {
+        guard let currentOverride else { return nil }
+        if currentOverride { return true }
+        return newDefaultCollapsed ? nil : false
+    }
+
+    /// Shell layout posture (portrait/landscape, rail collapse, inspector defaults)
+    /// must be derived from the full window size ignoring software keyboard insets;
+    /// otherwise focusing an input shrinks the viewport height, flips `width <= height`,
+    /// and causes a collapsed or hidden left sidebar to pop back open.
+    static func effectiveShellSize(viewport: CGSize, keyboardImmune: CGSize) -> CGSize {
+        if keyboardImmune.width > 0, keyboardImmune.height > 0 {
+            return keyboardImmune
+        }
+        return viewport
+    }
+
+    enum HubDrawerAction: Equatable {
+        case presentDrawerSheet
+        case revealWorkbenchRail
+    }
+
+    /// T1 (Hub) mounts no workbench rail, so its drawer trigger must always open
+    /// the navigation drawer sheet rather than mutating an unmounted rail state.
+    static func hubDrawerAction(workbenchVisible: Bool, usesSidebar: Bool) -> HubDrawerAction {
+        if workbenchVisible && usesSidebar {
+            return .revealWorkbenchRail
+        }
+        return .presentDrawerSheet
+    }
+
     /// Toggle/segment transition for the trailing inspector:
     /// - closed -> opens on `requested`
     /// - open on same segment -> collapses
