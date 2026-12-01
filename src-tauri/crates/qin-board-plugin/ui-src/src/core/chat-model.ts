@@ -568,10 +568,27 @@ export function createChatModel(): ChatModel {
         }
         return true
       }
-      case 'message_end':
+      case 'message_end': {
         endText()
         endReason()
+        const stopReason = typeof ev.stop_reason === 'string' ? ev.stop_reason.trim().toLowerCase() : ''
+        const hasActiveTool = Array.from(tools.values()).some((t) => t.status === 'pending' || t.status === 'running')
+        if (
+          !hasActiveTool &&
+          (stopReason === 'end_turn' ||
+            stopReason === 'stop' ||
+            stopReason === 'max_tokens' ||
+            stopReason === 'length' ||
+            stopReason === 'stop_sequence' ||
+            stopReason === 'refusal' ||
+            stopReason === 'content_filter' ||
+            stopReason === 'end' ||
+            stopReason === 'finish_reason_stop')
+        ) {
+          endTurn()
+        }
         return true
+      }
       case 'turn_done':
         endTurn()
         return true

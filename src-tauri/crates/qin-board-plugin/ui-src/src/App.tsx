@@ -4,6 +4,7 @@ import { createApi, isUpgradeError, type ApiClient } from '@qb/core/api'
 import {
   buildModel,
   DEFAULT_COMMANDER_CONFIG,
+  isActive,
   isCommander,
   normalizeCommanderConfig,
   projectDir,
@@ -109,6 +110,9 @@ export function App() {
   const prefsRevRef = useRef<number | null>(null)
   const prefsTimerRef = useRef<number | null>(null)
   const toastTimerRef = useRef<number | null>(null)
+  const lastStreamEventAtRef = useRef<number>(0)
+  const reconcileTimerRef = useRef<number | null>(null)
+  const reconcileBusyInFlightRef = useRef(false)
 
   useEffect(() => {
     pageRef.current = page
@@ -234,8 +238,58 @@ export function App() {
     }
   }, [savePrefs])
 
+  const reconcileActiveSessionState = useCallback(async () => {
+    const api = apiRef.current
+    const cur = activeSessionRef.current
+    if (!api || !cur || disposedRef.current || reconcileBusyInFlightRef.current) return
+    if (transportRef.current?.state !== 'open') return
+    reconcileBusyInFlightRef.current = true
+    const sid = cur.session_id
+    try {
+      const reply = await api.listBoard()
+      if (disposedRef.current || activeSessionRef.current?.session_id !== sid) return
+      const fresh = reply.sessions.find((item) => item.session_id === sid)
+      if (!fresh) return
+      setActiveSession(fresh)
+      const quietMs = Date.now() - lastStreamEventAtRef.current
+      if (chatModelRef.current.state.busy && !isActive(fresh) && quietMs >= 700) {
+        chatModelRef.current.endTurn()
+        syncChatSnapshot()
+      }
+    } catch {
+      // Transient board probe error; keep current chat view untouched.
+    } finally {
+      reconcileBusyInFlightRef.current = false
+    }
+  }, [syncChatSnapshot])
+
+  const scheduleReconcile = useCallback(
+    (delayMs = 600) => {
+      if (reconcileTimerRef.current != null) window.clearTimeout(reconcileTimerRef.current)
+      reconcileTimerRef.current = window.setTimeout(() => {
+        reconcileTimerRef.current = null
+        void reconcileActiveSessionState()
+      }, delayMs)
+    },
+    [reconcileActiveSessionState]
+  )
+
+  useEffect(() => {
+    if (page !== 'chat' || !chatState.busy || linkState !== 'ready') return
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return
+      if (Date.now() - lastStreamEventAtRef.current < 2500) return
+      void reconcileActiveSessionState()
+    }, 3500)
+    return () => window.clearInterval(timer)
+  }, [page, chatState.busy, linkState, reconcileActiveSessionState])
+
   const leaveChat = useCallback(() => {
     chatGenRef.current += 1
+    if (reconcileTimerRef.current != null) {
+      window.clearTimeout(reconcileTimerRef.current)
+      reconcileTimerRef.current = null
+    }
     if (chatOffRef.current) {
       chatOffRef.current()
       chatOffRef.current = null
@@ -258,6 +312,10 @@ export function App() {
       const api = apiRef.current
       if (!api) return
       const myGen = ++chatGenRef.current
+      if (reconcileTimerRef.current != null) {
+        window.clearTimeout(reconcileTimerRef.current)
+        reconcileTimerRef.current = null
+      }
       if (chatOffRef.current) {
         chatOffRef.current()
         chatOffRef.current = null
@@ -281,13 +339,33 @@ export function App() {
       setLinkError(null)
       setTodos(null)
       setTodoError(null)
+      setCanUndoRewind(false)
       setPage('chat')
 
       const chan = api.sessionChan(session.session_id)
       chatOffRef.current = api.onEvents(chan, (frame) => {
         if (myGen !== chatGenRef.current) return
+        if (
+          frame &&
+          (frame.ev === 'text_delta' ||
+            frame.ev === 'reasoning_delta' ||
+            frame.ev === 'tool_start' ||
+            frame.ev === 'tool_input_delta' ||
+            frame.ev === 'tool_exec' ||
+            frame.ev === 'tool_done' ||
+            frame.ev === 'connection_phase' ||
+            frame.ev === 'message_accepted')
+        ) {
+          lastStreamEventAtRef.current = Date.now()
+        }
         if (chatModelRef.current.apply(frame)) {
           syncChatSnapshot()
+        }
+        if (frame && frame.ev === 'message_end' && chatModelRef.current.state.busy) {
+          // `qin-code api-bridge` omits `turn_done` for turns started by another
+          // window (TUI/teammate) or via `soft_interrupt`, and some providers omit
+          // `stop_reason` on `message_end`. Reconcile with the daemon shortly after.
+          scheduleReconcile(600)
         }
         if (frame && (frame.ev === 'turn_done' || frame.ev === 'interrupted')) {
           void todoRefresherRef.current?.trigger('turn')
@@ -361,7 +439,7 @@ export function App() {
         setLinkError(errorMessage(error))
       }
     },
-    [syncChatSnapshot]
+    [syncChatSnapshot, scheduleReconcile]
   )
 
   /**
@@ -375,14 +453,23 @@ export function App() {
       const api = apiRef.current
       if (!api) return
       const sid = session.session_id
+      let attached: any = null
       try {
-        await api.openSession(sid, session.working_dir || null, {
+        attached = await api.openSession(sid, session.working_dir || null, {
           keepHeadlessOnDetach: shouldKeepHeadlessOnDetach(session)
         })
       } catch {
         // Keep the transcript on screen; live events or the next refresh catch up.
       }
       if (disposedRef.current || activeSessionRef.current?.session_id !== sid) return
+      if (attached && typeof attached.status === 'string') {
+        const stillBusy = BUSY_STATUS.test(attached.status)
+        if (!stillBusy && chatModelRef.current.state.busy) {
+          chatModelRef.current.endTurn()
+        } else if (stillBusy) {
+          chatModelRef.current.state.busy = true
+        }
+      }
       try {
         const hist = await api.history(sid)
         if (disposedRef.current || activeSessionRef.current?.session_id !== sid) return
@@ -394,8 +481,9 @@ export function App() {
         // Never blank a rendered transcript because a history refresh failed.
       }
       void todoRefresherRef.current?.trigger('resume')
+      void reconcileActiveSessionState()
     },
-    [syncChatSnapshot]
+    [syncChatSnapshot, reconcileActiveSessionState]
   )
 
   const openSession = useCallback(

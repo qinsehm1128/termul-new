@@ -599,4 +599,28 @@ describe('qin-board protocol fixes: send_message, rewind, states, and background
     const loopBlocks = extractMessageBlocks('user', 'Loop wake l525 (1/20): check CI\n[loop-delivery:loop-wake:l525:1]')
     expect(loopBlocks[0]).toMatchObject({ kind: 'data', subtype: 'loop', label: '定时唤醒' })
   })
+
+  it('ends turn on terminal message_end stop_reason when no tool is running, but stays busy for tool_use', () => {
+    const model = createChatModel()
+    model.addUser('hello')
+    model.apply({ ev: 'text_delta', text: 'done answer' })
+    expect(model.snapshot().busy).toBe(true)
+
+    // Tool-use message_end must keep busy=true because tool execution follows.
+    model.apply({ ev: 'message_end', stop_reason: 'tool_use' })
+    expect(model.snapshot().busy).toBe(true)
+
+    // Active tool running + end_turn must keep busy=true until tool finishes.
+    model.apply({ ev: 'tool_start', call_id: 'c1', name: 'bash' })
+    model.apply({ ev: 'message_end', stop_reason: 'end_turn' })
+    expect(model.snapshot().busy).toBe(true)
+
+    // Once tool finishes and final answer ends with end_turn, busy clears immediately even without turn_done.
+    model.apply({ ev: 'tool_done', call_id: 'c1', name: 'bash', output: 'ok' })
+    model.apply({ ev: 'text_delta', text: 'final' })
+    model.apply({ ev: 'message_end', stop_reason: 'end_turn' })
+    expect(model.snapshot().busy).toBe(false)
+    const lastAssistant = model.snapshot().items.filter((i) => i.kind === 'assistant').pop()
+    expect(lastAssistant?.kind === 'assistant' && lastAssistant.streaming).toBe(false)
+  })
 })
