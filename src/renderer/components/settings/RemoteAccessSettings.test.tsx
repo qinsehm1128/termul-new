@@ -134,7 +134,7 @@ describe('RemoteAccessSettings', () => {
     })
   })
 
-  it('imports an OpenSSH config host into the reverse-tunnel form', async () => {
+  it('imports an OpenSSH config host into the reverse-tunnel form with name and IP search', async () => {
     getMock.mockResolvedValue({
       success: true,
       data: { ...VIEW, provider: 'sshReverse' }
@@ -142,6 +142,14 @@ describe('RemoteAccessSettings', () => {
     listHostsMock.mockResolvedValue({
       success: true,
       data: [
+        {
+          name: 'prod-tokyo',
+          host: '10.20.30.40',
+          port: 2222,
+          username: 'ops',
+          authMethod: 'key',
+          privateKeyPath: '/home/u/.ssh/prod_ed25519'
+        },
         {
           name: 'vps',
           host: '1.2.3.4',
@@ -154,16 +162,37 @@ describe('RemoteAccessSettings', () => {
     })
     render(<RemoteAccessSettings />)
     const picker = await screen.findByLabelText('remoteAccess.sshConfigHost')
-    fireEvent.change(picker, { target: { value: 'vps' } })
+    fireEvent.click(picker)
+
+    const searchInput = await screen.findByPlaceholderText('remoteAccess.sshSearchPlaceholder')
+    // Search by IP narrows the list to the matching host.
+    fireEvent.change(searchInput, { target: { value: '1.2.3.4' } })
+    expect(screen.queryByRole('option', { name: /prod-tokyo/i })).toBeNull()
+    const vpsOption = screen.getByRole('option', { name: /vps/i })
+    fireEvent.click(vpsOption)
+
     expect((screen.getByLabelText('remoteAccess.sshHost') as HTMLInputElement).value).toBe(
       '1.2.3.4'
     )
     expect((screen.getByLabelText('remoteAccess.sshUser') as HTMLInputElement).value).toBe('ubuntu')
     expect(screen.queryByText('remoteAccess.sshPublicHttps')).toBeNull()
     expect(screen.getByLabelText('remoteAccess.sshPassword')).toBeDefined()
+
+    // Re-open and search by host name; non-matching query shows empty state.
+    fireEvent.click(screen.getByLabelText('remoteAccess.sshConfigHost'))
+    const secondSearch = await screen.findByPlaceholderText('remoteAccess.sshSearchPlaceholder')
+    fireEvent.change(secondSearch, { target: { value: 'no-such-host' } })
+    expect(screen.getByText('remoteAccess.sshSearchNoMatches')).toBeDefined()
+
+    fireEvent.change(secondSearch, { target: { value: 'tokyo' } })
+    fireEvent.keyDown(secondSearch, { key: 'Enter' })
+    expect((screen.getByLabelText('remoteAccess.sshHost') as HTMLInputElement).value).toBe(
+      '10.20.30.40'
+    )
+    expect((screen.getByLabelText('remoteAccess.sshUser') as HTMLInputElement).value).toBe('ops')
   })
 
-  it('selects a saved SSH profile for seRelay and runs save + auto-deploy', async () => {
+  it('selects a saved SSH profile via IP/name search for seRelay and runs save + auto-deploy', async () => {
     getMock.mockResolvedValue({
       success: true,
       data: { ...VIEW, provider: 'seRelay' }
@@ -182,7 +211,10 @@ describe('RemoteAccessSettings', () => {
     })
     render(<RemoteAccessSettings />)
     const profilePicker = await screen.findByLabelText('remoteAccess.seRelaySavedProfile')
-    fireEvent.change(profilePicker, { target: { value: 'prof-1' } })
+    fireEvent.click(profilePicker)
+    const searchInput = await screen.findByPlaceholderText('remoteAccess.sshSearchPlaceholder')
+    fireEvent.change(searchInput, { target: { value: '66.154' } })
+    fireEvent.click(screen.getByRole('option', { name: /Test VPS/i }))
     expect((screen.getByLabelText('remoteAccess.sshHost') as HTMLInputElement).value).toBe(
       '66.154.107.152'
     )

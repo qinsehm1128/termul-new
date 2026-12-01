@@ -5,12 +5,15 @@ import type {
   TunnelConfigView,
   TunnelProviderKind
 } from '@shared/types/ipc.types'
-import { useCallback, useEffect, useState } from 'react'
+import { Check, ChevronDown, Search, X } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Input } from '@/components/ui/input'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { tunnelConfigApi } from '@/lib/api'
 import { isTauriContext } from '@/lib/tauri-runtime'
+import { cn } from '@/lib/utils'
 import { useSSHStore } from '@/stores/ssh-store'
 
 const PROVIDERS: TunnelProviderKind[] = [
@@ -253,6 +256,30 @@ export function RemoteAccessSettings(): React.JSX.Element {
     }
   }
 
+  const sshHostOptions = useMemo<SshPickerOption[]>(
+    () =>
+      sshHosts.map((host) => ({
+        value: host.name,
+        name: host.name,
+        host: host.host,
+        port: host.port,
+        username: host.username
+      })),
+    [sshHosts]
+  )
+
+  const sshProfileOptions = useMemo<SshPickerOption[]>(
+    () =>
+      sshProfiles.map((profile) => ({
+        value: profile.id,
+        name: profile.name,
+        host: profile.host,
+        port: profile.port,
+        username: profile.username
+      })),
+    [sshProfiles]
+  )
+
   if (!desktop) {
     return <p className="text-sm text-muted-foreground">{t('remoteAccess.desktopOnly')}</p>
   }
@@ -373,32 +400,20 @@ export function RemoteAccessSettings(): React.JSX.Element {
 
       {view.provider === 'sshReverse' && (
         <div className="space-y-3">
-          {sshHosts.length > 0 && (
-            <div>
-              <label
-                className="block text-sm font-medium text-secondary-foreground mb-2"
-                htmlFor="ssh-config-host"
-              >
-                {t('remoteAccess.sshConfigHost')}
-              </label>
-              <select
-                id="ssh-config-host"
-                value={sshConfigName}
-                disabled={busy}
-                onChange={(event) => applySshConfigHost(event.target.value)}
-                className="w-full bg-secondary/50 border border-border rounded-lg px-3 py-2 text-sm text-foreground focus:ring-2 focus:ring-primary focus:border-transparent outline-none"
-              >
-                <option value="">{t('remoteAccess.sshConfigHostNone')}</option>
-                {sshHosts.map((host) => (
-                  <option key={host.name} value={host.name}>
-                    {host.name} ({host.username}@{host.host}:{host.port})
-                  </option>
-                ))}
-              </select>
-              <p className="text-xs text-muted-foreground mt-1">
-                {t('remoteAccess.sshConfigHostHint')}
-              </p>
-            </div>
+          {sshHostOptions.length > 0 && (
+            <SearchableSshPicker
+              id="ssh-config-host"
+              label={t('remoteAccess.sshConfigHost')}
+              hint={t('remoteAccess.sshConfigHostHint')}
+              value={sshConfigName}
+              emptyLabel={t('remoteAccess.sshConfigHostNone')}
+              searchPlaceholder={t('remoteAccess.sshSearchPlaceholder')}
+              noMatchesLabel={t('remoteAccess.sshSearchNoMatches')}
+              clearSearchLabel={t('remoteAccess.sshSearchClear')}
+              disabled={busy}
+              options={sshHostOptions}
+              onChange={applySshConfigHost}
+            />
           )}
           <Field
             id="ssh-host"
@@ -479,53 +494,33 @@ export function RemoteAccessSettings(): React.JSX.Element {
 
       {view.provider === 'seRelay' && (
         <div className="space-y-3">
-          {sshProfiles.length > 0 && (
-            <div>
-              <label
-                className="block text-sm font-medium text-secondary-foreground mb-2"
-                htmlFor="se-relay-ssh-profile"
-              >
-                {t('remoteAccess.seRelaySavedProfile')}
-              </label>
-              <select
-                id="se-relay-ssh-profile"
-                value={seRelayProfileId}
-                disabled={busy || deploying}
-                onChange={(event) => applySavedSshProfile(event.target.value)}
-                className="w-full bg-secondary/50 border border-border rounded-lg px-3 py-2 text-sm text-foreground focus:ring-2 focus:ring-primary focus:border-transparent outline-none"
-              >
-                <option value="">{t('remoteAccess.seRelaySavedProfileNone')}</option>
-                {sshProfiles.map((profile) => (
-                  <option key={profile.id} value={profile.id}>
-                    {profile.name} ({profile.username}@{profile.host}:{profile.port})
-                  </option>
-                ))}
-              </select>
-            </div>
+          {sshProfileOptions.length > 0 && (
+            <SearchableSshPicker
+              id="se-relay-ssh-profile"
+              label={t('remoteAccess.seRelaySavedProfile')}
+              value={seRelayProfileId}
+              emptyLabel={t('remoteAccess.seRelaySavedProfileNone')}
+              searchPlaceholder={t('remoteAccess.sshSearchPlaceholder')}
+              noMatchesLabel={t('remoteAccess.sshSearchNoMatches')}
+              clearSearchLabel={t('remoteAccess.sshSearchClear')}
+              disabled={busy || deploying}
+              options={sshProfileOptions}
+              onChange={applySavedSshProfile}
+            />
           )}
-          {sshHosts.length > 0 && (
-            <div>
-              <label
-                className="block text-sm font-medium text-secondary-foreground mb-2"
-                htmlFor="se-relay-ssh-config-host"
-              >
-                {t('remoteAccess.sshConfigHost')}
-              </label>
-              <select
-                id="se-relay-ssh-config-host"
-                value={sshConfigName}
-                disabled={busy || deploying}
-                onChange={(event) => applySshConfigHost(event.target.value)}
-                className="w-full bg-secondary/50 border border-border rounded-lg px-3 py-2 text-sm text-foreground focus:ring-2 focus:ring-primary focus:border-transparent outline-none"
-              >
-                <option value="">{t('remoteAccess.sshConfigHostNone')}</option>
-                {sshHosts.map((host) => (
-                  <option key={host.name} value={host.name}>
-                    {host.name} ({host.username}@{host.host}:{host.port})
-                  </option>
-                ))}
-              </select>
-            </div>
+          {sshHostOptions.length > 0 && (
+            <SearchableSshPicker
+              id="se-relay-ssh-config-host"
+              label={t('remoteAccess.sshConfigHost')}
+              value={sshConfigName}
+              emptyLabel={t('remoteAccess.sshConfigHostNone')}
+              searchPlaceholder={t('remoteAccess.sshSearchPlaceholder')}
+              noMatchesLabel={t('remoteAccess.sshSearchNoMatches')}
+              clearSearchLabel={t('remoteAccess.sshSearchClear')}
+              disabled={busy || deploying}
+              options={sshHostOptions}
+              onChange={applySshConfigHost}
+            />
           )}
           <Field
             id="se-relay-ssh-host"
@@ -675,6 +670,222 @@ export function RemoteAccessSettings(): React.JSX.Element {
           {t('remoteAccess.save')}
         </button>
       ) : null}
+    </div>
+  )
+}
+
+interface SshPickerOption {
+  value: string
+  name: string
+  host: string
+  port: number
+  username: string
+}
+
+function matchesSshOption(option: SshPickerOption, rawQuery: string): boolean {
+  const tokens = rawQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  if (tokens.length === 0) return true
+  const haystack =
+    `${option.name} ${option.host} ${option.username} ${option.username}@${option.host}:${option.port} ${option.host}:${option.port}`.toLowerCase()
+  return tokens.every((token) => haystack.includes(token))
+}
+
+function SearchableSshPicker({
+  id,
+  label,
+  hint,
+  value,
+  emptyLabel,
+  searchPlaceholder,
+  noMatchesLabel,
+  clearSearchLabel,
+  disabled,
+  options,
+  onChange
+}: {
+  id: string
+  label: string
+  hint?: string
+  value: string
+  emptyLabel: string
+  searchPlaceholder: string
+  noMatchesLabel: string
+  clearSearchLabel: string
+  disabled?: boolean
+  options: SshPickerOption[]
+  onChange: (value: string) => void
+}): React.JSX.Element {
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [activeIndex, setActiveIndex] = useState(0)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+
+  const selected = useMemo(
+    () => options.find((option) => option.value === value) ?? null,
+    [options, value]
+  )
+
+  const filtered = useMemo(
+    () => options.filter((option) => matchesSshOption(option, query)),
+    [options, query]
+  )
+
+  useEffect(() => {
+    if (!open) {
+      setQuery('')
+      setActiveIndex(0)
+      return
+    }
+    const timer = window.setTimeout(() => {
+      searchInputRef.current?.focus()
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [open])
+
+  const clampedIndex =
+    filtered.length === 0 ? -1 : Math.min(Math.max(activeIndex, 0), filtered.length - 1)
+
+  const selectOption = (nextValue: string): void => {
+    onChange(nextValue)
+    setOpen(false)
+  }
+
+  const handleSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>): void => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      if (filtered.length > 0) {
+        setActiveIndex((prev) => (prev + 1) % filtered.length)
+      }
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      if (filtered.length > 0) {
+        setActiveIndex((prev) => (prev - 1 + filtered.length) % filtered.length)
+      }
+    } else if (event.key === 'Enter') {
+      if (clampedIndex >= 0 && filtered[clampedIndex]) {
+        event.preventDefault()
+        selectOption(filtered[clampedIndex].value)
+      }
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      setOpen(false)
+    }
+  }
+
+  return (
+    <div>
+      <label className="block text-sm font-medium text-secondary-foreground mb-2" htmlFor={id}>
+        {label}
+      </label>
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger asChild>
+          <button
+            id={id}
+            type="button"
+            role="combobox"
+            aria-expanded={open}
+            aria-haspopup="listbox"
+            disabled={disabled}
+            className="w-full flex items-center justify-between gap-2 bg-secondary/50 border border-border rounded-lg px-3 py-2 text-sm text-left text-foreground hover:bg-secondary/70 focus:ring-2 focus:ring-primary focus:border-transparent outline-none disabled:opacity-50"
+          >
+            <span className={cn('truncate', !selected && 'text-muted-foreground')}>
+              {selected
+                ? `${selected.name} (${selected.username}@${selected.host}:${selected.port})`
+                : emptyLabel}
+            </span>
+            <ChevronDown size={14} className="shrink-0 text-muted-foreground" />
+          </button>
+        </PopoverTrigger>
+        <PopoverContent align="start" className="w-[var(--radix-popover-trigger-width)] p-0">
+          <div className="p-2 border-b border-border">
+            <div className="relative">
+              <Search
+                size={13}
+                className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+              />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={query}
+                onChange={(event) => {
+                  setQuery(event.target.value)
+                  setActiveIndex(0)
+                }}
+                onKeyDown={handleSearchKeyDown}
+                placeholder={searchPlaceholder}
+                aria-label={searchPlaceholder}
+                className="w-full bg-secondary border border-border rounded pl-8 pr-7 py-1.5 text-xs text-foreground focus:ring-1 focus:ring-primary outline-none placeholder:text-muted-foreground"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery('')
+                    setActiveIndex(0)
+                    searchInputRef.current?.focus()
+                  }}
+                  aria-label={clearSearchLabel}
+                  title={clearSearchLabel}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div role="listbox" aria-label={label} className="max-h-60 overflow-y-auto py-1">
+            {value && !query.trim() && (
+              <button
+                type="button"
+                role="option"
+                aria-selected={false}
+                onClick={() => selectOption('')}
+                className="w-full flex items-center justify-between gap-2 px-3 py-1.5 text-xs text-left text-muted-foreground hover:bg-accent/60 hover:text-foreground transition-colors border-b border-border/50 mb-0.5"
+              >
+                <span className="truncate">{emptyLabel}</span>
+              </button>
+            )}
+            {filtered.length === 0 ? (
+              <div className="px-3 py-4 text-xs text-muted-foreground text-center">
+                {noMatchesLabel}
+              </div>
+            ) : (
+              filtered.map((option, index) => {
+                const isSelected = option.value === value
+                const isActive = index === clampedIndex
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    onMouseEnter={() => setActiveIndex(index)}
+                    onClick={() => selectOption(option.value)}
+                    className={cn(
+                      'w-full flex items-center justify-between gap-2 px-3 py-1.5 text-xs text-left transition-colors',
+                      isSelected
+                        ? 'bg-accent text-foreground'
+                        : isActive
+                          ? 'bg-accent/60 text-foreground'
+                          : 'text-foreground hover:bg-accent/60'
+                    )}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium">{option.name}</div>
+                      <div className="truncate font-mono text-[11px] text-muted-foreground">
+                        {option.username}@{option.host}:{option.port}
+                      </div>
+                    </div>
+                    {isSelected && <Check size={13} className="shrink-0 text-primary" />}
+                  </button>
+                )
+              })
+            )}
+          </div>
+        </PopoverContent>
+      </Popover>
+      {hint && <p className="text-xs text-muted-foreground mt-1">{hint}</p>}
     </div>
   )
 }
