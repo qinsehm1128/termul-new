@@ -325,6 +325,26 @@ struct SeQuicTransportTests {
         #expect(HostURLSession.shared !== oldSession)
     }
 
+    @Test func concurrentPoolResetsAndDataRequestsNeverCrashOnInvalidatedSession() async {
+        // Hammer concurrent task creation and pool invalidation on a dead local port.
+        // Previously, reading `HostURLSession.shared` outside the lock allowed
+        // `finishTasksAndInvalidate()` to race `data(for:)` and throw an uncaught
+        // ObjC NSGenericException (SIGABRT).
+        let req = URLRequest(url: URL(string: "http://127.0.0.1:1/health")!, timeoutInterval: 0.2)
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0 ..< 24 {
+                group.addTask {
+                    if i.isMultiple(of: 3) {
+                        HostURLSession.resetPool(reason: "stress-\(i)")
+                    } else {
+                        _ = try? await HostURLSession.data(for: req)
+                    }
+                }
+            }
+        }
+        #expect(HostURLSession.generation > 0)
+    }
+
     // MARK: - Fallback classification
 
     @Test func accessFailuresNeverFallBackToHTTP() {

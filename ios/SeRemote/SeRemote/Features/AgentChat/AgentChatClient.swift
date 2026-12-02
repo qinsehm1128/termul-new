@@ -185,7 +185,7 @@ struct AgentChatClient: Sendable {
             request.setValue("application/json", forHTTPHeaderField: "content-type")
             http.credentials.apply(to: &request)
             request.httpBody = try WireJSON.data(from: ["action": action.rawValue])
-            let (data, response) = try await HostURLSession.shared.data(for: request)
+            let (data, response) = try await HostURLSession.data(for: request)
             guard let response = response as? HTTPURLResponse else {
                 throw HostError.network(String(localized: "The tunnel returned an unexpected response."))
             }

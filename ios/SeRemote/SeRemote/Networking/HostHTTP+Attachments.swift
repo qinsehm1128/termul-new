@@ -137,7 +137,7 @@ extension HostHTTP {
     func stageAttachment(data: Data, mimeType: String, fileName: String?) async throws -> StagedAttachment {
         let request = AttachmentStageRequest(data: data, mimeType: mimeType, fileName: fileName)
             .make(origin: origin, credentials: credentials)
-        let (body, response) = try await HostURLSession.shared.data(for: request)
+        let (body, response) = try await HostURLSession.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw AttachmentStageError.failed("NO_HTTP_RESPONSE")
         }

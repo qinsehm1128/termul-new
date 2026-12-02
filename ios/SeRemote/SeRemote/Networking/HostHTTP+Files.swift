@@ -15,7 +15,7 @@ extension HostHTTP {
         // Image previews are read-only snapshots: never serve a cached copy.
         request.cachePolicy = .reloadIgnoringLocalCacheData
         credentials.apply(to: &request)
-        let (data, response) = try await HostURLSession.shared.data(for: request)
+        let (data, response) = try await HostURLSession.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw HostError.network(String(localized: "The tunnel returned an unexpected response."))
         }
@@ -41,7 +41,7 @@ extension HostHTTP {
         // Preview assets are never cached: the file may have changed on disk.
         request.cachePolicy = .reloadIgnoringLocalCacheData
         credentials.apply(to: &request)
-        let (data, response) = try await HostURLSession.shared.data(for: request)
+        let (data, response) = try await HostURLSession.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw HostError.network(String(localized: "The tunnel returned an unexpected response."))
         }

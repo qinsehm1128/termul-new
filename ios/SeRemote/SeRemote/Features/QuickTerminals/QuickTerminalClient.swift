@@ -15,9 +15,9 @@ protocol QuickTerminalServing {
 @MainActor
 struct QuickTerminalClient: QuickTerminalServing {
     let http: HostHTTP
-    private let acknowledgementSession: URLSession
+    private let acknowledgementSession: URLSession?
 
-    init(http: HostHTTP, acknowledgementSession: URLSession = HostURLSession.shared) {
+    init(http: HostHTTP, acknowledgementSession: URLSession? = nil) {
         self.http = http
         self.acknowledgementSession = acknowledgementSession
     }
@@ -55,7 +55,12 @@ struct QuickTerminalClient: QuickTerminalServing {
         // acknowledgement uses a local POST transport; auth/trust remain shared.
         do {
             let request = try Self.deleteRequest(http: http, body: body)
-            let (data, response) = try await acknowledgementSession.data(for: request)
+            let (data, response): (Data, URLResponse)
+            if let acknowledgementSession {
+                (data, response) = try await acknowledgementSession.data(for: request)
+            } else {
+                (data, response) = try await HostURLSession.data(for: request)
+            }
             try Self.validateDeleteResponse(data: data, response: response)
         } catch let error as HostError {
             throw error

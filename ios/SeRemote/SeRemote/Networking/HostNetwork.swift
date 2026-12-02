@@ -75,6 +75,37 @@ nonisolated enum HostURLSession {
         return _shared
     }
 
+    /// Execute a request against the current pooled `URLSession`, creating the
+    /// `URLSessionDataTask` synchronously under `lock` so `resetPool(reason:)`
+    /// can never call `finishTasksAndInvalidate()` before task creation finishes.
+    /// Eliminates `NSGenericException: Task created in a session that has been
+    /// invalidated` (`SIGABRT`) on concurrent network path changes / retries.
+    nonisolated static func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let holder = DataTaskHolder()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task: URLSessionDataTask = lock.withLock {
+                    _shared.dataTask(with: request) { data, response, error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else if let response {
+                            continuation.resume(returning: (data ?? Data(), response))
+                        } else {
+                            continuation.resume(throwing: URLError(.badServerResponse))
+                        }
+                    }
+                }
+                let shouldCancel = holder.install(task)
+                task.resume()
+                if shouldCancel {
+                    task.cancel()
+                }
+            }
+        } onCancel: {
+            holder.cancel()
+        }
+    }
+
     /// Replace the pool. The old session is flushed so its idle sockets close
     /// and no in-flight request is silently reused on a dead path.
     nonisolated static func resetPool(reason: String) {
@@ -99,5 +130,27 @@ nonisolated enum HostURLSession {
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 45
         return URLSession(configuration: configuration)
+    }
+}
+
+nonisolated private final class DataTaskHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var cancelled = false
+
+    /// Store the created task; returns `true` if cancellation already fired.
+    func install(_ task: URLSessionDataTask) -> Bool {
+        lock.withLock {
+            self.task = task
+            return cancelled
+        }
+    }
+
+    func cancel() {
+        let active: URLSessionDataTask? = lock.withLock {
+            cancelled = true
+            return task
+        }
+        active?.cancel()
     }
 }

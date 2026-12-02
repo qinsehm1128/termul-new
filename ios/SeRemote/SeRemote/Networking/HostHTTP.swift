@@ -238,7 +238,7 @@ struct HostHTTP: Sendable {
     }
 
     private func desktopOnce(_ request: URLRequest) async throws -> Data {
-        let (data, response) = try await HostURLSession.shared.data(for: request)
+        let (data, response) = try await HostURLSession.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw HostError.network(String(localized: "The tunnel returned an unexpected response."))
         }
@@ -306,7 +306,7 @@ struct HostHTTP: Sendable {
         request.httpMethod = "GET"
         request.assumesHTTP3Capable = false
         credentials.apply(to: &request)
-        let (data, response) = try await HostURLSession.shared.data(for: request)
+        let (data, response) = try await HostURLSession.data(for: request)
         let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let http = response as? HTTPURLResponse,
            let failure = Self.responseError(statusCode: http.statusCode, data: data),
@@ -384,7 +384,7 @@ struct HostHTTP: Sendable {
 
     private func decode<T: Decodable>(_ request: URLRequest) async throws -> IpcResult<T> {
         do {
-            let (data, response) = try await HostURLSession.shared.data(for: request)
+            let (data, response) = try await HostURLSession.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 throw HostError.network(String(localized: "The tunnel returned an unexpected response."))
             }
