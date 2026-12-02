@@ -109,15 +109,41 @@ struct VerticalPanAccumulator: Equatable, Sendable {
 
     /// Short decaying inertia burst on finger lift for fast flicks in TUI views.
     static func momentumTicks(velocityY: CGFloat, cellHeight: CGFloat) -> [TickBatch] {
-        guard velocityY.isFinite else { return [] }
+        momentumTicks(velocityY: velocityY, cellHeight: cellHeight, maxTotalLines: 18)
+    }
+
+    /// RTT-aware inertia burst: tapers or disables inertia under elevated RTT so
+    /// high-latency TUI views never stutter or keep scrolling after finger lift.
+    static func momentumTicks(
+        velocityY: CGFloat,
+        cellHeight: CGFloat,
+        policy: AdaptiveScrollPolicy
+    ) -> [TickBatch] {
+        guard policy.momentumEnabled, policy.momentumMaxTotalLines > 0 else { return [] }
+        return momentumTicks(
+            velocityY: velocityY,
+            cellHeight: cellHeight,
+            maxTotalLines: policy.momentumMaxTotalLines
+        )
+    }
+
+    private static func momentumTicks(
+        velocityY: CGFloat,
+        cellHeight: CGFloat,
+        maxTotalLines: Int
+    ) -> [TickBatch] {
+        guard velocityY.isFinite, maxTotalLines > 0 else { return [] }
         let speed = abs(velocityY)
         guard speed >= 280 else { return [] }
         let up = velocityY > 0
         let step = stepHeight(forCellHeight: cellHeight)
-        let totalLines = min(max(Int((speed * 0.16 / step).rounded()), 2), 18)
+        let scaled = Int((speed * 0.16 / step).rounded())
+        let totalLines = min(max(scaled, min(2, maxTotalLines)), maxTotalLines)
         var remaining = totalLines
         var batches: [TickBatch] = []
-        let weights: [Double] = [0.35, 0.25, 0.18, 0.12, 0.10]
+        let weights: [Double] = maxTotalLines <= 5
+            ? [0.60, 0.40]
+            : [0.35, 0.25, 0.18, 0.12, 0.10]
         for (index, weight) in weights.enumerated() {
             guard remaining > 0 else { break }
             let count: Int
@@ -130,5 +156,114 @@ struct VerticalPanAccumulator: Equatable, Sendable {
             remaining -= count
         }
         return batches
+    }
+}
+
+/// RTT-adaptive coalescing and inertia policy for remote TUI scrolling.
+/// Keeps LAN scrolling crisp (`<50ms`), widens batching on moderate/high RTT,
+/// and disables trailing inertia above `250ms` so scrolling stops immediately.
+nonisolated struct AdaptiveScrollPolicy: Equatable, Sendable {
+    let coalesceInterval: Duration
+    let maxBatchTicks: Int
+    let momentumEnabled: Bool
+    let momentumStepInterval: Duration
+    let momentumMaxTotalLines: Int
+
+    static func resolve(rttMs: Int?) -> AdaptiveScrollPolicy {
+        guard let rttMs else {
+            return AdaptiveScrollPolicy(
+                coalesceInterval: .milliseconds(48),
+                maxBatchTicks: 8,
+                momentumEnabled: true,
+                momentumStepInterval: .milliseconds(55),
+                momentumMaxTotalLines: 12
+            )
+        }
+        if rttMs < 50 {
+            return AdaptiveScrollPolicy(
+                coalesceInterval: .milliseconds(40),
+                maxBatchTicks: 8,
+                momentumEnabled: true,
+                momentumStepInterval: .milliseconds(45),
+                momentumMaxTotalLines: 16
+            )
+        }
+        if rttMs <= 100 {
+            return AdaptiveScrollPolicy(
+                coalesceInterval: .milliseconds(55),
+                maxBatchTicks: 10,
+                momentumEnabled: true,
+                momentumStepInterval: .milliseconds(75),
+                momentumMaxTotalLines: 8
+            )
+        }
+        if rttMs <= 250 {
+            return AdaptiveScrollPolicy(
+                coalesceInterval: .milliseconds(75),
+                maxBatchTicks: 12,
+                momentumEnabled: true,
+                momentumStepInterval: .milliseconds(100),
+                momentumMaxTotalLines: 4
+            )
+        }
+        return AdaptiveScrollPolicy(
+            coalesceInterval: .milliseconds(100),
+            maxBatchTicks: 16,
+            momentumEnabled: false,
+            momentumStepInterval: .milliseconds(120),
+            momentumMaxTotalLines: 0
+        )
+    }
+}
+
+/// Accumulates high-frequency TUI scroll ticks within a coalescing window so
+/// multiple finger deltas collapse into a single host RPC and single TUI redraw.
+/// Reversing direction discards stale opposite-direction ticks immediately.
+nonisolated struct ScrollWheelCoalescer: Equatable, Sendable {
+    struct PendingBatch: Equatable, Sendable {
+        var up: Bool
+        var count: Int
+        var anchor: CGPoint
+    }
+
+    private(set) var pending: PendingBatch?
+
+    var isEmpty: Bool { pending == nil }
+
+    /// Merge incoming ticks into the pending batch. Returns `reversedDirection = true`
+    /// when stale opposite-direction ticks were discarded so callers can also
+    /// drop unsent wire buffers immediately.
+    @discardableResult
+    mutating func enqueue(
+        up: Bool,
+        count: Int,
+        anchor: CGPoint,
+        maxBatch: Int
+    ) -> (reversedDirection: Bool, pendingCount: Int) {
+        guard count > 0 else {
+            return (false, pending?.count ?? 0)
+        }
+        let cap = max(1, maxBatch)
+        if var existing = pending {
+            if existing.up != up {
+                pending = PendingBatch(up: up, count: min(count, cap), anchor: anchor)
+                return (true, pending?.count ?? 0)
+            }
+            existing.count = min(existing.count + count, cap)
+            existing.anchor = anchor
+            pending = existing
+            return (false, existing.count)
+        }
+        pending = PendingBatch(up: up, count: min(count, cap), anchor: anchor)
+        return (false, pending?.count ?? 0)
+    }
+
+    mutating func drain() -> PendingBatch? {
+        defer { pending = nil }
+        return pending
+    }
+
+    mutating func clear() {
+        pending = nil
     }
 }

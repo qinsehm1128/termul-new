@@ -51,6 +51,7 @@ struct TerminalWorkbenchScreen: View {
     @State private var keyboardHeight: CGFloat = 0
     @State private var controlModifier = TerminalControlModifier()
     @State private var toolCover: ToolRoute?
+    @State private var showsSnapshotReader = false
 
     private var allowsInput: Bool { deviceLink?.allows("terminal.input") ?? true }
     private var allowsAgentView: Bool { deviceLink?.allows("view") ?? true }
@@ -124,6 +125,15 @@ struct TerminalWorkbenchScreen: View {
         }
         .sheet(item: sheetRoute) { route in
             sheet(for: route.action)
+        }
+        .sheet(isPresented: $showsSnapshotReader) {
+            if let terminalId = model.canvasHost?.canvasTerminalID {
+                TerminalSnapshotReaderSheet(
+                    session: session,
+                    terminalId: terminalId,
+                    title: model.panelPresentation.title
+                )
+            }
         }
         .fullScreenCover(item: $toolCover) { route in
             toolScreen(route)
@@ -213,6 +223,19 @@ struct TerminalWorkbenchScreen: View {
         if settings.showNetworkTelemetry {
             ToolbarItem(placement: .topBarTrailing) {
                 ConnectionTelemetryBadge(telemetry: session.telemetry)
+            }
+            .duoVisibilityPriority(.low)
+        }
+
+        if model.canvasHost?.canvasTerminalID != nil {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showsSnapshotReader = true
+                } label: {
+                    Image(systemName: "doc.text.viewfinder")
+                }
+                .accessibilityLabel(Text("Read local snapshot"))
+                .accessibilityIdentifier("terminal-snapshot-reader-toggle")
             }
             .duoVisibilityPriority(.low)
         }
@@ -307,6 +330,10 @@ struct TerminalWorkbenchScreen: View {
                 scrollCommand: scrollCommand,
                 onScrolledBackChange: { scrolledBack in
                     isScrolledBack = scrolledBack
+                },
+                currentRTTMs: session.telemetry.rttMs,
+                onDiscardPendingScrollInput: {
+                    session.terminals.discardPendingWrites(for: id)
                 },
                 inputAccessory: allowsInput ? AnyView(accessoryBar) : nil
             )

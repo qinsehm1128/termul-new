@@ -29,6 +29,12 @@ struct TerminalScreen: UIViewRepresentable {
     var scrollToken: UInt64 = 0
     var scrollCommand: TerminalScrollCommand = .bottom
     var onScrolledBackChange: ((Bool) -> Void)? = nil
+    /// Latest measured host RTT in milliseconds, used to adapt TUI scroll
+    /// batching and momentum decay to current link conditions.
+    var currentRTTMs: Int? = nil
+    /// Drops queued unsent scroll bytes when a TUI pan reverses direction or
+    /// stops cleanly, preventing stale scroll ticks from draining after lift.
+    var onDiscardPendingScrollInput: (() -> Void)? = nil
     /// The workbench's keyboard accessory row. `nil` keeps the historical
     /// behavior (no accessory); the hosting controller is retained by the
     /// coordinator so the row cannot be deallocated while the keyboard is up.
@@ -55,6 +61,8 @@ struct TerminalScreen: UIViewRepresentable {
         view.hostCols = hostCols
         view.lockToHostCols = lockToHostCols
         view.textScale = textScale
+        view.currentRTTMs = currentRTTMs
+        view.onDiscardPendingScrollInput = onDiscardPendingScrollInput
         view.onTextScaleChange = { scale, settled in
             context.coordinator.onTextScaleChange(scale, settled)
         }
@@ -82,7 +90,8 @@ struct TerminalScreen: UIViewRepresentable {
         uiView.terminalDelegate = nil
         uiView.onSendRawInput = nil
         uiView.onTextScaleChange = nil
-        uiView.cancelMomentumScroll()
+        uiView.onDiscardPendingScrollInput = nil
+        uiView.cancelPendingScroll()
         coordinator.teardown()
         coordinator.onTeardown?(TerminalCanvasOwner(coordinator))
         coordinator.onTeardown = nil
@@ -119,6 +128,8 @@ struct TerminalScreen: UIViewRepresentable {
         applyTheme(to: uiView, coordinator: context.coordinator)
         uiView.configureMobileModeIfNeeded()
         uiView.allowsInput = allowsInput
+        uiView.currentRTTMs = currentRTTMs
+        uiView.onDiscardPendingScrollInput = onDiscardPendingScrollInput
         context.coordinator.allowsInput = allowsInput
         context.coordinator.onSend = onSend
         context.coordinator.onResize = onResize
@@ -443,7 +454,11 @@ final class PhoneTerminalView: TerminalView {
     private var dismissDragFired = false
     private weak var dismissDragGesture: UIPanGestureRecognizer?
     private weak var tuiScrollGesture: UIPanGestureRecognizer?
+    var currentRTTMs: Int? = nil
+    var onDiscardPendingScrollInput: (() -> Void)?
     private var panAccumulator = VerticalPanAccumulator()
+    private var scrollCoalescer = ScrollWheelCoalescer()
+    private var scrollFlushTask: Task<Void, Never>?
     private var lastTUIPanTranslationY: CGFloat = 0
     private var tuiAnchorPoint: CGPoint = .zero
     private var momentumTask: Task<Void, Never>?
@@ -609,11 +624,36 @@ final class PhoneTerminalView: TerminalView {
         momentumTask = nil
     }
 
+    func cancelPendingScroll(discardWireQueue: Bool = false) {
+        cancelMomentumScroll()
+        scrollFlushTask?.cancel()
+        scrollFlushTask = nil
+        scrollCoalescer.clear()
+        if discardWireQueue {
+            onDiscardPendingScrollInput?()
+        }
+    }
+
+    private func scheduleCoalescedScrollFlush(interval: Duration) {
+        guard scrollFlushTask == nil else { return }
+        scrollFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: interval)
+            guard let self, !Task.isCancelled else { return }
+            self.scrollFlushTask = nil
+            self.flushCoalescedScroll()
+        }
+    }
+
+    private func flushCoalescedScroll() {
+        guard let batch = scrollCoalescer.drain() else { return }
+        emitScrollTicks(up: batch.up, count: batch.count, at: batch.anchor)
+    }
+
     @objc
     private func handleTUIScroll(_ gesture: UIPanGestureRecognizer) {
         switch gesture.state {
         case .began:
-            cancelMomentumScroll()
+            cancelPendingScroll(discardWireQueue: true)
             panAccumulator.reset()
             lastTUIPanTranslationY = 0
             tuiAnchorPoint = gesture.location(in: self)
@@ -623,27 +663,66 @@ final class PhoneTerminalView: TerminalView {
             lastTUIPanTranslationY = currentY
             tuiAnchorPoint = gesture.location(in: self)
             if let batch = panAccumulator.consume(deltaY: deltaY, cellHeight: cellHeightPoints) {
-                emitScrollTicks(up: batch.up, count: batch.count, at: tuiAnchorPoint)
+                let route = currentScrollRoute
+                if route == .nativeScrollView {
+                    emitScrollTicks(up: batch.up, count: batch.count, at: tuiAnchorPoint)
+                } else if route == .mouseWheel || route == .alternateCursorKeys {
+                    let policy = AdaptiveScrollPolicy.resolve(rttMs: currentRTTMs)
+                    let outcome = scrollCoalescer.enqueue(
+                        up: batch.up,
+                        count: batch.count,
+                        anchor: tuiAnchorPoint,
+                        maxBatch: policy.maxBatchTicks
+                    )
+                    if outcome.reversedDirection {
+                        // Direction reversed mid-drag: cancel stale pending flush and
+                        // discard unsent opposite ticks immediately.
+                        scrollFlushTask?.cancel()
+                        scrollFlushTask = nil
+                        onDiscardPendingScrollInput?()
+                    }
+                    if outcome.pendingCount >= policy.maxBatchTicks {
+                        scrollFlushTask?.cancel()
+                        scrollFlushTask = nil
+                        flushCoalescedScroll()
+                    } else {
+                        scheduleCoalescedScrollFlush(interval: policy.coalesceInterval)
+                    }
+                }
             }
         case .ended:
             let velocityY = gesture.velocity(in: self).y
             let anchor = tuiAnchorPoint
+            let policy = AdaptiveScrollPolicy.resolve(rttMs: currentRTTMs)
+            scrollFlushTask?.cancel()
+            scrollFlushTask = nil
+            // Deliberate stop at finger lift (very low velocity): drop any stale
+            // unsent scroll backlog so the TUI stops immediately where the user stopped.
+            let deliberateStop = abs(velocityY) < 60
+            if deliberateStop {
+                onDiscardPendingScrollInput?()
+                flushCoalescedScroll()
+                panAccumulator.reset()
+                return
+            }
+            flushCoalescedScroll()
             let batches = VerticalPanAccumulator.momentumTicks(
                 velocityY: velocityY,
-                cellHeight: cellHeightPoints
+                cellHeight: cellHeightPoints,
+                policy: policy
             )
             panAccumulator.reset()
             guard !batches.isEmpty else { return }
             momentumTask = Task { @MainActor [weak self] in
                 for batch in batches {
-                    try? await Task.sleep(for: .milliseconds(42))
+                    try? await Task.sleep(for: policy.momentumStepInterval)
                     guard let self, !Task.isCancelled else { return }
                     self.emitScrollTicks(up: batch.up, count: batch.count, at: anchor)
                 }
                 self?.momentumTask = nil
             }
         case .cancelled, .failed:
-            cancelMomentumScroll()
+            cancelPendingScroll(discardWireQueue: true)
             panAccumulator.reset()
         default:
             break

@@ -609,6 +609,14 @@ final class TerminalStore {
         }
     }
 
+    /// Drop any queued unsent writes for the active (or specified) terminal.
+    /// Called when a TUI scroll gesture reverses direction or stops abruptly so
+    /// stale scroll ticks never continue draining over a high-latency link.
+    func discardPendingWrites(for terminalId: String? = nil) {
+        guard let id = terminalId ?? activeId else { return }
+        pendingWrites.removeValue(forKey: id)
+    }
+
     func write(_ data: String) async {
         guard !data.isEmpty, socket != nil, let terminalId = activeId else { return }
         pendingWrites[terminalId, default: ""].append(data)

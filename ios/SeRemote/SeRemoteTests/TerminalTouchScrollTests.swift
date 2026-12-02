@@ -163,4 +163,54 @@ struct TerminalTouchScrollTests {
         view.sendMouseWheel(up: true, at: CGPoint(x: 40, y: 40))
         #expect(delegate.sent.isEmpty)
     }
+
+    @Test("AdaptiveScrollPolicy widens batching and tapers/disables inertia as RTT rises")
+    func adaptiveScrollPolicyFollowsRTT() {
+        let lan = AdaptiveScrollPolicy.resolve(rttMs: 25)
+        #expect(lan.coalesceInterval == .milliseconds(40))
+        #expect(lan.momentumEnabled == true)
+        #expect(lan.momentumMaxTotalLines == 16)
+
+        let moderate = AdaptiveScrollPolicy.resolve(rttMs: 85)
+        #expect(moderate.coalesceInterval == .milliseconds(55))
+        #expect(moderate.momentumMaxTotalLines == 8)
+
+        let elevated = AdaptiveScrollPolicy.resolve(rttMs: 180)
+        #expect(elevated.coalesceInterval == .milliseconds(75))
+        #expect(elevated.momentumMaxTotalLines == 4)
+
+        let high = AdaptiveScrollPolicy.resolve(rttMs: 420)
+        #expect(high.coalesceInterval == .milliseconds(100))
+        #expect(high.momentumEnabled == false)
+        #expect(high.momentumMaxTotalLines == 0)
+
+        // High-RTT policy produces zero inertia batches even for a fast flick.
+        #expect(VerticalPanAccumulator.momentumTicks(velocityY: 1200, cellHeight: 16, policy: high).isEmpty)
+        let elevatedBatches = VerticalPanAccumulator.momentumTicks(velocityY: 1200, cellHeight: 16, policy: elevated)
+        #expect(elevatedBatches.reduce(0) { $0 + $1.count } <= 4)
+    }
+
+    @Test("ScrollWheelCoalescer merges same-direction ticks, caps batch, and drops stale opposite ticks on reversal")
+    func scrollWheelCoalescerMergesAndReverses() {
+        var coalescer = ScrollWheelCoalescer()
+        let p1 = CGPoint(x: 50, y: 100)
+        let p2 = CGPoint(x: 50, y: 140)
+
+        let first = coalescer.enqueue(up: true, count: 2, anchor: p1, maxBatch: 5)
+        #expect(first.reversedDirection == false)
+        #expect(first.pendingCount == 2)
+
+        let second = coalescer.enqueue(up: true, count: 4, anchor: p2, maxBatch: 5)
+        #expect(second.reversedDirection == false)
+        #expect(second.pendingCount == 5) // clamped to maxBatch
+
+        // Reversing direction immediately discards the stale upward batch.
+        let reversed = coalescer.enqueue(up: false, count: 2, anchor: p1, maxBatch: 5)
+        #expect(reversed.reversedDirection == true)
+        #expect(reversed.pendingCount == 2)
+
+        let drained = coalescer.drain()
+        #expect(drained == .init(up: false, count: 2, anchor: p1))
+        #expect(coalescer.isEmpty)
+    }
 }
