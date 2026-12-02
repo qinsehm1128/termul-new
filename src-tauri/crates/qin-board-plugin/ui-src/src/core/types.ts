@@ -91,6 +91,8 @@ export interface BoardPrefs {
   filter: 'active' | 'all'
   todoOpen: boolean
   commander: CommanderConfig
+  /** Last Hub Commander session the user opened; pinned on the board. */
+  commanderId: string | null
   panelTab: 'todo' | 'files' | 'changes'
   panelWidth: number
   chatWidth: ChatWidth

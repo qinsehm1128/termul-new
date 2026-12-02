@@ -78,6 +78,7 @@ export function App() {
     filter: 'all',
     todoOpen: !isMobileViewport(),
     commander: { ...DEFAULT_COMMANDER_CONFIG },
+    commanderId: null,
     panelTab: 'todo',
     panelWidth: DEFAULT_PANEL_WIDTH,
     chatWidth: 'normal'
@@ -171,6 +172,7 @@ export function App() {
               filter: prefsRef.current.filter,
               todoOpen: prefsRef.current.todoOpen,
               commander: prefsRef.current.commander,
+              commanderId: prefsRef.current.commanderId,
               panelTab: prefsRef.current.panelTab,
               panelWidth: prefsRef.current.panelWidth,
               chatWidth: prefsRef.current.chatWidth
@@ -346,6 +348,10 @@ export function App() {
 
       activeSessionRef.current = session
       setActiveSession(session)
+      if (isCommander(session) && prefsRef.current.commanderId !== session.session_id) {
+        console.info('qin-board: pin hub commander', { session_id: session.session_id, dir: session.working_dir || null })
+        savePrefs({ ...prefsRef.current, commanderId: session.session_id })
+      }
       chatModelRef.current = createChatModel()
       if (session.model) chatModelRef.current.state.model = session.model
       if (session.permission_mode === 'auto' || session.permission_mode === 'ask') {
@@ -459,7 +465,7 @@ export function App() {
         setLinkError(errorMessage(error))
       }
     },
-    [syncChatSnapshot, scheduleReconcile]
+    [syncChatSnapshot, scheduleReconcile, savePrefs]
   )
 
   /**
@@ -697,6 +703,7 @@ export function App() {
             filter: v.filter === 'active' || v.filter === 'all' ? v.filter : 'all',
             todoOpen: typeof v.todoOpen === 'boolean' ? v.todoOpen : !isMobileViewport(),
             commander: normalizeCommanderConfig(v.commander),
+            commanderId: typeof v.commanderId === 'string' && v.commanderId ? v.commanderId : null,
             panelTab: v.panelTab === 'files' || v.panelTab === 'changes' ? v.panelTab : 'todo',
             panelWidth: clampPanelWidth(v.panelWidth),
             chatWidth: v.chatWidth === 'wide' || v.chatWidth === 'full' ? v.chatWidth : 'normal'
@@ -780,10 +787,12 @@ export function App() {
             filter: prefs.filter,
             query,
             dir: prefs.dir,
-            projectPath
+            projectPath,
+            commanderId: prefs.commanderId,
+            commanderDir: prefs.commander.workingDir
           })
         : null,
-    [boardData, prefs.filter, prefs.dir, query, projectPath]
+    [boardData, prefs.filter, prefs.dir, prefs.commanderId, prefs.commander.workingDir, query, projectPath]
   )
 
   const mergedModels = useMemo(

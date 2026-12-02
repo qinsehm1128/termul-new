@@ -858,3 +858,49 @@ describe('board declutter helpers', () => {
     expect(model.dirs[1].displayLabel).toBe('排查临时问题 (f1f1209c)')
   })
 })
+
+describe('hub commander selection', () => {
+  const cmd = (id: string, dir: string, live: boolean, last: number) => ({
+    session_id: id,
+    working_dir: dir,
+    kind: 'root',
+    role: 'hub-commander',
+    is_commander: true,
+    state: 'idle',
+    live,
+    last_active_ms: last
+  })
+  // A project-scoped commander that is live must not hijack the neutral hub commander.
+  const sessions = [
+    cmd('project-cmd', '/Users/qs/project/me/cea-jcode', true, 2000),
+    cmd('hub-cmd', '/Users/qs/.qin-code/hub', false, 1000),
+    cmd('hub-old', '/Users/qs/.qin-code/hub', false, 10)
+  ]
+
+  it('prefers the commander anchored in ~/.qin-code/hub over a live project-scoped one', () => {
+    expect(buildModel(sessions, { filter: 'all' }).commander?.root.session_id).toBe('hub-cmd')
+  })
+
+  it('pins the commander the user last opened', () => {
+    expect(buildModel(sessions, { filter: 'all', commanderId: 'project-cmd' }).commander?.root.session_id).toBe(
+      'project-cmd'
+    )
+    expect(buildModel(sessions, { filter: 'all', commanderId: 'hub-old' }).commander?.root.session_id).toBe('hub-old')
+  })
+
+  it('falls back to anchor/liveness when the pinned commander is gone', () => {
+    expect(buildModel(sessions, { filter: 'all', commanderId: 'deleted' }).commander?.root.session_id).toBe('hub-cmd')
+  })
+
+  it('honours a configured commander working dir', () => {
+    expect(
+      buildModel(sessions, { filter: 'all', commanderDir: '/Users/qs/project/me/cea-jcode/' }).commander?.root.session_id
+    ).toBe('project-cmd')
+  })
+
+  it('keeps non-pinned commanders on the board as regular cards', () => {
+    const m = buildModel(sessions, { filter: 'all' })
+    const ids = m.groups.flatMap((g) => g.cards.map((c) => c.root.session_id))
+    expect(ids).toEqual(expect.arrayContaining(['project-cmd', 'hub-old']))
+  })
+})

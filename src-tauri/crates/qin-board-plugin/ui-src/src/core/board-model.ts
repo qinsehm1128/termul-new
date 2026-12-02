@@ -282,6 +282,35 @@ function byActivity(a: BoardSession, b: BoardSession): number {
   return d || lastActive(b) - lastActive(a)
 }
 
+const HUB_DIR_SUFFIX = '/.qin-code/hub'
+
+/** True when `dir` is the commander anchor: the configured dir, else the neutral `~/.qin-code/hub`. */
+export function isCommanderAnchorDir(dir: string | null | undefined, configuredDir?: string | null): boolean {
+  const d = normPath(dir)
+  if (!d) return false
+  const want = normPath(configuredDir)
+  return want ? d === want : d.endsWith(HUB_DIR_SUFFIX)
+}
+
+/**
+ * Picks the Hub Commander card. Any session tagged `hub-commander` counts, including
+ * project-scoped ones (e.g. a commander once started inside a repo), so liveness alone must
+ * not decide: the last commander the user opened wins, then one anchored in the commander dir,
+ * and only then live/active/recent.
+ */
+function commanderComparator(preferredId: string | null, anchorDir: string | null) {
+  return (a: BoardCard, b: BoardCard): number => {
+    if (preferredId) {
+      const prefDiff = (b.root.session_id === preferredId ? 1 : 0) - (a.root.session_id === preferredId ? 1 : 0)
+      if (prefDiff) return prefDiff
+    }
+    const anchorDiff =
+      (isCommanderAnchorDir(b.dir, anchorDir) ? 1 : 0) - (isCommanderAnchorDir(a.dir, anchorDir) ? 1 : 0)
+    if (anchorDiff) return anchorDiff
+    return byCommanderPriority(a, b)
+  }
+}
+
 function byCommanderPriority(a: BoardCard, b: BoardCard): number {
   const liveDiff = (b.root.live ? 1 : 0) - (a.root.live ? 1 : 0)
   if (liveDiff) return liveDiff
@@ -299,7 +328,16 @@ function haystack(s: BoardSession): string {
 
 export function buildModel(
   sessions: BoardSession[] | null | undefined,
-  opts?: { filter?: 'active' | 'all'; query?: string; dir?: string | null; projectPath?: string | null }
+  opts?: {
+    filter?: 'active' | 'all'
+    query?: string
+    dir?: string | null
+    projectPath?: string | null
+    /** Last commander session the user opened; pinned as the Hub Commander. */
+    commanderId?: string | null
+    /** Configured commander working dir; null means the neutral `~/.qin-code/hub`. */
+    commanderDir?: string | null
+  }
 ): BoardModel {
   const o = opts || {}
   const list = (Array.isArray(sessions) ? sessions : []).filter((s) => s && typeof s.session_id === 'string')
@@ -336,7 +374,9 @@ export function buildModel(
     return { root: r, subs, active, latest, dir: normPath(r.working_dir), isCommander: isCommander(r) }
   })
 
-  const commanderCards = cards.filter((c) => c.isCommander).sort(byCommanderPriority)
+  const commanderCards = cards
+    .filter((c) => c.isCommander)
+    .sort(commanderComparator(o.commanderId || null, o.commanderDir || null))
   const commander = commanderCards.length ? commanderCards[0] : null
   const regularCards = commander ? cards.filter((c) => c !== commander) : cards
 
