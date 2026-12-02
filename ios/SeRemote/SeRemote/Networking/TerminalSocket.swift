@@ -526,6 +526,37 @@ final class TerminalSocket {
         )
     }
 
+    /// End the host PTY behind `terminalId` (the host accepts `terminate` and
+    /// `kill` for the same cleanup route).
+    ///
+    /// The host only authorizes cleanup for a terminal this connection holds a
+    /// live scope for, so closing a terminal that is not the watched one (a
+    /// sibling tab, or a quick shell this device only listed) answers
+    /// `UNAUTHORIZED`. Take a `watch` scope once and retry, then drop any local
+    /// buffering that belonged to the dead stream.
+    func terminate(terminalId: String) async throws {
+        do {
+            _ = try await request(
+                "kill",
+                payload: ["terminalId": terminalId],
+                as: EmptyPayload.self,
+                timeoutSeconds: 10
+            )
+        } catch HostError.ipc(_, let code) where code.uppercased() == "UNAUTHORIZED" {
+            // Establish the per-connection authorization the cleanup route
+            // checks, then retry exactly once.
+            _ = try await watch(terminalId: terminalId, lastSeq: 0)
+            _ = try await request(
+                "kill",
+                payload: ["terminalId": terminalId],
+                as: EmptyPayload.self,
+                timeoutSeconds: 10
+            )
+        }
+        attachBuffers.removeValue(forKey: terminalId)
+        pendingGap.remove(terminalId)
+    }
+
     /// Throws `HostError.network` only when the input never left this device
     /// (no live socket, or the transport refused the frame), which is safe to
     /// resend after a reconnect. Any failure after the frame was handed to

@@ -766,9 +766,48 @@ struct ConnectedShellScreen: View {
                     newTerminalRoute = .init(projectID: id)
                 },
                 renameQuick: { _ in },
-                closeQuick: { _ in },
+                closeQuick: { id in
+                    Task {
+                        let activeID = terminalModel.activeID
+                        let record = session.quickTerminals.records.first(where: { $0.id == id })
+                        // Closing the quick terminal that owns the visible shell
+                        // must leave the workbench before the host ends its PTY.
+                        if let activeID, let record,
+                           record.terminalId == activeID || record.terminalIds.contains(activeID) {
+                            closeWorkbench()
+                            await terminalModel.back()
+                        }
+                        do {
+                            try await session.quickTerminals.close(id: id)
+                        } catch {
+                            landingNotice = error.localizedDescription
+                            HostLog.session.error("Closing quick terminal from switcher failed")
+                        }
+                        await refreshHub()
+                    }
+                },
                 deleteQuick: { _ in },
-                closeShell: { _ in },
+                closeShell: { shell in
+                    Task {
+                        if shell.id == terminalModel.activeID {
+                            closeWorkbench()
+                            await terminalModel.back()
+                        }
+                        do {
+                            if let quickID = shell.quickID {
+                                try await session.quickTerminals.closeTerminal(id: quickID, terminalId: shell.id)
+                            } else {
+                                // A plain project/workspace shell: terminate the
+                                // host PTY directly, taking a scope if needed.
+                                try await session.terminalSocket.terminate(terminalId: shell.id)
+                            }
+                        } catch {
+                            landingNotice = error.localizedDescription
+                            HostLog.session.error("Closing shell from switcher failed")
+                        }
+                        await refreshHub()
+                    }
+                },
                 refresh: { await refreshHub() }
             )
         ) {

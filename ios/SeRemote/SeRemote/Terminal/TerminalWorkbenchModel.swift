@@ -26,6 +26,12 @@ final class TerminalWorkbenchModel {
     /// Whether the store already holds a live watch for a terminal. Injected so
     /// the resume fast path is testable without a host socket.
     private let isWatching: @MainActor (String) -> Bool
+    /// Ends the host PTY. Injected so close semantics are testable without a
+    /// live terminal channel; production calls the shared socket.
+    private let terminateTerminal: @MainActor (String) async throws -> Void
+    /// Drops the current host watch and takes it again. Injected for the same
+    /// reason as `terminateTerminal`.
+    private let reloadWorkspaceTerminal: @MainActor (String) async -> Void
 
     /// The request the surface is showing. Kept across `back()` so returning to
     /// the workbench resumes the same terminal instead of rebuilding it.
@@ -94,13 +100,21 @@ final class TerminalWorkbenchModel {
             return backend
         },
         probesHook: Bool = true,
-        isWatching: (@MainActor (String) -> Bool)? = nil
+        isWatching: (@MainActor (String) -> Bool)? = nil,
+        terminateTerminal: (@MainActor (String) async throws -> Void)? = nil,
+        reloadWorkspaceTerminal: (@MainActor (String) async -> Void)? = nil
     ) {
         self.session = session
         self.makeWorkspaceBackend = workspaceBackend
         self.makeStandaloneBackend = standaloneBackend
         self.probesHook = probesHook
         self.isWatching = isWatching ?? { session.terminals.isWatching($0) }
+        self.terminateTerminal = terminateTerminal ?? { [session] terminalID in
+            try await session.terminalSocket.terminate(terminalId: terminalID)
+        }
+        self.reloadWorkspaceTerminal = reloadWorkspaceTerminal ?? { [session] terminalID in
+            await session.terminals.reload(terminalID)
+        }
     }
 
     // MARK: - Reading the surface
@@ -409,19 +423,42 @@ final class TerminalWorkbenchModel {
     enum CloseResult: Equatable {
         /// A quick terminal's host shell was asked to close.
         case closedQuickTerminal
-        /// A workspace terminal only disconnected its view.
+        /// A workspace terminal's host PTY was terminated.
+        case closedWorkspaceTerminal
+        /// The view only disconnected; the shell keeps running on the host.
         case disconnectedView
     }
 
-    /// The more sheet's close action. Quick terminals call the host close
-    /// route; workspace terminals have no kill route and only detach.
+    /// The more sheet's close action.
+    ///
+    /// A workspace terminal now really ends its host PTY (with the same
+    /// `kill` route the desktop uses) instead of only parking the view. A
+    /// quick terminal still uses its quick-terminal close route first, and
+    /// falls back to the generic kill when no quick record owns the shell.
     @discardableResult
     func closeActiveTerminal() async -> CloseResult? {
         guard let request else { return nil }
         panelExpanded = false
         sheetAction = nil
 
-        if case let .standalone(terminalID, _) = request.attach {
+        switch request.attach {
+        case let .workspace(terminalID):
+            // Terminate first: a failed kill must not pretend the shell ended
+            // or drop a surface the user can still see.
+            do {
+                try await terminateTerminal(terminalID)
+            } catch {
+                errorMessage = error.localizedDescription
+                return .disconnectedView
+            }
+            await activeBackend?.park()
+            activeBackend = nil
+            stopHookProbe()
+            self.request = nil
+            session.terminals.forgetTerminated(terminalID)
+            return .closedWorkspaceTerminal
+
+        case let .standalone(terminalID, _):
             let attached = activeBackend?.isLiveAttached ?? false
             await standaloneBackend?.park()
             standaloneBackend = nil
@@ -434,20 +471,52 @@ final class TerminalWorkbenchModel {
             let record = session.quickTerminals.records.first {
                 $0.terminalId == terminalID || $0.terminalIds.contains(terminalID)
             }
-            guard let record else { return .disconnectedView }
+            if let record {
+                do {
+                    _ = try await session.quickTerminals.closeTerminal(id: record.id, terminalId: terminalID)
+                    return .closedQuickTerminal
+                } catch {
+                    errorMessage = error.localizedDescription
+                    return .closedQuickTerminal
+                }
+            }
+            // No quick record owns this shell: the only remaining route is the
+            // generic terminal kill.
             do {
-                _ = try await session.quickTerminals.closeTerminal(id: record.id, terminalId: terminalID)
+                try await terminateTerminal(terminalID)
                 return .closedQuickTerminal
             } catch {
                 errorMessage = error.localizedDescription
-                return .closedQuickTerminal
+                return .disconnectedView
             }
         }
+    }
 
-        await activeBackend?.park()
-        activeBackend = nil
-        stopHookProbe()
-        return .disconnectedView
+    /// Re-load the current terminal from scratch so a frozen canvas or lost
+    /// keyboard input recovers without leaving the workbench. The PTY keeps
+    /// running: this only drops the view's watch/attach and takes it again.
+    func reloadActiveTerminal() async {
+        guard let request else { return }
+        panelExpanded = false
+        sheetAction = nil
+        clearError()
+
+        switch request.attach {
+        case let .workspace(terminalID):
+            guard let backend = activeBackend else { return }
+            await backend.park()
+            await reloadWorkspaceTerminal(terminalID)
+            await backend.resume()
+            startHookProbe(for: terminalID)
+        case let .standalone(terminalID, _):
+            // A fresh viewer re-runs attach/watch; the old one only detaches
+            // its view lease, so the host shell stays alive.
+            await standaloneBackend?.park()
+            standaloneBackend = nil
+            activeBackend = nil
+            await session.terminals.releaseViewer(for: terminalID)
+            await open(request)
+        }
     }
 
     // MARK: - Hook probe

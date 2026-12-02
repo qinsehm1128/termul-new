@@ -10,6 +10,12 @@
  */
 
 const STORAGE_KEY = 'se.remote.access_token'
+/**
+ * Marks a WebView that the native iOS client hosts inside a plugin tab. Unlike
+ * the bearer this is not a secret: it only tells the web shell to drop chrome
+ * the native screen already provides.
+ */
+const EMBEDDED_STORAGE_KEY = 'se.remote.embedded_plugin_host'
 
 let remoteAccessCredential: string | null = null
 let hashListenerInstalled = false
@@ -45,6 +51,69 @@ function writeStoredCredential(credential: string | null): void {
   }
 }
 
+function readHashParams(): URLSearchParams {
+  if (typeof window === 'undefined') return new URLSearchParams()
+  return new URLSearchParams(window.location.hash.replace(/^#/, ''))
+}
+
+function readSearchParams(): URLSearchParams {
+  if (typeof window === 'undefined') return new URLSearchParams()
+  return new URLSearchParams(window.location.search)
+}
+
+/** The native client flags the plugin-tab WebView with `embedded=1`. */
+function urlRequestsEmbedded(): boolean {
+  return readSearchParams().get('embedded') === '1' || readHashParams().get('embedded') === '1'
+}
+
+function writeEmbeddedFlag(): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.sessionStorage.setItem(EMBEDDED_STORAGE_KEY, '1')
+  } catch {
+    /* Storage can be unavailable in restricted or private contexts. */
+  }
+}
+
+/**
+ * Adopt the one-time `embedded=1` marker before the fragment is stripped so a
+ * later route change (or in-app navigation) still knows this is a plugin host.
+ */
+function adoptEmbeddedFlag(): void {
+  if (urlRequestsEmbedded()) writeEmbeddedFlag()
+}
+
+function clearStoredEmbeddedFlag(): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.sessionStorage.removeItem(EMBEDDED_STORAGE_KEY)
+  } catch {
+    /* Storage can be unavailable in restricted or private contexts. */
+  }
+}
+
+/** The WKWebView route bridge is only installed by the native plugin screen. */
+function hasNativeRouteBridge(): boolean {
+  if (typeof window === 'undefined') return false
+  const webkit = (window as { webkit?: { messageHandlers?: { seRoute?: unknown } } }).webkit
+  return Boolean(webkit?.messageHandlers?.seRoute)
+}
+
+/**
+ * True when the web app runs inside the iOS plugin tab: either the native
+ * route bridge is wired, the URL carries `embedded=1`, or the marker survived
+ * an earlier fragment strip in this WebView session.
+ */
+export function isEmbeddedPluginHost(): boolean {
+  if (typeof window === 'undefined') return false
+  try {
+    if (window.sessionStorage.getItem(EMBEDDED_STORAGE_KEY) === '1') return true
+  } catch {
+    /* Storage can be unavailable in restricted or private contexts. */
+  }
+  return hasNativeRouteBridge() || urlRequestsEmbedded()
+}
+
 /**
  * Adopt a QR-delivered credential fragment. Fragments are not sent to the
  * server; stripping the token immediately keeps it out of browser history
@@ -53,6 +122,7 @@ function writeStoredCredential(credential: string | null): void {
  */
 function adoptUrlCredential(): string | null {
   if (typeof window === 'undefined') return null
+  adoptEmbeddedFlag()
   const rawHash = window.location.hash.startsWith('#')
     ? window.location.hash.slice(1)
     : window.location.hash
@@ -115,6 +185,7 @@ export function clearRemoteAccessCredential(): void {
 /** @internal test helper */
 export function _resetRemoteAccessCredentialForTests(): void {
   clearRemoteAccessCredential()
+  clearStoredEmbeddedFlag()
 }
 
 /** Forget the credential for good; the user must pair again. */

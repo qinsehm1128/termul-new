@@ -15,6 +15,10 @@ struct TerminalWorkbenchChrome<Canvas: View>: View {
     var onFocusKeyboard: () -> Void
     var onScroll: (TerminalScrollCommand) -> Void = { _ in }
     var onDismissError: (() -> Void)? = nil
+    /// Re-load the current terminal from scratch (fresh watch/attach).
+    var onReload: (() -> Void)? = nil
+    /// Opens the 120fps local snapshot log reader sheet.
+    var onOpenSnapshotReader: (() -> Void)? = nil
     var onToggleFit: () -> Void
     var onNudgeTextScale: (Int) -> Void
     var onSelectTab: (String) -> Void
@@ -38,18 +42,19 @@ struct TerminalWorkbenchChrome<Canvas: View>: View {
     @Environment(\.seThemeMode) private var mode
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.duoVerticalEdge) private var duoVerticalEdge
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    @AppStorage("se.terminal.dockCollapsed") private var dockCollapsed = false
 
     /// Fixed top gutter: the first terminal row clears the floating pill.
     static var topInset: CGFloat { 44 }
 
     private var presentation: TerminalPanelPresentation { model.panelPresentation }
 
-    /// The strip is layout, not an overlay: it sits above the canvas so the
-    /// first terminal row is never covered. It yields to the keyboard (the
-    /// keyboard already costs rows; the strip must not cost more) and hides
-    /// for a single shell.
+    /// On compact phones, the right-edge vertical dock owns project/terminal
+    /// switching, reclaiming 36pt (~2–3 rows) at the top of the terminal.
     private var showsStrip: Bool {
-        !keyboardVisible && stripItems.count > 1
+        horizontalSizeClass == .regular && !keyboardVisible && stripItems.count > 1
     }
 
     var body: some View {
@@ -112,14 +117,13 @@ struct TerminalWorkbenchChrome<Canvas: View>: View {
                         divisionFrames: divisions,
                         containerSize: proxy.size
                     )
-                    cluster
-                        .padding(.trailing, trailingPad)
-                        .padding(.bottom, bottomPad)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                    verticalFloatingDock(trailingPad: trailingPad, bottomPad: bottomPad, alignment: alignment)
                 }
-                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
         }
+        .animation(SeNocturneMotion.resolved(SeNocturneMotion.quick, reduceMotion: reduceMotion),
+                   value: dockCollapsed)
         .animation(SeNocturneMotion.resolved(SeNocturneMotion.panel, reduceMotion: reduceMotion),
                    value: model.panelExpanded)
     }
@@ -621,42 +625,57 @@ struct TerminalWorkbenchChrome<Canvas: View>: View {
 
     // MARK: - Error & Floating cluster
 
-    @ViewBuilder
     private func errorCapsule(_ error: String) -> some View {
-        if let onDismissError {
-            Button(action: onDismissError) {
-                HStack(spacing: 6) {
-                    Text(error)
-                        .font(SeNocturneType.font(10.5, weight: .medium))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(2)
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(palette.inkSecondary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .frame(minHeight: 34)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay { Capsule().strokeBorder(palette.danger.opacity(0.5), lineWidth: 1) }
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(Text(error))
-            .accessibilityHint(Text("Dismiss"))
-        } else {
+        HStack(spacing: 6) {
             Text(error)
                 .font(SeNocturneType.font(10.5, weight: .medium))
                 .foregroundStyle(palette.ink)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay { Capsule().strokeBorder(palette.danger.opacity(0.5), lineWidth: 1) }
-                .allowsHitTesting(false)
+                .lineLimit(2)
+
+            if let onReload {
+                Button(action: onReload) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Reload terminal"))
+                .accessibilityIdentifier("terminal-reload-error")
+            }
+
+            if let onDismissError {
+                Button(action: onDismissError) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(palette.inkSecondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Dismiss"))
+            }
         }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .padding(.vertical, 4)
+        .frame(minHeight: 34)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay { Capsule().strokeBorder(palette.danger.opacity(0.5), lineWidth: 1) }
     }
 
-    private var cluster: some View {
+    /// Scheme A: right-edge vertical collapsible floating dock.
+    ///
+    /// Keeps high-frequency actions in the thumb zone along the trailing edge
+    /// without covering the bottom command prompt, and folds into a slim
+    /// magnetic edge handle on tap or right-swipe.
+    @ViewBuilder
+    private func verticalFloatingDock(
+        trailingPad: CGFloat,
+        bottomPad: CGFloat,
+        alignment: Alignment
+    ) -> some View {
         VStack(alignment: .trailing, spacing: 8) {
             if isScrolledBack {
                 Button {
@@ -665,143 +684,186 @@ struct TerminalWorkbenchChrome<Canvas: View>: View {
                     Image(systemName: "arrow.down.to.line")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.ink)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 38, height: 38)
                         .background(.ultraThinMaterial, in: Circle())
-                        .background(palette.card.opacity(0.55), in: Circle())
+                        .background(palette.card.opacity(0.6), in: Circle())
                         .overlay { Circle().strokeBorder(mode.insetStroke, lineWidth: 1) }
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .padding(.trailing, dockCollapsed ? 8 : 0)
                 .accessibilityLabel(Text("Jump to bottom"))
                 .accessibilityIdentifier("terminal-jump-bottom")
             }
 
-            HStack(spacing: 0) {
-                TerminalFloatingRepeatButton(
-                    systemImage: "chevron.up",
-                    accessibilityLabel: String(localized: "Scroll up"),
-                    accessibilityIdentifier: "terminal-scroll-up",
-                    action: { onScroll(.stepUp) },
-                    repeatAction: { onScroll(.pageUp) }
-                )
-
-                clusterDivider
-
-                TerminalFloatingRepeatButton(
-                    systemImage: "chevron.down",
-                    accessibilityLabel: String(localized: "Scroll down"),
-                    accessibilityIdentifier: "terminal-scroll-down",
-                    action: { onScroll(.stepDown) },
-                    repeatAction: { onScroll(.pageDown) }
-                )
-
-                if allowsInput {
-                    clusterDivider
-
-                    Button(action: { model.present(.attach) }) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(palette.ink)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(Text("Attach"))
-
-                    clusterDivider
-
-                    Button(action: onFocusKeyboard) {
-                        Image(systemName: "keyboard")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(palette.ink)
-                            .frame(width: 46, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(Text("Keyboard"))
-                    .accessibilityIdentifier("terminal-open-keyboard")
-                }
-            }
-            .background(.ultraThinMaterial, in: Capsule(style: .continuous))
-            .background(palette.card.opacity(0.55), in: Capsule(style: .continuous))
-            .overlay {
-                Capsule(style: .continuous).strokeBorder(mode.insetStroke, lineWidth: 1)
+            if dockCollapsed {
+                collapsedEdgeHandle
+            } else {
+                verticalDockCapsule
             }
         }
+        .padding(.trailing, dockCollapsed ? max(0, trailingPad - 12) : max(8, trailingPad - 4))
+        .padding(.bottom, max(12, bottomPad))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
     }
 
-    private var clusterDivider: some View {
-        Rectangle()
-            .fill(mode.insetStroke)
-            .frame(width: 1, height: 18)
+    private var verticalDockCapsule: some View {
+        VStack(spacing: 2) {
+            if allowsInput {
+                dockActionButton(
+                    systemImage: "keyboard",
+                    accessibilityLabel: String(localized: "Keyboard"),
+                    identifier: "terminal-open-keyboard",
+                    highlighted: true,
+                    action: onFocusKeyboard
+                )
+            }
+
+            if let onOpenSwitcher {
+                dockActionButton(
+                    systemImage: "square.stack",
+                    accessibilityLabel: hubText("Switch terminal"),
+                    identifier: "terminal-open-switcher",
+                    action: onOpenSwitcher
+                )
+            }
+
+            if let onReload {
+                dockActionButton(
+                    systemImage: "arrow.clockwise",
+                    accessibilityLabel: String(localized: "Reload terminal"),
+                    identifier: "terminal-reload",
+                    action: onReload
+                )
+            }
+
+            verticalDockDivider
+
+            if let onOpenSnapshotReader {
+                dockActionButton(
+                    systemImage: "doc.text.viewfinder",
+                    accessibilityLabel: String(localized: "Read local snapshot"),
+                    identifier: "terminal-snapshot-reader-toggle",
+                    action: onOpenSnapshotReader
+                )
+            }
+
+            if allowsInput {
+                dockActionButton(
+                    systemImage: "plus",
+                    accessibilityLabel: String(localized: "Attach"),
+                    identifier: "terminal-attach",
+                    action: { model.present(.attach) }
+                )
+            }
+
+            dockActionButton(
+                systemImage: "ellipsis",
+                accessibilityLabel: String(localized: "Terminal menu"),
+                identifier: "terminal-dock-more",
+                action: { model.present(.more) }
+            )
+
+            verticalDockDivider
+
+            dockActionButton(
+                systemImage: "chevron.right",
+                accessibilityLabel: String(localized: "Collapse quick dock"),
+                identifier: "terminal-dock-collapse",
+                subtle: true
+            ) {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                dockCollapsed = true
+            }
+        }
+        .padding(.vertical, 5)
+        .padding(.horizontal, 3)
+        .frame(width: 44)
+        .background(.ultraThinMaterial, in: Capsule(style: .continuous))
+        .background(palette.card.opacity(0.62), in: Capsule(style: .continuous))
+        .overlay {
+            Capsule(style: .continuous).strokeBorder(mode.insetStroke, lineWidth: 1)
+        }
+        .gesture(
+            DragGesture(minimumDistance: 16)
+                .onEnded { value in
+                    if value.translation.width > 24, abs(value.translation.height) < 60 {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        dockCollapsed = true
+                    }
+                }
+        )
+        .transition(.move(edge: .trailing).combined(with: .opacity))
     }
-}
 
-private struct TerminalFloatingRepeatButton: View {
-    @Environment(\.sePalette) private var palette
-
-    let systemImage: String
-    let accessibilityLabel: String
-    let accessibilityIdentifier: String
-    let action: () -> Void
-    let repeatAction: () -> Void
-
-    @State private var repeatTask: Task<Void, Never>?
-    @State private var didRepeat = false
-
-    var body: some View {
-        Button {
-            if !didRepeat { action() }
-            didRepeat = false
+    private var collapsedEdgeHandle: some View {
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: 12,
+            bottomLeadingRadius: 12,
+            bottomTrailingRadius: 0,
+            topTrailingRadius: 0,
+            style: .continuous
+        )
+        return Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            dockCollapsed = false
         } label: {
-            Image(systemName: systemImage)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(palette.ink)
-                .frame(width: 42, height: 44)
+            Image(systemName: "chevron.left")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(palette.inkSecondary)
+                .frame(width: 22, height: 54)
+                .background(.ultraThinMaterial, in: shape)
+                .background(palette.card.opacity(0.65), in: shape)
+                .overlay {
+                    shape.strokeBorder(mode.insetStroke, lineWidth: 1)
+                }
                 .contentShape(Rectangle())
         }
-        .buttonStyle(TerminalRepeatClusterStyle { pressed in
-            if pressed {
-                didRepeat = false
-                startRepeat()
-            } else {
-                stopRepeat()
-            }
-        })
-        .accessibilityLabel(Text(accessibilityLabel))
-        .accessibilityIdentifier(accessibilityIdentifier)
-        // The press-release callback is lost when the chrome is removed while
-        // held; without this the 110 ms repeat loop never ends.
-        .onDisappear { stopRepeat() }
+        .buttonStyle(.plain)
+        .gesture(
+            DragGesture(minimumDistance: 12)
+                .onEnded { value in
+                    if value.translation.width < -16 {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        dockCollapsed = false
+                    }
+                }
+        )
+        .accessibilityLabel(Text("Expand quick dock"))
+        .accessibilityIdentifier("terminal-dock-expand")
+        .transition(.move(edge: .trailing).combined(with: .opacity))
     }
 
-    private func startRepeat() {
-        stopRepeat()
-        repeatTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(360))
-            guard !Task.isCancelled else { return }
-            while !Task.isCancelled {
-                didRepeat = true
-                repeatAction()
-                try? await Task.sleep(for: .milliseconds(110))
-            }
+    private func dockActionButton(
+        systemImage: String,
+        accessibilityLabel: String,
+        identifier: String,
+        highlighted: Bool = false,
+        subtle: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: subtle ? 12 : 15, weight: subtle ? .semibold : .medium))
+                .foregroundStyle(
+                    highlighted ? palette.accent : (subtle ? palette.inkSecondary : palette.ink)
+                )
+                .frame(width: 38, height: 38)
+                .background(
+                    highlighted ? palette.accentSubtle : Color.clear,
+                    in: Circle()
+                )
+                .contentShape(Circle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: accessibilityLabel))
+        .accessibilityIdentifier(identifier)
     }
 
-    private func stopRepeat() {
-        repeatTask?.cancel()
-        repeatTask = nil
-    }
-}
-
-private struct TerminalRepeatClusterStyle: ButtonStyle {
-    var onPressChanged: (Bool) -> Void
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.6 : 1)
-            .onChange(of: configuration.isPressed) { _, pressed in
-                onPressChanged(pressed)
-            }
+    private var verticalDockDivider: some View {
+        Rectangle()
+            .fill(mode.insetStroke)
+            .frame(width: 18, height: 1)
+            .padding(.vertical, 2)
     }
 }

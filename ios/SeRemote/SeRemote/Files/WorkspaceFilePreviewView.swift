@@ -28,32 +28,66 @@ struct WorkspaceFilePreviewView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 11) {
-                header
-                if showsModeToggle {
-                    PreviewModeToggle(mode: $mode)
+        GeometryReader { proxy in
+            let isFullHTML = failure == nil && hasText && kind == .html && mode == .rendered
+            if isFullHTML, let htmlText = text {
+                VStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        header
+                        if showsModeToggle {
+                            HStack(spacing: 8) {
+                                PreviewModeToggle(mode: $mode)
+                                Spacer(minLength: 0)
+                                actions
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(palette.card)
+                    .overlay(alignment: .bottom) {
+                        Rectangle().fill(palette.stroke).frame(height: 1)
+                    }
+
+                    SandboxedHTMLView(
+                        html: htmlText,
+                        textColor: UIColor(palette.ink),
+                        backgroundColor: UIColor(palette.surface)
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("files-preview-html")
                 }
-                if isLoading {
-                    ProgressView("Refreshing preview…")
-                        .font(.system(size: 11))
-                        .tint(palette.accent)
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .background(palette.surface)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 11) {
+                        header
+                        if showsModeToggle {
+                            PreviewModeToggle(mode: $mode)
+                        }
+                        if isLoading {
+                            ProgressView("Refreshing preview…")
+                                .font(.system(size: 11))
+                                .tint(palette.accent)
+                        }
+                        contentView
+                        actions
+                    }
+                    .padding(13)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(palette.stroke, lineWidth: 1)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 12)
                 }
-                contentView
-                actions
+                .refreshable { await refresh() }
+                .background(palette.surface)
             }
-            .padding(13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(palette.stroke, lineWidth: 1)
-            }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 12)
         }
-        .refreshable { await refresh() }
-        .background(palette.surface)
         .seHaptic(trigger: copied) { _, new in new ? .success : nil }
         .onChange(of: content?.content) { _, _ in copied = false }
         .onChange(of: name) { _, _ in

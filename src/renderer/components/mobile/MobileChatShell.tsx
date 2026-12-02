@@ -48,6 +48,7 @@ import { getPluginViewIcon } from '@/features/plugins/view-icons'
 import { CompanionTerminalGeometryContext } from '@/hooks/use-companion-terminal-geometry'
 import { useOskViewport } from '@/hooks/use-osk-viewport'
 import { logFrontendError } from '@/lib/log-api'
+import { isEmbeddedPluginHost } from '@/lib/remote-access-credential'
 import { isTauriContext } from '@/lib/tauri-runtime'
 import { cn } from '@/lib/utils'
 import { usePluginsStore } from '@/stores/plugins-store'
@@ -325,6 +326,25 @@ export function MobileChatShell({
     }),
     [surface, preferredMode, osk.isOskOpen]
   )
+
+  // Inside the iOS plugin host the native screen already owns the title bar,
+  // the plugin-list back/home action and the bottom tab row. Keep only the
+  // plugin surface so the embedded web view fills the space between them.
+  if (isEmbeddedPluginHost() && isPluginRoute) {
+    return (
+      <CompanionTerminalGeometryContext.Provider value={companionGeometry}>
+        <div
+          className="flex h-full min-h-0 flex-col bg-background"
+          data-mobile-chat-shell=""
+          data-embedded-plugin-host=""
+        >
+          <div className="min-h-0 flex-1 overflow-hidden" data-mobile-workspace-surface="pane">
+            {children}
+          </div>
+        </div>
+      </CompanionTerminalGeometryContext.Provider>
+    )
+  }
 
   return (
     <CompanionTerminalGeometryContext.Provider value={companionGeometry}>

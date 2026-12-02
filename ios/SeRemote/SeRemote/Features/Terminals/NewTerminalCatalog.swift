@@ -92,6 +92,16 @@ nonisolated enum NewTerminalCatalog {
         }
         return sections
     }
+
+    /// Whether a Se Manager quick terminal matches the sheet's search text.
+    /// An empty query matches every record; a record matches on its title or
+    /// its host cwd. Pure so the filter is testable without the host.
+    static func quickTerminalMatches(_ record: QuickTerminalRecordWire, query: String) -> Bool {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return true }
+        let title = record.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return [title, record.cwd].contains { $0.lowercased().contains(needle) }
+    }
 }
 
 /// Projects the user recently started a terminal in, per host. Identity only:

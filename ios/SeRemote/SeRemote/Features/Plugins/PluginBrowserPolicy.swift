@@ -48,7 +48,7 @@ enum PluginBrowserPolicy {
         components.user = nil
         guard var base = components.url?.absoluteString else { return nil }
         while base.hasSuffix("/") { base.removeLast() }
-        let fragment = "access_token=\(encodedToken(token))&route=\(encodedRoute(sanitizedRoute(route)))"
+        let fragment = "access_token=\(encodedToken(token))&route=\(encodedRoute(sanitizedRoute(route)))&embedded=1"
         // Build the string by hand: assigning `fragment` via URLComponents
         // would re-encode the already valid `%XX` escapes.
         return URL(string: "\(base)/#\(fragment)")

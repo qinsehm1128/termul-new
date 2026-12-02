@@ -263,10 +263,15 @@ struct DesktopFeatureView: View {
         iconButton(keyboardVisible ? "keyboard.chevron.compact.down" : keyboardMode.iconName,
                    label: keyboardVisible ? String(localized: "Hide keyboard") : keyboardMode.shortTitle) {
             withAnimation(.easeOut(duration: 0.18)) {
-                keyboardVisible.toggle()
+                if !keyboardVisible, canEnableControl, !socket.controlActive {
+                    socket.setControlActive(true)
+                }
+                if acceptsInput || (canEnableControl && socket.controlActive) {
+                    keyboardVisible.toggle()
+                }
             }
         }
-        .disabled(!acceptsInput)
+        .disabled(!canEnableControl && !keyboardVisible)
         .contextMenu {
             Button {
                 switchKeyboardMode(to: .computer)
@@ -285,7 +290,10 @@ struct DesktopFeatureView: View {
     private func switchKeyboardMode(to mode: DesktopKeyboardMode) {
         withAnimation(.easeOut(duration: 0.18)) {
             keyboardModeRaw = mode.rawValue
-            if acceptsInput { keyboardVisible = true }
+            if canEnableControl, !socket.controlActive {
+                socket.setControlActive(true)
+            }
+            if canEnableControl { keyboardVisible = true }
         }
     }
 
@@ -347,7 +355,18 @@ struct DesktopFeatureView: View {
     private var statusTitle: String {
         guard allowsView else { return String(localized: "Screen viewing not permitted") }
         switch socket.state {
-        case .idle: return String(localized: "Desktop disconnected")
+        case .idle:
+            if let issue = socket.issue {
+                switch issue {
+                case .screenPermission: return String(localized: "Screen Recording required")
+                case .inputPermission: return String(localized: "Accessibility required")
+                case .disabled: return String(localized: "Remote desktop disabled")
+                case .unsupported: return String(localized: "Remote desktop unsupported")
+                case .viewForbidden: return String(localized: "Screen viewing not permitted")
+                default: return String(localized: "Desktop disconnected")
+                }
+            }
+            return String(localized: "Desktop disconnected")
         case .connecting: return String(localized: "Connecting to desktop…")
         case .streaming: return acceptsInput ? String(localized: "Controlling") : String(localized: "Viewing desktop")
         case .reconnecting: return String(localized: "Reconnecting… Last frame")

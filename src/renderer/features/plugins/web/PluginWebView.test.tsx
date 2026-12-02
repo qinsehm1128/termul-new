@@ -15,6 +15,8 @@ const api = vi.hoisted(() => ({
 }))
 vi.mock('../plugin-api', () => ({ pluginApi: api }))
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
+const embedded = vi.hoisted(() => ({ current: false }))
+vi.mock('@/lib/remote-access-credential', () => ({ isEmbeddedPluginHost: () => embedded.current }))
 let connectionChanged: (event: PluginConnectionChanged) => void
 let changed: (event: PluginEvent) => void
 const props = {
@@ -26,6 +28,7 @@ const props = {
 }
 beforeEach(() => {
   vi.clearAllMocks()
+  embedded.current = false
   api.openWebSession.mockImplementation(async (request: { generation: string }) => ({
     success: true,
     data: { ...webSession, generation: request.generation }
@@ -333,5 +336,29 @@ describe('PluginWebView lifecycle and isolation', () => {
       </PluginWebViewActiveContext.Provider>
     )
     await waitFor(() => expect(api.readWebSession).toHaveBeenCalled())
+  })
+
+  it('renders only the plugin surface when embedded in the iOS plugin screen', async () => {
+    embedded.current = true
+    render(<PluginWebView {...props} backControl={<a href="/plugins">back</a>} />)
+    await waitFor(() => expect(frame()).toBeInTheDocument())
+    expect(screen.queryByRole('heading')).not.toBeInTheDocument()
+    expect(screen.queryByText('web.trust')).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'back' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'web.reload' })).not.toBeInTheDocument()
+    expect(screen.getByTitle(props.title, { selector: 'iframe' })).toBeInTheDocument()
+  })
+
+  it('offers an in-place reload when an embedded view fails to open', async () => {
+    embedded.current = true
+    api.openWebSession.mockResolvedValueOnce({
+      success: false,
+      code: 'PLUGIN_NOT_SUPPORTED',
+      error: 'Unavailable'
+    })
+    render(<PluginWebView {...props} />)
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('web.error'))
+    fireEvent.click(screen.getByRole('button', { name: 'web.reload' }))
+    await waitFor(() => expect(api.openWebSession).toHaveBeenCalledTimes(2))
   })
 })

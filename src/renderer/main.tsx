@@ -32,6 +32,7 @@
 
 import { createRoot } from 'react-dom/client'
 import { bootstrapI18n } from '@/i18n/bootstrap'
+import { getRemoteAccessCredential } from '@/lib/remote-access-credential'
 import { isTauriContext } from '@/lib/tauri-runtime'
 import '@fontsource-variable/geist/index.css'
 import '@fontsource-variable/inter/index.css'
@@ -62,6 +63,11 @@ const runIdle = (fn: () => void): void => {
  */
 async function bootstrap(): Promise<void> {
   if (!isTauriContext()) {
+    // Resolve #access_token=… (or the stored device token) before the App
+    // module graph — and every remote HTTP/WS store it constructs — is
+    // imported. Otherwise the first workspace/acp_catalog requests race the
+    // fragment extraction and 401.
+    getRemoteAccessCredential()
     try {
       await initializeRemoteAuth()
     } catch {

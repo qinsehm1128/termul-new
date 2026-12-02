@@ -51,7 +51,7 @@ struct TerminalsHubScreen: View {
     private enum Destruction: Identifiable {
         case closeQuick(QuickTerminalRecordWire)
         case deleteQuick(QuickTerminalRecordWire)
-        case closeShell(QuickTerminalRecordWire, TerminalHubIndex.Shell)
+        case closeShell(QuickTerminalRecordWire?, TerminalHubIndex.Shell)
 
         var id: String {
             switch self {
@@ -197,8 +197,7 @@ struct TerminalsHubScreen: View {
                 pendingDestruction = .deleteQuick(record)
             },
             closeShell: { shell in
-                guard let quickID = shell.quickID, let record = record(quickID) else { return }
-                pendingDestruction = .closeShell(record, shell)
+                pendingDestruction = .closeShell(shell.quickID.flatMap { record($0) }, shell)
             },
             refresh: onRefresh
         )
@@ -260,7 +259,11 @@ struct TerminalsHubScreen: View {
             case .deleteQuick(let record):
                 try await session.quickTerminals.delete(id: record.id)
             case .closeShell(let record, let shell):
-                try await session.quickTerminals.closeTerminal(id: record.id, terminalId: shell.id)
+                if let record {
+                    try await session.quickTerminals.closeTerminal(id: record.id, terminalId: shell.id)
+                } else {
+                    try await session.terminalSocket.terminate(terminalId: shell.id)
+                }
             }
             await onRefresh()
         } catch {

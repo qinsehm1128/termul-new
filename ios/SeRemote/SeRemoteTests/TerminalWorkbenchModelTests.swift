@@ -97,7 +97,8 @@ struct TerminalWorkbenchModelTests {
     private func makeFixture(
         watching: Bool = false,
         standaloneFails: Bool = false,
-        standaloneAttached: Bool = true
+        standaloneAttached: Bool = true,
+        terminateFails: Bool = false
     ) -> Fixture {
         let session = WorkspaceSession(
             accessURL: URL(string: "http://127.0.0.1:53290")!,
@@ -135,7 +136,16 @@ struct TerminalWorkbenchModelTests {
                 return backend
             },
             probesHook: false,
-            isWatching: { _ in watching }
+            isWatching: { _ in watching },
+            terminateTerminal: { terminalID in
+                log.append("terminate.\(terminalID)")
+                if terminateFails {
+                    throw HostError.network("The host refused the close.")
+                }
+            },
+            reloadWorkspaceTerminal: { terminalID in
+                log.append("reload.\(terminalID)")
+            }
         )
         return Fixture(model: model, log: log, workspace: workspace, session: session)
     }
@@ -380,31 +390,74 @@ struct TerminalWorkbenchModelTests {
 
     // MARK: - Close semantics
 
-    @Test("Closing a workspace terminal only disconnects its view")
-    func closeWorkspaceDisconnects() async {
+    @Test("Closing a workspace terminal terminates the host PTY and forgets the surface")
+    func closeWorkspaceTerminates() async {
         let fixture = makeFixture()
         await fixture.model.open(workspaceRequest("t1"))
         fixture.log.clear()
 
         let result = await fixture.model.closeActiveTerminal()
 
-        #expect(result == .disconnectedView)
-        #expect(fixture.log.events == ["workspace.park"])
-        #expect(fixture.model.request != nil)
+        #expect(result == .closedWorkspaceTerminal)
+        #expect(fixture.log.events == ["terminate.t1", "workspace.park"])
+        #expect(fixture.model.request == nil)
+        #expect(fixture.model.activeBackend == nil)
     }
 
-    @Test("Closing a quick terminal detaches the viewer and forgets the request")
-    func closeQuickDetaches() async {
+    @Test("A failed workspace close keeps the surface and reports the error")
+    func closeWorkspaceFailureKeepsSurface() async {
+        let fixture = makeFixture(terminateFails: true)
+        await fixture.model.open(workspaceRequest("t1"))
+        fixture.log.clear()
+
+        let result = await fixture.model.closeActiveTerminal()
+
+        #expect(result == .disconnectedView)
+        #expect(fixture.log.events == ["terminate.t1"])
+        #expect(fixture.model.request?.terminalID == "t1")
+        #expect(fixture.model.errorMessage != nil)
+    }
+
+    @Test("Closing a quick terminal without a quick record falls back to the host kill")
+    func closeQuickFallsBackToTerminate() async {
         let fixture = makeFixture()
         await fixture.model.open(standaloneRequest("q1"))
         fixture.log.clear()
 
         let result = await fixture.model.closeActiveTerminal()
 
-        #expect(result == .disconnectedView)
-        #expect(fixture.log.events == ["standalone.park"])
+        #expect(result == .closedQuickTerminal)
+        #expect(fixture.log.events == ["standalone.park", "terminate.q1"])
         #expect(fixture.model.request == nil)
         #expect(fixture.model.activeBackend == nil)
+    }
+
+    // MARK: - Reload
+
+    @Test("Reloading a workspace terminal parks, re-watches and resumes")
+    func reloadWorkspace() async {
+        let fixture = makeFixture()
+        await fixture.model.open(workspaceRequest("t1"))
+        fixture.log.clear()
+
+        await fixture.model.reloadActiveTerminal()
+
+        #expect(fixture.log.events == ["workspace.park", "reload.t1", "workspace.resume"])
+        #expect(fixture.model.request?.terminalID == "t1")
+        #expect(fixture.model.errorMessage == nil)
+    }
+
+    @Test("Reloading a quick terminal detaches and re-attaches the viewer")
+    func reloadQuick() async {
+        let fixture = makeFixture()
+        await fixture.model.open(standaloneRequest("q1"))
+        fixture.log.clear()
+
+        await fixture.model.reloadActiveTerminal()
+
+        #expect(fixture.log.events == ["standalone.park", "standalone.attach"])
+        #expect(fixture.model.isStandalone)
+        #expect(fixture.model.request?.terminalID == "q1")
     }
 
     // MARK: - Optimistic open placeholder

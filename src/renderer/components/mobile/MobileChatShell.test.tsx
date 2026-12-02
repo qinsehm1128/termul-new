@@ -186,6 +186,11 @@ vi.mock('@/lib/tauri-runtime', () => ({
   isTauriContext: () => tauriRef.current
 }))
 
+const embedded = vi.hoisted(() => ({ current: false }))
+vi.mock('@/lib/remote-access-credential', () => ({
+  isEmbeddedPluginHost: () => embedded.current
+}))
+
 describe('MobileChatShell', () => {
   beforeEach(() => {
     mockNavigate.mockReset()
@@ -198,6 +203,7 @@ describe('MobileChatShell', () => {
     mockReopenTerminalView.mockReset()
     mockSetActiveTab.mockReset()
     mockLogFrontendError.mockReset()
+    embedded.current = false
     workspaceRef.panes = defaultPanes()
     useConversationStore.getState().reset()
     useConversationStore.getState().replaceSummaries([
@@ -800,5 +806,44 @@ describe('MobileChatShell', () => {
         message: 'from=terminal to=chat'
       })
     )
+  })
+
+  it('drops the web header and bottom tab row inside the iOS plugin host', () => {
+    embedded.current = true
+    tauriRef.current = false
+    const { container } = render(
+      <MemoryRouter initialEntries={['/plugins/org.qincode.board/views/qin-board']}>
+        <MobileChatShell onNewChat={vi.fn()} canNewChat>
+          <div>plugin surface</div>
+        </MobileChatShell>
+      </MemoryRouter>
+    )
+
+    expect(screen.getByText('plugin surface')).toBeVisible()
+    expect(container.querySelector('header')).toBeNull()
+    expect(screen.queryByLabelText('Open menu')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('More')).not.toBeInTheDocument()
+    expect(document.querySelector('[data-mobile-workspace-tabs]')).toBeNull()
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument()
+    expect(document.querySelector('[data-embedded-plugin-host]')).toBeTruthy()
+    const pane = document.querySelector('[data-mobile-workspace-surface="pane"]')
+    expect(pane).toHaveClass('min-h-0', 'flex-1', 'overflow-hidden')
+    expect(pane).not.toHaveClass('hidden')
+  })
+
+  it('keeps the mobile chrome when only the host is embedded and the route is not a plugin', () => {
+    embedded.current = true
+    tauriRef.current = false
+    render(
+      <MemoryRouter initialEntries={['/terminals']}>
+        <MobileChatShell onNewChat={vi.fn()} canNewChat>
+          <div>chat body</div>
+        </MobileChatShell>
+      </MemoryRouter>
+    )
+
+    expect(screen.getByLabelText('Open menu')).toBeInTheDocument()
+    expect(document.querySelector('[data-mobile-workspace-tabs]')).toBeTruthy()
+    expect(document.querySelector('[data-embedded-plugin-host]')).toBeNull()
   })
 })

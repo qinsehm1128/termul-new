@@ -352,6 +352,50 @@ final class TerminalStore {
         }
     }
 
+    /// Drop local state for a PTY this app just terminated. The host also
+    /// emits an `exit` event, but the close must take effect in the same turn
+    /// instead of waiting for it on a slow link.
+    func forgetTerminated(_ terminalId: String) {
+        terminals.removeAll { $0.id == terminalId }
+        pendingOutput.removeValue(forKey: terminalId)
+        pendingReset.remove(terminalId)
+        standaloneClaims.removeValue(forKey: terminalId)
+        watchedSeq.removeValue(forKey: terminalId)
+        lastPushed.removeValue(forKey: terminalId)
+        pendingWrites.removeValue(forKey: terminalId)
+        pendingTouchedAt.removeValue(forKey: terminalId)
+        if feedTerminalId == terminalId {
+            onFeed = nil
+            feedTerminalId = nil
+            feedOwner = nil
+        }
+        viewers[terminalId]?.viewer?.markExited()
+        if watchedId == terminalId {
+            watchedId = nil
+            watchedGeneration = nil
+        }
+        if activeId == terminalId {
+            activeId = terminals.first?.id
+        }
+    }
+
+    /// Drop the current watch and take it again from seq 0. Used by the
+    /// workbench's "reload terminal" action: the PTY keeps running and its
+    /// scrollback replays into a freshly mounted canvas.
+    func reload(_ terminalId: String) async {
+        guard let socket else { return }
+        if watchedId == terminalId {
+            await releaseDisplayMode(for: terminalId)
+            watchedId = nil
+            watchedGeneration = nil
+            await socket.detach(terminalId: terminalId)
+        }
+        pendingOutput.removeValue(forKey: terminalId)
+        pendingReset.remove(terminalId)
+        watchedSeq.removeValue(forKey: terminalId)
+        await open(terminalId)
+    }
+
     func refresh(conversationId: String?, projectId: String?) async {
         lastConversationId = conversationId
         lastProjectId = projectId

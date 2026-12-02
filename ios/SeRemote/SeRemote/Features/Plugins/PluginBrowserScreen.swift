@@ -36,6 +36,14 @@ struct PluginBrowserScreen: View {
             content
         }
         .background(palette.canvas.ignoresSafeArea())
+        .task(id: webViewIdentity) {
+            // A transient tunnel blip can leave the store on its error page.
+            // Re-appearing (tab switch, foreground) retries once by itself
+            // instead of making the user find the reload button.
+            if store.loadFailed {
+                store.reload()
+            }
+        }
     }
 
     // MARK: - Content
@@ -149,6 +157,12 @@ struct PluginBrowserScreen: View {
                 .font(SeNocturneType.headline)
                 .foregroundStyle(palette.ink)
                 .multilineTextAlignment(.center)
+            if bootstrap != nil, let message = store.lastErrorMessage {
+                Text(message)
+                    .font(SeNocturneType.secondary)
+                    .foregroundStyle(palette.inkSecondary)
+                    .multilineTextAlignment(.center)
+            }
             if bootstrap != nil {
                 Button("Retry") { store.reload() }
                     .buttonStyle(.bordered)

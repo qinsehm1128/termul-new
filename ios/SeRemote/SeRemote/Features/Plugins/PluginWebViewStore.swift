@@ -34,6 +34,9 @@ final class PluginWebViewStore {
     var progress: Double = 0
     var isLoading = false
     var loadFailed = false
+    /// Concise reason for the last real navigation failure, shown by the
+    /// error state. `nil` while the page is healthy.
+    var lastErrorMessage: String?
 
     @ObservationIgnored private(set) var webView: WKWebView?
     @ObservationIgnored private var coordinator: PluginWebViewCoordinator?
@@ -157,9 +160,41 @@ final class PluginWebViewStore {
         else { return }
         currentRoute = PluginBrowserPolicy.sanitizedRoute(route)
         loadFailed = false
+        lastErrorMessage = nil
         progress = 0
         isLoading = true
         webView?.load(URLRequest(url: url))
+    }
+
+    /// True when a web-view navigation error is an expected interruption, not
+    /// a page failure. `NSURLErrorCancelled` (-999) is our own external-open
+    /// policy or a reload, and WebKit's `102` means a frame load was
+    /// interrupted by a newer navigation. Both must never flip the error state.
+    nonisolated static func ignoresNavigationError(_ error: Error) -> Bool {
+        let failure = error as NSError
+        if failure.domain == NSURLErrorDomain, failure.code == NSURLErrorCancelled { return true }
+        if failure.domain == "WebKitErrorDomain", failure.code == 102 { return true }
+        return false
+    }
+
+    /// A short, human reason for the error state. Prefers a known
+    /// `NSURLError` explanation over the raw localized description.
+    nonisolated static func conciseErrorMessage(for error: Error) -> String {
+        let failure = error as NSError
+        if failure.domain == NSURLErrorDomain {
+            switch failure.code {
+            case NSURLErrorNotConnectedToInternet:
+                return String(localized: "No internet connection.")
+            case NSURLErrorTimedOut:
+                return String(localized: "The page took too long to load.")
+            case NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost, NSURLErrorNetworkConnectionLost:
+                return String(localized: "The host could not be reached.")
+            default:
+                break
+            }
+        }
+        let text = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? String(localized: "The page could not be loaded.") : text
     }
 
     private func makeWebView() -> WKWebView {
@@ -200,6 +235,7 @@ final class PluginWebViewStore {
         progress = 0
         isLoading = false
         loadFailed = false
+        lastErrorMessage = nil
     }
 
     /// Reports the SPA's route on load and on every history change. Only the
@@ -311,6 +347,7 @@ private final class PluginWebViewCoordinator: NSObject, WKNavigationDelegate, WK
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         store?.record(url: webView.url)
         store?.loadFailed = false
+        store?.lastErrorMessage = nil
         store?.isLoading = false
         store?.progress = 1
     }
@@ -339,11 +376,13 @@ private final class PluginWebViewCoordinator: NSObject, WKNavigationDelegate, WK
     }
 
     private func report(_ error: Error) {
+        // Cancelled navigations (-999) and WebKit's frame-load interruption
+        // (102) are expected: the policy opened a link externally or a newer
+        // navigation superseded this one. They are not page failures.
+        guard !PluginWebViewStore.ignoresNavigationError(error) else { return }
         let failure = error as NSError
-        // A cancelled navigation is the policy sending a link to the system
-        // browser, not a page that failed to load.
-        guard failure.code != NSURLErrorCancelled else { return }
         HostLog.ui.error("plugins load failed: \(failure.domain, privacy: .public) \(failure.code)")
+        store?.lastErrorMessage = PluginWebViewStore.conciseErrorMessage(for: error)
         store?.loadFailed = true
         store?.isLoading = false
     }

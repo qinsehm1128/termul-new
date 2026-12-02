@@ -1,6 +1,8 @@
 import { type ReactNode, useContext, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
+import { isEmbeddedPluginHost } from '@/lib/remote-access-credential'
+import { cn } from '@/lib/utils'
 import { type PluginWebSession, pluginApi } from '../plugin-api'
 import { PluginWebViewActiveContext } from './active-context'
 import { createWebBridge, type WebBridgeHandle } from './bridge'
@@ -218,34 +220,61 @@ export function PluginWebView({
       nonce: session.nonce,
       parentOrigin: window.location.origin
     }).toString()
+  // The native iOS plugin screen owns the title, back/home and refresh chrome;
+  // an embedded view renders only its surface plus a compact in-place retry.
+  const embedded = isEmbeddedPluginHost()
+  const failed = state === 'error' || state === 'revoked' || state === 'crashed'
   return (
     <section
       className="flex h-full min-h-0 flex-1 flex-col overflow-hidden text-foreground"
       aria-label={title}
       aria-busy={state === 'loading'}
     >
-      <header className="flex shrink-0 items-center gap-2 border-b px-3 py-2 sm:gap-3 sm:px-4">
-        {backControl}
-        <h2 className="min-w-0 flex-1 truncate text-sm font-medium">{title}</h2>
-        <span className="hidden text-xs text-muted-foreground sm:inline" title={t('web.trust')}>
-          {t('web.trust')}
-        </span>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={!available || !generation}
-          onClick={() => setReload((value) => value + 1)}
-        >
-          {t('web.reload')}
-        </Button>
-      </header>
+      {embedded ? null : (
+        <header className="flex shrink-0 items-center gap-2 border-b px-3 py-2 sm:gap-3 sm:px-4">
+          {backControl}
+          <h2 className="min-w-0 flex-1 truncate text-sm font-medium">{title}</h2>
+          <span className="hidden text-xs text-muted-foreground sm:inline" title={t('web.trust')}>
+            {t('web.trust')}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!available || !generation}
+            onClick={() => setReload((value) => value + 1)}
+          >
+            {t('web.reload')}
+          </Button>
+        </header>
+      )}
       {state !== 'ready' ? (
-        <p
-          role={state === 'loading' ? 'status' : 'alert'}
-          className="p-4 text-sm text-muted-foreground"
-        >
-          {t(`web.${state}`)}
-        </p>
+        embedded ? (
+          <div
+            className={cn(
+              'flex flex-col items-center justify-center gap-3 px-6 py-6 text-center',
+              failed && 'min-h-0 flex-1'
+            )}
+          >
+            <p
+              role={state === 'loading' ? 'status' : 'alert'}
+              className="text-sm text-muted-foreground"
+            >
+              {t(`web.${state}`)}
+            </p>
+            {failed ? (
+              <Button size="sm" variant="outline" onClick={() => setReload((value) => value + 1)}>
+                {t('web.reload')}
+              </Button>
+            ) : null}
+          </div>
+        ) : (
+          <p
+            role={state === 'loading' ? 'status' : 'alert'}
+            className="p-4 text-sm text-muted-foreground"
+          >
+            {t(`web.${state}`)}
+          </p>
+        )
       ) : null}
       {session && url ? (
         <iframe

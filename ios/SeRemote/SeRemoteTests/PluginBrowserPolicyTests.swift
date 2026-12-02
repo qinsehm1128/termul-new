@@ -17,16 +17,17 @@ struct PluginBrowserPolicyTests {
             token: token
         ))
         let expectedToken = ["a", "%26", "%3D", "%23", "%2B", "%25", "%20", "b"].joined()
-        #expect(url.absoluteString == "http://10.0.0.5:8090/#access_token=" + expectedToken + "&route=/plugins")
+        #expect(url.absoluteString == "http://10.0.0.5:8090/#access_token=" + expectedToken + "&route=/plugins&embedded=1")
 
         // Parse the raw fragment the way the renderer's URLSearchParams does:
-        // exactly two pairs, and the token decodes back to its original bytes.
+        // exactly three pairs, and the token decodes back to its original bytes.
         let fragment = try #require(url.absoluteString.split(separator: "#", maxSplits: 1).last.map(String.init))
         let pairs = fragment.split(separator: "&").map { $0.split(separator: "=", maxSplits: 1) }
-        #expect(pairs.count == 2)
-        #expect(pairs.map { String($0[0]) } == ["access_token", "route"])
+        #expect(pairs.count == 3)
+        #expect(pairs.map { String($0[0]) } == ["access_token", "route", "embedded"])
         #expect(String(pairs[0][1]).removingPercentEncoding == token)
         #expect(String(pairs[1][1]) == "/plugins")
+        #expect(String(pairs[2][1]) == "1")
     }
 
     @Test func portIsKeptAndOriginPathIsDropped() throws {
@@ -115,13 +116,19 @@ struct PluginBrowserPolicyTests {
 
     @Test func bootstrapRouteDefaultsToThePluginList() throws {
         let url = try #require(PluginBrowserPolicy.bootstrapURL(origin: origin, token: "token"))
-        #expect(url.absoluteString.hasSuffix("&route=/plugins"))
+        #expect(url.absoluteString.contains("&route=/plugins"))
+        #expect(url.absoluteString.hasSuffix("&embedded=1"))
     }
 
     @Test func bootstrapKeepsACustomPluginViewRoute() throws {
         let route = "/plugins/org.qincode.board/views/qin-board"
         let url = try #require(PluginBrowserPolicy.bootstrapURL(origin: origin, token: "token", route: route))
-        #expect(url.absoluteString == "http://10.0.0.5:8090/#access_token=token&route=\(route)")
+        #expect(url.absoluteString == "http://10.0.0.5:8090/#access_token=token&route=\(route)&embedded=1")
+    }
+
+    @Test func bootstrapMarksEmbeddedMode() throws {
+        let url = try #require(PluginBrowserPolicy.bootstrapURL(origin: origin, token: "token"))
+        #expect(url.absoluteString.hasSuffix("&embedded=1"))
     }
 
     @Test func routesOutsideThePluginSurfaceFallBackToTheList() throws {
@@ -134,12 +141,24 @@ struct PluginBrowserPolicyTests {
         for route in rejected {
             #expect(PluginBrowserPolicy.sanitizedRoute(route) == PluginBrowserPolicy.pluginsRoute)
             let url = try #require(PluginBrowserPolicy.bootstrapURL(origin: origin, token: "token", route: route))
-            #expect(url.absoluteString.hasSuffix("&route=/plugins"), "route \(route) must fall back")
+            #expect(url.absoluteString.contains("&route=/plugins"), "route \(route) must fall back")
         }
         #expect(PluginBrowserPolicy.sanitizedRoute("/plugins/a/views/b") == "/plugins/a/views/b")
         #expect(PluginBrowserPolicy.sanitizedRoute("/plugins?tab=all#x") == "/plugins")
         #expect(PluginBrowserPolicy.sanitizedRoute("#/plugins/a") == "/plugins/a")
         #expect(PluginBrowserPolicy.sanitizedRoute(nil) == "/plugins")
+    }
+
+    @Test func cancelledAndInterruptedNavigationsAreIgnored() {
+        // Our own external-open policy/reload answer -999, and WebKit answers
+        // 102 when a frame load is interrupted by a newer navigation. Neither
+        // is a page failure, so the error state must not replace the browser.
+        #expect(PluginWebViewStore.ignoresNavigationError(
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)))
+        #expect(PluginWebViewStore.ignoresNavigationError(
+            NSError(domain: "WebKitErrorDomain", code: 102)))
+        #expect(!PluginWebViewStore.ignoresNavigationError(
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)))
     }
 
     // MARK: - Persistent web view store

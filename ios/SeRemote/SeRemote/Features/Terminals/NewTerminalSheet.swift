@@ -78,6 +78,14 @@ struct NewTerminalSheet: View {
         return needle.isEmpty || TerminalHubIndex.workspaceName.lowercased().contains(needle)
     }
 
+    /// Se Manager quick terminals, filtered by the same search text that
+    /// narrows the project list. Empty until the first refresh lands.
+    private var quickMatches: [QuickTerminalRecordWire] {
+        session.quickTerminals.records.filter {
+            NewTerminalCatalog.quickTerminalMatches($0, query: query)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             topBar
@@ -90,6 +98,18 @@ struct NewTerminalSheet: View {
                     .padding(.bottom, 8)
             }
             List {
+                if !quickMatches.isEmpty {
+                    Section {
+                        ForEach(quickMatches) { record in
+                            quickRow(record)
+                        }
+                    } header: {
+                        Text(verbatim: hubText("Quick"))
+                            .font(SeNocturneType.font(13, weight: .semibold))
+                            .foregroundStyle(palette.inkSecondary)
+                            .textCase(nil)
+                    }
+                }
                 if showsWorkspace {
                     workspaceRow
                 }
@@ -125,10 +145,15 @@ struct NewTerminalSheet: View {
         .background(mode.sheetSurface.ignoresSafeArea())
         .disabled(startingID != nil)
         .task {
+            // Refresh the Se Manager quick terminals in parallel with any
+            // preselected start, so a quick terminal created on the desktop is
+            // visible on the sheet's first frame.
+            async let quickRefresh: Void = session.quickTerminals.refresh()
             if let preselectedProjectID,
                let project = session.projects.projects.first(where: { $0.id == preselectedProjectID }) {
                 await start(project: project)
             }
+            await quickRefresh
         }
     }
 
@@ -206,6 +231,54 @@ struct NewTerminalSheet: View {
         .buttonStyle(SePressable())
         .listRowBackground(Color.clear)
         .disabled(!allowsCreate)
+    }
+
+    private func quickRow(_ record: QuickTerminalRecordWire) -> some View {
+        Button {
+            Task { await openQuick(record) }
+        } label: {
+            rowLabel(
+                icon: .bolt,
+                title: QuickTerminalPresentation.title(record),
+                meta: TerminalHubIndex.displayPath(record.cwd) ?? record.cwd,
+                running: QuickTerminalPresentation.liveTerminalIds(record).count,
+                busy: startingID == record.id
+            )
+        }
+        .buttonStyle(SePressable())
+        .listRowBackground(Color.clear)
+        .disabled(!allowsCreate)
+    }
+
+    private func openQuick(_ record: QuickTerminalRecordWire) async {
+        guard startingID == nil else { return }
+        startingID = record.id
+        errorMessage = nil
+        defer { startingID = nil }
+        do {
+            HostLog.session.info("Opening quick terminal from new-terminal sheet")
+            let opened = try await session.quickTerminals.open(id: record.id, cols: 80, rows: 24)
+            onOpen(TerminalOpenRequest(
+                attach: .standalone(
+                    terminalID: opened.terminalId,
+                    claim: QuickTerminalPresentation.attachClaim(opened)
+                ),
+                title: QuickTerminalPresentation.title(opened.record),
+                cwd: opened.record.cwd,
+                projectID: quickProjectID(record)
+            ))
+        } catch {
+            errorMessage = error.localizedDescription
+            HostLog.session.error("New terminal sheet quick open failed")
+        }
+    }
+
+    private func quickProjectID(_ record: QuickTerminalRecordWire) -> String? {
+        switch record.target {
+        case let .projectRoot(projectId, _): projectId
+        case let .worktree(projectId, _, _): projectId
+        case .workspace, .unknown: nil
+        }
     }
 
     private func rowLabel(icon: SeIcon, title: String, meta: String, running: Int, busy: Bool) -> some View {

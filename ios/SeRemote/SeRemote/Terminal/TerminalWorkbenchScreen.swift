@@ -41,6 +41,7 @@ struct TerminalWorkbenchScreen: View {
     @Environment(AppSettings.self) private var settings
     @Environment(\.remoteDeviceLink) private var deviceLink
     @Environment(\.sePalette) private var palette
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var focusToken: UInt64 = 0
     @State private var blurToken: UInt64 = 0
@@ -72,6 +73,8 @@ struct TerminalWorkbenchScreen: View {
             },
             onScroll: triggerScroll,
             onDismissError: { model.clearError() },
+            onReload: reloadActiveTerminal,
+            onOpenSnapshotReader: model.canvasHost?.canvasTerminalID != nil ? { showsSnapshotReader = true } : nil,
             onToggleFit: toggleFit,
             onNudgeTextScale: nudgeTextScale,
             onSelectTab: { id in
@@ -227,7 +230,7 @@ struct TerminalWorkbenchScreen: View {
             .duoVisibilityPriority(.low)
         }
 
-        if model.canvasHost?.canvasTerminalID != nil {
+        if horizontalSizeClass == .regular, model.canvasHost?.canvasTerminalID != nil {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     showsSnapshotReader = true
@@ -251,7 +254,7 @@ struct TerminalWorkbenchScreen: View {
                 .accessibilityIdentifier("terminal-inspector-toggle")
             }
             .duoVisibilityPriority(.high)
-        } else {
+        } else if horizontalSizeClass == .regular {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     model.present(.files)
@@ -281,6 +284,17 @@ struct TerminalWorkbenchScreen: View {
                     : String(localized: "Idle")))
             }
             .duoVisibilityPriority(.high)
+        }
+
+        if horizontalSizeClass == .regular {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(action: reloadActiveTerminal) {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .accessibilityLabel(Text("Reload terminal"))
+                .accessibilityIdentifier("terminal-reload")
+            }
+            .duoVisibilityPriority(.low)
         }
 
         ToolbarItem(placement: .topBarTrailing) {
@@ -445,9 +459,14 @@ struct TerminalWorkbenchScreen: View {
                 onSearch: { openTool(.search) },
                 onScheduledTasks: { openTool(.scheduledTasks) },
                 onAgent: { model.present(.agent) },
+                onReload: reloadActiveTerminal,
                 onClose: {
                     Task {
-                        await model.closeActiveTerminal()
+                        let result = await model.closeActiveTerminal()
+                        // A failed kill leaves the surface mounted so its error
+                        // banner is visible; every other outcome leaves the
+                        // workbench.
+                        if result == .disconnectedView, model.request != nil { return }
                         onBack()
                     }
                 }
@@ -567,6 +586,15 @@ struct TerminalWorkbenchScreen: View {
         focusToken &+= 1
     }
 
+    /// Re-load the visible terminal: the model re-watches/re-attaches it and
+    /// the focus token makes the canvas take input again after the remount.
+    private func reloadActiveTerminal() {
+        Task {
+            await model.reloadActiveTerminal()
+            if allowsInput { focusToken &+= 1 }
+        }
+    }
+
     private func nudgeTextScale(_ direction: Int) {
         if direction == 0 {
             applyTextScale(TerminalTextScale.defaultValue)
@@ -583,9 +611,9 @@ struct TerminalWorkbenchScreen: View {
 
 // MARK: - More sheet
 
-/// 新建终端 / 屏幕文本 / 更改 / 搜索 / 定时任务 / 对话, then a destructive close.
-/// The close row states its consequence and never pretends a workspace shell
-/// can be killed from the phone.
+/// 新建终端 / 屏幕文本 / 更改 / 搜索 / 定时任务 / 对话, then a reload and a
+/// destructive close. The close row states its consequence: a project shell now
+/// really ends on the host, while a quick terminal keeps its shortcut.
 private struct TerminalMoreSheet: View {
     let presentation: TerminalPanelPresentation
     let agentReady: Bool
@@ -595,6 +623,7 @@ private struct TerminalMoreSheet: View {
     var onSearch: () -> Void
     var onScheduledTasks: () -> Void
     var onAgent: () -> Void
+    var onReload: () -> Void
     var onClose: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -638,6 +667,16 @@ private struct TerminalMoreSheet: View {
             }
 
             SeGroupCard {
+                SeRowItem(
+                    icon: .refresh,
+                    title: String(localized: "Reload Terminal"),
+                    action: {
+                        dismiss()
+                        onReload()
+                    }
+                ) {
+                    EmptyView()
+                }
                 SeRowItem(
                     icon: .close,
                     title: presentation.close.actionTitle,

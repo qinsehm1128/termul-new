@@ -158,6 +158,36 @@ struct DesktopQuickSheet: View {
     @State private var sending = false
     @State private var notice: Notice?
     @State private var opened = false
+    @State private var keyboardVisible = false
+    @AppStorage("se.desktop.keyboardMode") private var keyboardModeRaw = DesktopKeyboardMode.computer.rawValue
+
+    private var keyboardMode: DesktopKeyboardMode {
+        DesktopKeyboardMode(rawValue: keyboardModeRaw) ?? .computer
+    }
+
+    private var canControl: Bool {
+        socket.state == .streaming
+            && socket.controlEnabled
+            && (socket.info?.permissions.accessibility ?? false)
+    }
+
+    private var acceptsDesktopInput: Bool {
+        !viewfinder && canControl && socket.controlActive
+    }
+
+    private var phoneKeyboardVisibleBinding: Binding<Bool> {
+        Binding(
+            get: { keyboardVisible && keyboardMode == .phone && acceptsDesktopInput },
+            set: { desired in
+                if desired {
+                    keyboardModeRaw = DesktopKeyboardMode.phone.rawValue
+                    keyboardVisible = true
+                } else if keyboardMode == .phone {
+                    keyboardVisible = false
+                }
+            }
+        )
+    }
 
     init(
         hostName: String,
@@ -199,11 +229,11 @@ struct DesktopQuickSheet: View {
                         image: socket.image,
                         displayID: socket.selectedDisplay,
                         mode: .trackpad,
-                        acceptsInput: !viewfinder,
+                        acceptsInput: acceptsDesktopInput,
                         allowsNavigation: !viewfinder,
                         zoom: zoom(in: bounds),
                         onInput: { socket.send($0) },
-                        onKeyboard: {}
+                        onKeyboard: { toggleKeyboard() }
                     )
                     if viewfinder, imageSize.width > 0 {
                         DesktopViewfinderOverlay(
@@ -216,10 +246,21 @@ struct DesktopQuickSheet: View {
                     }
                     if socket.image == nil {
                         VStack(spacing: 10) {
-                            ProgressView().tint(palette.inkSecondary)
-                            Text("Waiting for the desktop…")
-                                .font(SeNocturneType.font(11, mono: true))
-                                .foregroundStyle(palette.inkTertiary)
+                            if let issue = socket.issue {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .font(.system(size: 26, weight: .medium))
+                                    .foregroundStyle(palette.warning)
+                                Text(issue.message)
+                                    .font(SeNocturneType.font(13, weight: .medium))
+                                    .foregroundStyle(palette.ink)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 24)
+                            } else {
+                                ProgressView().tint(palette.inkSecondary)
+                                Text("Waiting for the desktop…")
+                                    .font(SeNocturneType.font(11, mono: true))
+                                    .foregroundStyle(palette.inkTertiary)
+                            }
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -231,6 +272,26 @@ struct DesktopQuickSheet: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
+            .overlay(alignment: .topLeading) {
+                DesktopKeyboardBridge(
+                    visible: phoneKeyboardVisibleBinding,
+                    enabled: acceptsDesktopInput,
+                    onInput: { socket.send($0) },
+                    onSwitchToComputerKeyboard: { switchKeyboardMode(to: .computer) }
+                )
+                .frame(width: 1, height: 1)
+                .opacity(0.01)
+                .accessibilityHidden(!(keyboardVisible && keyboardMode == .phone && acceptsDesktopInput))
+            }
+            if keyboardVisible && keyboardMode == .computer && acceptsDesktopInput {
+                DesktopVirtualKeyboardView(
+                    enabled: acceptsDesktopInput,
+                    onInput: { socket.send($0) },
+                    onSwitchToPhoneKeyboard: { switchKeyboardMode(to: .phone) },
+                    onHide: { keyboardVisible = false }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             footer
         }
         .background(palette.surface)
@@ -250,7 +311,19 @@ struct DesktopQuickSheet: View {
             seedSelectionIfNeeded()
         }
         .onChange(of: imageSize) { _, _ in seedSelectionIfNeeded() }
+        .onChange(of: canControl) { _, allowed in
+            if allowed, !viewfinder, !socket.controlActive {
+                socket.setControlActive(true)
+            } else if !allowed {
+                keyboardVisible = false
+            }
+        }
+        .onChange(of: viewfinder) { _, inViewfinder in
+            if inViewfinder { keyboardVisible = false }
+        }
         .onDisappear {
+            keyboardVisible = false
+            socket.setControlActive(false)
             if opened { socket.close() }
         }
     }
@@ -350,6 +423,45 @@ struct DesktopQuickSheet: View {
         HStack(spacing: 8) {
             R2FitChip(label: String(localized: "FIT"), isActive: fit) { fit = true }
             R2FitChip(label: "1:1", isActive: !fit) { fit = false }
+            if !viewfinder {
+                Button {
+                    toggleKeyboard()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: keyboardVisible ? "keyboard.chevron.compact.down" : keyboardMode.iconName)
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(keyboardVisible ? String(localized: "收起") : keyboardMode.shortTitle)
+                            .font(SeNocturneType.font(11, weight: .semibold))
+                    }
+                    .foregroundStyle(keyboardVisible ? palette.accent : palette.ink)
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
+                    .background(
+                        keyboardVisible ? palette.accentSubtle : palette.cardAlt,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(keyboardVisible ? palette.accent.opacity(0.45) : palette.stroke, lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!canControl && !keyboardVisible)
+                .opacity((!canControl && !keyboardVisible) ? 0.45 : 1)
+                .contextMenu {
+                    Button {
+                        switchKeyboardMode(to: .computer)
+                    } label: {
+                        Label(DesktopKeyboardMode.computer.shortTitle, systemImage: DesktopKeyboardMode.computer.iconName)
+                    }
+                    Button {
+                        switchKeyboardMode(to: .phone)
+                    } label: {
+                        Label(DesktopKeyboardMode.phone.shortTitle, systemImage: DesktopKeyboardMode.phone.iconName)
+                    }
+                }
+                .accessibilityIdentifier("desktopQuickSheet.keyboard")
+            }
             Spacer()
             Text(viewfinder
                  ? "\(Int(selection.width)) × \(Int(selection.height)) px"
@@ -361,6 +473,27 @@ struct DesktopQuickSheet: View {
         .padding(.vertical, 6)
         .background(palette.card)
         .overlay(alignment: .top) { Rectangle().fill(palette.stroke).frame(height: 1) }
+    }
+
+    private func toggleKeyboard() {
+        withAnimation(.easeOut(duration: 0.18)) {
+            if !keyboardVisible, canControl, !socket.controlActive {
+                socket.setControlActive(true)
+            }
+            if acceptsDesktopInput || (canControl && socket.controlActive) {
+                keyboardVisible.toggle()
+            }
+        }
+    }
+
+    private func switchKeyboardMode(to mode: DesktopKeyboardMode) {
+        withAnimation(.easeOut(duration: 0.18)) {
+            keyboardModeRaw = mode.rawValue
+            if canControl, !socket.controlActive {
+                socket.setControlActive(true)
+            }
+            if canControl { keyboardVisible = true }
+        }
     }
 
     private func noticePill(_ notice: Notice) -> some View {

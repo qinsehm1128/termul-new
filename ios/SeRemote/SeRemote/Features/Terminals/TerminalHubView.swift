@@ -230,21 +230,17 @@ struct TerminalHubView<Header: View>: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            if shell.quickID != nil {
-                Button(role: .destructive) {
-                    actions.closeShell(shell)
-                } label: {
-                    Text(verbatim: hubText("Close"))
-                }
+            Button(role: .destructive) {
+                actions.closeShell(shell)
+            } label: {
+                Text(verbatim: hubText("Close"))
             }
         }
         .contextMenu {
-            if shell.quickID != nil {
-                Button(role: .destructive) {
-                    actions.closeShell(shell)
-                } label: {
-                    Text(verbatim: hubText("Close shell"))
-                }
+            Button(role: .destructive) {
+                actions.closeShell(shell)
+            } label: {
+                Text(verbatim: hubText("Close shell"))
             }
         }
     }

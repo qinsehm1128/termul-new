@@ -1,7 +1,7 @@
 import type { PluginInfo } from '@shared/types/plugin.types'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { tauriDialogApi } from '@/lib/tauri-dialog-api'
 import { isTauriContext } from '@/lib/tauri-runtime'
 import en from '@/locales/en/plugins.json'
@@ -16,6 +16,8 @@ vi.mock('@/features/plugins/PluginSettingsForm', () => ({
   PluginSettingsForm: ({ pluginId }: { pluginId: string }) => <div>Settings: {pluginId}</div>
 }))
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
+const embedded = vi.hoisted(() => ({ current: false }))
+vi.mock('@/lib/remote-access-credential', () => ({ isEmbeddedPluginHost: () => embedded.current }))
 
 const actions = {
   install: vi.fn(),
@@ -60,6 +62,7 @@ const show = () =>
   )
 beforeEach(() => {
   vi.clearAllMocks()
+  embedded.current = false
   vi.mocked(isTauriContext).mockReturnValue(true)
   usePluginsStore.setState({
     ...actions,
@@ -467,5 +470,86 @@ describe('PluginsPage', () => {
       'view.unavailable'
     ])
       expect(keys(en)).toContain(key)
+  })
+
+  describe('embedded iOS plugin host', () => {
+    beforeEach(() => {
+      embedded.current = true
+      vi.mocked(isTauriContext).mockReturnValue(false)
+    })
+    afterEach(() => {
+      embedded.current = false
+    })
+
+    it('renders a one-tap card without manager chrome or a detail pane', () => {
+      show()
+      expect(screen.queryByText('manager.managedOnDesktop')).not.toBeInTheDocument()
+      expect(screen.queryByRole('heading', { name: 'manager.title' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'manager.reload' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('tablist')).not.toBeInTheDocument()
+      expect(screen.queryByRole('searchbox')).not.toBeInTheDocument()
+      expect(screen.getByRole('link', { name: 'Demo plugin' })).toHaveAttribute(
+        'href',
+        `/plugins/${plugin.id}/views/main`
+      )
+    })
+
+    it('shows one direct button per view when a plugin exposes several', () => {
+      usePluginsStore.setState({
+        plugins: [
+          {
+            ...plugin,
+            manifest: {
+              ...plugin.manifest,
+              contributes: {
+                ...plugin.manifest.contributes,
+                views: [
+                  ...plugin.manifest.contributes.views,
+                  { id: 'sidebar.counter', title: 'Sidebar counter', location: 'sidebar' }
+                ]
+              }
+            }
+          }
+        ]
+      })
+      show()
+      expect(screen.getByRole('link', { name: 'Demo panel' })).toHaveAttribute(
+        'href',
+        `/plugins/${plugin.id}/views/main`
+      )
+      expect(screen.getByRole('link', { name: 'Sidebar counter' })).toHaveAttribute(
+        'href',
+        `/plugins/${plugin.id}/views/sidebar.counter`
+      )
+    })
+
+    it('offers one-tap reconnect while the Plugin Core is disconnected', () => {
+      usePluginsStore.setState({ connected: false })
+      show()
+      expect(screen.getByRole('status')).toHaveTextContent('state.disconnected')
+      const reconnect = screen.getAllByRole('button', { name: 'manager.reconnect' })
+      expect(reconnect).toHaveLength(2)
+      fireEvent.click(reconnect[0])
+      expect(actions.load).toHaveBeenCalledOnce()
+    })
+
+    it('offers a retry action for a broken plugin', () => {
+      usePluginsStore.setState({ plugins: [{ ...plugin, state: 'quarantined' }] })
+      show()
+      fireEvent.click(screen.getByRole('button', { name: 'manager.retry' }))
+      expect(actions.setEnabled).toHaveBeenCalledExactlyOnceWith(plugin.id, true)
+    })
+
+    it('shows search only once the list grows past five plugins', () => {
+      usePluginsStore.setState({
+        plugins: Array.from({ length: 6 }, (_, index) => ({
+          ...plugin,
+          id: `org.termul.demo${index}`,
+          manifest: { ...plugin.manifest, name: `Demo plugin ${index}` }
+        }))
+      })
+      show()
+      expect(screen.getByRole('searchbox')).toBeInTheDocument()
+    })
   })
 })

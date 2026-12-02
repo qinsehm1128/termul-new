@@ -3,12 +3,14 @@ import {
   _resetRemoteAccessCredentialForTests,
   clearRemoteAccessCredential,
   getRemoteAccessCredential,
+  isEmbeddedPluginHost,
   remoteAccessHeaders,
   revokeRemoteAccessCredential,
   setRemoteAccessCredential
 } from './remote-access-credential'
 
 const STORAGE_KEY = 'se.remote.access_token'
+const EMBEDDED_KEY = 'se.remote.embedded_plugin_host'
 
 beforeEach(() => {
   _resetRemoteAccessCredentialForTests()
@@ -75,5 +77,43 @@ describe('remote access credential fragment', () => {
   it('stays empty when no fragment and no stored credential exist', () => {
     expect(getRemoteAccessCredential()).toBe('')
     expect(remoteAccessHeaders().get('authorization')).toBeNull()
+  })
+})
+
+describe('embedded plugin host', () => {
+  it('adopts embedded=1 from the credential fragment and survives navigation', () => {
+    window.history.replaceState(null, '', '/?embedded=1#access_token=SECRET&route=/plugins')
+    expect(getRemoteAccessCredential()).toBe('SECRET')
+    expect(window.sessionStorage.getItem(EMBEDDED_KEY)).toBe('1')
+    expect(isEmbeddedPluginHost()).toBe(true)
+    // In-app navigation drops the query but the WebView session keeps the flag.
+    window.history.replaceState(null, '', '/plugins')
+    expect(isEmbeddedPluginHost()).toBe(true)
+  })
+
+  it('recognises embedded=1 in the query without a credential fragment', () => {
+    window.history.replaceState(null, '', '/?embedded=1')
+    expect(isEmbeddedPluginHost()).toBe(true)
+    getRemoteAccessCredential()
+    expect(window.sessionStorage.getItem(EMBEDDED_KEY)).toBe('1')
+  })
+
+  it('recognises the native WKWebView route bridge', () => {
+    Object.defineProperty(window, 'webkit', {
+      configurable: true,
+      value: { messageHandlers: { seRoute: {} } }
+    })
+    expect(isEmbeddedPluginHost()).toBe(true)
+    Reflect.deleteProperty(window, 'webkit')
+    expect(isEmbeddedPluginHost()).toBe(false)
+  })
+
+  it('stays false in a plain browser and the test reset clears the flag', () => {
+    expect(isEmbeddedPluginHost()).toBe(false)
+    window.sessionStorage.setItem(EMBEDDED_KEY, '1')
+    expect(isEmbeddedPluginHost()).toBe(true)
+    _resetRemoteAccessCredentialForTests()
+    expect(isEmbeddedPluginHost()).toBe(false)
+    expect(window.sessionStorage.getItem(EMBEDDED_KEY)).toBeNull()
   })
 })

@@ -129,32 +129,51 @@ struct TerminalFilePreviewCover: View {
 
     // MARK: - Content
 
+    private var isFullScreenRenderedHTML: Bool {
+        failure == nil && kind == .html && previewMode == .rendered && (content?.content.isEmpty == false)
+    }
+
     private var contentScroll: some View {
         GeometryReader { proxy in
-            ScrollView {
-                FilePreviewBody(
-                    content: content,
-                    kind: kind,
-                    imageData: imageData,
-                    failure: failure,
-                    isLoading: isLoading,
-                    availableHeight: proxy.size.height,
-                    mode: previewMode,
+            if isFullScreenRenderedHTML, let htmlText = content?.content {
+                SandboxedHTMLView(
+                    html: htmlText,
+                    textColor: UIColor(palette.ink),
+                    backgroundColor: UIColor(palette.surface),
                     filePath: request.path,
                     hostHTTP: session.http
                 )
                 .id(request.path)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 18)
-                .padding(.top, chromeVisible ? 92 : 10)
-                .padding(.bottom, chromeVisible ? 104 : 24)
+                .frame(width: proxy.size.width, height: max(0, proxy.size.height - (chromeVisible ? 76 : 0)))
+                .padding(.top, chromeVisible ? 76 : 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .accessibilityIdentifier("file-preview-html")
+            } else {
+                ScrollView {
+                    FilePreviewBody(
+                        content: content,
+                        kind: kind,
+                        imageData: imageData,
+                        failure: failure,
+                        isLoading: isLoading,
+                        availableHeight: proxy.size.height,
+                        mode: previewMode,
+                        filePath: request.path,
+                        hostHTTP: session.http
+                    )
+                    .id(request.path)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.top, chromeVisible ? 92 : 10)
+                    .padding(.bottom, chromeVisible ? 104 : 24)
+                }
+                .scrollIndicators(.hidden)
+                .simultaneousGesture(
+                    TapGesture().onEnded { chromeVisible.toggle() }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityIdentifier("file-preview-content")
             }
-            .scrollIndicators(.hidden)
-            .simultaneousGesture(
-                TapGesture().onEnded { chromeVisible.toggle() }
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityIdentifier("file-preview-content")
         }
     }
 
