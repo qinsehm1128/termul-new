@@ -468,4 +468,63 @@ struct SeQuicTransportTests {
         _ = ChatTranscriptCache.load("nonexistent-\(tag)") // smoke: load path unaffected
         _ = transcriptSnapshot(id: tag) // smoke: snapshot type shape compiles
     }
+
+    // MARK: - Ping slot race & liveness resilience
+
+    @Test func pendingPingSlotResolvesImmediatelyWhenPongArrivesBeforeWait() async throws {
+        let slot = PendingPingSlot()
+        // Simulates a fast LAN pong arriving before the waiter task installs its continuation.
+        slot.resolve(.success(()))
+        // Duplicate resolves must be ignored safely without crashing.
+        slot.resolve(.failure(SeQuicTransport.TransportError.timeout("late")))
+        try await slot.wait()
+    }
+
+    @Test func pendingPingSlotResolvesWhenPongArrivesAfterWait() async throws {
+        let slot = PendingPingSlot()
+        Task {
+            try? await Task.sleep(for: .milliseconds(15))
+            slot.resolve(.success(()))
+        }
+        try await slot.wait()
+    }
+
+    @Test func pendingPingSlotPropagatesTimeoutFailure() async {
+        let slot = PendingPingSlot()
+        slot.resolve(.failure(SeQuicTransport.TransportError.timeout("ping")))
+        var caughtTimeout = false
+        do {
+            try await slot.wait()
+        } catch SeQuicTransport.TransportError.timeout {
+            caughtTimeout = true
+        } catch {
+            caughtTimeout = false
+        }
+        #expect(caughtTimeout)
+    }
+
+    @Test func quicLivenessAndStreamBoundsMatchTerminalBurstResilienceDefaults() throws {
+        let config = SeQuicTransport.Configuration()
+        #expect(config.connectTimeout == .seconds(5))
+        #expect(config.pingTimeout == .seconds(5))
+        #expect(config.maxConsecutivePingFailures == 2)
+        #expect(SeQuicStreamCore.maxQueuedFrames == 4096)
+        #expect(SeQuicStreamCore.maxQueuedBytes == 16 * 1024 * 1024)
+
+        nonisolated final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func inc() { lock.withLock { value += 1 } }
+            func get() -> Int { lock.withLock { value } }
+        }
+        let counter = Counter()
+        let core = SeQuicStreamCore(
+            kind: .terminal,
+            frameLimit: SeWire.maxFrameSize,
+            queue: DispatchQueue(label: "test.stream-core.activity"),
+            onActivity: { counter.inc() }
+        )
+        core.ingest(try SeWire.encodeText("hi"))
+        #expect(counter.get() == 1)
+    }
 }

@@ -306,7 +306,7 @@ final class WorkspaceSession {
             return
         }
         let transport = SeQuicTransport(descriptor: descriptor, origin: origin, credentials: credentials)
-        let connected = await Self.raceQuicConnect(transport, timeout: .seconds(3))
+        let connected = await Self.raceQuicConnect(transport, timeout: .seconds(5))
         guard connected, phase != .revoked else {
             HostLog.session.info("QUIC connect race lost; staying on HTTP/WS")
             return
@@ -545,7 +545,10 @@ final class WorkspaceSession {
             }
         case .connected:
             let acpLiveness = await acp.probeLiveness()
-            let terminalLiveness = await terminalSocket.probeLiveness()
+            let terminalRecentlyActive = terminalSocket.isRecentlyActive(within: .seconds(15))
+            let terminalLiveness: TransportLiveness = terminalRecentlyActive
+                ? .alive
+                : await terminalSocket.probeLiveness()
             guard acpLiveness.isDead else {
                 if acpLiveness == .unknown {
                     HostLog.session.info("ACP liveness inconclusive after \(reason, privacy: .public)")
@@ -553,8 +556,10 @@ final class WorkspaceSession {
                 // Only rebuild on `.unknown` when the socket has been idle (no
                 // recent inbound traffic); a socket that just authenticated or
                 // received bytes is healthy even if a tunnel buffered a Ping.
-                let terminalNeedsRebuild = terminalLiveness.isDead
+                let terminalNeedsRebuild = !terminalRecentlyActive && (
+                    terminalLiveness.isDead
                     || (terminalLiveness == .unknown && !terminalSocket.isRecentlyActive(within: .seconds(15)))
+                )
                 if terminalNeedsRebuild {
                     HostLog.session.info("Terminal transport \(String(describing: terminalLiveness), privacy: .public) after \(reason, privacy: .public); rebuilding terminal socket")
                     await rebuildTerminalTransport()

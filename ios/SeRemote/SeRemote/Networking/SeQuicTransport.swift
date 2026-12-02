@@ -44,10 +44,14 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         var initialMaxStreamDataBidirectionalLocal: Int = 4_194_304
         var initialMaxStreamDataBidirectionalRemote: Int = 4_194_304
         /// Bounds the handshake race only; the owner decides on fallback.
-        var connectTimeout: Duration = .seconds(3)
+        var connectTimeout: Duration = .seconds(5)
         var authTimeout: Duration = .seconds(8)
         var pingInterval: Duration = .seconds(10)
-        var pingTimeout: Duration = .seconds(2)
+        var pingTimeout: Duration = .seconds(5)
+        /// Require consecutive control-ping timeouts before tearing down the
+        /// whole multiplexed QUIC connection so a single Wi-Fi/Tailscale jitter
+        /// spike during terminal bursts does not drop every live channel.
+        var maxConsecutivePingFailures: Int = 2
         /// One datagram payload = header + chunk, so the chunk budget is MTU
         /// minus the 9-byte `se-wire` datagram header.
         var datagramChunkBudget: Int { max(1, maxDatagramFrameSize - SeWire.datagramHeaderLength) }
@@ -92,7 +96,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     private var lastInboundAt: ContinuousClock.Instant?
     private var datagramSequence: UInt32 = 0
     private var reassembler = SeWireDatagramReassembler()
-    private var pendingPings: [UInt64: CheckedContinuation<Void, Error>] = [:]
+    private var pendingPings: [UInt64: PendingPingSlot] = [:]
     private var nextPingNonce: UInt64 = 0
     private var controlHandlers: [UUID: @Sendable (ControlEvent) -> Void] = [:]
     private var datagramHandlers: [UUID: @Sendable (Data) -> Void] = [:]
@@ -212,7 +216,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         livenessTask = nil
         let waiters = readyWaiters
         readyWaiters.removeAll()
-        let pings = pendingPings
+        let pings = Array(pendingPings.values)
         pendingPings.removeAll()
         reassembler.reset()
         if state != .revoked { state = newState }
@@ -223,13 +227,13 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             oldDatagram?.cancel()
             oldGroup?.cancel()
             for continuation in waiters { continuation.resume(throwing: TransportError.cancelled) }
-            for (_, continuation) in pings { continuation.resume(throwing: TransportError.cancelled) }
+            for slot in pings { slot.resolve(.failure(TransportError.cancelled)) }
         }
     }
 
     private func fail(token: Int, message: String, state newState: State) {
         let outcome = lock.withLock { () -> (group: NWConnectionGroup?, datagram: NWConnection?, streams: [SeQuicStreamCore], reader: Task<Void, Never>?, liveness: Task<Void, Never>?,
-                                             waiters: [CheckedContinuation<Void, Error>], pings: [CheckedContinuation<Void, Error>])? in
+                                             waiters: [CheckedContinuation<Void, Error>], pings: [PendingPingSlot])? in
             guard generation == token else { return nil }
             let captured = (group: group, datagram: datagramConnection, streams: Array(openStreams.values), reader: controlReaderTask, liveness: livenessTask,
                             waiters: readyWaiters, pings: Array(pendingPings.values))
@@ -252,7 +256,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         tornDown.datagram?.cancel()
         tornDown.group?.cancel()
         for continuation in tornDown.waiters { continuation.resume(throwing: TransportError.timeout(message)) }
-        for continuation in tornDown.pings { continuation.resume(throwing: TransportError.timeout(message)) }
+        for slot in tornDown.pings { slot.resolve(.failure(TransportError.timeout(message))) }
     }
 
     private func startGroup() throws -> Int {
@@ -520,7 +524,9 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         if !installed { task.cancel() }
     }
 
-    /// 10 s ping / 2 s pong watchdog on the control stream.
+    /// Control-stream liveness watchdog: sends periodic pings and tolerates
+    /// transient single-packet Wi-Fi/Tailscale jitter, tearing the transport
+    /// down only on consecutive silent failures or hard stream closure.
     private func startLiveness(core: SeQuicStreamCore, token: Int) {
         let previous: Task<Void, Never>? = lock.withLock {
             let old = livenessTask
@@ -529,16 +535,33 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         }
         previous?.cancel()
         let interval = configuration.pingInterval
+        let maxFailures = max(1, configuration.maxConsecutivePingFailures)
         let task = Task { [weak self] in
+            var consecutiveFailures = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: interval)
                 guard let self, !Task.isCancelled else { return }
                 guard self.currentGeneration() == token else { return }
+                let startedAt = ContinuousClock.now
                 do {
                     try await self.ping()
+                    consecutiveFailures = 0
                 } catch {
                     guard !Task.isCancelled else { return }
-                    HostLog.session.error("se-wire control ping failed; tearing transport down")
+                    if case TransportError.timeout = error {
+                        // Any inbound frame on any channel after the ping started
+                        // proves the QUIC connection is alive under load.
+                        if self.hasInboundActivity(since: startedAt) {
+                            consecutiveFailures = 0
+                            continue
+                        }
+                        consecutiveFailures += 1
+                        if consecutiveFailures < maxFailures {
+                            HostLog.session.info("se-wire control ping timed out (\(consecutiveFailures, privacy: .public)/\(maxFailures, privacy: .public)); keeping QUIC transport")
+                            continue
+                        }
+                    }
+                    HostLog.session.error("se-wire control ping failed (\(String(describing: error), privacy: .public)); tearing transport down")
                     self.fail(token: token, message: "control ping timed out", state: .failed("control ping timed out"))
                     return
                 }
@@ -556,6 +579,13 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         lock.withLock { lastInboundAt = .now }
     }
 
+    private func hasInboundActivity(since instant: ContinuousClock.Instant) -> Bool {
+        lock.withLock {
+            guard let lastInboundAt else { return false }
+            return lastInboundAt >= instant
+        }
+    }
+
     // MARK: Control
 
     func sendControl(_ object: [String: Any]) async throws {
@@ -564,26 +594,31 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     }
 
     /// Round-trip one ping frame; `TransportError.timeout` after `pingTimeout`.
+    /// Registers the pending slot BEFORE transmitting the ping frame so a fast
+    /// LAN pong arriving before the waiter task runs is never dropped.
     func ping() async throws {
         let core = try controlStreamOrThrow()
-        let nonce: UInt64 = lock.withLock {
+        let slot = PendingPingSlot()
+        let nonce: UInt64 = try lock.withLock {
+            guard state == .ready else { throw TransportError.notReady }
             nextPingNonce &+= 1
-            return nextPingNonce
+            let n = nextPingNonce
+            pendingPings[n] = slot
+            return n
         }
-        try await core.sendFrame(.ping, payload: Self.pingPayload(nonce))
+        do {
+            try await core.sendFrame(.ping, payload: Self.pingPayload(nonce))
+        } catch {
+            let removed = lock.withLock { pendingPings.removeValue(forKey: nonce) }
+            removed?.resolve(.failure(error))
+            throw error
+        }
         try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { [self] in
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    let installed: Bool = lock.withLock {
-                        guard state == .ready else { return false }
-                        pendingPings[nonce] = continuation
-                        return true
-                    }
-                    if !installed { continuation.resume(throwing: TransportError.notReady) }
-                }
+            group.addTask {
+                try await slot.wait()
             }
             group.addTask {
-                try? await Task.sleep(for: self.configuration.pingTimeout)
+                try await Task.sleep(for: self.configuration.pingTimeout)
                 throw TransportError.timeout("ping")
             }
             do {
@@ -591,8 +626,8 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
                 group.cancelAll()
             } catch {
                 group.cancelAll()
-                let pending = lock.withLock { pendingPings.removeValue(forKey: nonce) }
-                pending?.resume(throwing: error)
+                let removed = lock.withLock { pendingPings.removeValue(forKey: nonce) }
+                removed?.resolve(.failure(error))
                 throw error
             }
         }
@@ -639,7 +674,12 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             guard state == .ready, let group else { throw TransportError.notReady }
             return (group, generation)
         }
-        let core = SeQuicStreamCore(kind: kind, frameLimit: Self.frameLimit(for: kind), queue: queue)
+        let core = SeQuicStreamCore(
+            kind: kind,
+            frameLimit: Self.frameLimit(for: kind),
+            queue: queue,
+            onActivity: { [weak self] in self?.touchActivity() }
+        )
         register(core)
         // `extract` opens a new bidirectional QUIC stream on the multiplex group.
         let streamOptions = NWProtocolQUIC.Options(alpn: [SeWire.alpn])
@@ -835,10 +875,10 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             emit(.ping)
         case .pong:
             if let nonce = Self.pingNonce(from: frame.payload) {
-                let continuation: CheckedContinuation<Void, Error>? = lock.withLock {
+                let slot: PendingPingSlot? = lock.withLock {
                     pendingPings.removeValue(forKey: nonce)
                 }
-                continuation?.resume()
+                slot?.resolve(.success(()))
             }
             emit(.pong)
         case .text:
@@ -934,10 +974,13 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
     let kind: SeWire.ChannelKind
     let frameLimit: Int
     let queue: DispatchQueue
+    private let onActivity: (@Sendable () -> Void)?
     /// Bounds on the unread inbound frame queue. A consumer that stalls (e.g.
     /// a deadlocked chat store) must never balloon RAM: crossing either cap
     /// closes the stream so the channel cleanly reconnects and replays.
-    static let maxQueuedFrames = 256
+    /// 4096 frames accommodates 4ms PTY output bursts (~250 frames/s) across
+    /// transient MainActor stalls while `maxQueuedBytes` caps total RAM at 16 MiB.
+    static let maxQueuedFrames = 4096
     static let maxQueuedBytes = 16 * 1024 * 1024
     private let lock = NSLock()
     private var connection: NWConnection?
@@ -952,10 +995,16 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
     private var failure: Error?
     private var writeTail: Task<Void, Never>?
 
-    init(kind: SeWire.ChannelKind, frameLimit: Int, queue: DispatchQueue) {
+    init(
+        kind: SeWire.ChannelKind,
+        frameLimit: Int,
+        queue: DispatchQueue,
+        onActivity: (@Sendable () -> Void)? = nil
+    ) {
         self.kind = kind
         self.frameLimit = frameLimit
         self.queue = queue
+        self.onActivity = onActivity
         self.decoder = SeWireFrameDecoder(limit: frameLimit)
     }
 
@@ -1126,7 +1175,7 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
     /// consumer falls behind, only the newest frames are retained (the
     /// transport-level queue cap above is the hard backstop).
     var frames: AsyncStream<SeWireFrame> {
-        AsyncStream(bufferingPolicy: .bufferingNewest(256)) { continuation in
+        AsyncStream(bufferingPolicy: .bufferingNewest(1024)) { continuation in
             let task = Task { [weak self] in
                 while let self, !Task.isCancelled {
                     do {
@@ -1214,6 +1263,9 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
             lock.withLock { failure = StreamError.malformed }
             markClosed()
             return
+        }
+        if !frames.isEmpty {
+            onActivity?()
         }
         var overflowed = false
         for frame in frames {
@@ -1359,5 +1411,44 @@ nonisolated final class SeQuicChannelStream: @unchecked Sendable {
         core.sendFrame(.close, payload: Data()) { _ in }
         core.cancel()
         transport?.unregister(core)
+    }
+}
+
+/// Single-shot ping waiter that tolerates a pong arriving BEFORE `wait()`
+/// installs its continuation (common on direct LAN / Tailscale when `sendFrame`
+/// yields across queues). Guaranteed to resume at most once.
+nonisolated final class PendingPingSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Void, Error>?
+    private var continuation: CheckedContinuation<Void, Error>?
+
+    func resolve(_ outcome: Result<Void, Error>) {
+        let waiter: CheckedContinuation<Void, Error>? = lock.withLock {
+            guard result == nil else { return nil }
+            result = outcome
+            let pending = continuation
+            continuation = nil
+            return pending
+        }
+        waiter?.resume(with: outcome)
+    }
+
+    func wait() async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let immediate: Result<Void, Error>? = lock.withLock {
+                    if let existing = result {
+                        return existing
+                    }
+                    self.continuation = continuation
+                    return nil
+                }
+                if let immediate {
+                    continuation.resume(with: immediate)
+                }
+            }
+        } onCancel: {
+            self.resolve(.failure(CancellationError()))
+        }
     }
 }

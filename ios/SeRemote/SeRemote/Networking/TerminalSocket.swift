@@ -604,7 +604,7 @@ final class TerminalSocket {
 
     func probeLiveness() async -> TransportLiveness {
         guard isConnected else { return .dead }
-        if isRecentlyActive(within: .seconds(6)) {
+        if isRecentlyActive(within: .seconds(10)) {
             return .alive
         }
         let result = await probeLinkNow()
@@ -616,13 +616,13 @@ final class TerminalSocket {
 
     /// Probe the live transport directly, bypassing the "recently active"
     /// shortcut. Used inside a waiting request so 5 s of true silence forces a
-    /// real 2 s ping instead of trusting a possibly dead link.
+    /// real ping instead of trusting a possibly dead link.
     private func probeLinkNow() async -> TransportLiveness {
         if let quic, isOnQuic {
             return await quic.probeLiveness()
         }
         guard let task else { return .dead }
-        return await WebSocketLiveness.probe(task, timeout: .seconds(2))
+        return await WebSocketLiveness.probe(task, timeout: .seconds(4))
     }
 
     func stop() {
