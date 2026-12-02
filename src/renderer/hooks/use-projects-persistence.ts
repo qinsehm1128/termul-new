@@ -2,6 +2,8 @@ import { resolveTerminalScreenEngine } from '@shared/types/terminal-screen.types
 import { useCallback, useEffect, useRef } from 'react'
 import { getAcpTransport } from '@/lib/acp-transport'
 import { persistenceApi, secureStorageApi, syncProjects, worktreeApi } from '@/lib/api'
+import { normalizeProjectPath } from '@/lib/editor-workspace-paths'
+import { listen, type UnlistenFn } from '@/lib/tauri-event'
 import { isTauriContext } from '@/lib/tauri-runtime'
 import { randomUUID } from '@/lib/uuid'
 import { webServerProjects } from '@/lib/web-server-api'
@@ -18,6 +20,16 @@ import type {
 } from '../../shared/types/persistence.types'
 import { PersistenceKeys } from '../../shared/types/persistence.types'
 import type { ProjectGroupSummary, ProjectSummary } from '../../shared/types/web-projects.types'
+
+/** Host-driven project mutation pushed by the MCP workspace tools. */
+export type McpWorkspaceProjectMutatedEvent =
+  | {
+      action: 'import'
+      project: { id: string; name: string; path: string; color?: string }
+      groupId?: string | null
+      activate?: boolean
+    }
+  | { action: 'remove'; projectId: string }
 
 const REDACTED_VALUE = '[REDACTED]'
 type EnvVariableSnapshot = Pick<EnvVariable, 'key' | 'value' | 'isSecret'>
@@ -683,6 +695,63 @@ export async function flushPendingProjectsSnapshot(): Promise<void> {
 }
 
 /**
+ * Reconcile a host-driven MCP mutation into the renderer project store.
+ *
+ * The host is authoritative for these IDs: an imported project keeps the exact
+ * host-assigned id (and is ignored when its id or normalized path is already
+ * present), so the persisted snapshot and the host mirror never describe two
+ * projects for one directory. Removal is the store's own idempotent delete.
+ */
+export function applyMcpWorkspaceProjectMutation(event: McpWorkspaceProjectMutatedEvent): void {
+  const state = useProjectStore.getState()
+
+  if (event.action === 'remove') {
+    state.deleteProject(event.projectId)
+    return
+  }
+
+  const path = normalizeProjectPath(event.project.path)
+  const exists = state.projects.some(
+    (project) =>
+      project.id === event.project.id ||
+      (!!path && normalizeProjectPath(project.path ?? '') === path)
+  )
+  if (exists) return
+
+  const project: Project = {
+    id: event.project.id,
+    name: event.project.name,
+    color: (event.project.color as ProjectColor | undefined) ?? 'blue',
+    path: event.project.path,
+    isArchived: false,
+    gitBranch: 'main',
+    envVars: [],
+    worktrees: [],
+    activeWorktreeId: null
+  }
+  const groupId = event.groupId ?? null
+  const groups =
+    groupId && state.groups.some((group) => group.id === groupId)
+      ? state.groups.map((group) =>
+          group.id === groupId
+            ? {
+                ...group,
+                projectIds: [...group.projectIds, project.id],
+                ...(event.activate === true ? { preferredProjectId: project.id } : {})
+              }
+            : group
+        )
+      : state.groups
+
+  state.setProjects(
+    [...state.projects, project],
+    event.activate === true ? project.id : state.activeProjectId,
+    groups,
+    state.activeGroupId
+  )
+}
+
+/**
  * Hook to auto-save projects when the store changes
  * Subscribes to project store changes and triggers debounced writes
  */
@@ -841,7 +910,32 @@ export function useProjectsAutoSave(): void {
       }
     })
 
+    // Host-driven MCP project mutations. The desktop host owns the project
+    // registry for workspace tools; mirror its import/remove into this store so
+    // autosave persists the change without a random-id conflict. `listen()`
+    // resolves asynchronously, so an unmount that wins the race disposes the
+    // late subscription instead of leaking it.
+    let cancelled = false
+    let unlisten: UnlistenFn | undefined
+    try {
+      void listen<McpWorkspaceProjectMutatedEvent>('se:mcp-workspace-project-mutated', (event) => {
+        if (cancelled) return
+        applyMcpWorkspaceProjectMutation(event.payload)
+      })
+        .then((dispose) => {
+          if (cancelled) dispose()
+          else unlisten = dispose
+        })
+        .catch((err: unknown) => {
+          console.debug('[projects] MCP workspace mutation listener unavailable', err)
+        })
+    } catch (err) {
+      console.debug('[projects] MCP workspace mutation listener unavailable', err)
+    }
+
     return () => {
+      cancelled = true
+      unlisten?.()
       unsubscribe()
       // Withdraw only this instance's flusher; the others stay registered.
       pendingFocusSnapshotFlushes.delete(flushCoalescedNow)

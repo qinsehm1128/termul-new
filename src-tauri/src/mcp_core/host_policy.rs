@@ -148,6 +148,17 @@ fn validate(policy: &HostAccessPolicy) -> Result<(), HostCapabilityError> {
     if ![1, 2].contains(&policy.schema_version) || policy.ssh.profiles.len() > 256 {
         return Err(invalid());
     }
+    if policy.workspace.allowed_roots.len() > 32
+        || policy.workspace.allowed_roots.iter().any(|path| {
+            !path.is_absolute()
+                || path.to_string_lossy().contains('\0')
+                || path
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+        })
+    {
+        return Err(invalid());
+    }
     for grant in policy.ssh.profiles.values() {
         if grant
             .operations

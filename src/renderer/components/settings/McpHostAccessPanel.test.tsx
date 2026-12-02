@@ -211,7 +211,14 @@ describe('compact host access controls', () => {
     await waitFor(() => expect(put).toHaveBeenCalledOnce())
     expect(put.mock.calls[0][1]).toMatchObject({
       enabled: false,
-      workspace: { enabled: false, projectIds: [], includePaths: false },
+      workspace: {
+        enabled: false,
+        projectIds: [],
+        includePaths: false,
+        allowProjectWrite: false,
+        allowTerminalOpen: false,
+        allowedRoots: []
+      },
       ssh: { profiles: { p: { ...emptyMcpSshGrant(), operations: [...MCP_SSH_OPERATIONS] } } },
       profileFingerprints: { p: 'fp-current' }
     })
@@ -455,7 +462,14 @@ describe('host access management', () => {
         schemaVersion: 2,
         revision: 0,
         enabled: true,
-        workspace: { enabled: true, projectIds: ['a'], includePaths: true },
+        workspace: {
+          enabled: true,
+          projectIds: ['a'],
+          includePaths: true,
+          allowProjectWrite: false,
+          allowTerminalOpen: false,
+          allowedRoots: []
+        },
         ssh: {
           commandDeny: [],
           profiles: {
@@ -472,6 +486,28 @@ describe('host access management', () => {
       }
     ])
     expect(call).not.toHaveBeenCalled()
+  })
+  it('saves write and terminal grants and trims blank allowed-root lines', async () => {
+    render(<McpHostAccessPanel />)
+    await ready(false)
+    expect(screen.getByText(en.hostAccess.allowProjectWriteHint)).toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: en.hostAccess.allowedRoots })).toBeNull()
+    fireEvent.click(check(en.hostAccess.allowProjectWrite))
+    expect(screen.getByRole('textbox', { name: en.hostAccess.allowedRoots })).toBeInTheDocument()
+    fireEvent.click(check(en.hostAccess.allowTerminalOpen))
+    fireEvent.change(screen.getByRole('textbox', { name: en.hostAccess.allowedRoots }), {
+      target: { value: '  /srv/app  \n\n/srv/data\n  \n' }
+    })
+    fireEvent.click(button('save'))
+    await waitFor(() => expect(put).toHaveBeenCalledOnce())
+    expect(put.mock.calls[0][1].workspace).toEqual({
+      enabled: false,
+      projectIds: [],
+      includePaths: false,
+      allowProjectWrite: true,
+      allowTerminalOpen: true,
+      allowedRoots: ['/srv/app', '/srv/data']
+    })
   })
   it('uses null only for explicit all-project selection and removes revoked grants/fingerprints', async () => {
     view.policy.ssh.profiles.p = emptyMcpSshGrant()

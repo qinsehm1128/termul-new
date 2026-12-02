@@ -103,8 +103,13 @@ export function McpHostAccessPanel(): React.JSX.Element {
     setMessage('')
     try {
       const availableProfiles = new Set(view.profiles.map((profile) => profile.profileId))
+      const normalized = normalizeMcpHostAccessPolicy(policy)
       const next = {
-        ...normalizeMcpHostAccessPolicy(policy),
+        ...normalized,
+        workspace: {
+          ...normalized.workspace,
+          allowedRoots: roots((policy.workspace.allowedRoots ?? []).join('\n'))
+        },
         ssh: {
           ...policy.ssh,
           commandDeny: policy.ssh.commandDeny ?? [],

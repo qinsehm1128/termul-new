@@ -40,9 +40,44 @@ describe('host access facade', () => {
       schemaVersion: 2,
       revision: 0,
       enabled: false,
-      workspace: { enabled: false, projectIds: [], includePaths: false },
+      workspace: {
+        enabled: false,
+        projectIds: [],
+        includePaths: false,
+        allowProjectWrite: false,
+        allowTerminalOpen: false,
+        allowedRoots: []
+      },
       ssh: { profiles: {}, commandDeny: [] },
       profileFingerprints: {}
+    })
+  })
+  it.each([
+    1, 2
+  ])('defaults the workspace write, terminal and roots grants for a legacy v%s payload', (version) => {
+    const legacy = emptyMcpHostAccessPolicy()
+    legacy.schemaVersion = version as 1 | 2
+    legacy.workspace = { enabled: true, projectIds: null, includePaths: true }
+    expect(normalizeMcpHostAccessPolicy(legacy).workspace).toEqual({
+      enabled: true,
+      projectIds: null,
+      includePaths: true,
+      allowProjectWrite: false,
+      allowTerminalOpen: false,
+      allowedRoots: []
+    })
+    expect(legacy.workspace.allowProjectWrite).toBeUndefined()
+    expect(legacy.workspace.allowedRoots).toBeUndefined()
+  })
+  it('preserves explicit workspace grants during normalization', () => {
+    const policy = emptyMcpHostAccessPolicy()
+    policy.workspace.allowProjectWrite = true
+    policy.workspace.allowTerminalOpen = true
+    policy.workspace.allowedRoots = ['/srv/app']
+    expect(normalizeMcpHostAccessPolicy(policy).workspace).toMatchObject({
+      allowProjectWrite: true,
+      allowTerminalOpen: true,
+      allowedRoots: ['/srv/app']
     })
   })
   it('upgrades v1 without replacing grants or identity pins', () => {

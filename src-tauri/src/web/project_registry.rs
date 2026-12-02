@@ -349,6 +349,110 @@ impl ProjectRegistry {
         ancestor.map(|(_, id)| id)
     }
 
+    /// Import a project into the mirror atomically.
+    ///
+    /// Idempotent by canonical path: a second import of the same directory keeps
+    /// the existing id and reports `created = false`. The optional `group_id`
+    /// and `activate` flags apply only when the referenced group/project exists.
+    /// Returns the stored summary, whether it was newly created, and the group
+    /// id that actually received the project (if any).
+    pub fn upsert_imported_project(
+        &self,
+        mut project: ProjectSummary,
+        group_id: Option<&str>,
+        activate: bool,
+    ) -> (ProjectSummary, bool, Option<String>) {
+        let canonical_new = project
+            .path
+            .as_deref()
+            .and_then(|path| std::fs::canonicalize(path).ok());
+        let (summary, created, applied_group, rebind) = {
+            let mut g = self.inner.lock();
+            g.ready = true;
+            g.observed_at = Some(chrono::Utc::now().to_rfc3339());
+            let existing = canonical_new.as_ref().and_then(|canonical| {
+                g.projects.iter().position(|candidate| {
+                    candidate
+                        .path
+                        .as_deref()
+                        .and_then(|path| std::fs::canonicalize(path).ok())
+                        .is_some_and(|existing| &existing == canonical)
+                })
+            });
+            let mut rebind = false;
+            let (summary, created) = match existing {
+                Some(index) => {
+                    let id = g.projects[index].id.clone();
+                    if activate {
+                        g.default_project_id = Some(id.clone());
+                        for candidate in &mut g.projects {
+                            candidate.is_default = candidate.id == id;
+                        }
+                        rebind = true;
+                    }
+                    (g.projects[index].clone(), false)
+                }
+                None => {
+                    let id = project.id.clone();
+                    let activate_or_seed = activate || g.default_project_id.is_none();
+                    project.is_archived = false;
+                    project.is_default = false;
+                    g.projects.push(project.clone());
+                    if activate_or_seed {
+                        g.default_project_id = Some(id.clone());
+                        for candidate in &mut g.projects {
+                            candidate.is_default = candidate.id == id;
+                        }
+                        rebind = true;
+                    }
+                    (project, true)
+                }
+            };
+            let applied_group = group_id.and_then(|id| {
+                let group = g.groups.iter_mut().find(|group| group.id == id)?;
+                if !group.project_ids.contains(&summary.id) {
+                    group.project_ids.push(summary.id.clone());
+                }
+                Some(id.to_string())
+            });
+            (summary, created, applied_group, rebind)
+        };
+        if rebind {
+            self.rebind_project_root();
+        }
+        (summary, created, applied_group)
+    }
+
+    /// Remove a registered project from the mirror and every group/default
+    /// reference. Never touches the directory on disk. Returns whether the
+    /// project existed.
+    pub fn remove_project_by_id(&self, project_id: &str) -> bool {
+        let removed = {
+            let mut g = self.inner.lock();
+            let before = g.projects.len();
+            g.projects.retain(|project| project.id != project_id);
+            if g.projects.len() == before {
+                return false;
+            }
+            for group in &mut g.groups {
+                group.project_ids.retain(|id| id != project_id);
+                if group.preferred_project_id.as_deref() == Some(project_id) {
+                    group.preferred_project_id = None;
+                }
+            }
+            if g.default_project_id.as_deref() == Some(project_id) {
+                g.default_project_id = None;
+            }
+            g.observed_at = Some(chrono::Utc::now().to_rfc3339());
+            true
+        };
+        if removed {
+            self.mcp_servers.lock().remove(project_id);
+            self.rebind_project_root();
+        }
+        removed
+    }
+
     /// Clear the mirror (called on `remote_server_stop` so a stale list does
     /// not linger after the server is off). Idempotent. Does NOT trigger a
     /// `project_root` rebind — the server is stopping; the boundary is

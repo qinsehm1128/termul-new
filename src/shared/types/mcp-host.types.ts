@@ -34,7 +34,14 @@ export interface McpHostAccessPolicy {
   schemaVersion: 1 | 2
   revision: number
   enabled: boolean
-  workspace: { enabled: boolean; projectIds: string[] | null; includePaths: boolean }
+  workspace: {
+    enabled: boolean
+    projectIds: string[] | null
+    includePaths: boolean
+    allowProjectWrite?: boolean
+    allowTerminalOpen?: boolean
+    allowedRoots?: string[]
+  }
   ssh: { profiles: Record<string, McpSshGrant>; commandDeny?: McpCommandDenyRule[] }
   profileFingerprints: Record<string, string>
 }
@@ -85,6 +92,12 @@ export function normalizeMcpHostAccessPolicy(policy: McpHostAccessPolicy): McpHo
   return {
     ...policy,
     schemaVersion: 2,
+    workspace: {
+      ...policy.workspace,
+      allowProjectWrite: Boolean(policy.workspace.allowProjectWrite),
+      allowTerminalOpen: Boolean(policy.workspace.allowTerminalOpen),
+      allowedRoots: policy.workspace.allowedRoots ?? []
+    },
     ssh: {
       ...policy.ssh,
       commandDeny: policy.ssh.commandDeny ?? [],
@@ -103,7 +116,14 @@ export function emptyMcpHostAccessPolicy(): McpHostAccessPolicy {
     schemaVersion: 2,
     revision: 0,
     enabled: false,
-    workspace: { enabled: false, projectIds: [], includePaths: false },
+    workspace: {
+      enabled: false,
+      projectIds: [],
+      includePaths: false,
+      allowProjectWrite: false,
+      allowTerminalOpen: false,
+      allowedRoots: []
+    },
     ssh: { profiles: {}, commandDeny: [] },
     profileFingerprints: {}
   }

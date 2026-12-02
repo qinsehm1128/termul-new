@@ -6,6 +6,9 @@ import { HostAccessSection, hostCheckboxClass, hostInputClass } from './McpHostA
 
 type WorkspaceGrant = McpHostAccessPolicy['workspace']
 
+const textareaClass =
+  'mt-1.5 block w-full resize-y rounded-md border border-input bg-background px-2.5 py-2 font-mono text-xs text-foreground placeholder:text-muted-foreground/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+
 export function McpWorkspaceAccess({
   value,
   projects,
@@ -153,6 +156,46 @@ export function McpWorkspaceAccess({
             </p>
           </div>
         )}
+        <div className="space-y-2 border-t border-border pt-3">
+          <label className="flex min-h-8 items-center gap-2 text-xs">
+            <input
+              className={hostCheckboxClass}
+              type="checkbox"
+              checked={value.allowProjectWrite === true}
+              onChange={(e) => onChange({ ...value, allowProjectWrite: e.target.checked })}
+            />
+            {t('hostAccess.allowProjectWrite')}
+          </label>
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            {t('hostAccess.allowProjectWriteHint')}
+          </p>
+          <label className="flex min-h-8 items-center gap-2 text-xs">
+            <input
+              className={hostCheckboxClass}
+              type="checkbox"
+              checked={value.allowTerminalOpen === true}
+              onChange={(e) => onChange({ ...value, allowTerminalOpen: e.target.checked })}
+            />
+            {t('hostAccess.allowTerminalOpen')}
+          </label>
+          {(value.allowProjectWrite === true ||
+            value.allowTerminalOpen === true ||
+            (value.allowedRoots?.length ?? 0) > 0) && (
+            <label className="block min-w-0 text-xs text-muted-foreground">
+              {t('hostAccess.allowedRoots')}
+              <textarea
+                className={textareaClass}
+                name="mcp-workspace-allowed-roots"
+                autoComplete="off"
+                spellCheck={false}
+                rows={2}
+                placeholder={t('hostAccess.allowedRootsPlaceholder')}
+                value={(value.allowedRoots ?? []).join('\n')}
+                onChange={(e) => onChange({ ...value, allowedRoots: e.target.value.split('\n') })}
+              />
+            </label>
+          )}
+        </div>
         <label className="flex min-h-8 items-center gap-2 border-t border-border pt-3 text-xs">
           <input
             className={hostCheckboxClass}

@@ -183,7 +183,7 @@ async fn canonical_providers_invoke_the_host_and_preserve_execution_result() {
     let host = Arc::new(host);
     let workspace = HostBackedCapability::workspace(host.clone());
     let ssh = HostBackedCapability::ssh(host.clone());
-    assert_eq!(workspace.tools().len(), 3);
+    assert_eq!(workspace.tools().len(), 6);
     assert_eq!(ssh.tools().len(), 13);
     let projects = workspace
         .call_tool("project_list", Some(Map::new()), CancellationToken::new())
@@ -307,7 +307,7 @@ async fn http_mcp_routes_through_private_bridge_and_rechecks_revocation() {
     )
     .await
     .unwrap();
-    assert_eq!(client.list_tools(None).await.unwrap().tools.len(), 16);
+    assert_eq!(client.list_tools(None).await.unwrap().tools.len(), 19);
     let execute = || {
         CallToolRequestParams::new("ssh_execute").with_arguments(
             json!({"profileId":"fixture", "command":"fixture-only"})
@@ -433,4 +433,115 @@ async fn non_unix_host_reports_unsupported_jobs_without_target_io() {
         .unwrap_err();
     assert_eq!(error.code, "UNSUPPORTED_PLATFORM");
     assert_eq!(backend.0.load(Ordering::SeqCst), 0);
+}
+
+struct WorkspaceActionsDespiteAuthorization;
+
+#[async_trait::async_trait]
+impl se_manager_lib::mcp_core::host_service::WorkspaceHostActions
+    for WorkspaceActionsDespiteAuthorization
+{
+    async fn on_project_imported(
+        &self,
+        _project: &ProjectSummary,
+        _group_id: Option<&str>,
+        _activate: bool,
+    ) -> Result<(), se_manager_lib::mcp_core::host_capabilities::HostCapabilityError> {
+        Ok(())
+    }
+
+    async fn on_project_removed(
+        &self,
+        _project_id: &str,
+    ) -> Result<(), se_manager_lib::mcp_core::host_capabilities::HostCapabilityError> {
+        Ok(())
+    }
+
+    async fn open_terminal(
+        &self,
+        request: se_manager_lib::mcp_core::host_service::OpenTerminalRequest,
+    ) -> Result<
+        se_manager_lib::mcp_core::host_service::OpenTerminalOutcome,
+        se_manager_lib::mcp_core::host_capabilities::HostCapabilityError,
+    > {
+        Ok(se_manager_lib::mcp_core::host_service::OpenTerminalOutcome {
+            terminal_id: "t-1".to_string(),
+            project_id: request.project_id,
+            quick_terminal_id: None,
+            cwd: request.cwd,
+            title: request.title,
+            target_route: "/".to_string(),
+            focused_window: request.focus_window,
+            host_mode: "test".to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn workspace_mutations_fail_closed_without_actions_or_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, _backend) = host(&dir.path().join("policy.json"));
+    let mut policy = policy();
+    policy.workspace.enabled = true;
+    host.put_access(0, policy.clone()).unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let arguments = json!({"path": path.to_str().unwrap()})
+        .as_object()
+        .unwrap()
+        .clone();
+
+    // No host actions wired: fail closed before touching the registry.
+    let error = host
+        .call(
+            "workspace",
+            "project_import",
+            arguments.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "HOST_UNAVAILABLE");
+
+    let host = Arc::new(host.with_workspace_actions(Arc::new(WorkspaceActionsDespiteAuthorization)));
+    // Actions exist but the explicit write grant is still missing.
+    let error = host
+        .call(
+            "workspace",
+            "project_import",
+            arguments.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "FORBIDDEN");
+
+    policy.workspace.allow_project_write = true;
+    policy.workspace.allow_terminal_open = true;
+    host.put_access(1, policy).unwrap();
+    let imported = host
+        .call(
+            "workspace",
+            "project_import",
+            arguments,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imported["created"], true);
+    assert!(imported["project"].get("path").is_none());
+
+    let opened = host
+        .call(
+            "workspace",
+            "terminal_open",
+            json!({"cwd": path.to_str().unwrap(), "focusWindow": true})
+                .as_object()
+                .unwrap()
+                .clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened["terminalId"], "t-1");
+    assert_eq!(opened["focusedWindow"], true);
 }

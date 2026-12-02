@@ -42,6 +42,176 @@ use se_mcp_bridge::Source;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+/// Standalone host effects for the workspace MCP provider: persists registry
+/// mutations to the projects file, broadcasts to web clients and opens real
+/// PTYs/quick terminals without a desktop window.
+struct StandaloneWorkspaceActions {
+    registry: Arc<ProjectRegistry>,
+    terminal: se_manager_lib::core::TerminalServiceHandle,
+    ws_relay: Arc<WsRelaySink>,
+    projects: Option<Arc<parking_lot::Mutex<FileProjectRegistry>>>,
+    projects_file: Option<PathBuf>,
+}
+
+impl StandaloneWorkspaceActions {
+    fn persist_import(
+        &self,
+        project: &se_manager_lib::web::project_registry::ProjectSummary,
+        group_id: Option<&str>,
+        activate: bool,
+    ) -> Result<(), se_manager_lib::mcp_core::host_capabilities::HostCapabilityError> {
+        let fail = || {
+            se_manager_lib::mcp_core::host_capabilities::HostCapabilityError::new(
+                "PROJECT_PERSIST_FAILED",
+                "Project registry could not be saved",
+            )
+        };
+        let (Some(persistence), Some(path)) = (&self.projects, &self.projects_file) else {
+            return Ok(());
+        };
+        let canonical = project
+            .path
+            .as_deref()
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            .ok_or_else(fail)?;
+        let mut guard = persistence.lock();
+        let mut roots = guard.roots().to_vec();
+        let existing = roots.iter().position(|root| {
+            std::fs::canonicalize(&root.path).is_ok_and(|root| root == canonical)
+        });
+        let project_id = match existing {
+            Some(index) => roots[index].id.clone(),
+            None => {
+                roots.push(se_manager_lib::web::project_registry::VfsRoot {
+                    id: project.id.clone(),
+                    name: project.name.clone(),
+                    path: canonical,
+                    color: project.color.clone(),
+                    is_archived: false,
+                    terminal_screen_engine: project.terminal_screen_engine,
+                    mcp_servers: Vec::new(),
+                });
+                project.id.clone()
+            }
+        };
+        let mut groups = guard.groups_snapshot();
+        if let Some(group_id) = group_id {
+            if let Some(group) = groups.iter_mut().find(|group| group.id == group_id) {
+                if !group.project_ids.contains(&project_id) {
+                    group.project_ids.push(project_id.clone());
+                }
+            }
+        }
+        let mut default = guard.default_project_id().map(str::to_string);
+        if activate || default.is_none() {
+            default = Some(project_id);
+        }
+        let next = FileProjectRegistry::from_roots_with_groups(roots, groups, default);
+        next.save_atomic(path).map_err(|_| fail())?;
+        *guard = next;
+        Ok(())
+    }
+
+    fn persist_removal(
+        &self,
+        project_id: &str,
+    ) -> Result<(), se_manager_lib::mcp_core::host_capabilities::HostCapabilityError> {
+        let (Some(persistence), Some(path)) = (&self.projects, &self.projects_file) else {
+            return Ok(());
+        };
+        let mut guard = persistence.lock();
+        if !guard.remove_project(project_id) {
+            return Ok(());
+        }
+        guard.save_atomic(path).map_err(|_| {
+            se_manager_lib::mcp_core::host_capabilities::HostCapabilityError::new(
+                "PROJECT_PERSIST_FAILED",
+                "Project registry could not be saved",
+            )
+        })
+    }
+
+    fn broadcast(&self) {
+        let default_id = self.registry.snapshot().default_project_id;
+        se_manager_lib::web::broadcast_projects_changed(&self.ws_relay, default_id.as_deref());
+    }
+}
+
+#[async_trait::async_trait]
+impl se_manager_lib::mcp_core::host_service::WorkspaceHostActions for StandaloneWorkspaceActions {
+    async fn on_project_imported(
+        &self,
+        project: &se_manager_lib::web::project_registry::ProjectSummary,
+        group_id: Option<&str>,
+        activate: bool,
+    ) -> Result<(), se_manager_lib::mcp_core::host_capabilities::HostCapabilityError> {
+        self.persist_import(project, group_id, activate)?;
+        self.broadcast();
+        Ok(())
+    }
+
+    async fn on_project_removed(
+        &self,
+        project_id: &str,
+    ) -> Result<(), se_manager_lib::mcp_core::host_capabilities::HostCapabilityError> {
+        self.persist_removal(project_id)?;
+        self.broadcast();
+        Ok(())
+    }
+
+    async fn open_terminal(
+        &self,
+        request: se_manager_lib::mcp_core::host_service::OpenTerminalRequest,
+    ) -> Result<
+        se_manager_lib::mcp_core::host_service::OpenTerminalOutcome,
+        se_manager_lib::mcp_core::host_capabilities::HostCapabilityError,
+    > {
+        let mut project_id = None;
+        let mut quick_terminal_id = None;
+        let (terminal_id, target_route) = match request.project_id.as_deref() {
+            Some(id) => {
+                let engine = self
+                    .registry
+                    .switch_context(id)
+                    .map(|context| context.terminal_screen_engine)
+                    .unwrap_or_default();
+                let terminal_id = se_manager_lib::mcp_open_project_terminal(
+                    &self.terminal,
+                    id,
+                    request.cwd.clone(),
+                    engine,
+                )
+                .await?;
+                project_id = Some(id.to_string());
+                (
+                    terminal_id.clone(),
+                    format!("/?projectId={id}&terminalId={terminal_id}"),
+                )
+            }
+            None => {
+                let (terminal_id, quick_id, route) = se_manager_lib::mcp_open_quick_terminal(
+                    &self.terminal,
+                    request.cwd.clone(),
+                    request.title.clone(),
+                )
+                .await?;
+                quick_terminal_id = Some(quick_id);
+                (terminal_id, route)
+            }
+        };
+        Ok(se_manager_lib::mcp_core::host_service::OpenTerminalOutcome {
+            terminal_id,
+            project_id,
+            quick_terminal_id,
+            cwd: request.cwd,
+            title: request.title,
+            target_route,
+            focused_window: false,
+            host_mode: "standalone".to_string(),
+        })
+    }
+}
+
 fn standalone_mcp_disabled(key: &str) -> bool {
     std::env::var(key).ok().is_some_and(|value| {
         matches!(
@@ -660,6 +830,13 @@ fn main() -> ExitCode {
             Arc::clone(&exit_code_tracker),
             se_manager_lib::terminal_program(),
         ));
+        // Built before the MCP host service so workspace `terminal_open` can
+        // reuse the exact same quick-terminal/PTY handle the web server serves.
+        let terminal = se_manager_lib::quick_terminal::with_local_service(
+            se_manager_lib::core::TerminalServiceHandle::in_process(Arc::clone(&pty)),
+            &cfg.service_account_state_dir(),
+            &cfg.conversation_workspace_root(),
+        );
         let _services =
             se_manager_lib::core::CoreServices::in_process(Arc::clone(&pty), Arc::clone(&acp));
         let lifecycle = match se_manager_lib::conversation_host::lifecycle_from_manager(
@@ -749,13 +926,16 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let host_service = Arc::new(HostCapabilityService::new(
-            policy,
-            profiles,
-            registry.clone(),
-            ssh,
-            "standalone",
-        ));
+        let host_service = Arc::new(
+            HostCapabilityService::new(policy, profiles, registry.clone(), ssh, "standalone")
+                .with_workspace_actions(Arc::new(StandaloneWorkspaceActions {
+                    registry: Arc::clone(&registry),
+                    terminal: terminal.clone(),
+                    ws_relay: Arc::clone(&ws_relay),
+                    projects: registry_persistence.clone(),
+                    projects_file: cfg.projects_file.clone(),
+                })),
+        );
         let mcp_gateways = match start_standalone_mcp_gateways(
             Arc::clone(&memory_index),
             &acp,
@@ -810,6 +990,7 @@ fn main() -> ExitCode {
         match serve(
             acp,
             pty,
+            terminal,
             terminal_events,
             cwd_tracker,
             git_tracker,

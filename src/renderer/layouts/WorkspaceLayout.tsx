@@ -169,7 +169,9 @@ import { useWorkspaceManifestSyncStore } from '@/stores/workspace-manifest-sync-
 import {
   editorTabId,
   findPaneById,
+  findPaneContainingTab,
   getAllLeafPanes,
+  terminalTabId,
   useActiveTab,
   useFullscreenPaneId,
   usePaneRoot,
@@ -177,6 +179,15 @@ import {
 } from '@/stores/workspace-store'
 import { isHiddenRunningTerminal, isOpenTerminalView } from '@/types/project'
 import { UI_ZOOM_DEFAULT, UI_ZOOM_MAX, UI_ZOOM_MIN, UI_ZOOM_STEP } from '@/types/settings'
+
+interface McpOpenTerminalEvent {
+  terminalId: string
+  projectId?: string | null
+  quickTerminalId?: string | null
+  cwd: string
+  title: string
+  targetRoute: string
+}
 
 const SSHWorkspace = lazy(() =>
   import('@/components/ssh/SSHWorkspace').then((m) => ({ default: m.SSHWorkspace }))
@@ -1604,6 +1615,82 @@ export default function WorkspaceLayout(): React.JSX.Element {
     [handleAddTerminal]
   )
   ensureVisibleProjectTerminalRef.current = ensureVisibleProjectTerminal
+
+  // Desktop host heads-up: an MCP workspace call opened a terminal. Attach the
+  // existing live PTY (never spawn or kill another) and reveal its tab.
+  useEffect(() => {
+    if (!isTauriContext()) return
+
+    let cancelled = false
+    let unlisten: UnlistenFn | undefined
+    try {
+      void listen<McpOpenTerminalEvent>('se:mcp-open-terminal', (event) => {
+        if (cancelled) return
+        const payload = event.payload
+        if (payload.quickTerminalId && !payload.projectId) {
+          navigate(`/quick-terminals/${payload.quickTerminalId}`)
+          return
+        }
+        const projectId = payload.projectId
+        if (!projectId) return
+
+        useWorkspaceStore.getState().hideAgentLauncher()
+        selectProject(projectId)
+        if (locationPathRef.current !== '/') navigate('/')
+
+        const terminalStore = useTerminalStore.getState()
+        let record =
+          terminalStore.findTerminalByPtyId(payload.terminalId) ??
+          terminalStore.terminals.find((terminal) => terminal.id === payload.terminalId)
+        if (!record) {
+          const adoptedId = terminalStore.adoptRemoteProjectTerminal({
+            terminalId: payload.terminalId,
+            projectId,
+            cwd: payload.cwd,
+            cols: 80,
+            rows: 24,
+            shell: 'shell'
+          })
+          if (adoptedId) {
+            record = useTerminalStore
+              .getState()
+              .terminals.find((terminal) => terminal.id === adoptedId)
+            if (record && payload.title) {
+              useTerminalStore.getState().renameTerminal(record.id, payload.title)
+            }
+          }
+        }
+        if (!record) return
+
+        const workspace = useWorkspaceStore.getState()
+        const paneId = workspace.activePaneId
+        if (!paneId) return
+        const tabId = terminalTabId(record.id)
+        const existingPane = findPaneContainingTab(workspace.root, tabId)
+        if (!existingPane) {
+          workspace.addTabToPane(paneId, { type: 'terminal', id: tabId, terminalId: record.id })
+        } else if (existingPane.id !== paneId) {
+          workspace.setActivePane(existingPane.id)
+        }
+        useTerminalStore.getState().selectTerminal(record.id)
+        useWorkspaceStore.getState().setActiveTab(existingPane?.id ?? paneId, tabId)
+      })
+        .then((dispose) => {
+          if (cancelled) dispose()
+          else unlisten = dispose
+        })
+        .catch((error: unknown) => {
+          console.debug('[workspace] MCP terminal-open listener unavailable', error)
+        })
+    } catch (error) {
+      console.debug('[workspace] MCP terminal-open listener unavailable', error)
+    }
+
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [navigate, selectProject])
 
   // Entering a project (sidebar click or startup with a restored active project)
   // always lands in the regular project workspace: leave the independent

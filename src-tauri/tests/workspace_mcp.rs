@@ -2,18 +2,27 @@
 use se_manager_lib::{
     mcp_core::{
         host_capabilities::HostCapabilityError,
-        workspace::{WorkspaceCatalog, WorkspaceGrant},
+        host_policy::{HostAccessPolicy, HostPolicyStore},
+        host_service::{OpenTerminalOutcome, OpenTerminalRequest, WorkspaceHostActions},
+        workspace::{validate_workspace_dir_path, WorkspaceCatalog, WorkspaceGrant},
     },
     web::project_registry::{ProjectGroupSummary, ProjectRegistry, ProjectSummary},
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 fn grant(ids: Option<&[&str]>, paths: bool) -> WorkspaceGrant {
     WorkspaceGrant {
         enabled: true,
         project_ids: ids.map(|ids| ids.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>()),
         include_paths: paths,
+        allow_project_write: false,
+        allow_terminal_open: false,
+        allowed_roots: Vec::new(),
     }
 }
 fn call(
@@ -273,5 +282,578 @@ fn malformed_unknown_and_privilege_arguments_are_rejected() {
     assert_eq!(
         call(&c, "unknown", json!({}), &g).unwrap_err().code,
         "NOT_FOUND"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fine-grained workspace write permissions and mutation tools.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MockActions {
+    imported: Mutex<Vec<(String, Option<String>, bool)>>,
+    removed: Mutex<Vec<String>>,
+    terminals: Mutex<Vec<OpenTerminalRequest>>,
+}
+
+#[async_trait::async_trait]
+impl WorkspaceHostActions for MockActions {
+    async fn on_project_imported(
+        &self,
+        project: &ProjectSummary,
+        group_id: Option<&str>,
+        activate: bool,
+    ) -> Result<(), HostCapabilityError> {
+        self.imported
+            .lock()
+            .unwrap()
+            .push((project.id.clone(), group_id.map(str::to_string), activate));
+        Ok(())
+    }
+
+    async fn on_project_removed(&self, project_id: &str) -> Result<(), HostCapabilityError> {
+        self.removed.lock().unwrap().push(project_id.to_string());
+        Ok(())
+    }
+
+    async fn open_terminal(
+        &self,
+        request: OpenTerminalRequest,
+    ) -> Result<OpenTerminalOutcome, HostCapabilityError> {
+        self.terminals.lock().unwrap().push(request.clone());
+        Ok(OpenTerminalOutcome {
+            terminal_id: "t-1".to_string(),
+            project_id: request.project_id,
+            quick_terminal_id: None,
+            cwd: request.cwd,
+            title: request.title,
+            target_route: "/".to_string(),
+            focused_window: request.focus_window,
+            host_mode: "test".to_string(),
+        })
+    }
+}
+
+fn summary(id: &str, path: Option<&str>) -> ProjectSummary {
+    ProjectSummary {
+        id: id.to_string(),
+        name: format!("Proj {id}"),
+        color: "blue".to_string(),
+        path: path.map(str::to_string),
+        is_archived: false,
+        terminal_screen_engine: Default::default(),
+        is_default: false,
+        live_terminal_count: 0,
+    }
+}
+
+fn write_grant(ids: Option<&[&str]>) -> WorkspaceGrant {
+    WorkspaceGrant {
+        allow_project_write: true,
+        ..grant(ids, false)
+    }
+}
+
+fn terminal_grant(ids: Option<&[&str]>, roots: Vec<PathBuf>) -> WorkspaceGrant {
+    WorkspaceGrant {
+        allow_terminal_open: true,
+        allowed_roots: roots,
+        ..grant(ids, false)
+    }
+}
+
+async fn call_mut(
+    c: &WorkspaceCatalog,
+    name: &str,
+    args: Value,
+    g: &WorkspaceGrant,
+    a: &MockActions,
+) -> Result<Value, HostCapabilityError> {
+    c.call_mutation(name, args.as_object().unwrap().clone(), g, a)
+        .await
+}
+
+#[test]
+fn legacy_grants_and_policy_files_default_new_fields_closed() {
+    let g: WorkspaceGrant = serde_json::from_value(json!({
+        "enabled": true, "projectIds": null, "includePaths": true
+    }))
+    .unwrap();
+    assert!(!g.allow_project_write);
+    assert!(!g.allow_terminal_open);
+    assert!(g.allowed_roots.is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp-host-policy.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "revision": 0,
+            "enabled": true,
+            "workspace": {"enabled": true, "projectIds": null, "includePaths": false},
+            "ssh": {"profiles": {}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let snapshot = HostPolicyStore::open(path).unwrap().snapshot();
+    assert!(snapshot.workspace.enabled);
+    assert!(!snapshot.workspace.allow_project_write);
+    assert!(!snapshot.workspace.allow_terminal_open);
+    assert!(snapshot.workspace.allowed_roots.is_empty());
+}
+
+#[tokio::test]
+async fn workspace_mutations_are_default_closed() {
+    let (_, c) = fixture();
+    let actions = MockActions::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let path = path.to_str().unwrap();
+
+    let err = call_mut(
+        &c,
+        "project_import",
+        json!({"path": path}),
+        &grant(None, false),
+        &actions,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "FORBIDDEN");
+
+    let err = call_mut(
+        &c,
+        "project_remove",
+        json!({"projectId": "a"}),
+        &grant(None, false),
+        &actions,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "FORBIDDEN");
+
+    let err = call_mut(
+        &c,
+        "terminal_open",
+        json!({"cwd": path}),
+        &grant(None, false),
+        &actions,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "FORBIDDEN");
+
+    // The legacy grant-only catalog still rejects the new tool names.
+    assert_eq!(
+        call(&c, "terminal_open", json!({"cwd": path}), &grant(None, false))
+            .unwrap_err()
+            .code,
+        "NOT_FOUND"
+    );
+    assert!(actions.imported.lock().unwrap().is_empty());
+    assert!(actions.terminals.lock().unwrap().is_empty());
+}
+
+#[test]
+fn sensitive_and_invalid_directories_are_rejected() {
+    let g = grant(None, false);
+    assert_eq!(
+        validate_workspace_dir_path(Path::new("/"), &g)
+            .unwrap_err()
+            .code,
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        validate_workspace_dir_path(Path::new("/tmp/../tmp"), &g)
+            .unwrap_err()
+            .code,
+        "INVALID_ARGUMENTS"
+    );
+    assert_eq!(
+        validate_workspace_dir_path(Path::new("relative/path"), &g)
+            .unwrap_err()
+            .code,
+        "INVALID_ARGUMENTS"
+    );
+    let missing = std::env::temp_dir().join(format!(
+        "se-missing-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    assert_eq!(
+        validate_workspace_dir_path(&missing, &g).unwrap_err().code,
+        "INVALID_ARGUMENTS"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("not-a-dir");
+    std::fs::write(&file, b"x").unwrap();
+    assert_eq!(
+        validate_workspace_dir_path(&file, &g).unwrap_err().code,
+        "INVALID_ARGUMENTS"
+    );
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if home.is_dir() {
+            assert_eq!(
+                validate_workspace_dir_path(&home, &g).unwrap_err().code,
+                "FORBIDDEN"
+            );
+            let ssh = home.join(".ssh");
+            if ssh.is_dir() {
+                assert_eq!(
+                    validate_workspace_dir_path(&ssh, &g).unwrap_err().code,
+                    "FORBIDDEN"
+                );
+            }
+        }
+    }
+    #[cfg(unix)]
+    assert_eq!(
+        validate_workspace_dir_path(Path::new("/usr"), &g)
+            .unwrap_err()
+            .code,
+        "FORBIDDEN"
+    );
+}
+
+#[test]
+fn allowed_roots_enforce_containment() {
+    let root = tempfile::tempdir().unwrap();
+    let inside = root.path().join("nested");
+    std::fs::create_dir(&inside).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let grant = WorkspaceGrant {
+        allowed_roots: vec![root.path().canonicalize().unwrap()],
+        ..grant(None, false)
+    };
+    assert!(validate_workspace_dir_path(&inside, &grant).is_ok());
+    assert_eq!(
+        validate_workspace_dir_path(outside.path(), &grant)
+            .unwrap_err()
+            .code,
+        "FORBIDDEN"
+    );
+    // A nominated root is itself allowed.
+    assert!(validate_workspace_dir_path(root.path(), &grant).is_ok());
+}
+
+#[test]
+fn host_policy_rejects_unsafe_allowed_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HostPolicyStore::open(dir.path().join("policy.json")).unwrap();
+
+    let mut policy = HostAccessPolicy::default();
+    policy.workspace.allowed_roots = vec![PathBuf::from("relative")];
+    assert_eq!(store.put(0, policy, &[]).unwrap_err().code, "POLICY_INVALID");
+
+    let mut policy = HostAccessPolicy::default();
+    policy.workspace.allowed_roots = vec![PathBuf::from("/tmp/../etc")];
+    assert_eq!(store.put(0, policy, &[]).unwrap_err().code, "POLICY_INVALID");
+
+    let mut policy = HostAccessPolicy::default();
+    policy.workspace.allowed_roots = (0..33).map(|i| PathBuf::from(format!("/tmp/{i}"))).collect();
+    assert_eq!(store.put(0, policy, &[]).unwrap_err().code, "POLICY_INVALID");
+
+    let mut policy = HostAccessPolicy::default();
+    policy.workspace.allowed_roots = vec![PathBuf::from("/tmp/ok")];
+    assert!(store.put(0, policy, &[]).is_ok());
+}
+
+#[tokio::test]
+async fn project_import_is_idempotent_grouped_and_redacts_paths() {
+    let (registry, catalog) = fixture();
+    let actions = MockActions::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let raw = path.to_str().unwrap();
+
+    let v = call_mut(
+        &catalog,
+        "project_import",
+        json!({"path": raw, "name": "Imported", "groupId": "g1"}),
+        &write_grant(None),
+        &actions,
+    )
+    .await
+    .unwrap();
+    assert_eq!(v["created"], true);
+    assert_eq!(v["project"]["name"], "Imported");
+    assert!(v["project"].get("path").is_none());
+    assert_eq!(v["project"]["groupIds"], json!(["g1"]));
+    let id = v["project"]["id"].as_str().unwrap().to_string();
+
+    let v2 = call_mut(
+        &catalog,
+        "project_import",
+        json!({"path": raw, "name": "Different name"}),
+        &write_grant(None),
+        &actions,
+    )
+    .await
+    .unwrap();
+    assert_eq!(v2["created"], false);
+    assert_eq!(v2["project"]["id"], id);
+    assert_eq!(
+        registry
+            .snapshot()
+            .projects
+            .iter()
+            .filter(|p| p.path.as_deref() == Some(raw))
+            .count(),
+        1
+    );
+
+    // includePaths is host-controlled and re-emits the canonical path.
+    let v3 = call_mut(
+        &catalog,
+        "project_import",
+        json!({"path": raw}),
+        &WorkspaceGrant {
+            allow_project_write: true,
+            include_paths: true,
+            ..grant(None, false)
+        },
+        &actions,
+    )
+    .await
+    .unwrap();
+    assert_eq!(v3["project"]["path"], raw);
+
+    let imported = actions.imported.lock().unwrap();
+    assert_eq!(imported.len(), 3);
+    assert_eq!(imported[0].0, id);
+    assert_eq!(imported[0].1.as_deref(), Some("g1"));
+}
+
+#[tokio::test]
+async fn project_remove_respects_scope_and_never_touches_disk() {
+    let (registry, catalog) = fixture();
+    let actions = MockActions::default();
+
+    let forbidden = call_mut(
+        &catalog,
+        "project_remove",
+        json!({"projectId": "b"}),
+        &write_grant(Some(&["a"])),
+        &actions,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(forbidden.code, "FORBIDDEN");
+    assert!(actions.removed.lock().unwrap().is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let raw = path.to_str().unwrap();
+    let imported = call_mut(
+        &catalog,
+        "project_import",
+        json!({"path": raw}),
+        &write_grant(None),
+        &actions,
+    )
+    .await
+    .unwrap();
+    let id = imported["project"]["id"].as_str().unwrap().to_string();
+
+    let removed = call_mut(
+        &catalog,
+        "project_remove",
+        json!({"projectId": id}),
+        &write_grant(Some(&[id.as_str()])),
+        &actions,
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed["removed"], true);
+    assert!(registry.snapshot().projects.iter().all(|p| p.id != id));
+    assert!(registry
+        .snapshot()
+        .groups
+        .iter()
+        .all(|group| !group.project_ids.contains(&id)));
+    assert!(path.exists(), "removal must never touch the directory");
+    assert_eq!(actions.removed.lock().unwrap().as_slice(), &[id]);
+}
+
+#[tokio::test]
+async fn terminal_open_enforces_grants_rejects_commands_and_forwards_focus() {
+    let (_, catalog) = fixture();
+    let actions = MockActions::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let raw = path.to_str().unwrap();
+
+    let open_grant = terminal_grant(None, Vec::new());
+    for args in [
+        json!({"cwd": raw, "command": "rm -rf /"}),
+        json!({"cwd": raw, "initialCommand": "rm -rf /"}),
+    ] {
+        assert_eq!(
+            call_mut(&catalog, "terminal_open", args, &open_grant, &actions)
+                .await
+                .unwrap_err()
+                .code,
+            "INVALID_ARGUMENTS"
+        );
+    }
+    assert_eq!(
+        call_mut(&catalog, "terminal_open", json!({}), &open_grant, &actions)
+            .await
+            .unwrap_err()
+            .code,
+        "INVALID_ARGUMENTS"
+    );
+    assert_eq!(
+        call_mut(
+            &catalog,
+            "terminal_open",
+            json!({"cwd": raw}),
+            &WorkspaceGrant {
+                allow_terminal_open: false,
+                ..grant(None, false)
+            },
+            &actions
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "FORBIDDEN"
+    );
+
+    let value = call_mut(
+        &catalog,
+        "terminal_open",
+        json!({"cwd": raw, "title": "Shell", "focusWindow": true}),
+        &open_grant,
+        &actions,
+    )
+    .await
+    .unwrap();
+    assert_eq!(value["terminalId"], "t-1");
+    assert_eq!(value["focusedWindow"], true);
+    assert_eq!(value["hostMode"], "test");
+    let calls = actions.terminals.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].cwd, raw);
+    assert_eq!(calls[0].title.as_deref(), Some("Shell"));
+    assert!(calls[0].focus_window);
+}
+
+#[tokio::test]
+async fn terminal_open_project_scope_blocks_outside_paths_and_scope_escape() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let nested = root.join("sub");
+    std::fs::create_dir(&nested).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside = outside.path().canonicalize().unwrap();
+
+    let registry = Arc::new(ProjectRegistry::new());
+    registry.set(vec![summary("p", Some(root.to_str().unwrap()))], None);
+    let catalog = WorkspaceCatalog::new(registry.clone());
+
+    let project_grant = terminal_grant(Some(&["p"]), Vec::new());
+    let value = call_mut(
+        &catalog,
+        "terminal_open",
+        json!({"projectId": "p"}),
+        &project_grant,
+        &MockActions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(value["projectId"], "p");
+
+    // A different project id is outside the grant.
+    assert_eq!(
+        call_mut(
+            &catalog,
+            "terminal_open",
+            json!({"projectId": "other"}),
+            &project_grant,
+            &MockActions::default()
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "FORBIDDEN"
+    );
+
+    // A cwd must stay inside the selected project.
+    assert_eq!(
+        call_mut(
+            &catalog,
+            "terminal_open",
+            json!({"projectId": "p", "cwd": outside.to_str().unwrap()}),
+            &project_grant,
+            &MockActions::default()
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "FORBIDDEN"
+    );
+    assert!(call_mut(
+        &catalog,
+        "terminal_open",
+        json!({"projectId": "p", "cwd": nested.to_str().unwrap()}),
+        &project_grant,
+        &MockActions::default()
+    )
+    .await
+    .is_ok());
+
+    // cwd-only calls cannot escape a project-scoped grant.
+    assert!(call_mut(
+        &catalog,
+        "terminal_open",
+        json!({"cwd": nested.to_str().unwrap()}),
+        &project_grant,
+        &MockActions::default()
+    )
+    .await
+    .is_ok());
+    assert_eq!(
+        call_mut(
+            &catalog,
+            "terminal_open",
+            json!({"cwd": outside.to_str().unwrap()}),
+            &project_grant,
+            &MockActions::default()
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "FORBIDDEN"
+    );
+
+    // allowedRoots narrows cwd-only calls even when projectIds is None.
+    let roots_grant = terminal_grant(None, vec![root.clone()]);
+    assert!(call_mut(
+        &catalog,
+        "terminal_open",
+        json!({"cwd": nested.to_str().unwrap()}),
+        &roots_grant,
+        &MockActions::default()
+    )
+    .await
+    .is_ok());
+    assert_eq!(
+        call_mut(
+            &catalog,
+            "terminal_open",
+            json!({"cwd": outside.to_str().unwrap()}),
+            &roots_grant,
+            &MockActions::default()
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "FORBIDDEN"
     );
 }

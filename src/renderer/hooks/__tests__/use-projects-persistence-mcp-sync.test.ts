@@ -2,12 +2,13 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useProjectStore } from '@/stores/project-store'
 
-const { loadMcpConfigMock, syncProjectsMock, isTauriContextMock } = vi.hoisted(() => ({
+const { loadMcpConfigMock, syncProjectsMock, isTauriContextMock, listenMock } = vi.hoisted(() => ({
   loadMcpConfigMock: vi.fn(async () => undefined),
   syncProjectsMock: vi.fn(
     async (): Promise<{ success: boolean; error?: string }> => ({ success: true })
   ),
-  isTauriContextMock: vi.fn(() => true)
+  isTauriContextMock: vi.fn(() => true),
+  listenMock: vi.fn(async () => () => {})
 }))
 
 vi.mock('@/lib/api', () => ({
@@ -30,6 +31,7 @@ vi.mock('@/lib/tauri-runtime', () => ({
   isTauriContext: isTauriContextMock,
   cleanupTauriListener: vi.fn()
 }))
+vi.mock('@/lib/tauri-event', () => ({ listen: listenMock }))
 vi.mock('@/stores/remote-status-store', () => ({
   useRemoteStatusStore: {
     getState: () => ({ status: { running: false } }),
@@ -68,7 +70,10 @@ vi.mock('@/lib/web-server-api', () => ({
 }))
 
 import { persistenceApi } from '@/lib/api'
-import { useProjectsAutoSave } from '../use-projects-persistence'
+import {
+  type McpWorkspaceProjectMutatedEvent,
+  useProjectsAutoSave
+} from '../use-projects-persistence'
 
 describe('useProjectsAutoSave MCP sync on project switch (CAP-7)', () => {
   beforeEach(() => {
@@ -276,5 +281,122 @@ describe('useProjectsAutoSave MCP sync on project switch (CAP-7)', () => {
     expect(loadMcpConfigMock).not.toHaveBeenCalled()
 
     unmount()
+  })
+})
+
+type MutationListener = (event: { payload: McpWorkspaceProjectMutatedEvent }) => void
+
+function mutationListener(): MutationListener {
+  const call = listenMock.mock.calls.find(([name]) => name === 'se:mcp-workspace-project-mutated')
+  if (!call) throw new Error('MCP workspace mutation listener was not registered')
+  return call[1] as MutationListener
+}
+
+describe('useProjectsAutoSave MCP workspace mutation bridge', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    syncProjectsMock.mockResolvedValue({ success: true })
+    isTauriContextMock.mockReturnValue(true)
+    useProjectStore.setState({
+      projects: [],
+      groups: [],
+      activeProjectId: '',
+      activeGroupId: null,
+      isLoaded: true
+    })
+  })
+
+  it('imports with the exact host id, joins its group and activates it', async () => {
+    useProjectStore.setState({
+      groups: [{ id: 'g1', name: 'Group', projectIds: [] }],
+      activeGroupId: 'g1'
+    })
+    const { unmount } = renderHook(() => useProjectsAutoSave())
+    await act(async () => {
+      mutationListener()({
+        payload: {
+          action: 'import',
+          project: { id: 'host-abc', name: 'Remote', path: '/srv/remote', color: 'green' },
+          groupId: 'g1',
+          activate: true
+        }
+      })
+    })
+    const state = useProjectStore.getState()
+    expect(state.projects).toEqual([
+      expect.objectContaining({
+        id: 'host-abc',
+        name: 'Remote',
+        path: '/srv/remote',
+        color: 'green',
+        isActive: true
+      })
+    ])
+    expect(state.projects[0].id).toBe('host-abc')
+    expect(state.activeProjectId).toBe('host-abc')
+    expect(state.groups[0]).toMatchObject({
+      projectIds: ['host-abc'],
+      preferredProjectId: 'host-abc'
+    })
+    unmount()
+  })
+
+  it('ignores an import whose normalized path already exists', async () => {
+    useProjectStore.setState({
+      projects: [{ id: 'existing', name: 'Existing', color: 'blue', path: '/srv/remote/' }],
+      activeProjectId: 'existing'
+    })
+    const { unmount } = renderHook(() => useProjectsAutoSave())
+    await act(async () => {
+      mutationListener()({
+        payload: {
+          action: 'import',
+          project: { id: 'host-new', name: 'Duplicate', path: '/srv/remote' },
+          activate: true
+        }
+      })
+    })
+    const state = useProjectStore.getState()
+    expect(state.projects.map((project) => project.id)).toEqual(['existing'])
+    expect(state.activeProjectId).toBe('existing')
+    unmount()
+  })
+
+  it('removes a project cleanly and treats a repeat removal as a no-op', async () => {
+    useProjectStore.setState({
+      projects: [
+        { id: 'a', name: 'A', color: 'blue', path: '/a' },
+        { id: 'b', name: 'B', color: 'blue', path: '/b' }
+      ],
+      activeProjectId: 'a'
+    })
+    const { unmount } = renderHook(() => useProjectsAutoSave())
+    await act(async () => {
+      mutationListener()({ payload: { action: 'remove', projectId: 'a' } })
+    })
+    expect(useProjectStore.getState().projects.map((project) => project.id)).toEqual(['b'])
+    expect(useProjectStore.getState().activeProjectId).toBe('b')
+    await act(async () => {
+      mutationListener()({ payload: { action: 'remove', projectId: 'missing' } })
+    })
+    expect(useProjectStore.getState().projects.map((project) => project.id)).toEqual(['b'])
+    unmount()
+  })
+
+  it('disposes a listener registration that resolves after unmount', async () => {
+    let resolveListen!: (dispose: () => void) => void
+    listenMock.mockImplementationOnce(
+      () =>
+        new Promise<() => void>((resolve) => {
+          resolveListen = resolve
+        })
+    )
+    const dispose = vi.fn()
+    const { unmount } = renderHook(() => useProjectsAutoSave())
+    unmount()
+    await act(async () => {
+      resolveListen(dispose)
+    })
+    expect(dispose).toHaveBeenCalledTimes(1)
   })
 })

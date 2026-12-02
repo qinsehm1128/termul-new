@@ -12,10 +12,48 @@ use super::{
 };
 use crate::{
     ssh::automation::{CallContext, ProfileSource, SshAutomationService},
-    web::project_registry::ProjectRegistry,
+    web::project_registry::{ProjectRegistry, ProjectSummary},
 };
 
 pub use crate::ssh::command_policy::CommandPolicyPreview;
+
+/// Host-side effects for workspace mutations. The catalog authorizes the call;
+/// the host implementation owns persistence, UI events and PTY spawning.
+#[async_trait]
+pub trait WorkspaceHostActions: Send + Sync {
+    async fn on_project_imported(
+        &self,
+        project: &ProjectSummary,
+        group_id: Option<&str>,
+        activate: bool,
+    ) -> Result<(), HostCapabilityError>;
+    async fn on_project_removed(&self, project_id: &str) -> Result<(), HostCapabilityError>;
+    async fn open_terminal(
+        &self,
+        request: OpenTerminalRequest,
+    ) -> Result<OpenTerminalOutcome, HostCapabilityError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTerminalRequest {
+    pub project_id: Option<String>,
+    pub cwd: String,
+    pub title: Option<String>,
+    pub focus_window: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenTerminalOutcome {
+    pub terminal_id: String,
+    pub project_id: Option<String>,
+    pub quick_terminal_id: Option<String>,
+    pub cwd: String,
+    pub title: Option<String>,
+    pub target_route: String,
+    pub focused_window: bool,
+    pub host_mode: String,
+}
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -33,6 +71,7 @@ pub struct HostCapabilityService {
     ssh: Arc<SshAutomationService>,
     grants: Arc<HostGrants>,
     host_mode: &'static str,
+    workspace_actions: Option<Arc<dyn WorkspaceHostActions>>,
 }
 
 impl HostCapabilityService {
@@ -55,7 +94,16 @@ impl HostCapabilityService {
             ssh,
             grants,
             host_mode,
+            workspace_actions: None,
         }
+    }
+
+    /// Optional host effects for workspace mutations. Existing unit tests that
+    /// call [`Self::new`] keep compiling without actions; mutation tools then
+    /// fail closed with `HOST_UNAVAILABLE`.
+    pub fn with_workspace_actions(mut self, actions: Arc<dyn WorkspaceHostActions>) -> Self {
+        self.workspace_actions = Some(actions);
+        self
     }
 
     /// Management adapters must authorize the operator before calling this.
@@ -197,11 +245,22 @@ impl HostCapabilityBackend for HostCapabilityService {
             ));
         }
         match provider {
-            "workspace" => WorkspaceCatalog::new(self.registry.clone()).call(
-                tool,
-                arguments,
-                &policy.workspace,
-            ),
+            "workspace" => {
+                let catalog = WorkspaceCatalog::new(self.registry.clone());
+                if matches!(tool, "project_import" | "project_remove" | "terminal_open") {
+                    let Some(actions) = self.workspace_actions.as_ref() else {
+                        return Err(HostCapabilityError::new(
+                            "HOST_UNAVAILABLE",
+                            "Workspace host actions are unavailable",
+                        ));
+                    };
+                    catalog
+                        .call_mutation(tool, arguments, &policy.workspace, actions.as_ref())
+                        .await
+                } else {
+                    catalog.call(tool, arguments, &policy.workspace)
+                }
+            }
             "ssh" => self
                 .ssh
                 .call_cancellable(

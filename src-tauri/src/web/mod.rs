@@ -366,6 +366,7 @@ async fn shutdown_standalone_resources_until(
 pub async fn serve(
     acp: Arc<AcpManager>,
     pty: Arc<PtyManager>,
+    terminal: crate::core::TerminalServiceHandle,
     terminal_events: TerminalEventHub,
     cwd_tracker: Arc<CwdTracker>,
     git_tracker: Arc<GitTracker>,
@@ -386,11 +387,6 @@ pub async fn serve(
     host_services: WebHostServices,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     authority.configure_device_store(cfg.service_account_state_dir().join("devices.json"))?;
-    let terminal = crate::quick_terminal::with_local_service(
-        crate::core::TerminalServiceHandle::in_process(pty.clone()),
-        &cfg.service_account_state_dir(),
-        &cfg.conversation_workspace_root(),
-    );
     acp.set_terminal_service(terminal.clone());
     let host = crate::core::AcpWebHostHandle::in_process(acp.clone(), Arc::clone(&ws_relay));
     let (_addr, handle) = serve_router(

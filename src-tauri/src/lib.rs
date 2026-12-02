@@ -489,6 +489,209 @@ use web::{
     TauriEventSink, WsRelaySink,
 };
 
+/// Synthetic project id used when `terminal_open` targets an unregistered
+/// directory. Quick terminals are keyed by their own id; this value only keeps
+/// the quick-terminal target shape valid.
+const MCP_UNREGISTERED_PROJECT_ID: &str = "mcp-unregistered";
+
+/// Open a project terminal for the workspace MCP provider. Returns the PTY id.
+pub async fn mcp_open_project_terminal(
+    terminal: &crate::core::TerminalServiceHandle,
+    project_id: &str,
+    cwd: String,
+    engine: se_pty::screen::TerminalScreenEngine,
+) -> Result<String, crate::mcp_core::host_capabilities::HostCapabilityError> {
+    let options =
+        crate::commands::project_spawn_options_from_intent(project_id, cwd, 120, 32, engine);
+    terminal.runtime().spawn_trusted(options).await.map_err(|_| {
+        crate::mcp_core::host_capabilities::HostCapabilityError::new(
+            "TERMINAL_SPAWN_FAILED",
+            "Terminal could not be opened",
+        )
+    })
+}
+
+/// Create and open a quick terminal for the workspace MCP provider. Returns
+/// `(terminal_id, quick_terminal_id, target_route)`.
+pub async fn mcp_open_quick_terminal(
+    terminal: &crate::core::TerminalServiceHandle,
+    cwd: String,
+    title: Option<String>,
+) -> Result<(String, String, String), crate::mcp_core::host_capabilities::HostCapabilityError> {
+    let unavailable = || {
+        crate::mcp_core::host_capabilities::HostCapabilityError::new(
+            "TERMINAL_SPAWN_FAILED",
+            "Quick terminal could not be opened",
+        )
+    };
+    let created = crate::quick_terminal_commands::request::<_, crate::quick_terminal::QuickTerminalRecord>(
+        terminal,
+        crate::quick_terminal::METHOD_CREATE,
+        &crate::quick_terminal::CreateQuickTerminal {
+            target: se_quick_terminal::QuickTerminalTarget::ProjectRoot {
+                project_id: MCP_UNREGISTERED_PROJECT_ID.to_string(),
+                project_root: cwd,
+            },
+            title,
+        },
+    )
+    .await;
+    let record = created.data.ok_or_else(unavailable)?;
+    let opened = crate::quick_terminal_commands::request::<_, crate::quick_terminal::QuickTerminalOpened>(
+        terminal,
+        crate::quick_terminal::METHOD_OPEN,
+        &crate::quick_terminal::OpenQuickTerminal {
+            id: record.id,
+            cols: 120,
+            rows: 32,
+            terminal_id: None,
+        },
+    )
+    .await;
+    let opened = opened.data.ok_or_else(unavailable)?;
+    Ok((
+        opened.terminal_id,
+        record.id.to_string(),
+        format!("/quick-terminals/{}", record.id),
+    ))
+}
+
+/// Desktop host effects for the workspace MCP provider: renderer events,
+/// shared-live broadcasts and real PTY/quick-terminal creation.
+struct DesktopWorkspaceActions {
+    app: tauri::AppHandle,
+    registry: Arc<ProjectRegistry>,
+}
+
+#[async_trait::async_trait]
+impl crate::mcp_core::host_service::WorkspaceHostActions for DesktopWorkspaceActions {
+    async fn on_project_imported(
+        &self,
+        project: &crate::web::project_registry::ProjectSummary,
+        group_id: Option<&str>,
+        activate: bool,
+    ) -> Result<(), crate::mcp_core::host_capabilities::HostCapabilityError> {
+        use tauri::{Emitter, Manager};
+        let _ = self.app.emit_to(
+            "main",
+            "se:mcp-workspace-project-mutated",
+            serde_json::json!({
+                "action": "import",
+                "project": {
+                    "id": project.id,
+                    "name": project.name,
+                    "path": project.path,
+                    "color": project.color,
+                },
+                "groupId": group_id,
+                "activate": activate,
+            }),
+        );
+        if let Some(relay) = self.app.try_state::<Arc<WsRelaySink>>() {
+            let default_id = self.registry.snapshot().default_project_id;
+            web::broadcast_projects_changed(&relay, default_id.as_deref());
+        }
+        Ok(())
+    }
+
+    async fn on_project_removed(
+        &self,
+        project_id: &str,
+    ) -> Result<(), crate::mcp_core::host_capabilities::HostCapabilityError> {
+        use tauri::{Emitter, Manager};
+        let _ = self.app.emit_to(
+            "main",
+            "se:mcp-workspace-project-mutated",
+            serde_json::json!({"action": "remove", "projectId": project_id}),
+        );
+        if let Some(relay) = self.app.try_state::<Arc<WsRelaySink>>() {
+            let default_id = self.registry.snapshot().default_project_id;
+            web::broadcast_projects_changed(&relay, default_id.as_deref());
+        }
+        Ok(())
+    }
+
+    async fn open_terminal(
+        &self,
+        request: crate::mcp_core::host_service::OpenTerminalRequest,
+    ) -> Result<
+        crate::mcp_core::host_service::OpenTerminalOutcome,
+        crate::mcp_core::host_capabilities::HostCapabilityError,
+    > {
+        use tauri::{Emitter, Manager};
+        let terminal = self
+            .app
+            .try_state::<crate::core::TerminalServiceHandle>()
+            .map(|state| state.inner().clone())
+            .ok_or_else(|| {
+                crate::mcp_core::host_capabilities::HostCapabilityError::new(
+                    "HOST_UNAVAILABLE",
+                    "Terminal service is unavailable",
+                )
+            })?;
+        let mut project_id = None;
+        let mut quick_terminal_id = None;
+        let (terminal_id, target_route) = match request.project_id.as_deref() {
+            Some(id) => {
+                let engine = self
+                    .registry
+                    .switch_context(id)
+                    .map(|context| context.terminal_screen_engine)
+                    .unwrap_or_default();
+                let terminal_id =
+                    mcp_open_project_terminal(&terminal, id, request.cwd.clone(), engine).await?;
+                project_id = Some(id.to_string());
+                (
+                    terminal_id.clone(),
+                    format!("/?projectId={id}&terminalId={terminal_id}"),
+                )
+            }
+            None => {
+                let (terminal_id, quick_id, route) =
+                    mcp_open_quick_terminal(&terminal, request.cwd.clone(), request.title.clone())
+                        .await?;
+                quick_terminal_id = Some(quick_id);
+                (terminal_id, route)
+            }
+        };
+        let focused_window = if request.focus_window {
+            match self.app.get_webview_window("main") {
+                Some(window) => {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                    true
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        let _ = self.app.emit_to(
+            "main",
+            "se:mcp-open-terminal",
+            serde_json::json!({
+                "terminalId": terminal_id,
+                "projectId": project_id,
+                "quickTerminalId": quick_terminal_id,
+                "cwd": request.cwd,
+                "title": request.title,
+                "targetRoute": target_route,
+            }),
+        );
+        Ok(crate::mcp_core::host_service::OpenTerminalOutcome {
+            terminal_id,
+            project_id,
+            quick_terminal_id,
+            cwd: request.cwd,
+            title: request.title,
+            target_route,
+            focused_window,
+            host_mode: "desktop".to_string(),
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellInfo {
@@ -3767,7 +3970,7 @@ pub fn run() {
                         match crate::mcp_core::host_adapters::production_host_ssh(profiles.clone(), credentials, &app_data_dir) {
                         Ok(ssh) => {
                         let ssh = Arc::new(ssh);
-                        let capabilities = Arc::new(HostCapabilityService::new(Arc::new(policy), profiles, project_registry.clone(), ssh, "desktop"));
+                        let capabilities = Arc::new(HostCapabilityService::new(Arc::new(policy), profiles, project_registry.clone(), ssh, "desktop").with_workspace_actions(Arc::new(DesktopWorkspaceActions { app: handle.clone(), registry: project_registry.clone() })));
                         app.manage(capabilities.clone());
                         if let Some(root) = crate::mcp_core::config_root() {
                             let path = descriptor_path(&crate::mcp_core::gateway_settings_path(&root, se_mcp_bridge::Source::Internal));

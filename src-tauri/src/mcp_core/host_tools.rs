@@ -70,6 +70,9 @@ pub fn host_tools(provider: &str) -> Vec<Tool> {
             tool("group_list", "List authorized Se project groups and ungrouped project counts. No memory index is required.", &[], groups, true, false),
             tool("project_list", "List registered Se projects, optionally by group or name. Returns only host-authorized metadata.", &[], projects, true, false),
             tool("project_get", "Read a registered project's metadata by its stable projectId, not a memory namespace.", &["projectId"], vec![("projectId",text())], true, false),
+            tool("project_import", "Import an existing host directory into Se's project registry (optionally into a group). Requires explicit workspace project-write grant. Never exposes secrets.", &["path"], vec![("path", text()), ("name", text()), ("groupId", text()), ("activate", flag())], false, false),
+            tool("project_remove", "Remove a registered project from Se's project registry and groups without touching any files on disk. Requires explicit workspace project-write grant.", &["projectId"], vec![("projectId", text())], false, true),
+            tool("terminal_open", "Open a new interactive shell terminal in an authorized Se project or directory (and optionally focus the desktop Se window). Requires explicit workspace terminal-open grant; never accepts commands to execute.", &[], vec![("projectId", text()), ("cwd", text()), ("title", text()), ("focusWindow", flag())], false, false),
         ];
     }
     if provider != "ssh" {
@@ -201,8 +204,8 @@ mod tests {
     }
 
     #[test]
-    fn schemas_have_exactly_three_workspace_and_thirteen_ssh_operations() {
-        assert_eq!(host_tools("workspace").len(), 3);
+    fn schemas_have_exactly_six_workspace_and_thirteen_ssh_operations() {
+        assert_eq!(host_tools("workspace").len(), 6);
         assert_eq!(host_tools("ssh").len(), 13);
         assert!(host_tools("unknown").is_empty());
         for provider in ["workspace", "ssh"] {
