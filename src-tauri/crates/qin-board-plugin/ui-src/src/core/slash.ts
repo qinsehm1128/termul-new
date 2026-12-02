@@ -203,8 +203,47 @@ function parseDispatcherPermissionBlock(trimmed: string): DraftBlock | null {
   }
 }
 
+const WINDOW_OUTCOME_LABEL: Record<string, string> = {
+  completed: '完成',
+  failed: '失败',
+  error: '出错',
+  cancelled: '已取消',
+  interrupted: '已中断',
+  timeout: '超时'
+}
+
+/**
+ * `[window-turn-complete] <name> [session:<id>] · outcome=<x> · turn=<n>` followed by
+ * `Task:` / `Inspect:` lines: a peer window finished a turn and woke this session.
+ */
+function parseWindowTurnBlock(trimmed: string): DraftBlock | null {
+  const lines = trimmed.split('\n')
+  const head = /^\[window-turn-([a-z_-]+)\]\s*(.*)$/.exec(lines[0]?.trim() || '')
+  if (!head) return null
+  const event = head[1]
+  const rest = head[2]
+  const name = (/^([^\s[·]+)/.exec(rest)?.[1] || '').trim()
+  const outcome = /outcome=([\w-]+)/.exec(rest)?.[1] || ''
+  const turn = /turn=(\d+)/.exec(rest)?.[1] || ''
+  const body = lines.slice(1).map((l) => l.trim()).filter(Boolean)
+  const task = body.find((l) => /^Task:/i.test(l))?.replace(/^Task:\s*/i, '') || ''
+  const outcomeText = WINDOW_OUTCOME_LABEL[outcome] || outcome || event
+  return {
+    kind: 'data',
+    subtype: 'workspace',
+    label: `窗口回合${outcomeText}${name ? ` · ${name}` : ''}`,
+    summary: oneLine(task || rest, 78),
+    badge: turn ? `turn ${turn}` : outcomeText,
+    meta: '',
+    detail: trimmed,
+    open: false
+  }
+}
+
 function parsePeerOrTeammate(segment: string): DraftBlock | null {
   const trimmed = segment.trim()
+  const win = parseWindowTurnBlock(trimmed)
+  if (win) return win
   const bg = parseBackgroundTaskBlock(trimmed)
   if (bg) return bg
   const disp = parseDispatcherPermissionBlock(trimmed)
@@ -318,7 +357,9 @@ export function extractMessageBlocks(role: string, rawText: string): DraftBlock[
 
     const segments = rest
       .trim()
-      .split(/(?=\[\d{4}-\d{2}-\d{2}T[\d:.+\-Z]+\]\s*\[(?:workspace|teammate):|\n\[teammate-complete\])/)
+      .split(
+        /(?=\[\d{4}-\d{2}-\d{2}T[\d:.+\-Z]+\]\s*\[(?:workspace|teammate):|\n\[teammate-complete\]|\n\[window-turn-[a-z_-]+\])/
+      )
     for (const seg of segments) {
       const clean = seg.trim().replace(USER_TS_PREFIX, '').trim()
       if (!clean) continue

@@ -732,3 +732,32 @@ describe('file references in chat', () => {
     expect(md).toBe('# T\n\n## 用户\n\nhi\n\n## 助手\n\nhello\n')
   })
 })
+
+describe('window turn notices', () => {
+  it('folds [window-turn-complete] injections into a card instead of a user bubble', () => {
+    const raw = [
+      '[window-turn-complete] orangutan [session:session_orangutan_1795232402055_4a5bbec9a74f0a19] · outcome=completed · turn=386',
+      'Task: 用户要求你在 `/Users/qs/project/me/cea-jcode` 仓库中完整根治三个模型调度缺陷',
+      'Inspect: observe(observeAction="status", observeView="turns", targets=["session:session_orangutan_1795232402055_4a5bbec9a74f0a19"], turn=386)'
+    ].join('\n')
+    const blocks = extractMessageBlocks('user', raw)
+    expect(blocks).toHaveLength(1)
+    expect(blocks[0]).toMatchObject({
+      kind: 'data',
+      subtype: 'workspace',
+      label: '窗口回合完成 · orangutan',
+      badge: 'turn 386',
+      detail: raw
+    })
+    expect((blocks[0] as any).summary).toContain('完整根治')
+  })
+
+  it('splits a user message followed by a window notice', () => {
+    const blocks = extractMessageBlocks(
+      'user',
+      '继续\n[window-turn-complete] ape [session:s1] · outcome=failed · turn=2\nTask: x'
+    )
+    expect(blocks.map((b) => b.kind)).toEqual(['user', 'data'])
+    expect((blocks[1] as any).label).toBe('窗口回合失败 · ape')
+  })
+})
