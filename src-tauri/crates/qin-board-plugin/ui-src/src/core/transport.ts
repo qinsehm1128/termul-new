@@ -67,6 +67,8 @@ export interface Transport {
   closeChan: (chan: string) => void
   send: (chan: string, frame: Record<string, unknown>) => boolean
   listSlash: (workingDir?: string | null) => Promise<{ skills: SlashCatalogItem[]; commands: SlashCatalogItem[] }>
+  /** Read-only side-panel request (`list_dir`, `read_file`, `search_files`, `git_status`, `git_diff`). */
+  files: (method: string, params: Record<string, unknown>, timeoutMs?: number) => Promise<any>
   dispose: () => void
 }
 
@@ -146,6 +148,11 @@ export function createTransport(deps: {
     { resolve: (v: { skills: SlashCatalogItem[]; commands: SlashCatalogItem[] }) => void; timer: number }
   >()
   let slashSeq = 0
+  const fileWaiters = new Map<
+    string,
+    { resolve: (v: any) => void; reject: (e: any) => void; timer: number }
+  >()
+  let fileSeq = 0
 
   const emit = (kind: keyof typeof listeners, ...args: any[]) => {
     listeners[kind].forEach((fn) => {
@@ -234,6 +241,12 @@ export function createTransport(deps: {
     sList.forEach((w) => {
       window.clearTimeout(w.timer)
       w.resolve({ skills: [], commands: [] })
+    })
+    const fList = Array.from(fileWaiters.values())
+    fileWaiters.clear()
+    fList.forEach((w) => {
+      window.clearTimeout(w.timer)
+      w.reject(Object.assign(new Error(reason), { code: 'not_connected' }))
     })
     const list = Array.from(chans.entries())
     chans.clear()
@@ -332,7 +345,8 @@ export function createTransport(deps: {
       case 'frame':
         emit('frame', msg.chan, msg.frame)
         break
-      case 'slash': {
+      case 'slash':
+      case 'slash_items': {
         const w = slashWaiters.get(msg.id)
         if (!w) return
         slashWaiters.delete(msg.id)
@@ -341,6 +355,15 @@ export function createTransport(deps: {
           skills: Array.isArray(msg.skills) ? msg.skills : [],
           commands: Array.isArray(msg.commands) ? msg.commands : []
         })
+        break
+      }
+      case 'files_result': {
+        const w = fileWaiters.get(msg.id)
+        if (!w) return
+        fileWaiters.delete(msg.id)
+        window.clearTimeout(w.timer)
+        if (msg.ok) w.resolve(msg.result)
+        else w.reject(Object.assign(new Error(msg.error || '请求失败'), { code: 'files_error' }))
         break
       }
       default:
@@ -486,6 +509,25 @@ export function createTransport(deps: {
     })
   }
 
+  function files(method: string, params: Record<string, unknown>, timeoutMs = 20000): Promise<any> {
+    if (state !== 'open') {
+      return Promise.reject(Object.assign(new Error('服务未连接'), { code: 'not_connected' }))
+    }
+    const id = `files_${++fileSeq}`
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        fileWaiters.delete(id)
+        reject(Object.assign(new Error('请求超时'), { code: 'timeout' }))
+      }, timeoutMs)
+      fileWaiters.set(id, { resolve, reject, timer })
+      if (!rawSend({ op: 'files', id, method, params })) {
+        fileWaiters.delete(id)
+        window.clearTimeout(timer)
+        reject(Object.assign(new Error('服务未连接'), { code: 'not_connected' }))
+      }
+    })
+  }
+
   return {
     get state() {
       return state
@@ -511,6 +553,7 @@ export function createTransport(deps: {
     closeChan,
     send: (chan, frame) => rawSend({ op: 'send', chan, frame }),
     listSlash,
+    files,
     dispose: () => {
       gen += 1
       setState('disposed')

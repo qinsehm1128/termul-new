@@ -91,7 +91,12 @@ export interface BoardPrefs {
   filter: 'active' | 'all'
   todoOpen: boolean
   commander: CommanderConfig
+  panelTab: 'todo' | 'files' | 'changes'
+  panelWidth: number
+  chatWidth: ChatWidth
 }
+
+export type ChatWidth = 'normal' | 'wide' | 'full'
 
 export interface SlashCatalogItem {
   kind: 'command' | 'skill'

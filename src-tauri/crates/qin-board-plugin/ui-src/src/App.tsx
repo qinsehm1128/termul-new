@@ -11,6 +11,7 @@ import {
   shouldKeepHeadlessOnDetach
 } from '@qb/core/board-model'
 import { createChatModel, type ChatModel, type ChatState } from '@qb/core/chat-model'
+import { createFilesApi, type FilesApi } from '@qb/core/files'
 import { createRefresher, type Refresher } from '@qb/core/refresh'
 import { createTransport, type Transport } from '@qb/core/transport'
 import type {
@@ -31,6 +32,7 @@ import { cn, errorMessage, relTime } from '@qb/core/utils'
 import { BoardView } from './components/BoardView'
 import { ChatView } from './components/ChatView'
 import { CommanderSettingsDialog } from './components/CommanderSettingsDialog'
+import { PANEL_MAX_WIDTH, PANEL_MIN_WIDTH } from './components/SidePanel'
 
 const PREFS_KEY = 'qin-board.prefs'
 const BOARD_PERIOD_MS = 10000
@@ -47,6 +49,13 @@ function isMobileViewport(): boolean {
   return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
     ? window.matchMedia('(max-width: 767px)').matches
     : false
+}
+
+const DEFAULT_PANEL_WIDTH = 320
+
+function clampPanelWidth(raw: unknown): number {
+  const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw) : DEFAULT_PANEL_WIDTH
+  return Math.max(PANEL_MIN_WIDTH, Math.min(PANEL_MAX_WIDTH, n))
 }
 
 export function App() {
@@ -68,7 +77,10 @@ export function App() {
     dir: null,
     filter: 'all',
     todoOpen: !isMobileViewport(),
-    commander: { ...DEFAULT_COMMANDER_CONFIG }
+    commander: { ...DEFAULT_COMMANDER_CONFIG },
+    panelTab: 'todo',
+    panelWidth: DEFAULT_PANEL_WIDTH,
+    chatWidth: 'normal'
   })
   const [commanderLaunching, setCommanderLaunching] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -91,7 +103,10 @@ export function App() {
   const [todos, setTodos] = useState<TodoItem[] | null>(null)
   const [todoError, setTodoError] = useState<string | null>(null)
   const [canUndoRewind, setCanUndoRewind] = useState(false)
-  const [composerDraft, setComposerDraft] = useState<{ seq: number; text: string } | null>(null)
+  const [composerDraft, setComposerDraft] = useState<{ seq: number; text: string; append?: boolean } | null>(null)
+  const [filesApi, setFilesApi] = useState<FilesApi | null>(null)
+  // Bumped after every finished turn so the file tree and git changes refresh.
+  const [fsRev, setFsRev] = useState(0)
   const draftSeqRef = useRef(0)
 
   // Mutable refs for async callbacks
@@ -155,7 +170,10 @@ export function App() {
               dir: prefsRef.current.dir,
               filter: prefsRef.current.filter,
               todoOpen: prefsRef.current.todoOpen,
-              commander: prefsRef.current.commander
+              commander: prefsRef.current.commander,
+              panelTab: prefsRef.current.panelTab,
+              panelWidth: prefsRef.current.panelWidth,
+              chatWidth: prefsRef.current.chatWidth
             },
             expectedRevision: prefsRevRef.current
           })
@@ -370,6 +388,7 @@ export function App() {
         }
         if (frame && (frame.ev === 'turn_done' || frame.ev === 'interrupted')) {
           void todoRefresherRef.current?.trigger('turn')
+          setFsRev((n) => n + 1)
         }
         if (frame && frame.ev === 'session_close_requested') {
           setLinkState('error')
@@ -564,6 +583,7 @@ export function App() {
     const api = createApi(transport)
     transportRef.current = transport
     apiRef.current = api
+    setFilesApi(createFilesApi(transport))
 
     const boardRefresher = createRefresher({
       intervalMs: BOARD_PERIOD_MS,
@@ -676,7 +696,10 @@ export function App() {
             dir: typeof v.dir === 'string' || v.dir === null ? (v.dir as string | null) : null,
             filter: v.filter === 'active' || v.filter === 'all' ? v.filter : 'all',
             todoOpen: typeof v.todoOpen === 'boolean' ? v.todoOpen : !isMobileViewport(),
-            commander: normalizeCommanderConfig(v.commander)
+            commander: normalizeCommanderConfig(v.commander),
+            panelTab: v.panelTab === 'files' || v.panelTab === 'changes' ? v.panelTab : 'todo',
+            panelWidth: clampPanelWidth(v.panelWidth),
+            chatWidth: v.chatWidth === 'wide' || v.chatWidth === 'full' ? v.chatWidth : 'normal'
           }
           prefsRef.current = loaded
           setPrefs(loaded)
@@ -777,6 +800,11 @@ export function App() {
   const restoreDraft = useCallback((text: string) => {
     draftSeqRef.current += 1
     setComposerDraft({ seq: draftSeqRef.current, text })
+  }, [])
+
+  const appendDraft = useCallback((text: string) => {
+    draftSeqRef.current += 1
+    setComposerDraft({ seq: draftSeqRef.current, text, append: true })
   }, [])
 
   const handleSend = useCallback(
@@ -1262,8 +1290,17 @@ export function App() {
           todos={todos}
           todoError={todoError}
           todoOpen={prefs.todoOpen}
+          panelTab={prefs.panelTab}
+          panelWidth={prefs.panelWidth}
+          chatWidth={prefs.chatWidth}
+          filesApi={filesApi}
+          fsRev={fsRev}
           parentSession={parentSession}
           onToggleTodo={() => savePrefs({ ...prefs, todoOpen: !prefs.todoOpen })}
+          onPanelTab={(panelTab) => savePrefs({ ...prefsRef.current, panelTab, todoOpen: true })}
+          onPanelWidth={(w) => savePrefs({ ...prefsRef.current, panelWidth: clampPanelWidth(w) })}
+          onChatWidth={(chatWidth) => savePrefs({ ...prefsRef.current, chatWidth })}
+          onReferencePath={(path) => appendDraft(`\`${path}\` `)}
           onOpenParent={openSession}
           onOpenCommanderSettings={() => {
             void refreshCatalogModels()

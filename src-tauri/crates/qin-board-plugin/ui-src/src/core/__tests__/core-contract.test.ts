@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../api'
+import { createFilesApi, parseFileRef, relativeToRoot } from '../files'
+import { transcriptMarkdown } from '../../components/ChatView'
 import {
   buildModel,
   DEFAULT_COMMANDER_CONFIG,
@@ -657,5 +659,76 @@ describe('qin-board protocol fixes: send_message, rewind, states, and background
     // Answering from another window (TUI) completes the ask tool and clears the card automatically.
     model.apply({ ev: 'tool_done', call_id: 'call-ask-1', name: 'ask', output: 'prod' })
     expect(model.snapshot().asks).toHaveLength(0)
+  })
+})
+
+describe('side panel files transport', () => {
+  beforeEach(() => {
+    MockWebSocket.instances = []
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('routes files requests by id and surfaces sidecar errors', async () => {
+    const { transport, sock } = await openTransport()
+    const api = createFilesApi(transport)
+
+    const listP = api.listDir('/repo', 'src')
+    const listReq = sock.sent.find((m) => m.op === 'files' && m.method === 'list_dir')
+    expect(listReq).toMatchObject({ op: 'files', method: 'list_dir', params: { root: '/repo', path: 'src' } })
+
+    const readP = api.readFile('/repo', '.env')
+    const readReq = sock.sent.find((m) => m.op === 'files' && m.method === 'read_file')
+    expect(readReq.id).not.toBe(listReq.id)
+
+    sock.emit({ op: 'files_result', id: readReq.id, ok: false, error: '该文件可能包含凭据，已拒绝读取' })
+    sock.emit({ op: 'files_result', id: listReq.id, ok: true, result: { path: 'src', entries: [], truncated: false } })
+    await expect(listP).resolves.toEqual({ path: 'src', entries: [], truncated: false })
+    await expect(readP).rejects.toThrow('凭据')
+  })
+
+  it('rejects pending files requests when the socket dies', async () => {
+    const { transport, sock } = await openTransport()
+    const p = createFilesApi(transport).gitStatus('/repo')
+    sock.kill()
+    await expect(p).rejects.toMatchObject({ code: 'not_connected' })
+  })
+
+  it('accepts the sidecar slash_items reply', async () => {
+    const { transport, sock } = await openTransport()
+    const p = transport.listSlash('/repo')
+    const req = sock.sent.find((m) => m.op === 'slash')
+    sock.emit({ op: 'slash_items', id: req.id, skills: [{ kind: 'skill', name: 'x' }], commands: [] })
+    await expect(p).resolves.toEqual({ skills: [{ kind: 'skill', name: 'x' }], commands: [] })
+  })
+})
+
+describe('file references in chat', () => {
+  it('recognises workspace paths with optional line numbers', () => {
+    expect(parseFileRef('src/App.tsx')).toEqual({ path: 'src/App.tsx', line: null })
+    expect(parseFileRef('src/core/api.ts:42')).toEqual({ path: 'src/core/api.ts', line: 42 })
+    expect(parseFileRef('/abs/x/main.rs:10:3')).toEqual({ path: '/abs/x/main.rs', line: 10 })
+    expect(parseFileRef('README.md')).toEqual({ path: 'README.md', line: null })
+    for (const notPath of ['npm run build', 'https://a.dev/x.ts', 'useState', 'cargo test', 'src/', 'a.b.c()']) {
+      expect(parseFileRef(notPath)).toBeNull()
+    }
+  })
+
+  it('maps absolute paths under the session root to relative ones', () => {
+    expect(relativeToRoot('/repo', '/repo/src/a.ts')).toBe('src/a.ts')
+    expect(relativeToRoot('/repo/', './src/a.ts')).toBe('src/a.ts')
+    expect(relativeToRoot('/repo', '/other/a.ts')).toBe('/other/a.ts')
+  })
+
+  it('exports user and assistant turns as Markdown', () => {
+    const md = transcriptMarkdown('T', [
+      { id: 1, rev: 1, kind: 'user', text: 'hi' },
+      { id: 2, rev: 1, kind: 'notice', text: 'x', tone: 'info' },
+      { id: 3, rev: 1, kind: 'assistant', text: 'hello', streaming: false }
+    ])
+    expect(md).toBe('# T\n\n## 用户\n\nhi\n\n## 助手\n\nhello\n')
   })
 })

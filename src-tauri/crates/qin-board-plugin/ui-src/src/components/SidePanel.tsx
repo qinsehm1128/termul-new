@@ -1,0 +1,733 @@
+import {
+  Check,
+  CheckCircle2,
+  ChevronRight,
+  Circle,
+  Copy,
+  File,
+  FileText,
+  Folder,
+  FolderOpen,
+  FolderTree,
+  GitBranch,
+  GitCompare,
+  ListTodo,
+  Loader2,
+  Lock,
+  MessageSquarePlus,
+  RefreshCw,
+  Search,
+  X,
+  XCircle
+} from 'lucide-react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  type DirEntry,
+  type FilePreview,
+  type FilesApi,
+  type GitDiff,
+  type GitFile,
+  type GitStatus,
+  type SearchHit,
+  formatBytes
+} from '@qb/core/files'
+import type { TodoItem } from '@qb/core/types'
+import { cn, errorMessage } from '@qb/core/utils'
+import { MarkdownRenderer } from './ai/MarkdownRenderer'
+
+export type PanelTab = 'todo' | 'files' | 'changes'
+
+export interface PreviewTarget {
+  path: string
+  line?: number | null
+  mode: 'file' | 'diff'
+}
+
+export const PANEL_MIN_WIDTH = 240
+export const PANEL_MAX_WIDTH = 760
+
+const TODO_ORDER: Record<string, number> = { in_progress: 0, pending: 1, completed: 2, cancelled: 3 }
+
+const GIT_TONE: Record<string, { letter: string; className: string }> = {
+  modified: { letter: 'M', className: 'text-[var(--qb-wait)]' },
+  added: { letter: 'A', className: 'text-[var(--qb-run)]' },
+  untracked: { letter: 'U', className: 'text-[var(--qb-run)]' },
+  deleted: { letter: 'D', className: 'text-destructive' },
+  renamed: { letter: 'R', className: 'text-primary' },
+  conflict: { letter: '!', className: 'text-destructive' }
+}
+
+function TodoTab({ todos, error }: { todos: TodoItem[] | null; error: string | null }) {
+  const sorted = useMemo(
+    () => (todos || []).slice().sort((a, b) => (TODO_ORDER[a.status] ?? 9) - (TODO_ORDER[b.status] ?? 9)),
+    [todos]
+  )
+  const done = sorted.filter((t) => t.status === 'completed').length
+  const total = sorted.length
+  const pct = total > 0 ? Math.round((done / total) * 100) : 0
+  if (error) return <div className="p-3 text-[12px] text-destructive">{error}</div>
+  if (!total) return <div className="py-10 text-center text-[12px] text-muted-foreground">暂无任务项</div>
+  return (
+    <div className="space-y-2.5 p-3">
+      <div className="flex items-center gap-2">
+        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-secondary">
+          <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${pct}%` }} />
+        </div>
+        <span className="font-mono text-[11px] text-muted-foreground">
+          {done}/{total}
+        </span>
+      </div>
+      <ol className="space-y-2">
+        {sorted.map((t, idx) => (
+          <li
+            key={t.id || idx}
+            className={cn(
+              'flex items-start gap-2 rounded-lg border border-border/50 bg-background/40 px-2.5 py-2 text-[12px] leading-snug',
+              t.status === 'completed' && 'opacity-65 line-through',
+              t.status === 'in_progress' && 'border-primary/45 bg-primary/5'
+            )}
+          >
+            {t.status === 'in_progress' ? (
+              <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-[var(--qb-run)]" />
+            ) : t.status === 'completed' ? (
+              <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-primary" />
+            ) : t.status === 'cancelled' ? (
+              <XCircle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+            ) : (
+              <Circle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+            )}
+            <span className="min-w-0 flex-1 break-words">{t.content}</span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  )
+}
+
+type DirState = { entries: DirEntry[] | null; error: string | null; truncated: boolean }
+
+function FilesTab({
+  root,
+  api,
+  onOpen,
+  refreshKey
+}: {
+  root: string
+  api: FilesApi
+  onOpen: (target: PreviewTarget) => void
+  refreshKey: number
+}) {
+  const [dirs, setDirs] = useState<Record<string, DirState>>({})
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({ '': true })
+  const [query, setQuery] = useState('')
+  const [hits, setHits] = useState<{ q: string; results: SearchHit[]; truncated: boolean; error: string | null } | null>(
+    null
+  )
+  const [searching, setSearching] = useState(false)
+
+  const load = useCallback(
+    async (path: string) => {
+      try {
+        const res = await api.listDir(root, path)
+        setDirs((prev) => ({ ...prev, [path]: { entries: res.entries, error: null, truncated: res.truncated } }))
+      } catch (error) {
+        setDirs((prev) => ({ ...prev, [path]: { entries: null, error: errorMessage(error), truncated: false } }))
+      }
+    },
+    [api, root]
+  )
+
+  // Reset the tree when the session's working directory changes.
+  useEffect(() => {
+    setDirs({})
+    setExpanded({ '': true })
+    setHits(null)
+    setQuery('')
+  }, [root])
+
+  // Refresh every expanded directory after a turn finishes or on manual refresh.
+  const expandedRef = useRef(expanded)
+  expandedRef.current = expanded
+  useEffect(() => {
+    Object.keys(expandedRef.current)
+      .filter((p) => expandedRef.current[p])
+      .forEach((p) => void load(p))
+  }, [load, refreshKey])
+
+  useEffect(() => {
+    const q = query.trim()
+    if (!q) {
+      setHits(null)
+      setSearching(false)
+      return
+    }
+    setSearching(true)
+    let cancelled = false
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api.searchFiles(root, q)
+        if (!cancelled) setHits({ q, results: res.results, truncated: res.truncated, error: null })
+      } catch (error) {
+        if (!cancelled) setHits({ q, results: [], truncated: false, error: errorMessage(error) })
+      } finally {
+        if (!cancelled) setSearching(false)
+      }
+    }, 250)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [api, root, query])
+
+  const toggle = (entry: DirEntry) => {
+    const next = !expanded[entry.path]
+    setExpanded((prev) => ({ ...prev, [entry.path]: next }))
+    if (next && !dirs[entry.path]) void load(entry.path)
+  }
+
+  const renderDir = (path: string, depth: number): React.ReactNode => {
+    const state = dirs[path]
+    if (!state) {
+      return (
+        <div className="flex items-center gap-1.5 py-1 text-[11.5px] text-muted-foreground" style={{ paddingLeft: depth * 12 + 8 }}>
+          <Loader2 className="size-3 animate-spin" />
+        </div>
+      )
+    }
+    if (state.error) {
+      return (
+        <div className="py-1 text-[11.5px] text-destructive" style={{ paddingLeft: depth * 12 + 8 }}>
+          {state.error}
+        </div>
+      )
+    }
+    return (
+      <>
+        {state.entries!.map((entry) => (
+          <React.Fragment key={entry.path}>
+            <button
+              type="button"
+              disabled={entry.locked}
+              onClick={() => (entry.dir ? toggle(entry) : onOpen({ path: entry.path, mode: 'file' }))}
+              title={entry.locked ? '可能包含凭据，不可预览' : entry.path}
+              className={cn(
+                'flex w-full items-center gap-1.5 rounded-md py-[3px] pr-2 text-left text-[12px] transition-colors hover:bg-secondary/70',
+                entry.locked && 'cursor-not-allowed opacity-50 hover:bg-transparent'
+              )}
+              style={{ paddingLeft: depth * 12 + 6 }}
+            >
+              {entry.dir ? (
+                <ChevronRight
+                  className={cn('size-3 shrink-0 text-muted-foreground transition-transform', expanded[entry.path] && 'rotate-90')}
+                />
+              ) : (
+                <span className="size-3 shrink-0" />
+              )}
+              {entry.dir ? (
+                expanded[entry.path] ? (
+                  <FolderOpen className="size-3.5 shrink-0 text-primary/80" />
+                ) : (
+                  <Folder className="size-3.5 shrink-0 text-primary/80" />
+                )
+              ) : entry.locked ? (
+                <Lock className="size-3.5 shrink-0 text-muted-foreground" />
+              ) : (
+                <File className="size-3.5 shrink-0 text-muted-foreground" />
+              )}
+              <span className="min-w-0 flex-1 truncate">{entry.name}</span>
+            </button>
+            {entry.dir && expanded[entry.path] ? renderDir(entry.path, depth + 1) : null}
+          </React.Fragment>
+        ))}
+        {state.truncated ? (
+          <div className="py-1 text-[11px] text-muted-foreground" style={{ paddingLeft: depth * 12 + 8 }}>
+            …
+          </div>
+        ) : null}
+      </>
+    )
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="relative shrink-0 px-3 pt-2.5 pb-2">
+        <Search className="pointer-events-none absolute left-5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="查找文件"
+          aria-label="查找文件"
+          className="h-7 w-full rounded-lg border border-border/70 bg-background/60 pl-8 pr-2.5 text-[12px] outline-none placeholder:text-muted-foreground focus:border-primary/60"
+        />
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3">
+        {query.trim() ? (
+          searching && !hits ? (
+            <div className="flex justify-center py-6">
+              <Loader2 className="size-4 animate-spin text-muted-foreground" />
+            </div>
+          ) : hits?.error ? (
+            <div className="p-2 text-[12px] text-destructive">{hits.error}</div>
+          ) : hits && hits.results.length === 0 ? (
+            <div className="py-8 text-center text-[12px] text-muted-foreground">无匹配文件</div>
+          ) : (
+            hits?.results.map((hit) => (
+              <button
+                key={hit.path}
+                type="button"
+                onClick={() => (hit.dir ? setQuery(hit.path + '/') : onOpen({ path: hit.path, mode: 'file' }))}
+                className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[12px] hover:bg-secondary/70"
+                title={hit.path}
+              >
+                {hit.dir ? (
+                  <Folder className="size-3.5 shrink-0 text-primary/80" />
+                ) : (
+                  <File className="size-3.5 shrink-0 text-muted-foreground" />
+                )}
+                <span className="shrink-0">{hit.path.split('/').pop()}</span>
+                <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">{hit.path}</span>
+              </button>
+            ))
+          )
+        ) : (
+          renderDir('', 0)
+        )}
+      </div>
+    </div>
+  )
+}
+
+function ChangesTab({
+  root,
+  api,
+  onOpen,
+  refreshKey
+}: {
+  root: string
+  api: FilesApi
+  onOpen: (target: PreviewTarget) => void
+  refreshKey: number
+}) {
+  const [status, setStatus] = useState<GitStatus | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    api
+      .gitStatus(root)
+      .then((res) => {
+        if (cancelled) return
+        setStatus(res)
+        setError(null)
+      })
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [api, root, refreshKey])
+
+  if (error) return <div className="p-3 text-[12px] text-destructive">{error}</div>
+  if (!status) {
+    return (
+      <div className="flex justify-center py-8">
+        <Loader2 className="size-4 animate-spin text-muted-foreground" />
+      </div>
+    )
+  }
+  if (!status.repo) return <div className="py-10 text-center text-[12px] text-muted-foreground">不是 Git 仓库</div>
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      {status.branch ? (
+        <div className="flex shrink-0 items-center gap-1.5 border-b border-border/40 px-3.5 py-2 font-mono text-[11px] text-muted-foreground">
+          <GitBranch className="size-3.5 shrink-0" />
+          <span className="truncate" title={status.branch}>
+            {status.branch}
+          </span>
+        </div>
+      ) : null}
+      <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+        {status.files.length === 0 ? (
+          <div className="py-10 text-center text-[12px] text-muted-foreground">工作区无改动</div>
+        ) : (
+          status.files.map((f: GitFile) => {
+            const tone = GIT_TONE[f.status] || GIT_TONE.modified
+            const name = f.path.split('/').pop() || f.path
+            const dir = f.path.slice(0, f.path.length - name.length).replace(/\/$/, '')
+            return (
+              <button
+                key={f.path}
+                type="button"
+                disabled={f.locked}
+                onClick={() => onOpen({ path: f.path, mode: f.status === 'untracked' ? 'file' : 'diff' })}
+                title={f.locked ? '可能包含凭据，不可预览' : f.path}
+                className={cn(
+                  'flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[12px] hover:bg-secondary/70',
+                  f.locked && 'cursor-not-allowed opacity-50'
+                )}
+              >
+                <span className={cn('w-3 shrink-0 text-center font-mono text-[11px] font-bold', tone.className)}>
+                  {tone.letter}
+                </span>
+                <span className={cn('shrink-0', f.status === 'deleted' && 'line-through')}>{name}</span>
+                <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">{dir}</span>
+              </button>
+            )
+          })
+        )}
+      </div>
+    </div>
+  )
+}
+
+export function SidePanel({
+  tab,
+  width,
+  root,
+  api,
+  todos,
+  todoError,
+  activeTodoCount,
+  refreshKey,
+  onTab,
+  onResize,
+  onClose,
+  onOpen
+}: {
+  tab: PanelTab
+  width: number
+  root: string | null
+  api: FilesApi | null
+  todos: TodoItem[] | null
+  todoError: string | null
+  activeTodoCount: number
+  refreshKey: number
+  onTab: (tab: PanelTab) => void
+  onResize: (width: number, done: boolean) => void
+  onClose: () => void
+  onOpen: (target: PreviewTarget) => void
+}) {
+  const [localRefresh, setLocalRefresh] = useState(0)
+  const key = refreshKey + localRefresh
+  const dragRef = useRef<{ startX: number; startW: number } | null>(null)
+
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    dragRef.current = { startX: e.clientX, startW: width }
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+  const widthFor = (clientX: number) => {
+    const d = dragRef.current!
+    const max = Math.min(PANEL_MAX_WIDTH, Math.round(window.innerWidth * 0.7))
+    return Math.max(PANEL_MIN_WIDTH, Math.min(max, d.startW + (d.startX - clientX)))
+  }
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current) onResize(widthFor(e.clientX), false)
+  }
+  const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current) return
+    onResize(widthFor(e.clientX), true)
+    dragRef.current = null
+  }
+
+  const tabs: Array<{ id: PanelTab; label: string; icon: React.ReactNode; badge?: number }> = [
+    { id: 'todo', label: 'Todo', icon: <ListTodo className="size-3.5" />, badge: activeTodoCount },
+    { id: 'files', label: '文件', icon: <FolderTree className="size-3.5" /> },
+    { id: 'changes', label: '变更', icon: <GitCompare className="size-3.5" /> }
+  ]
+
+  return (
+    <aside
+      aria-label="会话侧栏"
+      className="fixed inset-y-0 right-0 z-40 flex w-[min(90vw,360px)] shrink-0 flex-col border-l border-border/60 bg-card shadow-2xl md:relative md:inset-auto md:z-auto md:w-[var(--qb-panel-w)] md:shadow-none"
+      style={{ '--qb-panel-w': `${width}px` } as React.CSSProperties}
+    >
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整侧栏宽度"
+        title="拖动调整宽度，双击恢复默认"
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerUp}
+        onDoubleClick={() => onResize(320, true)}
+        className="absolute inset-y-0 -left-1 z-10 hidden w-2 cursor-col-resize touch-none md:block [&:hover>span]:bg-primary/60"
+      >
+        <span className="absolute inset-y-0 left-[3px] w-[2px] transition-colors" />
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1 border-b border-border/50 px-2 py-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-0.5" role="tablist">
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={tab === t.id}
+              onClick={() => onTab(t.id)}
+              className={cn(
+                'inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] transition-colors',
+                tab === t.id ? 'bg-secondary font-medium text-foreground' : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              {t.icon}
+              <span>{t.label}</span>
+              {t.badge ? (
+                <span className="rounded-full bg-primary/20 px-1.5 font-mono text-[10px] text-primary">{t.badge}</span>
+              ) : null}
+            </button>
+          ))}
+        </div>
+        {tab !== 'todo' ? (
+          <button
+            type="button"
+            onClick={() => setLocalRefresh((n) => n + 1)}
+            className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
+            title="刷新"
+            aria-label="刷新"
+          >
+            <RefreshCw className="size-3.5" />
+          </button>
+        ) : null}
+        <button
+          type="button"
+          onClick={onClose}
+          className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
+          title="收起侧栏"
+          aria-label="收起侧栏"
+        >
+          <X className="size-3.5" />
+        </button>
+      </div>
+
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        {tab === 'todo' ? (
+          <TodoTab todos={todos} error={todoError} />
+        ) : !root || !api ? (
+          <div className="py-10 text-center text-[12px] text-muted-foreground">会话没有工作目录</div>
+        ) : tab === 'files' ? (
+          <FilesTab root={root} api={api} onOpen={onOpen} refreshKey={key} />
+        ) : (
+          <ChangesTab root={root} api={api} onOpen={onOpen} refreshKey={key} />
+        )}
+      </div>
+    </aside>
+  )
+}
+
+const LINE_PX = 18
+
+function TextView({ content, line }: { content: string; line?: number | null }) {
+  const ref = useRef<HTMLDivElement | null>(null)
+  const lines = useMemo(() => content.replace(/\n$/, '').split('\n'), [content])
+  useEffect(() => {
+    if (line && ref.current) ref.current.scrollTop = Math.max(0, (line - 6) * LINE_PX)
+  }, [line, content])
+  const gutter = useMemo(() => lines.map((_, i) => i + 1).join('\n'), [lines])
+  return (
+    <div ref={ref} className="min-h-0 flex-1 overflow-auto">
+      <div className="relative flex min-w-max font-mono text-[12px]" style={{ lineHeight: `${LINE_PX}px` }}>
+        {line ? (
+          <div
+            className="pointer-events-none absolute inset-x-0 bg-primary/15"
+            style={{ top: 8 + (line - 1) * LINE_PX, height: LINE_PX }}
+          />
+        ) : null}
+        <pre className="sticky left-0 shrink-0 select-none border-r border-border/40 bg-card px-2.5 py-2 text-right text-muted-foreground/70">
+          {gutter}
+        </pre>
+        <pre className="px-3 py-2 text-foreground">{content}</pre>
+      </div>
+    </div>
+  )
+}
+
+function DiffView({ diff }: { diff: string }) {
+  const lines = useMemo(() => diff.replace(/\n$/, '').split('\n'), [diff])
+  return (
+    <div className="min-h-0 flex-1 overflow-auto">
+      <pre className="min-w-max py-2 font-mono text-[12px] leading-[18px]">
+        {lines.map((l, i) => (
+          <div
+            key={i}
+            className={cn(
+              'px-3',
+              l.startsWith('+') && !l.startsWith('+++') && 'bg-[color-mix(in_srgb,var(--qb-run)_14%,transparent)] text-foreground',
+              l.startsWith('-') && !l.startsWith('---') && 'bg-[color-mix(in_srgb,var(--qb-danger)_14%,transparent)] text-foreground',
+              l.startsWith('@@') && 'bg-primary/8 text-primary',
+              /^(diff |index |\+\+\+|---|new file|deleted file|similarity|rename )/.test(l) && 'text-muted-foreground'
+            )}
+          >
+            {l || ' '}
+          </div>
+        ))}
+      </pre>
+    </div>
+  )
+}
+
+export function FilePreviewSheet({
+  target,
+  root,
+  api,
+  onClose,
+  onReference,
+  onSwitch
+}: {
+  target: PreviewTarget
+  root: string | null
+  api: FilesApi | null
+  onClose: () => void
+  onReference: (path: string) => void
+  onSwitch: (target: PreviewTarget) => void
+}) {
+  const [file, setFile] = useState<FilePreview | null>(null)
+  const [diff, setDiff] = useState<GitDiff | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [rendered, setRendered] = useState(true)
+  const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    if (!root || !api) {
+      setError('会话没有工作目录')
+      return
+    }
+    let cancelled = false
+    setFile(null)
+    setDiff(null)
+    setError(null)
+    const job =
+      target.mode === 'diff'
+        ? api.gitDiff(root, target.path).then((d) => !cancelled && setDiff(d))
+        : api.readFile(root, target.path).then((f) => !cancelled && setFile(f))
+    job.catch((err) => {
+      if (!cancelled) setError(errorMessage(err))
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [api, root, target.path, target.mode])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  const shownPath = file?.path || diff?.path || target.path
+  const isMarkdown = /\.mdx?$/i.test(shownPath)
+
+  const copyPath = () => {
+    void navigator.clipboard?.writeText(shownPath).then(() => {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1400)
+    })
+  }
+
+  let body: React.ReactNode
+  if (error) {
+    body = <div className="p-4 text-[12.5px] text-destructive">{error}</div>
+  } else if (target.mode === 'diff' && diff) {
+    body =
+      diff.kind === 'untracked' ? (
+        <div className="p-4 text-[12.5px] text-muted-foreground">新文件，尚未纳入 Git</div>
+      ) : diff.diff.trim() ? (
+        <DiffView diff={diff.diff} />
+      ) : (
+        <div className="p-4 text-[12.5px] text-muted-foreground">无差异</div>
+      )
+  } else if (file) {
+    body =
+      file.kind === 'image' ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
+          <img src={file.data_url} alt={file.path} className="max-h-full max-w-full rounded-lg border border-border/60 object-contain" />
+        </div>
+      ) : file.kind === 'binary' ? (
+        <div className="p-4 text-[12.5px] text-muted-foreground">{file.reason || '二进制文件，无法预览'}</div>
+      ) : isMarkdown && rendered ? (
+        <div className="min-h-0 flex-1 overflow-auto px-5 py-4">
+          <MarkdownRenderer content={file.content} />
+        </div>
+      ) : (
+        <TextView content={file.content} line={target.line} />
+      )
+  } else {
+    body = (
+      <div className="flex flex-1 items-center justify-center">
+        <Loader2 className="size-5 animate-spin text-muted-foreground" />
+      </div>
+    )
+  }
+
+  const btn =
+    'inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11.5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground'
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-background/55 backdrop-blur-[1px]" onClick={onClose}>
+      <section
+        role="dialog"
+        aria-label={`预览 ${shownPath}`}
+        onClick={(e) => e.stopPropagation()}
+        className="flex h-full w-full flex-col border-l border-border bg-card shadow-2xl sm:w-[min(920px,78vw)]"
+      >
+        <header className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-2">
+          {target.mode === 'diff' ? (
+            <GitCompare className="size-4 shrink-0 text-primary" />
+          ) : (
+            <FileText className="size-4 shrink-0 text-primary" />
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="truncate font-mono text-[12.5px] font-medium" title={shownPath}>
+              {shownPath}
+            </div>
+          </div>
+          {file && file.kind !== 'image' ? (
+            <span className="hidden shrink-0 text-[11px] text-muted-foreground sm:inline">
+              {formatBytes(file.size)}
+              {file.kind === 'text' && file.truncated ? ' · 已截断' : ''}
+            </span>
+          ) : null}
+          {isMarkdown && file?.kind === 'text' ? (
+            <button type="button" className={btn} onClick={() => setRendered((v) => !v)}>
+              {rendered ? '源码' : '渲染'}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className={btn}
+            onClick={() => onSwitch({ path: target.path, mode: target.mode === 'diff' ? 'file' : 'diff' })}
+            title={target.mode === 'diff' ? '查看文件' : '查看改动'}
+          >
+            {target.mode === 'diff' ? <FileText className="size-3.5" /> : <GitCompare className="size-3.5" />}
+            <span className="hidden sm:inline">{target.mode === 'diff' ? '文件' : '改动'}</span>
+          </button>
+          <button type="button" className={btn} onClick={copyPath} title="复制路径">
+            {copied ? <Check className="size-3.5 text-[var(--qb-run)]" /> : <Copy className="size-3.5" />}
+          </button>
+          <button
+            type="button"
+            className={btn}
+            onClick={() => {
+              onReference(shownPath)
+              onClose()
+            }}
+            title="引用到输入框"
+          >
+            <MessageSquarePlus className="size-3.5" />
+            <span className="hidden sm:inline">引用</span>
+          </button>
+          <button type="button" className={btn} onClick={onClose} title="关闭 (Esc)" aria-label="关闭预览">
+            <X className="size-4" />
+          </button>
+        </header>
+        {body}
+      </section>
+    </div>
+  )
+}

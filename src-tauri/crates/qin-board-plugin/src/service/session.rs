@@ -30,6 +30,8 @@ enum Event {
         generation: u64,
         error: Option<String>,
     },
+    /// A finished off-loop request (file/git lookups) ready to be written to the socket.
+    Reply(Value),
 }
 
 struct Channel {
@@ -104,7 +106,7 @@ impl Session {
         let chan = message["chan"].as_str().map(str::to_owned);
         match (message["op"].as_str(), chan) {
             (Some("ping"), _) => self.send(json!({"op":"pong"})),
-            (Some("list_slash"), _) => {
+            (Some("list_slash" | "slash"), _) => {
                 let catalog = super::skills::list_slash_catalog(message["working_dir"].as_str());
                 self.send(json!({
                     "op": "slash_items",
@@ -112,6 +114,10 @@ impl Session {
                     "skills": catalog["skills"],
                     "commands": catalog["commands"],
                 }))
+            }
+            (Some("files"), _) => {
+                self.start_files(message);
+                Ok(())
             }
             (Some("open"), Some(chan)) => {
                 self.drop_channel(&chan);
@@ -137,6 +143,29 @@ impl Session {
         }
     }
 
+    /// Runs a side-panel file/git request on its own thread so a slow `git`
+    /// or directory walk never stalls the chat stream.
+    fn start_files(&mut self, message: Value) {
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("qin-board-files".into())
+            .spawn(move || {
+                let id = message["id"].clone();
+                let method = message["method"].as_str().unwrap_or("").to_owned();
+                let reply = match super::files::handle(&method, &message["params"]) {
+                    Ok(result) => json!({"op":"files_result","id":id,"ok":true,"result":result}),
+                    Err(error) => {
+                        eprintln!("qin-board-service: files {method} failed: {error}");
+                        json!({"op":"files_result","id":id,"ok":false,"error":error})
+                    }
+                };
+                let _ = tx.send(Event::Reply(reply));
+            });
+        if let Err(error) = spawned {
+            eprintln!("qin-board-service: could not spawn files worker: {error}");
+        }
+    }
+
     fn start_open(&mut self, chan: String) {
         let generation = self.next_generation;
         self.next_generation += 1;
@@ -159,6 +188,7 @@ impl Session {
 
     fn handle_event(&mut self, event: Event) -> Result<(), ()> {
         match event {
+            Event::Reply(value) => self.send(value),
             Event::Opened {
                 chan,
                 generation,

@@ -1,25 +1,29 @@
 import {
   Activity,
   ArrowDown,
-  CheckCircle2,
-  Circle,
+  Check,
+  ClipboardCopy,
   CornerUpLeft,
   Folder,
-  ListTodo,
   Loader2,
+  Maximize2,
+  Minimize2,
+  MoveHorizontal,
+  PanelRight,
   RotateCcw,
   Settings2,
   ShieldAlert,
-  Sparkles,
-  X,
-  XCircle
+  Sparkles
 } from 'lucide-react'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { type ChatState, groupChatItems } from '@qb/core/chat-model'
 import { isCommander } from '@qb/core/board-model'
+import { type FilesApi, relativeToRoot } from '@qb/core/files'
 import type {
   AskAnswerPayload,
   BoardSession,
+  ChatItem,
+  ChatWidth,
   ModelRouteInfo,
   PermissionMode,
   SendPayload,
@@ -30,97 +34,26 @@ import { basename, cn, stateInfo } from '@qb/core/utils'
 import { AskCard } from './ai/AskCard'
 import { ChainOfThought } from './ai/ChainOfThought'
 import { MessageItem } from './ai/MessageItem'
+import { FileLinkContext } from './ai/MarkdownRenderer'
 import { PromptComposer } from './ai/PromptComposer'
+import { FilePreviewSheet, type PanelTab, type PreviewTarget, SidePanel } from './SidePanel'
 
-const TODO_ORDER: Record<string, number> = { in_progress: 0, pending: 1, completed: 2, cancelled: 3 }
+const COLUMN_CLASS: Record<ChatWidth, string> = {
+  normal: 'max-w-3xl',
+  wide: 'max-w-5xl',
+  full: 'max-w-none'
+}
+const NEXT_WIDTH: Record<ChatWidth, ChatWidth> = { normal: 'wide', wide: 'full', full: 'normal' }
+const WIDTH_LABEL: Record<ChatWidth, string> = { normal: '标准宽度', wide: '加宽', full: '铺满' }
 
-function TodoDrawer({
-  todos,
-  error,
-  onClose
-}: {
-  todos: TodoItem[] | null
-  error: string | null
-  onClose: () => void
-}) {
-  const sorted = useMemo(
-    () =>
-      (todos || [])
-        .slice()
-        .sort((a, b) => (TODO_ORDER[a.status] ?? 9) - (TODO_ORDER[b.status] ?? 9)),
-    [todos]
-  )
-  const done = sorted.filter((t) => t.status === 'completed').length
-  const total = sorted.length
-  const pct = total > 0 ? Math.round((done / total) * 100) : 0
-
-  return (
-    <aside
-      aria-label="任务清单"
-      className="fixed inset-y-0 right-0 z-40 flex w-[min(86vw,320px)] shrink-0 flex-col border-l border-border/60 bg-card shadow-2xl md:static md:w-72 md:shadow-none"
-    >
-      <div className="flex items-center justify-between border-b border-border/50 px-3.5 py-2.5">
-        <div className="flex items-center gap-2 text-[12.5px] font-semibold">
-          <ListTodo className="size-3.5 text-primary" />
-          <span>Todo</span>
-          {total > 0 ? (
-            <span className="font-mono text-[11px] font-normal text-muted-foreground">
-              {done}/{total}
-            </span>
-          ) : null}
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
-          title="收起 Todo"
-          aria-label="收起 Todo"
-        >
-          <X className="size-3.5" />
-        </button>
-      </div>
-
-      {total > 0 ? (
-        <div className="px-3.5 pt-2.5">
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-secondary">
-            <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${pct}%` }} />
-          </div>
-        </div>
-      ) : null}
-
-      <div className="flex-1 overflow-y-auto p-3">
-        {error ? (
-          <div className="text-[12px] text-destructive">{error}</div>
-        ) : !sorted.length ? (
-          <div className="py-8 text-center text-[12px] text-muted-foreground">暂无任务项</div>
-        ) : (
-          <ol className="space-y-2">
-            {sorted.map((t, idx) => (
-              <li
-                key={t.id || idx}
-                className={cn(
-                  'flex items-start gap-2 rounded-lg border border-border/50 bg-background/40 px-2.5 py-2 text-[12px] leading-snug',
-                  t.status === 'completed' && 'opacity-65 line-through',
-                  t.status === 'in_progress' && 'border-primary/45 bg-primary/5'
-                )}
-              >
-                {t.status === 'in_progress' ? (
-                  <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-[var(--qb-run)]" />
-                ) : t.status === 'completed' ? (
-                  <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-primary" />
-                ) : t.status === 'cancelled' ? (
-                  <XCircle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-                ) : (
-                  <Circle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-                )}
-                <span className="min-w-0 flex-1 break-words">{t.content}</span>
-              </li>
-            ))}
-          </ol>
-        )}
-      </div>
-    </aside>
-  )
+/** Plain Markdown transcript of user/assistant turns (tool traffic omitted). */
+export function transcriptMarkdown(title: string, items: ChatItem[]): string {
+  const parts = [`# ${title}`]
+  for (const it of items) {
+    if (it.kind === 'user' && it.text.trim()) parts.push(`## 用户\n\n${it.text.trim()}`)
+    else if (it.kind === 'assistant' && it.text.trim()) parts.push(`## 助手\n\n${it.text.trim()}`)
+  }
+  return `${parts.join('\n\n')}\n`
 }
 
 export function ChatView({
@@ -136,8 +69,17 @@ export function ChatView({
   todos,
   todoError,
   todoOpen,
+  panelTab,
+  panelWidth,
+  chatWidth,
+  filesApi,
+  fsRev,
   parentSession,
   onToggleTodo,
+  onPanelTab,
+  onPanelWidth,
+  onChatWidth,
+  onReferencePath,
   onOpenParent,
   onOpenCommanderSettings,
   onSend,
@@ -169,8 +111,17 @@ export function ChatView({
   todos: TodoItem[] | null
   todoError: string | null
   todoOpen: boolean
+  panelTab: PanelTab
+  panelWidth: number
+  chatWidth: ChatWidth
+  filesApi: FilesApi | null
+  fsRev: number
   parentSession: BoardSession | null
   onToggleTodo: () => void
+  onPanelTab: (tab: PanelTab) => void
+  onPanelWidth: (width: number) => void
+  onChatWidth: (width: ChatWidth) => void
+  onReferencePath: (path: string) => void
   onOpenParent: (parent: BoardSession) => void
   onOpenCommanderSettings: () => void
   onSend: (payload: SendPayload) => void
@@ -188,10 +139,27 @@ export function ChatView({
   onClear: () => void
   onRename: () => void
   canUndoRewind?: boolean
-  externalDraft?: { seq: number; text: string } | null
+  externalDraft?: { seq: number; text: string; append?: boolean } | null
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const [follow, setFollow] = useState(true)
+  const [preview, setPreview] = useState<PreviewTarget | null>(null)
+  // Live width while dragging; persisted only on release to avoid a storage write per frame.
+  const [dragWidth, setDragWidth] = useState<number | null>(null)
+  const [copiedAll, setCopiedAll] = useState(false)
+  const root = meta.working_dir || null
+  const columnClass = COLUMN_CLASS[chatWidth] || COLUMN_CLASS.normal
+
+  const openFileRef = useCallback(
+    (path: string, line: number | null) => {
+      setPreview({ path: relativeToRoot(root, path), line, mode: 'file' })
+    },
+    [root]
+  )
+
+  useEffect(() => {
+    setPreview(null)
+  }, [meta.session_id])
   const cmdFlag = isCommander(meta)
   const isHeadless = !!(meta.managed_headless || meta.is_headless)
   const isSub = meta.kind === 'teammate'
@@ -323,6 +291,41 @@ export function ChatView({
 
             <button
               type="button"
+              onClick={() => onChatWidth(NEXT_WIDTH[chatWidth] || 'normal')}
+              className="hidden size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground md:inline-flex"
+              title={`对话宽度：${WIDTH_LABEL[chatWidth]}（点击切换）`}
+              aria-label={`对话宽度：${WIDTH_LABEL[chatWidth]}`}
+            >
+              {chatWidth === 'full' ? (
+                <Minimize2 className="size-3.5" />
+              ) : chatWidth === 'wide' ? (
+                <Maximize2 className="size-3.5" />
+              ) : (
+                <MoveHorizontal className="size-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const md = transcriptMarkdown(title, chatState.items)
+                void navigator.clipboard
+                  ?.writeText(md)
+                  .then(() => {
+                    setCopiedAll(true)
+                    window.setTimeout(() => setCopiedAll(false), 1500)
+                  })
+                  .catch(() => onNotice('复制失败'))
+              }}
+              className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+              title="复制整段对话（Markdown）"
+              aria-label="复制整段对话"
+            >
+              {copiedAll ? <Check className="size-3.5 text-[var(--qb-run)]" /> : <ClipboardCopy className="size-3.5" />}
+            </button>
+
+            <button
+              type="button"
               onClick={onToggleTodo}
               className={cn(
                 'inline-flex h-7 items-center gap-1.5 rounded-lg border px-2 text-[11.5px] transition-colors',
@@ -331,9 +334,10 @@ export function ChatView({
                   : 'border-border/70 bg-secondary/40 text-muted-foreground hover:text-foreground'
               )}
               aria-expanded={todoOpen}
+              title="侧栏：Todo / 文件 / 变更"
             >
-              <ListTodo className="size-3.5" />
-              <span>Todo</span>
+              <PanelRight className="size-3.5" />
+              <span>侧栏</span>
               {activeTodoCount > 0 ? (
                 <span className="rounded-full bg-primary/20 px-1.5 text-[10px] font-mono text-primary">
                   {activeTodoCount}
@@ -361,7 +365,10 @@ export function ChatView({
             {chatState.permissions.map((perm) => (
               <div
                 key={perm.request_id}
-                className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-3 rounded-xl border border-[color-mix(in_srgb,var(--qb-wait)_45%,transparent)] bg-card px-3.5 py-2.5"
+                className={cn(
+                  'mx-auto flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[color-mix(in_srgb,var(--qb-wait)_45%,transparent)] bg-card px-3.5 py-2.5',
+                  columnClass
+                )}
               >
                 <div className="flex min-w-0 flex-1 items-start gap-2">
                   <ShieldAlert className="mt-0.5 size-4 shrink-0 text-[var(--qb-wait)]" />
@@ -419,7 +426,7 @@ export function ChatView({
         {chatState.bgTasks.length > 0 ? (
           <div className="shrink-0 space-y-1.5 border-b border-border/50 bg-[color-mix(in_srgb,var(--qb-wait)_6%,transparent)] px-4 py-2">
             {chatState.bgTasks.map((task) => (
-              <div key={task.taskId} className="mx-auto flex max-w-3xl items-center gap-2.5 text-[11.5px]">
+              <div key={task.taskId} className={cn('mx-auto flex items-center gap-2.5 text-[11.5px]', columnClass)}>
                 <Activity className="size-3.5 shrink-0 text-[var(--qb-wait)]" />
                 <span className="shrink-0 font-medium text-foreground">{task.label || '后台任务'}</span>
                 {task.summary ? <span className="min-w-0 flex-1 truncate text-muted-foreground">{task.summary}</span> : <span className="flex-1" />}
@@ -441,7 +448,8 @@ export function ChatView({
 
         {/* Transcript Stream */}
         <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
-          <div className="mx-auto flex max-w-3xl flex-col gap-3.5">
+          <FileLinkContext.Provider value={root && filesApi ? openFileRef : null}>
+          <div className={cn('mx-auto flex flex-col gap-3.5', columnClass)}>
             {displayEntries.length === 0 && linkState === 'ready' ? (
               <div className="py-16 text-center text-[13px] text-muted-foreground">
                 {cmdFlag ? '主总控已就绪，直接输入跨项目目标开始调度' : '暂无对话记录'}
@@ -469,6 +477,7 @@ export function ChatView({
               </div>
             ) : null}
           </div>
+          </FileLinkContext.Provider>
         </div>
 
         {/* Interactive Ask Prompt Cards */}
@@ -512,6 +521,7 @@ export function ChatView({
           commands={commands}
           pendingSoftCount={pendingSoftCount}
           externalDraft={externalDraft}
+          columnClass={columnClass}
           onSend={onSend}
           onStop={onStop}
           onCancelSoftInterrupts={onCancelSoftInterrupts}
@@ -533,8 +543,39 @@ export function ChatView({
             onClick={onToggleTodo}
             className="fixed inset-0 z-30 bg-background/60 backdrop-blur-[1px] md:hidden"
           />
-          <TodoDrawer todos={todos} error={todoError} onClose={onToggleTodo} />
+          <SidePanel
+            tab={panelTab}
+            width={dragWidth ?? panelWidth}
+            root={root}
+            api={filesApi}
+            todos={todos}
+            todoError={todoError}
+            activeTodoCount={activeTodoCount}
+            refreshKey={fsRev}
+            onTab={onPanelTab}
+            onResize={(w, done) => {
+              if (done) {
+                setDragWidth(null)
+                onPanelWidth(w)
+              } else {
+                setDragWidth(w)
+              }
+            }}
+            onClose={onToggleTodo}
+            onOpen={setPreview}
+          />
         </>
+      ) : null}
+
+      {preview ? (
+        <FilePreviewSheet
+          target={preview}
+          root={root}
+          api={filesApi}
+          onClose={() => setPreview(null)}
+          onSwitch={setPreview}
+          onReference={onReferencePath}
+        />
       ) : null}
     </main>
   )

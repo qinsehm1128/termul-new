@@ -1,6 +1,41 @@
 import { Check, Copy } from 'lucide-react'
-import React, { memo, useCallback, useMemo, useState } from 'react'
+import React, { createContext, memo, useCallback, useContext, useMemo, useState } from 'react'
 import { type Components, Streamdown } from 'streamdown'
+import { parseFileRef } from '@qb/core/files'
+
+/** Opens a workspace file preview; provided by the chat view, absent elsewhere. */
+export const FileLinkContext = createContext<((path: string, line: number | null) => void) | null>(null)
+
+function InlineCode({ children, className, ...rest }: React.ComponentProps<'code'> & Record<string, unknown>) {
+  const open = useContext(FileLinkContext)
+  const text = typeof children === 'string' ? children : extractCodeText(children as React.ReactNode)
+  const ref = open ? parseFileRef(text) : null
+  delete (rest as Record<string, unknown>).node
+  if (!open || !ref) {
+    return (
+      <code className={className} {...rest}>
+        {children}
+      </code>
+    )
+  }
+  return (
+    <code
+      role="button"
+      tabIndex={0}
+      title="预览文件"
+      onClick={() => open(ref.path, ref.line)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          open(ref.path, ref.line)
+        }
+      }}
+      className={`${className || ''} cursor-pointer underline decoration-primary/40 decoration-dotted underline-offset-2 hover:text-primary hover:decoration-primary`}
+    >
+      {children}
+    </code>
+  )
+}
 
 function extractCodeText(node: React.ReactNode): string {
   if (typeof node === 'string') return node
@@ -55,6 +90,7 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
 
 const STREAMDOWN_COMPONENTS: Components = {
   pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+  inlineCode: InlineCode as Components['inlineCode'],
   a: ({ href, children, ...props }) => (
     <a href={href} target="_blank" rel="noreferrer noopener" {...props}>
       {children}

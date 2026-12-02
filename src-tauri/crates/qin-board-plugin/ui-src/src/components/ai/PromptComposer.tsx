@@ -86,7 +86,9 @@ export interface PromptComposerProps {
   skills: SlashCatalogItem[]
   commands: SlashCatalogItem[]
   pendingSoftCount?: number
-  externalDraft?: { seq: number; text: string } | null
+  externalDraft?: { seq: number; text: string; append?: boolean } | null
+  /** Tailwind max-width class for the composer column, matching the transcript. */
+  columnClass?: string
   onSend: (payload: SendPayload) => void
   onStop: () => void
   onCancelSoftInterrupts?: () => void
@@ -114,6 +116,7 @@ export function PromptComposer({
   commands,
   pendingSoftCount = 0,
   externalDraft,
+  columnClass = 'max-w-3xl',
   onSend,
   onStop,
   onCancelSoftInterrupts,
@@ -140,7 +143,11 @@ export function PromptComposer({
   useEffect(() => {
     if (!externalDraft || externalDraft.seq === lastDraftSeqRef.current) return
     lastDraftSeqRef.current = externalDraft.seq
-    setText(externalDraft.text)
+    if (externalDraft.append) {
+      setText((prev) => (prev && !/\s$/.test(prev) ? `${prev} ${externalDraft.text}` : `${prev}${externalDraft.text}`))
+    } else {
+      setText(externalDraft.text)
+    }
     setSlashDismissed(true)
     textareaRef.current?.focus()
   }, [externalDraft])
@@ -423,7 +430,7 @@ export function PromptComposer({
 
   return (
     <footer className="shrink-0 border-t border-border/60 bg-background/90 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-sm">
-      <div className="relative mx-auto max-w-3xl">
+      <div className={cn('relative mx-auto', columnClass)}>
         {flatEntries.length > 0 ? (
           <div
             role="listbox"
