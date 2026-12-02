@@ -19,6 +19,7 @@ use agent_client_protocol::Responder;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
 /// A permission request awaiting the user's decision.
@@ -44,7 +45,6 @@ pub(crate) struct PendingQuestion {
 }
 
 /// Mutable state shared across a single agent's driver thread.
-#[derive(Default)]
 pub(crate) struct DriverState {
     /// Permission requests keyed by a globally-unique correlation id.
     pending_permissions: HashMap<String, PendingPermission>,
@@ -81,6 +81,26 @@ pub(crate) struct DriverState {
     /// not guaranteed). Caching it per session lets `set_model` target the
     /// agent's actual model selector id instead of hardcoding `"model"`.
     model_config_ids: HashMap<String, String>,
+    /// Timestamp of the latest user/agent activity on this connection, used to
+    /// silently reap idle ACP subprocesses after the configured idle window.
+    last_activity: Instant,
+}
+
+impl Default for DriverState {
+    fn default() -> Self {
+        Self {
+            pending_permissions: HashMap::new(),
+            pending_questions: HashMap::new(),
+            session_roots: HashMap::new(),
+            ephemeral_sessions: HashSet::new(),
+            active_turns: HashMap::new(),
+            idle_resets: HashMap::new(),
+            turn_idle_waiters: HashMap::new(),
+            tool_call_sessions: HashMap::new(),
+            model_config_ids: HashMap::new(),
+            last_activity: Instant::now(),
+        }
+    }
 }
 
 /// Signals handed to the turn task when a turn begins: the cancel receiver
@@ -96,6 +116,32 @@ impl DriverState {
         Self::default()
     }
 
+    /// Record recent user or agent activity so the idle-reap timer resets.
+    pub(crate) fn touch_activity(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    /// Whether the agent connection currently has zero active turns, zero
+    /// pending permissions, and zero pending structured questions.
+    #[must_use]
+    pub(crate) fn is_idle_reapable(&self) -> bool {
+        self.active_turns.is_empty()
+            && self.pending_permissions.is_empty()
+            && self.pending_questions.is_empty()
+    }
+
+    /// True once the agent has no in-flight work and has stayed idle for at
+    /// least `timeout`.
+    #[must_use]
+    pub(crate) fn should_idle_reap(&self, timeout: Duration) -> bool {
+        self.is_idle_reapable() && self.last_activity.elapsed() >= timeout
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_activity_for_test(&mut self, instant: Instant) {
+        self.last_activity = instant;
+    }
+
     /// Register a pending permission request and return its globally-unique
     /// correlation id.
     ///
@@ -106,6 +152,7 @@ impl DriverState {
         session_id: String,
         responder: Responder<RequestPermissionResponse>,
     ) -> String {
+        self.touch_activity();
         let request_id = format!("perm-{}", uuid::Uuid::new_v4());
         self.pending_permissions.insert(
             request_id.clone(),
@@ -119,6 +166,7 @@ impl DriverState {
 
     /// Remove and return a pending permission by its correlation id.
     pub(crate) fn take_permission(&mut self, request_id: &str) -> Option<PendingPermission> {
+        self.touch_activity();
         self.pending_permissions.remove(request_id)
     }
 
@@ -132,6 +180,7 @@ impl DriverState {
         session_id: String,
         responder: Responder<Value>,
     ) -> String {
+        self.touch_activity();
         let question_id = format!("q-{}", uuid::Uuid::new_v4());
         self.pending_questions.insert(
             question_id.clone(),
@@ -146,6 +195,7 @@ impl DriverState {
 
     /// Remove and return a pending question by its correlation id.
     pub(crate) fn take_question(&mut self, question_id: &str) -> Option<PendingQuestion> {
+        self.touch_activity();
         self.pending_questions.remove(question_id)
     }
 
@@ -197,6 +247,7 @@ impl DriverState {
     /// Record the canonicalized workspace root for a session. Agent `fs`
     /// reads/writes for this session must stay within this root.
     pub(crate) fn set_session_root(&mut self, session_id: String, root: PathBuf) {
+        self.touch_activity();
         self.session_roots.insert(session_id, root);
     }
 
@@ -257,6 +308,7 @@ impl DriverState {
         if self.active_turns.contains_key(session_id) {
             return None;
         }
+        self.touch_activity();
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (idle_tx, idle_rx) = watch::channel(());
         self.active_turns
@@ -303,6 +355,7 @@ impl DriverState {
     /// session. `watch` coalesces: a burst of notifications resets once, which
     /// is all the idle clock needs ("activity happened since the last reset").
     pub(crate) fn signal_idle(&mut self, session_id: &str) {
+        self.touch_activity();
         if let Some(tx) = self.idle_resets.get(session_id) {
             let _ = tx.send(());
         }
@@ -311,6 +364,7 @@ impl DriverState {
     /// Mark a session's turn finished and return any still-pending permissions
     /// for that session (to be resolved cancelled). Idempotent.
     pub(crate) fn finish_turn(&mut self, session_id: &str) -> Vec<PendingPermission> {
+        self.touch_activity();
         self.active_turns.remove(session_id);
         self.idle_resets.remove(session_id);
         if let Some(waiters) = self.turn_idle_waiters.remove(session_id) {
@@ -481,5 +535,40 @@ mod tests {
         state.bind_tool_call("call-1".to_string(), "sess-b".to_string());
         // Collision is preserved as ambiguous — no routing helper consumes it.
         let _ = state.try_begin_turn("sess-a");
+    }
+
+    #[test]
+    fn idle_reap_respects_active_turns_and_timeout() {
+        let mut state = DriverState::new();
+        let timeout = Duration::from_secs(600);
+        // Fresh state is reapable only once the idle window elapses.
+        assert!(state.is_idle_reapable());
+        assert!(!state.should_idle_reap(timeout));
+
+        // Simulate 601s of inactivity with no active turn -> eligible to reap.
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(601))
+            .unwrap_or_else(Instant::now);
+        state.set_last_activity_for_test(expired);
+        assert!(state.should_idle_reap(timeout));
+
+        // An active turn blocks reaping even if last_activity was old.
+        let _handles = state.try_begin_turn("sess-1").expect("turn starts");
+        state.set_last_activity_for_test(expired);
+        assert!(!state.is_idle_reapable());
+        assert!(!state.should_idle_reap(timeout));
+
+        // Finishing the turn resets last_activity, so it is not reaped immediately.
+        let _ = state.finish_turn("sess-1");
+        assert!(state.is_idle_reapable());
+        assert!(!state.should_idle_reap(timeout));
+
+        // Once 600s pass after the turn finishes, it becomes eligible again.
+        state.set_last_activity_for_test(expired);
+        assert!(state.should_idle_reap(timeout));
+
+        // Touching activity resets the idle deadline.
+        state.touch_activity();
+        assert!(!state.should_idle_reap(timeout));
     }
 }

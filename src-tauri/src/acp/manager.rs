@@ -217,6 +217,44 @@ fn session_reopen_timeout() -> Duration {
         .unwrap_or(SESSION_REOPEN_TIMEOUT)
 }
 
+/// Default idle window after which an unused ACP agent subprocess (zero active
+/// turns, zero pending permissions/questions) is silently killed with zero
+/// background retention. Persisted conversation history remains on disk and
+/// seamlessly respawns/reattaches when the user sends a later prompt.
+/// Overridable via `SE_ACP_IDLE_REAP_SECS` (`0` disables).
+pub const DEFAULT_AGENT_IDLE_REAP_SECS: u64 = 600;
+
+static AGENT_IDLE_REAP_OVERRIDE: LazyLock<parking_lot::Mutex<Option<Option<u64>>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(None));
+
+/// Override the ACP agent idle-reap duration in seconds (`Some(None)` disables,
+/// `None` restores default / env precedence). Used by diagnostics and tests.
+#[allow(dead_code)]
+pub fn set_agent_idle_reap_timeout_override(secs: Option<Option<u64>>) {
+    *AGENT_IDLE_REAP_OVERRIDE.lock() = secs;
+}
+
+/// Resolve the idle-reap duration for an unused ACP agent subprocess.
+/// Precedence: `SE_ACP_IDLE_REAP_SECS` env var (`0` disables) -> in-process
+/// override -> [`DEFAULT_AGENT_IDLE_REAP_SECS`] (10 minutes).
+pub fn agent_idle_reap_timeout() -> Option<Duration> {
+    if let Ok(raw) = std::env::var("SE_ACP_IDLE_REAP_SECS") {
+        match raw.trim().parse::<u64>() {
+            Ok(0) => return None,
+            Ok(secs) => return Some(Duration::from_secs(secs)),
+            Err(_) => {
+                log::warn!(
+                    "[acp] ignoring invalid SE_ACP_IDLE_REAP_SECS={raw:?}; using default {DEFAULT_AGENT_IDLE_REAP_SECS}s"
+                );
+            }
+        }
+    }
+    if let Some(overridden) = *AGENT_IDLE_REAP_OVERRIDE.lock() {
+        return overridden.filter(|secs| *secs > 0).map(Duration::from_secs);
+    }
+    Some(Duration::from_secs(DEFAULT_AGENT_IDLE_REAP_SECS))
+}
+
 /// Per-turn idle timeout. Precedence: `SE_ACP_TURN_IDLE_TIMEOUT_SECS`
 /// (env, operator/diagnostic; seconds, must be > 0) → in-process UI override
 /// ([`set_turn_idle_timeout_override`]) → `None` (**unlimited** default). `None`
@@ -3384,6 +3422,7 @@ fn run_agent(
     // renderer via `acp:agent_spawned`. We only emit disconnect/error events
     // for agents the renderer actually saw (L4/F5).
     let spawned = Arc::new(AtomicBool::new(false));
+    let idle_reaped = Arc::new(AtomicBool::new(false));
     // Shared with the connection handlers and the command loop. Created here so
     // that, even if the agent crashes and `main_fn` is dropped mid-await, this
     // teardown code can still drain leaked permissions and discover which
@@ -3411,6 +3450,8 @@ fn run_agent(
         command_rx,
         init_tx,
         spawned.clone(),
+        killed.clone(),
+        idle_reaped.clone(),
         driver_state.clone(),
         persistence.clone(),
         conversation_persistence,
@@ -3503,7 +3544,25 @@ fn run_agent(
         );
     }
 
-    if was_spawned && !intentional_kill {
+    let was_idle_reaped = idle_reaped.load(Ordering::Acquire);
+    if was_spawned && was_idle_reaped {
+        // Silent 10-minute idle reap: emit `acp:session_closed` so renderers
+        // drop live bindings/memory cleanly without any crash or disconnect alert.
+        for session in active_sessions {
+            let event = SessionClosedEvent {
+                agent_id: agent_id.clone(),
+                session_id: SessionId::new(session),
+            };
+            if let Err(error) = events::fan_out(
+                &sinks,
+                Some(event.session_id.0.as_str()),
+                events::EVENT_SESSION_CLOSED,
+                &event,
+            ) {
+                log_delivery_error("session_closed", &error);
+            }
+        }
+    } else if was_spawned && !intentional_kill {
         for session in active_sessions {
             let event = SessionClosedEvent {
                 agent_id: agent_id.clone(),
@@ -3565,6 +3624,8 @@ async fn drive_connection(
     command_rx: mpsc::UnboundedReceiver<AcpCommand>,
     init_tx: oneshot::Sender<Result<InitOutcome, String>>,
     spawned: Arc<AtomicBool>,
+    killed: Arc<AtomicBool>,
+    idle_reaped: Arc<AtomicBool>,
     driver_state: Arc<Mutex<DriverState>>,
     persistence: Option<Arc<SessionPersistence>>,
     conversation_persistence: Option<Arc<ConversationPersistenceAdapter>>,
@@ -4102,6 +4163,8 @@ async fn drive_connection(
                 loop_agent_id,
                 loop_state,
                 loop_spawned,
+                killed,
+                idle_reaped,
                 allow_terminal,
                 persistence,
                 conversation_persistence,
@@ -4132,6 +4195,8 @@ async fn run_command_loop(
     agent_id: AgentId,
     driver_state: Arc<Mutex<DriverState>>,
     spawned: Arc<AtomicBool>,
+    killed: Arc<AtomicBool>,
+    idle_reaped: Arc<AtomicBool>,
     allow_terminal: bool,
     persistence: Option<Arc<SessionPersistence>>,
     conversation_persistence: Option<Arc<ConversationPersistenceAdapter>>,
@@ -4196,7 +4261,53 @@ async fn run_command_loop(
     // progress (H1). Spawned tasks must return `Ok(())` and route protocol
     // errors through their reply channel — a spawned task that returns `Err`
     // would tear down the whole connection.
-    while let Some(command) = command_rx.recv().await {
+    driver_state.lock().touch_activity();
+    let idle_reap_timeout = agent_idle_reap_timeout();
+    let idle_tick_period = idle_reap_timeout
+        .map(|timeout| (timeout / 4).clamp(Duration::from_millis(20), Duration::from_secs(30)))
+        .unwrap_or_else(|| Duration::from_secs(3600));
+    let mut idle_interval = tokio::time::interval(idle_tick_period);
+    idle_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so reaping waits for the real window.
+    idle_interval.tick().await;
+
+    loop {
+        let command = if let Some(idle_timeout) = idle_reap_timeout {
+            tokio::select! {
+                cmd = command_rx.recv() => match cmd {
+                    Some(command) => command,
+                    None => break,
+                },
+                _ = idle_interval.tick() => {
+                    if driver_state.lock().should_idle_reap(idle_timeout) {
+                        log::info!(
+                            "[acp] agent {agent_id} idle for >= {idle_timeout:?}; silently reaping subprocess"
+                        );
+                        killed.store(true, Ordering::Release);
+                        idle_reaped.store(true, Ordering::Release);
+                        break;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            match command_rx.recv().await {
+                Some(command) => command,
+                None => break,
+            }
+        };
+
+        if !matches!(
+            command,
+            AcpCommand::Shutdown
+                | AcpCommand::OwnsSession { .. }
+                | AcpCommand::IsTurnActive { .. }
+                | AcpCommand::WaitTurnIdle { .. }
+                | AcpCommand::ListSessions { .. }
+        ) {
+            driver_state.lock().touch_activity();
+        }
+
         match command {
             AcpCommand::Shutdown => break,
 
@@ -6810,5 +6921,23 @@ mod tests {
         assert!(watermark.is_seen("ttl-session", "turn-31"));
         watermark.forget_session("ttl-session");
         assert!(!watermark.is_seen("ttl-session", "turn-31"));
+    }
+
+    #[test]
+    fn agent_idle_reap_timeout_defaults_to_ten_minutes_and_supports_override() {
+        set_agent_idle_reap_timeout_override(None);
+        assert_eq!(
+            agent_idle_reap_timeout(),
+            Some(Duration::from_secs(DEFAULT_AGENT_IDLE_REAP_SECS))
+        );
+        assert_eq!(DEFAULT_AGENT_IDLE_REAP_SECS, 600);
+
+        set_agent_idle_reap_timeout_override(Some(Some(45)));
+        assert_eq!(agent_idle_reap_timeout(), Some(Duration::from_secs(45)));
+
+        set_agent_idle_reap_timeout_override(Some(None));
+        assert_eq!(agent_idle_reap_timeout(), None);
+
+        set_agent_idle_reap_timeout_override(None);
     }
 }
