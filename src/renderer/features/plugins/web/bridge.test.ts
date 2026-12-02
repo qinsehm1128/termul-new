@@ -1,10 +1,11 @@
+import { PLUGIN_WEB_LIMITS } from '@shared/types/plugin-web.types'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TauriPluginApi } from '../plugin-api'
-import { createWebBridge } from './bridge'
+import { createWebBridge, type WebBridgeHandle } from './bridge'
 import { webSession } from './test-fixtures'
 
 let iframe: HTMLIFrameElement
-let dispose: () => void
+let bridge: WebBridgeHandle
 const requestWeb = vi.fn()
 const readWebSession = vi.fn()
 const onReady = vi.fn()
@@ -39,7 +40,7 @@ beforeEach(() => {
     success: true,
     data: { sequence: 0, resyncRequired: false, events: [] }
   })
-  dispose = createWebBridge({
+  bridge = createWebBridge({
     iframe,
     session: webSession,
     api: { requestWeb, readWebSession } as unknown as TauriPluginApi,
@@ -48,7 +49,7 @@ beforeEach(() => {
   })
 })
 afterEach(() => {
-  dispose()
+  bridge()
   iframe.remove()
   document.documentElement.classList.remove('dark')
   vi.useRealTimers()
@@ -195,7 +196,7 @@ describe('plugin opaque iframe bridge', () => {
         error: expect.objectContaining({ code: 'PLUGIN_UI_TIMEOUT' })
       })
     )
-    dispose()
+    bridge()
     const sent = post.mock.calls.length
     message({ type: 'request', requestId: 'late', method: 'config.get', params: {} })
     expect(post).toHaveBeenCalledTimes(sent)
@@ -215,5 +216,25 @@ describe('plugin opaque iframe bridge', () => {
     message({ type: 'request', requestId: 'late', method: 'config.get', params: {} })
     expect(replies()).toHaveLength(count)
     expect(requestWeb).not.toHaveBeenCalled()
+  })
+
+  it('pauses the 250 ms poll while inactive and resumes immediately when active again', async () => {
+    message({ type: 'ready' })
+    await Promise.resolve()
+    expect(readWebSession).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(PLUGIN_WEB_LIMITS.pollMs)
+    expect(readWebSession).toHaveBeenCalledTimes(2)
+
+    // A hidden keep-alive iframe must not keep the plugin core awake.
+    bridge.setActive(false)
+    await vi.advanceTimersByTimeAsync(PLUGIN_WEB_LIMITS.pollMs * 4)
+    expect(readWebSession).toHaveBeenCalledTimes(2)
+
+    // Foregrounding resumes at once instead of waiting out the interval.
+    bridge.setActive(true)
+    expect(readWebSession).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(PLUGIN_WEB_LIMITS.pollMs)
+    expect(readWebSession).toHaveBeenCalledTimes(4)
   })
 })

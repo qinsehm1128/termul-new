@@ -43,6 +43,7 @@ import { persistenceApi } from '@/lib/api'
 import {
   _clearPayloadCacheForTesting,
   _failedPrefixIdsForTesting,
+  _payloadCacheStatsForTesting,
   _resetHistoryPagingForTesting,
   _resetPendingIndexWriteTrackerForTesting,
   _resumeMetadataForTesting,
@@ -61,6 +62,7 @@ import {
   MAX_FAILED_PREFIX_ASSEMBLIES,
   MAX_FAILED_PREFIX_PAYLOAD_BYTES,
   MAX_HISTORY_IN_FLIGHT_BYTES,
+  MAX_PAYLOAD_CACHE_BYTES,
   markSessionPayloadPinned,
   maxPayloadSeq,
   normalizeCwdForScope,
@@ -1436,5 +1438,40 @@ describe('failed prefix budgets', () => {
     disposeFailedPrefixPayloads()
     expect(_failedPrefixIdsForTesting()).toEqual([])
     expect(_resumeMetadataForTesting('other')?.errorCode).toBe('TRANSPORT_ERROR')
+  })
+})
+
+describe('payload cache byte budget', () => {
+  function bigPayload(id: string, index: number): SessionPayload {
+    return payload(id, [
+      {
+        id: `big-m-${index}`,
+        role: 'agent',
+        blocks: [{ type: 'text', text: 'x'.repeat(2 * 1024 * 1024) }],
+        streaming: false,
+        timestamp: 0
+      }
+    ])
+  }
+
+  it('evicts pinned payloads beyond the byte budget and keeps the newest', () => {
+    for (let index = 0; index < 20; index += 1) {
+      const id = `pinned-big-${index}`
+      markSessionPayloadPinned(id)
+      setCachedSessionPayload(id, bigPayload(id, index))
+    }
+    const stats = _payloadCacheStatsForTesting()
+    expect(stats.bytes).toBeLessThanOrEqual(MAX_PAYLOAD_CACHE_BYTES)
+    expect(stats.entries).toBeLessThan(20)
+    // The most recently touched (active) pinned entry survives; the oldest did not.
+    expect(getCachedSessionPayload('pinned-big-19')).toBeDefined()
+    expect(getCachedSessionPayload('pinned-big-0')).toBeUndefined()
+  })
+
+  it('releases byte accounting when a cached payload is deleted', async () => {
+    setCachedSessionPayload('gone', payload('gone', [msg('user', 'bye')]))
+    expect(_payloadCacheStatsForTesting().bytes).toBeGreaterThan(0)
+    await queueSessionPayloadDelete('gone')
+    expect(_payloadCacheStatsForTesting().bytes).toBe(0)
   })
 })

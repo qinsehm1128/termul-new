@@ -2761,7 +2761,8 @@ pub async fn browser_tab_report_url(
     log::debug!("[BrowserTab] URL report: tab={} navigated", tab_id);
     browser_manager.invalidate_annotation_injected(&tab_id);
     app_handle
-        .emit(
+        .emit_to(
+            "main",
             "browser-tab-navigated",
             serde_json::json!({ "browserTabId": tab_id, "url": url }),
         )
@@ -2781,7 +2782,8 @@ pub async fn browser_tab_report_loaded(
     log::debug!("[BrowserTab] Loaded report: tab={}", tab_id);
     browser_manager.invalidate_annotation_injected(&tab_id);
     app_handle
-        .emit(
+        .emit_to(
+            "main",
             "browser-tab-loaded",
             serde_json::json!({ "browserTabId": tab_id }),
         )
@@ -2813,7 +2815,8 @@ pub async fn browser_tab_report_region_captured(
         height
     );
     app_handle
-        .emit(
+        .emit_to(
+            "main",
             "browser-tab-region-captured",
             serde_json::json!({
                 "browserTabId": tab_id,
@@ -2840,7 +2843,8 @@ pub async fn browser_tab_report_title(
     validate_browser_tab_caller(&webview, &tab_id)?;
     log::debug!("[BrowserTab] Title report: tab={}", tab_id);
     app_handle
-        .emit(
+        .emit_to(
+            "main",
             "browser-tab-title-changed",
             serde_json::json!({ "browserTabId": tab_id, "title": title }),
         )
@@ -2882,7 +2886,8 @@ pub async fn browser_tab_report_element_captured(
         tag_name
     );
     app_handle
-        .emit(
+        .emit_to(
+            "main",
             "browser-tab-element-captured",
             serde_json::json!({
                 "browserTabId": tab_id,
@@ -2923,7 +2928,8 @@ pub async fn browser_tab_report_annotation_marker_clicked(
         annotation_id
     );
     app_handle
-        .emit(
+        .emit_to(
+            "main",
             "browser-tab-annotation-marker-clicked",
             serde_json::json!({
                 "browserTabId": tab_id,

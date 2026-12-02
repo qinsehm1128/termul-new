@@ -454,6 +454,47 @@ const VISIBILITY_RECOVERY_DELAY_MS = 150
 const POWER_RESUME_RECOVERY_DELAY_MS = 300
 const ACTIVITY_DEBOUNCE_MS = 1000
 const CLIPBOARD_RATE_LIMIT_MS = 100
+/** Minimum gap between xterm write-failure warnings for one terminal. */
+const WRITE_FAILURE_WARN_INTERVAL_MS = 5000
+
+type WebglLoseContextExtension = { loseContext?: () => void }
+
+/**
+ * Release the GPU backing store of every WebGL canvas under any of `roots`.
+ *
+ * Disposing xterm's WebGL addon detaches the renderer, but WKWebView keeps the
+ * GPU process texture allocated until the context is explicitly lost. Cycling
+ * terminals that way leaked contexts until the browser force-reclaimed a
+ * batch of them; `WEBGL_lose_context` lets the GPU process free the textures
+ * immediately instead.
+ *
+ * Both the mount container and xterm's own element are searched because React
+ * detaches `containerRef` during unmount, while the terminal element (and the
+ * canvas inside it) is still reachable at that point.
+ */
+function releaseWebglCanvases(...roots: Array<ParentNode | null | undefined>): void {
+  const seen = new Set<HTMLCanvasElement>()
+  for (const root of roots) {
+    if (!root) continue
+    for (const canvas of root.querySelectorAll('canvas')) {
+      if (seen.has(canvas)) continue
+      seen.add(canvas)
+      try {
+        const context =
+          canvas.getContext('webgl2') ??
+          canvas.getContext('webgl') ??
+          (canvas.getContext('experimental-webgl') as WebGLRenderingContext | null)
+        const extension = context?.getExtension('WEBGL_lose_context') as
+          | WebglLoseContextExtension
+          | null
+          | undefined
+        extension?.loseContext?.()
+      } catch {
+        // Already lost, or the canvas belongs to a different context type.
+      }
+    }
+  }
+}
 
 /**
  * Ceiling on the live bytes held back while a replay is still in flight.
@@ -713,7 +754,8 @@ function ConnectedTerminalComponent({
   // 2. STORE HOOKS (Must be at the top)
   const {
     healthStatus,
-    pluginTerminal,
+    pluginTerminalId,
+    pluginTerminalProjectId,
     cleanupRecovery,
     recordTerminalCleanupFailure,
     retryTerminalCleanup,
@@ -724,7 +766,11 @@ function ConnectedTerminalComponent({
       const recoveryId = cleanupRecoveryId ?? term?.ptyId ?? externalTerminalId ?? targetId
       return {
         healthStatus: term?.healthStatus || 'running',
-        pluginTerminal: term,
+        // Only the two fields the context menu's plugin target needs. Returning
+        // the whole record made every 50 ms transcript commit a new selection,
+        // re-rendering every mounted terminal ~20×/s.
+        pluginTerminalId: term?.id,
+        pluginTerminalProjectId: term?.projectId,
         cleanupRecovery: recoveryId ? state.cleanupRecoveries[recoveryId] : undefined,
         recordTerminalCleanupFailure: state.recordTerminalCleanupFailure,
         retryTerminalCleanup: state.retryTerminalCleanup,
@@ -758,6 +804,7 @@ function ConnectedTerminalComponent({
   const webglAddonRef = useRef<WebglAddon | null>(null)
   const fileLinkProviderDisposableRef = useRef<IDisposable | null>(null)
   const webglRecoveryAttemptsRef = useRef<number>(0)
+  const lastWriteFailureWarnAtRef = useRef<number>(0)
   const webglRecoveryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const loadWebglAddonRef = useRef<((term: Terminal, isRecovery?: boolean) => void) | null>(null)
   const webglContextLostRef = useRef<boolean>(false)
@@ -1061,6 +1108,10 @@ function ConnectedTerminalComponent({
       webglRecoveryTimeoutRef.current = null
     }
     if (webglAddonRef.current) {
+      // Lose the context BEFORE detaching the addon: the canvas is still in the
+      // container at this point, and WebKit only frees the GPU texture when the
+      // context is explicitly lost.
+      releaseWebglCanvases(containerRef.current, terminalRef.current?.element ?? null)
       webglAddonRef.current.dispose()
       webglAddonRef.current = null
       noteWebglAddonDisposed()
@@ -1230,24 +1281,43 @@ function ConnectedTerminalComponent({
    * same treatment.
    */
   const writeToTerminal = useCallback(
-    (terminal: Pick<Terminal, 'write'>, data: string | Uint8Array): void => {
-      // xterm.js exposes onWriteParsed as a once-per-frame signal. Track the
-      // expensive model-invalidating cases here, then let that event coalesce
-      // all writes from the same frame into one repair.
-      const chunkMayRequireModelRebuild = webglModelRebuildDetectorRef.current.scan(data)
-      terminal.write(data, () => {
-        const requiresModelRebuild =
-          chunkMayRequireModelRebuild || webglModelRebuildDetectorRef.current.flush()
-        if (requiresModelRebuild) webglSkipNextParsedRepairRef.current = true
-        // In-place redraws must rebuild after this chunk is parsed. Ordinary
-        // append-only output is coalesced by onWriteParsed once per frame.
-        if (requiresModelRebuild) {
-          webglScrollRepairRef.current?.onWrite(true)
-        } else if (!webglWriteParsedDisposableRef.current) {
-          // Compatibility fallback for older test/runtime shims.
-          webglScrollRepairRef.current?.onWrite(false)
+    (terminal: Pick<Terminal, 'write'>, data: string | Uint8Array): Error | null => {
+      // xterm's WriteBuffer discards its backlog once it passes 50 MB and can
+      // throw from the write path. Letting that escape would land inside
+      // `dispatchTerminalData`, aborting the sidecar fan-out for every other
+      // terminal. Warn at most once per interval and keep the component alive.
+      try {
+        // xterm.js exposes onWriteParsed as a once-per-frame signal. Track the
+        // expensive model-invalidating cases here, then let that event coalesce
+        // all writes from the same frame into one repair.
+        const chunkMayRequireModelRebuild = webglModelRebuildDetectorRef.current.scan(data)
+        terminal.write(data, () => {
+          const requiresModelRebuild =
+            chunkMayRequireModelRebuild || webglModelRebuildDetectorRef.current.flush()
+          if (requiresModelRebuild) webglSkipNextParsedRepairRef.current = true
+          // In-place redraws must rebuild after this chunk is parsed. Ordinary
+          // append-only output is coalesced by onWriteParsed once per frame.
+          if (requiresModelRebuild) {
+            webglScrollRepairRef.current?.onWrite(true)
+          } else if (!webglWriteParsedDisposableRef.current) {
+            // Compatibility fallback for older test/runtime shims.
+            webglScrollRepairRef.current?.onWrite(false)
+          }
+        })
+        return null
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error))
+        const now = Date.now()
+        if (now - lastWriteFailureWarnAtRef.current >= WRITE_FAILURE_WARN_INTERVAL_MS) {
+          lastWriteFailureWarnAtRef.current = now
+          void logFrontendError({
+            level: 'warn',
+            source: 'ConnectedTerminal:write',
+            message: `xterm write failed: ${failure.message}`
+          })
         }
-      })
+        return failure
+      }
     },
     []
   )
@@ -1744,11 +1814,12 @@ function ConnectedTerminalComponent({
         // Counted only once it is attached: a constructor or load failure
         // never owned a GPU context, so it must not read as a leaked one.
         noteWebglAddonCreated()
-        // Clear context lost flag on successful load
+        // Clear context lost flag on successful load. The recovery-attempt
+        // budget is deliberately NOT reset here: visibility shows also load
+        // through this path, and resetting on each one let hide/show + context
+        // loss recurse forever. It resets only when the component's terminal
+        // instance is (re)created.
         webglContextLostRef.current = false
-        if (!isRecovery) {
-          webglRecoveryAttemptsRef.current = 0
-        }
         recordTerminalContinuityEvent({
           name: 'renderer-recovery-succeeded',
           ptyId: ptyIdRef.current ?? undefined,
@@ -1921,7 +1992,8 @@ function ConnectedTerminalComponent({
       if (!held || held.length === 0) return
       for (const chunk of held) {
         try {
-          writeToTerminal(terminal, chunk)
+          const failure = writeToTerminal(terminal, chunk)
+          if (failure) throw failure
         } catch (error) {
           // A disposed terminal is the realistic cause, and the remaining
           // chunks would fail the same way. Report once and stop rather than
@@ -2018,6 +2090,19 @@ function ConnectedTerminalComponent({
     // Spawn terminal if no external ID provided and auto-spawn enabled
     const initTerminal = async (): Promise<void> => {
       const spawnDebugId = `${instanceId}-spawn-${Date.now().toString().slice(-6)}`
+      /**
+       * Replay writes must abort the replay on failure: the caller records
+       * `restore-replay-failed` and, crucially, does not consume a transcript
+       * whose bytes never reached the screen. Live output uses
+       * `writeToTerminal` directly, where a failure is contained instead.
+       */
+      const writeReplayChunk = (
+        target: Pick<Terminal, 'write'>,
+        data: string | Uint8Array
+      ): void => {
+        const failure = writeToTerminal(target, data)
+        if (failure) throw failure
+      }
       const recordReplayEvent = (
         name:
           | 'restore-replay-attempted'
@@ -2095,6 +2180,14 @@ function ConnectedTerminalComponent({
             rows: spawnRows
           }
           const result = await terminalApi.spawn(spawnOpts)
+          if (disposed) {
+            // The pane unmounted while spawn was in flight. Nothing has claimed
+            // this PTY, registered a renderer, or opened a replay gate yet, so
+            // returning here keeps an ownerless terminal out of
+            // `terminal-registry`. Unmount must never terminate a resource (see
+            // the lifecycle guard), so the PTY is simply left to the host.
+            return
+          }
           devLog(`[ConnectedTerminal.initTerminal] SPAWN RESULT [${spawnDebugId}]`, {
             success: result.success,
             code: result.success ? undefined : result.code,
@@ -2164,15 +2257,15 @@ function ConnectedTerminalComponent({
                   // R3: replay the full captured DEC mode set (alt-screen + bracketed-paste
                   // + cursor + mouse), not just alt-screen — a partial/trimmed transcript
                   // may miss the initial mode sequences. Idempotent with modes in the stream.
-                  writeToTerminal(terminal, buildRehydrateSequences(initialModesRef.current))
-                  writeToTerminal(terminal, transcript)
-                  writeToTerminal(
+                  writeReplayChunk(terminal, buildRehydrateSequences(initialModesRef.current))
+                  writeReplayChunk(terminal, transcript)
+                  writeReplayChunk(
                     terminal,
                     `\x1b[33m\r\n[${tRef.current('restore.partialNote')}]\x1b[0m\r\n`
                   )
                 } else {
-                  writeToTerminal(terminal, buildRehydrateSequences(initialModesRef.current))
-                  writeToTerminal(terminal, transcript)
+                  writeReplayChunk(terminal, buildRehydrateSequences(initialModesRef.current))
+                  writeReplayChunk(terminal, transcript)
                 }
                 terminalStoreState.consumeTranscript(result.data.id)
                 recordReplayEvent(
@@ -2191,7 +2284,7 @@ function ConnectedTerminalComponent({
                 )
               } else if (initialScrollback && initialScrollback.length > 0) {
                 const payload = buildScrollbackRestorePayload(initialScrollback, initialModes)
-                if (payload) writeToTerminal(terminal, payload)
+                if (payload) writeReplayChunk(terminal, payload)
                 recordReplayEvent(
                   'restore-replay-succeeded',
                   {
@@ -2392,18 +2485,18 @@ function ConnectedTerminalComponent({
               //
               // Only safe while the transcript is whole — see the trimmed
               // branch below for why.
-              writeToTerminal(terminal, transcript)
+              writeReplayChunk(terminal, transcript)
             } else if (transcriptLooksPartial) {
               // R3: replay the full captured DEC mode set, not just alt-screen.
-              writeToTerminal(terminal, buildRehydrateSequences(initialModesRef.current))
-              writeToTerminal(terminal, transcript)
-              writeToTerminal(
+              writeReplayChunk(terminal, buildRehydrateSequences(initialModesRef.current))
+              writeReplayChunk(terminal, transcript)
+              writeReplayChunk(
                 terminal,
                 `\x1b[33m\r\n[${tRef.current('restore.partialNote')}]\x1b[0m\r\n`
               )
             } else {
-              writeToTerminal(terminal, buildRehydrateSequences(initialModesRef.current))
-              writeToTerminal(terminal, transcript)
+              writeReplayChunk(terminal, buildRehydrateSequences(initialModesRef.current))
+              writeReplayChunk(terminal, transcript)
             }
             terminalStoreState.consumeTranscript(externalTerminalId)
             recordReplayEvent(
@@ -2465,7 +2558,7 @@ function ConnectedTerminalComponent({
             )
           } else if (initialScrollback && initialScrollback.length > 0) {
             const payload = buildScrollbackRestorePayload(initialScrollback, initialModes)
-            if (payload) writeToTerminal(terminal, payload)
+            if (payload) writeReplayChunk(terminal, payload)
             recordReplayEvent(
               'restore-replay-succeeded',
               {
@@ -2705,7 +2798,6 @@ function ConnectedTerminalComponent({
       loadWebglAddonRef.current &&
       !webglAddonRef.current
     ) {
-      webglRecoveryAttemptsRef.current = 0
       loadWebglAddonRef.current(terminalRef.current)
     }
   }, [disposeWebglAddon, rendererPreference])
@@ -2747,7 +2839,6 @@ function ConnectedTerminalComponent({
       // has already happened by the time this context is created.
       claimWebglSlot(instanceId, disposeWebglAddon)
       if (terminalRef.current && loadWebglAddonRef.current && !webglAddonRef.current) {
-        webglRecoveryAttemptsRef.current = 0
         loadWebglAddonRef.current(terminalRef.current)
       }
     }
@@ -3219,12 +3310,12 @@ function ConnectedTerminalComponent({
         >
           <RefreshCcw size={14} className="mr-2" /> {t('contextMenu.restart')}
         </ContextMenuItem>
-        {pluginTerminal && (
+        {pluginTerminalId && (
           <PluginMenuItems
             location="terminal.context"
             target={{
-              terminalId: pluginTerminal.id,
-              ...(pluginTerminal.projectId ? { projectId: pluginTerminal.projectId } : {})
+              terminalId: pluginTerminalId,
+              ...(pluginTerminalProjectId ? { projectId: pluginTerminalProjectId } : {})
             }}
           />
         )}

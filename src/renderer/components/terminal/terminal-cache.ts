@@ -22,12 +22,39 @@ export interface CachedTerminalSession {
   terminal: Terminal
   fitAddon: FitAddon
   searchAddon: SearchAddon
+  /**
+   * Optional WebGL addon. `ConnectedTerminal` disposes it before caching, but
+   * carrying it here lets `disposeSession` enforce the release for any other
+   * caller instead of relying on that convention.
+   */
+  webglAddon?: { dispose(): void }
 }
 
-const MAX_CACHED_TERMINALS = 20
+/**
+ * Count cap. Combined with `MAX_CACHED_CELLS`, this keeps a handful of warm
+ * terminals without letting a project switch retain hundreds of MB.
+ */
+export const MAX_CACHED_TERMINALS = 10
+/**
+ * Total cell budget across cached instances (`buffer.active.length * cols`).
+ * A count-only cap let ten 50,000-line terminals hold multi-GB of cell objects;
+ * ~1.5M cells is roughly 60 MB worst case.
+ */
+export const MAX_CACHED_CELLS = 1_500_000
+
+/** Rows (including scrollback) × columns, defensively read from the instance. */
+function sessionCells(session: CachedTerminalSession): number {
+  const terminal = session.terminal as Terminal & {
+    buffer?: { active?: { length?: number } }
+  }
+  const cols = Number(terminal.cols) || 0
+  const lines = Number(terminal.buffer?.active?.length ?? terminal.rows) || 0
+  return cols > 0 && lines > 0 ? cols * lines : 0
+}
 
 /** Map of PTY ID → cached xterm session, ordered from oldest to newest. */
 const cache = new Map<string, CachedTerminalSession>()
+let cachedCellsTotal = 0
 
 /** Visit existing instances without creating an array or copying scrollback. */
 export function forEachCachedTerminal(visit: (terminal: Terminal) => void): number {
@@ -36,6 +63,15 @@ export function forEachCachedTerminal(visit: (terminal: Terminal) => void): numb
 }
 
 function disposeSession(session: CachedTerminalSession): void {
+  // A cached instance must not keep a GPU context alive. The addon is normally
+  // already disposed by ConnectedTerminal before caching; this is the enforced
+  // fallback for every other caller.
+  try {
+    session.webglAddon?.dispose()
+    session.webglAddon = undefined
+  } catch {
+    // Already disposed in another lifecycle path.
+  }
   try {
     session.terminal.dispose()
   } catch {
@@ -68,6 +104,7 @@ function evictOldestSession(): void {
   const oldest = cache.entries().next().value as [string, CachedTerminalSession] | undefined
   if (!oldest) return
   cache.delete(oldest[0])
+  cachedCellsTotal = Math.max(0, cachedCellsTotal - sessionCells(oldest[1]))
   if (onEviction) {
     try {
       onEviction(oldest[0], oldest[1])
@@ -92,10 +129,20 @@ function evictOldestSession(): void {
  * freezes after rapid switching".
  */
 export function cacheTerminal(ptyId: string, session: CachedTerminalSession): void {
+  if (session.webglAddon) {
+    try {
+      session.webglAddon.dispose()
+    } catch {
+      // Already disposed.
+    }
+    session.webglAddon = undefined
+  }
+
   const existing = cache.get(ptyId)
   if (existing && existing.terminal !== session.terminal) {
     // Different instance already cached for this PTY — dispose the old
     // one to release its WebGL context, addons, and DOM node.
+    cachedCellsTotal = Math.max(0, cachedCellsTotal - sessionCells(existing))
     disposeSession(existing)
     cache.delete(ptyId)
   } else if (existing?.terminal === session.terminal) {
@@ -111,7 +158,13 @@ export function cacheTerminal(ptyId: string, session: CachedTerminalSession): vo
   session.terminal.element?.remove()
 
   cache.set(ptyId, session)
+  cachedCellsTotal += sessionCells(session)
   while (cache.size > MAX_CACHED_TERMINALS) {
+    evictOldestSession()
+  }
+  // Keep at least the newest instance even if it alone exceeds the budget;
+  // evicting it would just mean re-creating the same terminal on the next tick.
+  while (cachedCellsTotal > MAX_CACHED_CELLS && cache.size > 1) {
     evictOldestSession()
   }
 }
@@ -126,6 +179,7 @@ export function takeCachedTerminal(ptyId: string): CachedTerminalSession | undef
   const session = cache.get(ptyId)
   if (session) {
     cache.delete(ptyId)
+    cachedCellsTotal = Math.max(0, cachedCellsTotal - sessionCells(session))
   }
   return session
 }
@@ -160,6 +214,7 @@ export function disposeCachedTerminal(ptyId: string): boolean {
   const session = cache.get(ptyId)
   if (!session) return false
   cache.delete(ptyId)
+  cachedCellsTotal = Math.max(0, cachedCellsTotal - sessionCells(session))
   disposeSession(session)
   return true
 }
@@ -172,4 +227,5 @@ export function clearTerminalCache(): void {
     disposeSession(session)
   }
   cache.clear()
+  cachedCellsTotal = 0
 }

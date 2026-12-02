@@ -100,10 +100,6 @@ import {
 } from '@/lib/acp-api'
 import { AcpConnectionCoordinator, type AcpRecovery } from '@/lib/acp-connection'
 import {
-  forgetBackendEphemeralSession,
-  rememberBackendEphemeralSession
-} from './backend-ephemeral-sessions'
-import {
   deriveTitle,
   getCachedSessionPayload,
   type HistoryPageProgress,
@@ -160,6 +156,10 @@ import {
 } from '@/stores/prompt-queue-orchestration'
 import { useTerminalStore } from '@/stores/terminal-store'
 import { useWorkspaceStore } from '@/stores/workspace-store'
+import {
+  forgetBackendEphemeralSession,
+  rememberBackendEphemeralSession
+} from './backend-ephemeral-sessions'
 
 export type { QueuedPrompt } from '@/stores/prompt-queue-orchestration'
 
@@ -1283,6 +1283,92 @@ function remapRecordKey<T>(
 export const MAX_LIVE_WINDOW_MESSAGES = 300
 
 /**
+ * Maximum tool calls retained per session in the live React window. Mirrors
+ * the durable `PERSISTED_TOOL_CALLS_LIMIT` so a reopen sees the same recency
+ * window; a multi-hour session otherwise retains one ToolCall object (with
+ * content/diff payloads) per tool invocation forever.
+ */
+export const MAX_LIVE_TOOL_CALLS = 500
+
+/**
+ * Maximum characters retained for a tool call's raw input/output strings. A
+ * single build log or file read can be tens of MB; the live card only renders
+ * a preview, so oversized payloads are truncated at ingest instead of pinning
+ * the full string in Zustand state for the life of the session.
+ */
+export const MAX_TOOL_CALL_RAW_CHARS = 64 * 1024
+const TOOL_CALL_TRUNCATION_SUFFIX = '... [truncated]'
+
+function truncateToolCallText(value: string): string {
+  if (value.length <= MAX_TOOL_CALL_RAW_CHARS) return value
+  return `${value.slice(0, MAX_TOOL_CALL_RAW_CHARS)}${TOOL_CALL_TRUNCATION_SUFFIX}`
+}
+
+/** Recursively bound string leaves of a tool call's raw input/output. */
+function truncateToolCallValue(value: unknown, depth = 0): unknown {
+  if (typeof value === 'string') return truncateToolCallText(value)
+  if (depth >= 8) return value
+  if (Array.isArray(value)) {
+    let changed = false
+    const next = value.map((entry) => {
+      const truncated = truncateToolCallValue(entry, depth + 1)
+      if (truncated !== entry) changed = true
+      return truncated
+    })
+    return changed ? next : value
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    let changed = false
+    const next: Record<string, unknown> = {}
+    for (const [key, entry] of Object.entries(record)) {
+      const truncated = truncateToolCallValue(entry, depth + 1)
+      if (truncated !== entry) changed = true
+      next[key] = truncated
+    }
+    return changed ? next : value
+  }
+  return value
+}
+
+/** Bound a live tool call's raw payloads so one giant result cannot pin memory. */
+function sanitizeLiveToolCall(toolCall: ToolCall): ToolCall {
+  const next: ToolCall = { ...toolCall }
+  if (toolCall.rawOutput !== undefined) next.rawOutput = truncateToolCallValue(toolCall.rawOutput)
+  if (toolCall.rawInput !== undefined) next.rawInput = truncateToolCallValue(toolCall.rawInput)
+  return next
+}
+
+/** Keep only the newest {@link MAX_LIVE_TOOL_CALLS} tool calls for a session. */
+function capLiveToolCalls(toolCalls: ToolCall[]): ToolCall[] {
+  return toolCalls.length > MAX_LIVE_TOOL_CALLS
+    ? toolCalls.slice(toolCalls.length - MAX_LIVE_TOOL_CALLS)
+    : toolCalls
+}
+
+/**
+ * Maximum number of closed conversation transcripts kept hot in the WebView
+ * heap. Disk/host history reloads an evicted transcript on reopen, so a long
+ * browsing session never accumulates every visited conversation forever.
+ */
+export const MAX_HOT_TRANSCRIPT_SESSIONS = 6
+
+/** LRU recency clock for hot transcripts (most recently touched wins). */
+const hotTranscriptRecency = new Map<SessionId, number>()
+let hotTranscriptClock = 0
+
+function touchHotTranscript(sessionId: SessionId): void {
+  hotTranscriptClock += 1
+  hotTranscriptRecency.set(sessionId, hotTranscriptClock)
+}
+
+/** Test-only: reset the hot-transcript LRU between tests. */
+export function _resetHotTranscriptsForTesting(): void {
+  hotTranscriptRecency.clear()
+  hotTranscriptClock = 0
+}
+
+/**
  * Trim a session's messages to the live window: keep the most recent
  * `MAX_LIVE_WINDOW_MESSAGES` messages, always retaining the in-flight
  * streaming tail (never trimmed). Only trims when the full payload is cached
@@ -1328,6 +1414,7 @@ function dropSessionTranscriptState(
   // never leaks a backfill allowance or an in-flight load guard.
   backfillCounts.delete(sessionId)
   loadingOlderSessions.delete(sessionId)
+  hotTranscriptRecency.delete(sessionId)
   unpinSessionPayload(sessionId)
   return {
     messages: dropRecordKey(state.messages, sessionId),
@@ -1336,6 +1423,55 @@ function dropSessionTranscriptState(
     sessionUsage: dropRecordKey(state.sessionUsage, sessionId),
     plans: dropRecordKey(state.plans, sessionId),
     historyBackfill: dropRecordKey(state.historyBackfill, sessionId)
+  }
+}
+
+type HotTranscriptState = Pick<
+  AcpState,
+  | 'messages'
+  | 'toolCalls'
+  | 'commands'
+  | 'sessionUsage'
+  | 'plans'
+  | 'historyBackfill'
+  | 'sessions'
+  | 'activeSessionId'
+>
+
+/**
+ * Bound the number of closed conversation transcripts held in the WebView
+ * heap. Only closed, idle, non-streaming transcripts are candidates — the
+ * active session and any running/streaming session are never evicted. Returns
+ * the dropped transcript maps (empty when within budget).
+ */
+function boundHotTranscripts(state: HotTranscriptState): Partial<AcpState> {
+  const hotIds = Object.keys(state.messages).filter((id) => (state.messages[id]?.length ?? 0) > 0)
+  const overflow = hotIds.length - MAX_HOT_TRANSCRIPT_SESSIONS
+  if (overflow <= 0) return {}
+  const candidates = hotIds
+    .filter((id) => id !== state.activeSessionId)
+    .filter((id) => {
+      const session = state.sessions[id]
+      if (!session) return true
+      if (session.status !== 'closed' || session.activeTurn || session.replaying) return false
+      return !(state.messages[id] ?? []).some((message) => message.streaming)
+    })
+    .sort((a, b) => (hotTranscriptRecency.get(a) ?? 0) - (hotTranscriptRecency.get(b) ?? 0))
+  let next = state
+  let evicted = 0
+  for (const id of candidates) {
+    if (evicted >= overflow) break
+    next = { ...next, ...dropSessionTranscriptState(next, id) }
+    evicted += 1
+  }
+  if (evicted === 0) return {}
+  return {
+    messages: next.messages,
+    toolCalls: next.toolCalls,
+    commands: next.commands,
+    sessionUsage: next.sessionUsage,
+    plans: next.plans,
+    historyBackfill: next.historyBackfill
   }
 }
 
@@ -2680,7 +2816,7 @@ function installHistoryProjection(
 ): Pick<AcpState, 'messages' | 'toolCalls' | 'sessionUsage' | 'plans' | 'historyBackfill'> {
   return {
     messages: { ...state.messages, [sessionId]: payload.messages },
-    toolCalls: { ...state.toolCalls, [sessionId]: restoredToolCalls(payload) },
+    toolCalls: { ...state.toolCalls, [sessionId]: capLiveToolCalls(restoredToolCalls(payload)) },
     sessionUsage: payload.sessionUsage
       ? { ...state.sessionUsage, [sessionId]: payload.sessionUsage }
       : dropRecordKey(state.sessionUsage, sessionId),
@@ -3044,7 +3180,7 @@ async function openHistorySessionInner(
       // history (a partial replay may have replaced it).
       set((s) => ({
         messages: { ...s.messages, [id]: trimLiveWindow(payload.messages, id) },
-        toolCalls: { ...s.toolCalls, [id]: restoredToolCalls(payload) },
+        toolCalls: { ...s.toolCalls, [id]: capLiveToolCalls(restoredToolCalls(payload)) },
         sessions: withSessionResumeError(s.sessions, id, err)
       }))
       throw err
@@ -3395,6 +3531,17 @@ interface CoalescedUpdate {
 
 let coalescedBuffer: CoalescedUpdate[] = []
 let coalesceRafId: number | null = null
+let coalesceTimerId: ReturnType<typeof setTimeout> | null = null
+
+/**
+ * Wall-clock fallback for the rAF flush. macOS WKWebView suspends
+ * `requestAnimationFrame` for a hidden/occluded window, so a rAF-only schedule
+ * would let buffered closures pile up unbounded while backgrounded.
+ */
+const COALESCE_FALLBACK_MS = 100
+
+/** Safety cap: a pathological burst flushes immediately instead of buffering. */
+export const MAX_COALESCED_UPDATES = 200
 
 /** Sessions whose `loadOlderMessages` is in flight (prevents concurrent loads). */
 const loadingOlderSessions = new Set<SessionId>()
@@ -3414,9 +3561,27 @@ export function _resetBackfillForTesting(): void {
   backfillCounts.clear()
 }
 
+function cancelCoalesceFlush(): void {
+  if (coalesceRafId !== null) {
+    cancelAnimationFrame(coalesceRafId)
+    coalesceRafId = null
+  }
+  if (coalesceTimerId !== null) {
+    clearTimeout(coalesceTimerId)
+    coalesceTimerId = null
+  }
+}
+
 function scheduleCoalesceFlush(): void {
-  if (coalesceRafId !== null) return
-  coalesceRafId = requestAnimationFrame(flushCoalesced)
+  if (coalesceRafId !== null || coalesceTimerId !== null) return
+  coalesceRafId = requestAnimationFrame(() => {
+    cancelCoalesceFlush()
+    flushCoalesced()
+  })
+  coalesceTimerId = setTimeout(() => {
+    cancelCoalesceFlush()
+    flushCoalesced()
+  }, COALESCE_FALLBACK_MS)
 }
 
 /**
@@ -3426,7 +3591,7 @@ function scheduleCoalesceFlush(): void {
  * sessions after all updates are merged.
  */
 function flushCoalesced(): void {
-  coalesceRafId = null
+  cancelCoalesceFlush()
   const updates = coalescedBuffer
   coalescedBuffer = []
   if (updates.length === 0) return
@@ -3454,12 +3619,9 @@ function flushCoalesced(): void {
   })
 }
 
-/** Cancel any pending rAF and flush synchronously (turn-complete / disconnect). */
+/** Cancel any pending rAF/timer and flush synchronously (turn-complete / disconnect). */
 function flushCoalescedSync(): void {
-  if (coalesceRafId !== null) {
-    cancelAnimationFrame(coalesceRafId)
-    coalesceRafId = null
-  }
+  cancelCoalesceFlush()
   flushCoalesced()
 }
 
@@ -3468,18 +3630,15 @@ export function _flushCoalescedForTesting(): void {
   flushCoalescedSync()
 }
 
-/** Test-only: reset coalescing state (clear buffer + cancel pending rAF). */
+/** Test-only: reset coalescing state (clear buffer + cancel pending rAF/timer). */
 export function _resetCoalesceForTesting(): void {
-  if (coalesceRafId !== null) {
-    cancelAnimationFrame(coalesceRafId)
-    coalesceRafId = null
-  }
+  cancelCoalesceFlush()
   coalescedBuffer = []
 }
 
 /** Test-only: check whether a coalesce flush is pending. */
 export function _isCoalescePendingForTesting(): boolean {
-  return coalesceRafId !== null || coalescedBuffer.length > 0
+  return coalesceRafId !== null || coalesceTimerId !== null || coalescedBuffer.length > 0
 }
 
 /** Test-only: clear the loading-older guard set. */
@@ -3490,6 +3649,12 @@ export function _resetLoadingOlderForTesting(): void {
 /** Queue a streaming update for rAF-batched `set()`. */
 function coalesceSet(sessionId: SessionId, apply: (s: AcpState) => Partial<AcpState>): void {
   coalescedBuffer.push({ sessionId, apply })
+  // Flush immediately at the safety cap so a suspended/hidden window cannot
+  // accumulate unbounded closures while waiting for rAF or the fallback timer.
+  if (coalescedBuffer.length >= MAX_COALESCED_UPDATES) {
+    flushCoalescedSync()
+    return
+  }
   scheduleCoalesceFlush()
 }
 
@@ -4016,7 +4181,13 @@ export const useAcpStore = create<AcpState>((set, get) => ({
     return outcome
   },
 
-  setActiveSession: (sessionId) => set({ activeSessionId: sessionId }),
+  setActiveSession: (sessionId) => {
+    if (sessionId) touchHotTranscript(sessionId)
+    set((s) => {
+      const next = { ...s, activeSessionId: sessionId }
+      return { activeSessionId: sessionId, ...boundHotTranscripts(next) }
+    })
+  },
 
   loadAgentConfigs: async () => {
     try {
@@ -4988,6 +5159,10 @@ export const useAcpStore = create<AcpState>((set, get) => ({
         if (!transcriptInstalled && restoreToken !== null) {
           scheduleRestorePreloadEnd(set, id, restoreToken)
         }
+        if (transcriptInstalled) {
+          touchHotTranscript(id)
+          set((s) => boundHotTranscripts(s))
+        }
         const current = inFlightHistoryOpens.get(id)
         if (current?.generation === reopenGeneration && current.promise === task) {
           inFlightHistoryOpens.delete(id)
@@ -5127,7 +5302,7 @@ export const useAcpStore = create<AcpState>((set, get) => ({
       messages: { ...s.messages, [id]: trimLiveWindow(payload.messages, id) },
       // Restore the mirrored tool calls alongside the transcript so the
       // resumed session's timeline keeps its tool cards.
-      toolCalls: { ...s.toolCalls, [id]: restoredToolCalls(payload) }
+      toolCalls: { ...s.toolCalls, [id]: capLiveToolCalls(restoredToolCalls(payload)) }
     }))
     try {
       const reopenMcpServers = await configuredMcpServersForReopen(get, agentId)
@@ -5156,7 +5331,7 @@ export const useAcpStore = create<AcpState>((set, get) => ({
       // throws on the bootstrap path.
       set((s) => ({
         messages: { ...s.messages, [id]: trimLiveWindow(payload.messages, id) },
-        toolCalls: { ...s.toolCalls, [id]: restoredToolCalls(payload) },
+        toolCalls: { ...s.toolCalls, [id]: capLiveToolCalls(restoredToolCalls(payload)) },
         sessions: withSessionResumeError(s.sessions, id, err)
       }))
       throw err
@@ -5989,11 +6164,11 @@ export const useAcpStore = create<AcpState>((set, get) => ({
       if (!acceptsSessionTranscriptEvents(s.sessions[e.sessionId])) return {}
       // Stamp arrival time + monotonic seq (unless already present) so the UI
       // can interleave tool calls with messages on one chronological timeline.
-      const stamped: ToolCall = {
+      const stamped: ToolCall = sanitizeLiveToolCall({
         ...e.toolCall,
         timestamp: typeof e.toolCall.timestamp === 'number' ? e.toolCall.timestamp : Date.now(),
         seq: typeof e.toolCall.seq === 'number' ? e.toolCall.seq : nextSeq()
-      }
+      })
       // Upsert by toolCallId (replace-or-append) so reconnect-replay overlap
       // can't double-render a tool card — the latest call wins. The transport's
       // `seq <= last` drop is the seq-level guard; this upsert is the
@@ -6004,18 +6179,21 @@ export const useAcpStore = create<AcpState>((set, get) => ({
       const idx = list.findIndex((t) => t.toolCallId === e.toolCall.toolCallId)
       if (idx === -1) {
         return {
-          toolCalls: { ...s.toolCalls, [e.sessionId]: [...list, stamped] }
+          toolCalls: {
+            ...s.toolCalls,
+            [e.sessionId]: capLiveToolCalls([...list, stamped])
+          }
         }
       }
       // Preserve the original timeline placement: a replay (reconnect overlap)
       // must not move the card to a later position. The latest call fields
       // (title/status/content/...) win; the arrival-stamped seq + timestamp stay.
-      const merged: ToolCall = {
+      const merged: ToolCall = sanitizeLiveToolCall({
         ...list[idx],
         ...stamped,
         timestamp: list[idx].timestamp,
         seq: list[idx].seq
-      }
+      })
       const next = [...list]
       next[idx] = merged
       return {
@@ -6037,7 +6215,7 @@ export const useAcpStore = create<AcpState>((set, get) => ({
       const list = s.toolCalls[e.sessionId] ?? []
       const idx = list.findIndex((t) => t.toolCallId === e.update.toolCallId)
       if (idx === -1) return {}
-      const merged = { ...list[idx], ...e.update }
+      const merged = sanitizeLiveToolCall({ ...list[idx], ...e.update })
       const next = [...list]
       next[idx] = merged
       return { toolCalls: { ...s.toolCalls, [e.sessionId]: next } }
@@ -6621,9 +6799,15 @@ export const useAcpStore = create<AcpState>((set, get) => ({
       persistSession(get(), e.sessionId, (entries) => set({ sessionIndex: entries }))
       persistConversationComposerFromState(get(), e.sessionId)
     }
-    if (!conversationBacked) {
-      set((s) => dropSessionTranscriptState(s, e.sessionId))
-    }
+    // Persisted transcripts no longer need a pinned full-payload cache entry:
+    // disk/host history reloads them cleanly. Unpinning lets the byte budget
+    // reclaim a closed conversation that is not being browsed.
+    unpinSessionPayload(e.sessionId)
+    if ((get().messages[e.sessionId]?.length ?? 0) > 0) touchHotTranscript(e.sessionId)
+    set((s) => {
+      const dropped = conversationBacked ? {} : dropSessionTranscriptState(s, e.sessionId)
+      return { ...dropped, ...boundHotTranscripts({ ...s, ...dropped }) }
+    })
     refreshHostOwnedIndex(get)
   },
 

@@ -82,11 +82,11 @@ struct ToolCard: Identifiable, Hashable, Codable, Sendable {
     var status: String
     var seq: UInt64?
 
-    var isBusy: Bool {
+    nonisolated var isBusy: Bool {
         status == "pending" || status == "in_progress"
     }
 
-    var needsAttention: Bool {
+    nonisolated var needsAttention: Bool {
         isBusy || status == "failed"
     }
 }

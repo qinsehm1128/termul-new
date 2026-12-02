@@ -2463,11 +2463,17 @@ fn desktop_acp_service(
             Ok(client) => {
                 note_component_reconciled(&app_handle, "acpCore");
                 let mut events = client.subscribe_events();
+                // Funnel every core-process ACP event through the same
+                // coalescing emitter the in-process dispatcher uses: text
+                // deltas merge, lossy updates coalesce, and everything targets
+                // the main window only — never broadcast into browser tabs.
+                let emitter =
+                    crate::web::sink::CoalescingTauriEmitter::new(app_handle.clone());
                 tauri::async_runtime::spawn(async move {
                     loop {
                         match events.recv().await {
                             Ok(envelope) => {
-                                let _ = app_handle.emit(&envelope.type_, envelope.data.clone());
+                                emitter.emit_event(&envelope.type_, envelope.data.clone());
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

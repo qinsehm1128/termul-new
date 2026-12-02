@@ -334,4 +334,138 @@ struct SeQuicTransportTests {
         #expect(!HostHTTP.mayFallBackToHTTP(SeQuicTransport.TransportError.pinRejected))
         #expect(!HostHTTP.mayFallBackToHTTP(SeQuicTransport.TransportError.closed(code: "DEVICE_REVOKED", message: "")))
     }
+
+    // MARK: - Stream queue bounds (memory-leak fix)
+
+    private func makeStreamCore() -> SeQuicStreamCore {
+        SeQuicStreamCore(
+            kind: .terminal,
+            frameLimit: SeWire.maxFrameSize,
+            queue: DispatchQueue(label: "test.stream-core")
+        )
+    }
+
+    @Test func streamCoreStaysOpenBelowFrameCap() throws {
+        let core = makeStreamCore()
+        var bytes = Data()
+        for _ in 0 ..< SeQuicStreamCore.maxQueuedFrames {
+            bytes.append(try SeWire.encodeText("x"))
+        }
+        core.ingest(bytes)
+        #expect(!core.isClosed, "exactly maxQueuedFrames buffered frames must not close the stream")
+    }
+
+    @Test func streamCoreClosesWhenQueuedFramesExceedCap() throws {
+        let core = makeStreamCore()
+        var bytes = Data()
+        for _ in 0 ... SeQuicStreamCore.maxQueuedFrames {
+            bytes.append(try SeWire.encodeText("x"))
+        }
+        core.ingest(bytes)
+        #expect(core.isClosed, "a stalled consumer must close the stream instead of ballooning RAM")
+    }
+
+    @Test func streamCoreClosesWhenQueuedBytesExceedCap() throws {
+        let core = makeStreamCore()
+        // Two payloads just over half the byte cap each cross 16 MiB in two
+        // ingest calls while staying under the per-frame wire limit.
+        let half = SeQuicStreamCore.maxQueuedBytes / 2 + 1024
+        var bytes = Data()
+        bytes.append(try SeWire.encodeFrame(.binary, payload: Data(repeating: 1, count: half)))
+        bytes.append(try SeWire.encodeFrame(.binary, payload: Data(repeating: 1, count: half)))
+        core.ingest(bytes)
+        #expect(core.isClosed, "byte overflow closes the stream even below the frame-count cap")
+    }
+
+    @Test func streamCoreDequeueAccountsBytesAndKeepsStreamOpen() async throws {
+        let core = makeStreamCore()
+        let frameBytes = try SeWire.encodeText("hello")
+        // Enqueue and drain in alternating rounds: byte accounting must
+        // decrement so cumulative traffic never trips the cap.
+        for round in 0 ..< 40 {
+            core.ingest(frameBytes)
+            let frame = try await core.nextFrame(timeout: .seconds(2))
+            #expect(frame != nil, "round \(round) yields the queued frame")
+        }
+        #expect(!core.isClosed)
+    }
+
+    // MARK: - ChatTranscriptCache eviction (disk-leak fix)
+
+    private func transcriptSnapshot(id: String) -> CachedTranscript {
+        CachedTranscript(
+            schemaVersion: ChatTranscriptCache.schemaVersion,
+            conversationId: id,
+            sessionId: "session-\(id)",
+            agentId: nil,
+            cwd: "/tmp",
+            watermark: 0,
+            messages: [],
+            tools: []
+        )
+    }
+
+    private func transcriptCacheDirectory() -> URL {
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return root
+            .appendingPathComponent("SeRemote", isDirectory: true)
+            .appendingPathComponent("chat-cache", isDirectory: true)
+    }
+
+    @Test func evictionRemovesExpiredTranscripts() throws {
+        let directory = transcriptCacheDirectory()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let tag = "evict-test-\(UUID().uuidString)"
+        let stale = directory.appendingPathComponent("\(tag)-stale.json")
+        let fresh = directory.appendingPathComponent("\(tag)-fresh.json")
+        defer {
+            try? FileManager.default.removeItem(at: stale)
+            try? FileManager.default.removeItem(at: fresh)
+        }
+        try Data("{}".utf8).write(to: stale)
+        try Data("{}".utf8).write(to: fresh)
+        // Backdate the stale file beyond the age horizon.
+        let old = Date().addingTimeInterval(-31 * 24 * 60 * 60)
+        try FileManager.default.setAttributes(
+            [.modificationDate: old],
+            ofItemAtPath: stale.path
+        )
+        ChatTranscriptCache.evictIfNeeded()
+        #expect(!FileManager.default.fileExists(atPath: stale.path), "expired transcript evicted")
+        #expect(FileManager.default.fileExists(atPath: fresh.path), "fresh transcript survives")
+    }
+
+    @Test func evictionCapsFileCountByRecency() throws {
+        let directory = transcriptCacheDirectory()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let tag = "cap-test-\(UUID().uuidString)"
+        var urls: [URL] = []
+        defer { for url in urls { try? FileManager.default.removeItem(at: url) } }
+        let now = Date()
+        for index in 0 ..< 6 {
+            let url = directory.appendingPathComponent("\(tag)-\(index).json")
+            try Data("{}".utf8).write(to: url)
+            try FileManager.default.setAttributes(
+                [.modificationDate: now.addingTimeInterval(TimeInterval(index))],
+                ofItemAtPath: url.path
+            )
+            urls.append(url)
+        }
+        ChatTranscriptCache.evictIfNeeded(maxFiles: 3, maxAge: 365 * 24 * 60 * 60)
+        let surviving = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+        // Other suites may share the simulator cache directory; assert the cap
+        // as an upper bound rather than an exact global count.
+        #expect(surviving.count <= 3, "count cap never retains more than maxFiles")
+        // The two OLDEST of this test's batch must be gone: within a batch of
+        // strictly increasing mtimes the count cap evicts oldest first.
+        for index in 0 ..< 2 {
+            #expect(
+                !FileManager.default.fileExists(atPath: urls[index].path),
+                "count cap evicts the oldest-modified transcripts first"
+            )
+        }
+        _ = ChatTranscriptCache.load("nonexistent-\(tag)") // smoke: load path unaffected
+        _ = transcriptSnapshot(id: tag) // smoke: snapshot type shape compiles
+    }
 }

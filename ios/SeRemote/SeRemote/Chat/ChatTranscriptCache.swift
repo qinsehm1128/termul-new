@@ -1,11 +1,11 @@
 import Foundation
 
-struct SessionCursor: Decodable, Sendable {
+nonisolated struct SessionCursor: Decodable, Sendable {
     var sessionId: String
     var watermark: UInt64
 }
 
-struct CachedTranscript: Codable, Sendable {
+nonisolated struct CachedTranscript: Codable, Sendable {
     var schemaVersion: Int
     var conversationId: String
     var sessionId: String
@@ -17,12 +17,12 @@ struct CachedTranscript: Codable, Sendable {
 }
 
 enum ChatTranscriptCache {
-    static let schemaVersion = 2
+    nonisolated static let schemaVersion = 2
     /// First visit loads this many seqs from the host tail, not 0 → end.
-    static let tailWindow: UInt64 = 60
-    static let pageLimit = 80
+    nonisolated static let tailWindow: UInt64 = 60
+    nonisolated static let pageLimit = 80
 
-    static func load(_ conversationId: String) -> CachedTranscript? {
+    nonisolated static func load(_ conversationId: String) -> CachedTranscript? {
         let current = fileURL(conversationId)
         let url = FileManager.default.fileExists(atPath: current.path)
             ? current
@@ -44,7 +44,7 @@ enum ChatTranscriptCache {
         }
     }
 
-    static func save(_ snapshot: CachedTranscript) {
+    nonisolated static func save(_ snapshot: CachedTranscript) {
         let url = fileURL(snapshot.conversationId)
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -53,11 +53,61 @@ enum ChatTranscriptCache {
         } catch {
             HostLog.session.error("Chat cache write failed")
         }
+        evictIfNeeded()
+    }
+
+    // MARK: Bounded eviction
+
+    /// Most transcripts the cache retains. Beyond this the oldest-modified
+    /// files go first — active conversations rewrite their file constantly,
+    /// so recency-by-mtime is exactly the right retention policy.
+    nonisolated static let maxCachedTranscripts = 100
+    /// Transcripts untouched for this long are evicted regardless of count.
+    nonisolated static let maxTranscriptAge: TimeInterval = 30 * 24 * 60 * 60
+
+    /// Drop expired, then oldest, transcript files so the on-disk cache can
+    /// never grow phone storage without bound. Best-effort: eviction failure
+    /// is a log line, never a save failure. Runs on whatever thread `save`
+    /// ran on (already off-main for the debounced path).
+    nonisolated static func evictIfNeeded(
+        now: Date = Date(),
+        maxFiles: Int = maxCachedTranscripts,
+        maxAge: TimeInterval = maxTranscriptAge
+    ) {
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let directory = root
+            .appendingPathComponent(directoryName, isDirectory: true)
+            .appendingPathComponent("chat-cache", isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let transcripts = entries.filter { $0.pathExtension == "json" }
+        guard !transcripts.isEmpty else { return }
+        let dated: [(url: URL, modified: Date)] = transcripts.map { url in
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                ?? .distantPast
+            return (url, modified)
+        }
+        let cutoff = now.addingTimeInterval(-maxAge)
+        var survivors = dated.filter { $0.modified >= cutoff }
+        let expired = dated.filter { $0.modified < cutoff }
+        for victim in expired {
+            try? FileManager.default.removeItem(at: victim.url)
+        }
+        if survivors.count > maxFiles {
+            survivors.sort { $0.modified < $1.modified }
+            for victim in survivors.prefix(survivors.count - maxFiles) {
+                try? FileManager.default.removeItem(at: victim.url)
+            }
+        }
     }
 
     /// Serial queue for the debounced writes, so a snapshot encoded earlier can
     /// never land after a newer one for the same conversation.
-    private static let writeQueue = DispatchQueue(
+    private nonisolated static let writeQueue = DispatchQueue(
         label: "\(HostLog.subsystem).chat-cache",
         qos: .utility
     )
@@ -66,11 +116,11 @@ enum ChatTranscriptCache {
     /// text; encoding it and writing it atomically on the main thread dropped
     /// frames exactly when a turn settled. Navigation paths keep using `save`
     /// so leaving a conversation is durable before the view goes away.
-    static func saveInBackground(_ snapshot: CachedTranscript) {
+    nonisolated static func saveInBackground(_ snapshot: CachedTranscript) {
         writeQueue.async { save(snapshot) }
     }
 
-    static func afterSeq(cachedWatermark: UInt64, hostWatermark: UInt64) -> UInt64? {
+    nonisolated static func afterSeq(cachedWatermark: UInt64, hostWatermark: UInt64) -> UInt64? {
         if hostWatermark <= cachedWatermark {
             return nil
         }
@@ -83,14 +133,14 @@ enum ChatTranscriptCache {
         return 0
     }
 
-    static func watermark(from messages: [ChatMessage], tools: [ToolCard] = []) -> UInt64 {
+    nonisolated static func watermark(from messages: [ChatMessage], tools: [ToolCard] = []) -> UInt64 {
         let messageMark = messages.compactMap(\.seq).max() ?? 0
         let toolMark = tools.compactMap(\.seq).max() ?? 0
         return max(messageMark, toolMark)
     }
 
     /// Drop replay copies: same id, same seq, or the same turn text stacked again.
-    static func compactMessages(_ messages: [ChatMessage]) -> [ChatMessage] {
+    nonisolated static func compactMessages(_ messages: [ChatMessage]) -> [ChatMessage] {
         var seenIds = Set<String>()
         var seenSeqs = Set<UInt64>()
         var seenTurns = Set<String>()
@@ -119,7 +169,7 @@ enum ChatTranscriptCache {
         return result
     }
 
-    static func compactTools(_ tools: [ToolCard]) -> [ToolCard] {
+    nonisolated static func compactTools(_ tools: [ToolCard]) -> [ToolCard] {
         var seen = Set<String>()
         var result: [ToolCard] = []
         for tool in tools.reversed() {
@@ -134,14 +184,14 @@ enum ChatTranscriptCache {
     }
 
     /// Application Support subdirectory this build reads and writes.
-    private static let directoryName = "SeRemote"
+    private nonisolated static let directoryName = "SeRemote"
 
     /// Pre-rename subdirectory. `load` falls back to it so transcripts cached
     /// before the rename still open; `save` only ever writes `directoryName`,
     /// so the old tree is copied forward rather than moved, and never deleted.
-    private static let legacyDirectoryName = "TermulRemote"
+    private nonisolated static let legacyDirectoryName = "TermulRemote"
 
-    private static func fileURL(_ conversationId: String, in directory: String = directoryName) -> URL {
+    private nonisolated static func fileURL(_ conversationId: String, in directory: String = directoryName) -> URL {
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         let safe = conversationId.replacingOccurrences(of: "/", with: "_")

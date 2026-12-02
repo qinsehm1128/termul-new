@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type { ToolCall } from '@/lib/acp-api'
-import { baseName, describeToolCall, isSubagentCall, readableOutput } from './tool-call-summary'
+import {
+  baseName,
+  describeToolCall,
+  isSubagentCall,
+  MAX_RENDERED_TOOL_OUTPUT_CHARS,
+  readableOutput
+} from './tool-call-summary'
 
 function call(partial: Partial<ToolCall>): ToolCall {
   return { toolCallId: 't1', ...partial }
@@ -135,5 +141,12 @@ describe('readableOutput', () => {
   it('returns empty (never raw JSON) when nothing readable exists', () => {
     expect(readableOutput({ metadata: { ids: [1, 2] } })).toBe('')
     expect(readableOutput(null)).toBe('')
+  })
+
+  it('clamps oversized rendered output to the DOM-safe budget', () => {
+    const huge = 'x'.repeat(MAX_RENDERED_TOOL_OUTPUT_CHARS + 10)
+    const out = readableOutput(huge)
+    expect(out.endsWith('... [truncated]')).toBe(true)
+    expect(out.length).toBe(MAX_RENDERED_TOOL_OUTPUT_CHARS + '... [truncated]'.length)
   })
 })

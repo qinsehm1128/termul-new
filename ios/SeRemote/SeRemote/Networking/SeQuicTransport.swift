@@ -111,6 +111,14 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         self.queue = DispatchQueue(label: "\(HostLog.subsystem).se-wire.quic")
     }
 
+    /// A leaked owner (closed workspace, dropped store) must never leave a
+    /// live QUIC connection spinning keepalives forever. The deinit is
+    /// nonisolated-safe: `teardownLocked` only touches lock-guarded state and
+    /// dispatches cancellation onto a global queue.
+    deinit {
+        lock.withLock { teardownLocked(state: .cancelled) }
+    }
+
     var currentState: State {
         lock.withLock { state }
     }
@@ -352,6 +360,14 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         connection.start(queue: queue)
         Task { [weak self] in
             guard let self else { return }
+            var registeredCore: SeQuicStreamCore?
+            defer {
+                // Server-pushed control streams end when the peer is done;
+                // without this they accumulate in `openStreams` forever.
+                if let core = registeredCore {
+                    self.unregister(core)
+                }
+            }
             do {
                 let kind = try await SeQuicStreamCore.readChannelHeader(connection, timeout: .seconds(5))
                 guard kind == .control else {
@@ -360,6 +376,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
                 }
                 let core = SeQuicStreamCore(kind: kind, frameLimit: SeWire.maxFrameSize, queue: self.queue)
                 self.register(core)
+                registeredCore = core
                 core.attach(connection)
                 for await frame in core.frames {
                     self.handleControlFrame(frame, from: core)
@@ -917,12 +934,20 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
     let kind: SeWire.ChannelKind
     let frameLimit: Int
     let queue: DispatchQueue
+    /// Bounds on the unread inbound frame queue. A consumer that stalls (e.g.
+    /// a deadlocked chat store) must never balloon RAM: crossing either cap
+    /// closes the stream so the channel cleanly reconnects and replays.
+    static let maxQueuedFrames = 256
+    static let maxQueuedBytes = 16 * 1024 * 1024
     private let lock = NSLock()
     private var connection: NWConnection?
     private var decoder: SeWireFrameDecoder
     private var waiters: [StreamWaiter] = []
     private var sendWaiters: [SendWaiter] = []
     private var queued: [SeWireFrame] = []
+    /// Byte total of `queued` payloads; kept alongside the array so the cap
+    /// check is O(1) instead of a linear scan per frame.
+    private var queuedBytes = 0
     private var closed = false
     private var failure: Error?
     private var writeTail: Task<Void, Never>?
@@ -951,6 +976,7 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
             let pendingSends = sendWaiters
             sendWaiters.removeAll()
             queued.removeAll()
+            queuedBytes = 0
             writeTail?.cancel()
             writeTail = nil
             return (old, pending, pendingSends)
@@ -1065,6 +1091,7 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
                     let settled: Result<SeWireFrame, Error>? = lock.withLock {
                         if let frame = queued.first {
                             queued.removeFirst()
+                            queuedBytes -= frame.payload.count
                             return .success(frame)
                         }
                         if closed {
@@ -1095,9 +1122,11 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
         }
     }
 
-    /// Async sequence of frames until the stream closes.
+    /// Async sequence of frames until the stream closes. Bounded: when the
+    /// consumer falls behind, only the newest frames are retained (the
+    /// transport-level queue cap above is the hard backstop).
     var frames: AsyncStream<SeWireFrame> {
-        AsyncStream { continuation in
+        AsyncStream(bufferingPolicy: .bufferingNewest(256)) { continuation in
             let task = Task { [weak self] in
                 while let self, !Task.isCancelled {
                     do {
@@ -1169,7 +1198,10 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
         }
     }
 
-    private func ingest(_ data: Data) {
+    /// Decode inbound bytes into frames and hand them to waiters or the
+    /// bounded queue. Internal (not private) so unit tests can drive the
+    /// queue-overflow path without a live network connection.
+    func ingest(_ data: Data) {
         let (frames, malformed): ([SeWireFrame], Bool) = lock.withLock {
             decoder.append(data)
             do {
@@ -1183,6 +1215,7 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
             markClosed()
             return
         }
+        var overflowed = false
         for frame in frames {
             let waiter: StreamWaiter? = lock.withLock {
                 guard !closed else { return nil }
@@ -1191,9 +1224,21 @@ nonisolated final class SeQuicStreamCore: @unchecked Sendable {
                     return waiter
                 }
                 queued.append(frame)
+                queuedBytes += frame.payload.count
+                if queued.count > Self.maxQueuedFrames || queuedBytes > Self.maxQueuedBytes {
+                    overflowed = true
+                }
                 return nil
             }
             waiter?.resume(returning: frame)
+        }
+        if overflowed {
+            // A stalled consumer must never balloon RAM: close the stream so
+            // the owning channel reconnects and replays instead of queueing
+            // unboundedly.
+            HostLog.session.error("se-wire stream queue overflow; closing stream")
+            lock.withLock { failure = StreamError.closed }
+            markClosed()
         }
     }
 }

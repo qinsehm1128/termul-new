@@ -1,6 +1,7 @@
 import type { PluginConnectionChanged, PluginEvent } from '@shared/types/plugin.types'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { PluginWebViewActiveContext } from './active-context'
 import { PLUGIN_WEB_SANDBOX, PluginWebView } from './PluginWebView'
 import { webSession } from './test-fixtures'
 
@@ -306,5 +307,31 @@ describe('PluginWebView lifecycle and isolation', () => {
     view.rerender(<PluginWebView {...props} />)
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('web.error'))
     expect(screen.queryByTitle(props.title, { selector: 'iframe' })).not.toBeInTheDocument()
+  })
+
+  it('pauses background polling for an inactive keep-alive view', async () => {
+    const view = render(
+      <PluginWebViewActiveContext.Provider value={false}>
+        <PluginWebView {...props} />
+      </PluginWebViewActiveContext.Provider>
+    )
+    await waitFor(() => expect(frame()).toBeInTheDocument())
+    const post = vi
+      .spyOn(frame().contentWindow as Window, 'postMessage')
+      .mockImplementation(() => {})
+    handshake()
+    await act(async () => {})
+    // The handshake completes, but an off-screen view must not poll the core.
+    expect(post.mock.calls.map(([data]) => JSON.parse(data as string))).toContainEqual(
+      expect.objectContaining({ type: 'welcome' })
+    )
+    expect(api.readWebSession).not.toHaveBeenCalled()
+
+    view.rerender(
+      <PluginWebViewActiveContext.Provider value>
+        <PluginWebView {...props} />
+      </PluginWebViewActiveContext.Provider>
+    )
+    await waitFor(() => expect(api.readWebSession).toHaveBeenCalled())
   })
 })

@@ -5,16 +5,20 @@ import {
   clearTerminalCache,
   disposeCachedTerminal,
   hasCachedTerminal,
+  MAX_CACHED_CELLS,
+  MAX_CACHED_TERMINALS,
   peekCachedTerminal,
   setCacheEvictionHandler,
   takeCachedTerminal
 } from './terminal-cache'
 
-function createSession(): CachedTerminalSession {
+function createSession(cols = 0, lines = 0): CachedTerminalSession {
   return {
     terminal: {
       dispose: vi.fn(),
-      element: { remove: vi.fn() }
+      element: { remove: vi.fn() },
+      cols,
+      buffer: { active: { length: lines } }
     },
     fitAddon: {},
     searchAddon: {}
@@ -73,7 +77,7 @@ describe('terminal-cache', () => {
   })
 
   it('evicts and disposes the oldest session when capacity is exceeded', () => {
-    const sessions = Array.from({ length: 21 }, () => createSession())
+    const sessions = Array.from({ length: MAX_CACHED_TERMINALS + 1 }, () => createSession())
 
     sessions.forEach((session, index) => {
       cacheTerminal(`pty-${index}`, session)
@@ -81,7 +85,36 @@ describe('terminal-cache', () => {
 
     expect(hasCachedTerminal('pty-0')).toBe(false)
     expect(sessions[0].terminal.dispose).toHaveBeenCalledTimes(1)
-    expect(hasCachedTerminal('pty-20')).toBe(true)
+    expect(hasCachedTerminal(`pty-${MAX_CACHED_TERMINALS}`)).toBe(true)
+  })
+
+  it('evicts by the total cell budget even when the count cap is not reached', () => {
+    // Each session is exactly the whole cell budget, so any second cached
+    // terminal must evict the oldest — the count cap is nowhere near reached.
+    const sessions = Array.from({ length: 4 }, () => createSession(100, MAX_CACHED_CELLS / 100))
+
+    sessions.forEach((session, index) => {
+      cacheTerminal(`pty-cells-${index}`, session)
+    })
+
+    expect(hasCachedTerminal('pty-cells-0')).toBe(false)
+    expect(hasCachedTerminal('pty-cells-1')).toBe(false)
+    expect(hasCachedTerminal('pty-cells-2')).toBe(false)
+    expect(hasCachedTerminal('pty-cells-3')).toBe(true)
+    expect(sessions[0].terminal.dispose).toHaveBeenCalledTimes(1)
+    expect(sessions[1].terminal.dispose).toHaveBeenCalledTimes(1)
+    expect(sessions[2].terminal.dispose).toHaveBeenCalledTimes(1)
+    expect(sessions[3].terminal.dispose).not.toHaveBeenCalled()
+  })
+
+  it('keeps the newest session even when it alone exceeds the cell budget', () => {
+    const giant = createSession(100, (MAX_CACHED_CELLS * 2) / 100)
+
+    cacheTerminal('pty-giant', giant)
+
+    // Evicting the only entry would just recreate the same terminal next tick.
+    expect(hasCachedTerminal('pty-giant')).toBe(true)
+    expect(giant.terminal.dispose).not.toHaveBeenCalled()
   })
 
   it('offers an evicted session to the salvage handler before disposing it', () => {
@@ -91,7 +124,7 @@ describe('terminal-cache', () => {
       // instance actually handed over, not a captured alias.
       seen.push({ ptyId, disposed: vi.mocked(session.terminal.dispose).mock.calls.length > 0 })
     })
-    const sessions = Array.from({ length: 21 }, () => createSession())
+    const sessions = Array.from({ length: MAX_CACHED_TERMINALS + 1 }, () => createSession())
 
     sessions.forEach((session, index) => {
       cacheTerminal(`pty-${index}`, session)
@@ -107,7 +140,7 @@ describe('terminal-cache', () => {
     setCacheEvictionHandler(() => {
       throw new Error('salvage failed')
     })
-    const sessions = Array.from({ length: 21 }, () => createSession())
+    const sessions = Array.from({ length: MAX_CACHED_TERMINALS + 1 }, () => createSession())
 
     sessions.forEach((session, index) => {
       cacheTerminal(`pty-${index}`, session)

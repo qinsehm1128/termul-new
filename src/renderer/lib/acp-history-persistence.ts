@@ -26,6 +26,15 @@ import { logFrontendError } from '@/lib/log-api'
 export const SESSION_INDEX_KEY = 'acp/sessions/index'
 export const WIPE_MIGRATION_KEY = 'acp/sessions/migrated-v2'
 export const INACTIVE_PAYLOAD_CACHE_BUDGET = 3
+/**
+ * Approximate byte budget for the process-lifetime payload cache. Pinned
+ * entries (live/trimmed sessions) are allowed to exceed the count budget, but
+ * the cache as a whole must stay bounded — otherwise a few multi-MB transcripts
+ * pin forever and a long session climbs toward GBs. When over budget, the
+ * least-recently-touched pinned entries are evicted first, always keeping the
+ * most-recently-touched (the active session).
+ */
+export const MAX_PAYLOAD_CACHE_BYTES = 32 * 1024 * 1024
 export const RENDERER_HISTORY_PAGE_SIZE = 250
 export const MAX_HISTORY_IN_FLIGHT_BYTES = 4 * 1024 * 1024
 export const MAX_FAILED_PREFIX_ASSEMBLIES = 4
@@ -1018,7 +1027,7 @@ export function queueSessionPayloadSave(id: string, payload: SessionPayload): Pr
 /** Delete is ordered with writes and supersedes every stale pending save for the session. */
 export function queueSessionPayloadDelete(id: string): Promise<void> {
   deletedSessionIds.add(id)
-  payloadCache.delete(id)
+  forgetCachedPayload(id)
   pinnedPayloads.delete(id)
   partialHistoryAssemblies.delete(id)
   return new Promise<void>((resolve, reject) => {
@@ -1067,21 +1076,70 @@ export async function saveSessionIndex(_entries: SessionIndexEntry[]): Promise<v
 
 const payloadCache = new Map<string, SessionPayload>()
 const pinnedPayloads = new Set<string>()
+/** Approximate byte size per cached payload so eviction never re-serializes. */
+const payloadCacheBytes = new Map<string, number>()
+let cachedPayloadBytes = 0
+
+function approximatePayloadBytes(payload: SessionPayload): number {
+  try {
+    return persistedTextEncoder.encode(JSON.stringify(payload)).byteLength
+  } catch {
+    // Non-serializable payload: treat as empty rather than tracking garbage.
+    return 0
+  }
+}
+
+/** Drop a cached payload and its byte accounting (does not touch pin state). */
+function forgetCachedPayload(id: string): void {
+  const bytes = payloadCacheBytes.get(id)
+  if (bytes !== undefined) {
+    cachedPayloadBytes = Math.max(0, cachedPayloadBytes - bytes)
+    payloadCacheBytes.delete(id)
+  }
+  payloadCache.delete(id)
+}
 
 function touchPayload(id: string, payload: SessionPayload): void {
-  payloadCache.delete(id)
+  forgetCachedPayload(id)
+  const bytes = approximatePayloadBytes(payload)
   payloadCache.set(id, payload)
+  payloadCacheBytes.set(id, bytes)
+  cachedPayloadBytes += bytes
   evictInactivePayloads()
 }
 
 function evictInactivePayloads(): void {
-  let inactive = [...payloadCache.keys()].filter((id) => !pinnedPayloads.has(id)).length
-  if (inactive <= INACTIVE_PAYLOAD_CACHE_BUDGET) return
-  for (const id of payloadCache.keys()) {
+  const inactiveIds = [...payloadCache.keys()].filter((id) => !pinnedPayloads.has(id))
+  let inactive = inactiveIds.length
+  if (inactive > INACTIVE_PAYLOAD_CACHE_BUDGET) {
+    for (const id of inactiveIds) {
+      if (inactive <= INACTIVE_PAYLOAD_CACHE_BUDGET) break
+      forgetCachedPayload(id)
+      inactive -= 1
+    }
+  }
+  evictPayloadsOverByteBudget()
+}
+
+/**
+ * Enforce the cache byte budget. Unpinned entries go first (LRU order), then
+ * pinned entries oldest-first — except the most recently touched pinned entry,
+ * which is the active session and must stay resident.
+ */
+function evictPayloadsOverByteBudget(): void {
+  if (cachedPayloadBytes <= MAX_PAYLOAD_CACHE_BYTES) return
+  for (const id of [...payloadCache.keys()]) {
+    if (cachedPayloadBytes <= MAX_PAYLOAD_CACHE_BYTES) return
     if (pinnedPayloads.has(id)) continue
-    payloadCache.delete(id)
-    inactive -= 1
-    if (inactive <= INACTIVE_PAYLOAD_CACHE_BUDGET) return
+    forgetCachedPayload(id)
+  }
+  const pinnedIds = [...payloadCache.keys()].filter((id) => pinnedPayloads.has(id))
+  const activePinnedId = pinnedIds[pinnedIds.length - 1]
+  for (const id of pinnedIds) {
+    if (cachedPayloadBytes <= MAX_PAYLOAD_CACHE_BYTES) return
+    if (id === activePinnedId) continue
+    forgetCachedPayload(id)
+    pinnedPayloads.delete(id)
   }
 }
 
@@ -1103,6 +1161,19 @@ export function getCachedSessionPayload(id: string): SessionPayload | undefined 
 
 export function setCachedSessionPayload(id: string, payload: SessionPayload): void {
   touchPayload(id, payload)
+}
+
+/** Test-only: current cache size/byte/pin counts. */
+export function _payloadCacheStatsForTesting(): {
+  entries: number
+  bytes: number
+  pinned: number
+} {
+  return {
+    entries: payloadCache.size,
+    bytes: cachedPayloadBytes,
+    pinned: pinnedPayloads.size
+  }
 }
 
 function historyErrorCode(error: unknown): string | undefined {
@@ -1467,7 +1538,7 @@ export async function saveSessionPayload(id: string, payload: SessionPayload): P
 }
 
 export async function deleteSessionPayload(id: string): Promise<void> {
-  payloadCache.delete(id)
+  forgetCachedPayload(id)
   pinnedPayloads.delete(id)
   partialHistoryAssemblies.delete(id)
   const mode = historyMode()
@@ -1504,6 +1575,8 @@ export async function flushSessionHistory(): Promise<void> {
 
 export function _clearPayloadCacheForTesting(): void {
   payloadCache.clear()
+  payloadCacheBytes.clear()
+  cachedPayloadBytes = 0
   pinnedPayloads.clear()
   _resetHistoryPagingForTesting()
 }

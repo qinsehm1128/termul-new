@@ -311,6 +311,12 @@ final class WorkspaceSession {
             HostLog.session.info("QUIC connect race lost; staying on HTTP/WS")
             return
         }
+        // Replacing an existing (degraded or superseded) transport: cancel it
+        // FIRST so its streams/keepalives stop before the new binding takes
+        // over — otherwise both connections stay alive and leak.
+        if let stale = http.quicTransport {
+            stale.cancel()
+        }
         // One shared binding: every store already holding a copy of `http`
         // starts using QUIC as soon as this returns.
         http.bindQuic(transport)

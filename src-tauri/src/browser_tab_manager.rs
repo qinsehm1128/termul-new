@@ -59,6 +59,12 @@ impl BrowserTabManager {
                 (function() {{
                     if (window.__se_poller) return;
                     window.__se_poller = true;
+                    // Host flips this flag via eval when the child webview is
+                    // hidden; the poller skips its work entirely while hidden
+                    // so off-screen tabs never burn IPC/CPU.
+                    if (window.__se_tab_hidden === undefined) {{
+                        window.__se_tab_hidden = false;
+                    }}
 
                     var tabId = '{}';
                     var lastUrl = location.href;
@@ -103,6 +109,7 @@ impl BrowserTabManager {
                     }};
 
                     var check = function() {{
+                        if (window.__se_tab_hidden) return;
                         var url = location.href;
                         var ready = document.readyState;
                         var title = document.title || '';
@@ -601,6 +608,9 @@ impl BrowserTabManager {
         }
 
         webview.show().map_err(|e| format!("Show failed: {}", e))?;
+        // Resume the URL poller immediately — a tab that was hidden while a
+        // navigation settled must report its URL/title on the next tick.
+        let _ = webview.eval("window.__se_tab_hidden = false;");
         Ok(())
     }
 
@@ -618,6 +628,9 @@ impl BrowserTabManager {
                 .map_err(|e| format!("Hide dispatch failed: {e}"))?;
         }
 
+        // Flip the poller's hidden flag BEFORE hiding so a visible page can
+        // never get stuck with polling disabled (eval ordering is preserved).
+        let _ = webview.eval("window.__se_tab_hidden = true;");
         webview.hide().map_err(|e| format!("Hide failed: {}", e))?;
         Ok(())
     }

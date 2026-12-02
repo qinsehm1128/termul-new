@@ -128,24 +128,30 @@ describe('PluginWebViewKeepAlive', () => {
       plugins: [makeWebPlugin('org.qincode.board', 'qin-board')]
     })
     let go: (path: string) => void = () => {}
-    render(
+    const { container } = render(
       <MemoryRouter initialEntries={['/plugins/org.qincode.board/views/qin-board']}>
         <Harness onNavigateReady={(fn) => (go = fn)} />
       </MemoryRouter>
     )
+    const slot = (): Element | null =>
+      container.querySelector('[data-plugin-webview-slot="org.qincode.board/qin-board"]')
 
     expect(screen.getAllByTestId('kept-panel-org.qincode.board/qin-board')).toHaveLength(1)
     expect(mountCounts.get('org.qincode.board/qin-board')).toBe(1)
+    expect(slot()?.getAttribute('data-plugin-webview-active')).toBe('true')
     expect(screen.getByTestId('outlet-wrapper')).toHaveClass('hidden')
 
     act(() => go('/'))
     expect(screen.getByTestId('outlet-wrapper')).toHaveClass('block')
     expect(screen.getByText('home')).toBeInTheDocument()
     expect(screen.getByTestId('kept-panel-org.qincode.board/qin-board')).toBeInTheDocument()
+    // Still mounted, but foregrounded nowhere: its bridge must stop polling.
+    expect(slot()?.getAttribute('data-plugin-webview-active')).toBe('false')
     expect(unmountCounts.get('org.qincode.board/qin-board') ?? 0).toBe(0)
 
     act(() => go('/plugins/org.qincode.board/views/qin-board'))
     expect(mountCounts.get('org.qincode.board/qin-board')).toBe(1)
+    expect(slot()?.getAttribute('data-plugin-webview-active')).toBe('true')
     expect(unmountCounts.get('org.qincode.board/qin-board') ?? 0).toBe(0)
     expect(screen.getByTestId('outlet-wrapper')).toHaveClass('hidden')
   })

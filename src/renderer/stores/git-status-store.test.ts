@@ -2,7 +2,12 @@ import type { GitCommitContext, GitStatusDetail } from '@shared/types/ipc.types'
 import { platform } from '@tauri-apps/plugin-os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as gitApiModule from '@/lib/git-api'
-import { diffKey, useGitStatusStore } from './git-status-store'
+import {
+  diffKey,
+  MAX_GIT_DIFF_CACHE_BYTES,
+  MAX_GIT_DIFF_CACHE_ENTRIES,
+  useGitStatusStore
+} from './git-status-store'
 import { useProjectStore } from './project-store'
 import { useTerminalStore } from './terminal-store'
 
@@ -343,5 +348,32 @@ describe('git-status-store branch sync cross-store', () => {
     await useGitStatusStore.getState().branchSwitch('/Users/Test/Project', 'new-branch-exact')
     expect(useProjectStore.getState().projects[0].gitBranch).toBe('new-branch-exact')
     expect(useTerminalStore.getState().terminals[0].gitBranch).toBe('new-branch-exact')
+  })
+})
+
+describe('git-status-store diff cache bounds', () => {
+  it('keeps at most MAX_GIT_DIFF_CACHE_ENTRIES and evicts the oldest', async () => {
+    gitApi.getDiff.mockResolvedValue('diff')
+    for (let index = 0; index < MAX_GIT_DIFF_CACHE_ENTRIES + 5; index += 1) {
+      await useGitStatusStore.getState().fetchDiff(CWD, `f-${index}.ts`, false)
+    }
+    const diffs = useGitStatusStore.getState().diffs
+    expect(Object.keys(diffs)).toHaveLength(MAX_GIT_DIFF_CACHE_ENTRIES)
+    expect(diffs[diffKey(CWD, 'f-0.ts', false)]).toBeUndefined()
+    expect(diffs[diffKey(CWD, `f-${MAX_GIT_DIFF_CACHE_ENTRIES + 4}.ts`, false)]).toBeDefined()
+  })
+
+  it('bounds the cache by bytes (UTF-16 estimate) while keeping the newest diff', async () => {
+    const big = 'x'.repeat(6 * 1024 * 1024)
+    gitApi.getDiff.mockResolvedValue(big)
+    await useGitStatusStore.getState().fetchDiff(CWD, 'a.ts', false)
+    await useGitStatusStore.getState().fetchDiff(CWD, 'b.ts', false)
+    await useGitStatusStore.getState().fetchDiff(CWD, 'c.ts', false)
+    const diffs = useGitStatusStore.getState().diffs
+    const keys = Object.keys(diffs)
+    expect(diffs[diffKey(CWD, 'c.ts', false)]).toBe(big)
+    expect(keys.length).toBeLessThanOrEqual(2)
+    const bytes = keys.reduce((total, key) => total + diffs[key].length * 2, 0)
+    expect(bytes).toBeLessThanOrEqual(MAX_GIT_DIFF_CACHE_BYTES)
   })
 })

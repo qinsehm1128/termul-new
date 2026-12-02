@@ -20,6 +20,7 @@ import {
   HISTORY_PAGE_TARGET_TTL_MS,
   isTransientAcpTransportError,
   MAX_HISTORY_PAGE_TARGETS,
+  MAX_SEEN_TURN_IDS_PER_SESSION,
   resolveWsUrl,
   toTauriEventName,
   toWsEventType,
@@ -2789,5 +2790,30 @@ describe('history page target budget', () => {
     expect(ttlTransport.historyPageTargetSizeForTesting()).toBe(1)
     ttlTransport.dispose()
     expect(ttlTransport.historyPageTargetSizeForTesting()).toBe(0)
+  })
+})
+
+describe('seenTurnIds budget', () => {
+  it('caps per-session dedup ids and clears them on session_closed', async () => {
+    const transport = new WsAcpTransport({
+      url: 'ws://test/ws',
+      WebSocketImpl: FakeWebSocket as unknown as typeof WebSocket
+    })
+    await transport.connect()
+    const sock = (transport as unknown as { socket: FakeWebSocket }).socket
+    const total = MAX_SEEN_TURN_IDS_PER_SESSION + 5
+    for (let index = 0; index < total; index += 1) {
+      sock.emit({
+        sid: 's-budget',
+        seq: index + 1,
+        type: 'prompt_complete',
+        payload: { turnId: `turn-${index}`, stopReason: 'end_turn' }
+      })
+    }
+    expect(transport.seenTurnIdCountForTesting('s-budget')).toBe(MAX_SEEN_TURN_IDS_PER_SESSION)
+
+    sock.emit({ sid: 's-budget', seq: total + 1, type: 'session_closed', payload: {} })
+    expect(transport.seenTurnIdCountForTesting('s-budget')).toBe(0)
+    transport.dispose()
   })
 })

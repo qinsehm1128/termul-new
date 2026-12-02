@@ -195,6 +195,20 @@ export function useBlockNote(options: UseBlockNoteOptions): UseBlockNoteResult {
     })
   }, [saveShortcutExtension])
 
+  // Reclaim the ProseMirror view when the editor instance changes or the hook
+  // unmounts. Without `destroy()` the DOM observers, plugins, and full markdown
+  // document stay reachable after the editor closes.
+  useEffect(() => {
+    const tiptap = (editor as unknown as { _tiptapEditor?: { destroy?: () => void } })._tiptapEditor
+    return () => {
+      try {
+        tiptap?.destroy?.()
+      } catch {
+        // Best-effort teardown: a partially-constructed editor may not be destructible.
+      }
+    }
+  }, [editor])
+
   const runReplace = useCallback(
     async (markdown: string, token: number): Promise<void> => {
       try {

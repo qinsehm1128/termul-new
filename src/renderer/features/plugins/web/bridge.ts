@@ -16,6 +16,17 @@ type BridgeOptions = {
   api: TauriPluginApi
   onReady: () => void
   onError: (code: string) => void
+  /**
+   * Whether this view is the foreground screen. An inactive kept-alive view
+   * must not keep waking its plugin with a 250 ms `readWebSession` poll.
+   */
+  active?: boolean
+}
+
+/** A per-mount capability. Call it to dispose; `setActive` pauses/resumes polling. */
+export interface WebBridgeHandle {
+  (): void
+  setActive: (active: boolean) => void
 }
 
 /** A per-mount capability. Disposing it prevents all late RPCs, events and replies. */
@@ -24,15 +35,18 @@ export function createWebBridge({
   session,
   api,
   onReady,
-  onError
-}: BridgeOptions): () => void {
+  onError,
+  active: initiallyActive = true
+}: BridgeOptions): WebBridgeHandle {
   let active = true
+  let polling = initiallyActive
   let ready = false
   let sequence = 0
   let themeSequence = 0
   let tokens: number = PLUGIN_WEB_LIMITS.burst
   let lastRefill = Date.now()
   let pollTimer: ReturnType<typeof setTimeout> | undefined
+  let pollInFlight = false
   const pending = new Map<string, ReturnType<typeof setTimeout>>()
   const seen = new Set<string>()
   const base = {
@@ -66,7 +80,8 @@ export function createWebBridge({
     onError(code)
   }
   const poll = async (): Promise<void> => {
-    if (!active || !ready) return
+    if (!active || !polling || !ready || pollInFlight) return
+    pollInFlight = true
     try {
       const result = await api.readWebSession({
         sessionId: session.sessionId,
@@ -86,8 +101,12 @@ export function createWebBridge({
     } catch {
       invalidate('PLUGIN_UI_UNAVAILABLE')
       return
+    } finally {
+      pollInFlight = false
     }
-    if (active)
+    // A view that went inactive while this read was in flight must not arm the
+    // next poll; resuming calls `setActive(true)`, which polls immediately.
+    if (active && polling)
       pollTimer = setTimeout(() => {
         void poll()
       }, PLUGIN_WEB_LIMITS.pollMs)
@@ -189,5 +208,22 @@ export function createWebBridge({
     seen.clear()
   }
   window.addEventListener('message', listener)
-  return dispose
+  const setActive = (next: boolean): void => {
+    if (!active || next === polling) return
+    polling = next
+    if (next) {
+      // Resume at once instead of waiting out a poll interval, but never start
+      // a second concurrent read: an in-flight one will schedule the next tick
+      // itself now that `polling` is true again.
+      if (ready && !pollInFlight) {
+        clearTimeout(pollTimer)
+        pollTimer = undefined
+        void poll()
+      }
+      return
+    }
+    clearTimeout(pollTimer)
+    pollTimer = undefined
+  }
+  return Object.assign(dispose, { setActive })
 }

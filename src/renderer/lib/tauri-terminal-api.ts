@@ -122,6 +122,13 @@ async function invokeIpc<T>(command: string, args?: InvokeArgs): Promise<IpcResu
  * Spawn tracking variables to detect and prevent spawn loops
  */
 const IS_DEV = import.meta.env.DEV
+/**
+ * Bytes of PTY output buffered between the spawn call and the response that
+ * carries the terminal id. Fast shells can emit far more than this before the
+ * invoke resolves; the oldest chunks are dropped, exactly like the detached
+ * transcript, so an unbounded array cannot accumulate.
+ */
+export const PRIMARY_PENDING_CAP_BYTES = 256 * 1024
 
 function devLog(...args: unknown[]): void {
   if (IS_DEV) {

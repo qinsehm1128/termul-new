@@ -9,7 +9,8 @@ const { editor, changeListeners } = vi.hoisted(() => {
     tryParseMarkdownToBlocks: vi.fn(),
     replaceBlocks: vi.fn(),
     blocksToMarkdownLossy: vi.fn(),
-    onChange: vi.fn()
+    onChange: vi.fn(),
+    _tiptapEditor: { destroy: vi.fn() }
   }
   return { editor, changeListeners }
 })
@@ -36,6 +37,7 @@ beforeEach(() => {
   editor.document = []
   editor.tryParseMarkdownToBlocks.mockReset().mockReturnValue([])
   editor.blocksToMarkdownLossy.mockReset().mockResolvedValue('# Edited')
+  editor._tiptapEditor.destroy.mockClear()
   editor.onChange.mockImplementation((listener: () => void) => {
     changeListeners.add(listener)
     return () => changeListeners.delete(listener)
@@ -266,5 +268,15 @@ describe('useBlockNote document changes', () => {
     })
     expect(listener).toHaveBeenCalledTimes(1)
     expect(onChange).not.toHaveBeenCalled()
+  })
+})
+
+describe('useBlockNote teardown', () => {
+  it('destroys the tiptap editor on unmount', () => {
+    const { unmount } = renderHook(() =>
+      useBlockNote({ filePath: '/note.md', initialMarkdown: '', onChange: vi.fn() })
+    )
+    unmount()
+    expect(editor._tiptapEditor.destroy).toHaveBeenCalledTimes(1)
   })
 })

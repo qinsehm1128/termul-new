@@ -233,8 +233,12 @@ pub trait EventSink: Send + Sync {
 /// behavior — same event names, same payloads (the `Value` was produced by the
 /// same `serde_json::to_value` the old free function used implicitly via
 /// `app.emit`), same error-logging-not-propagating semantics.
+///
+/// Emission is funneled through [`CoalescingTauriEmitter`]: high-frequency
+/// text deltas are merged and lossy overwriteable updates are coalesced so a
+/// busy agent turn can never flood WebKit with per-token IPC evaluations.
 pub struct TauriEventSink {
-    app: AppHandle,
+    emitter: CoalescingTauriEmitter,
 }
 
 impl TauriEventSink {
@@ -242,16 +246,364 @@ impl TauriEventSink {
     /// (it shares the handle via `AppHandle`'s internal `Arc`).
     #[must_use]
     pub fn new(app: AppHandle) -> Self {
-        Self { app }
+        Self {
+            emitter: CoalescingTauriEmitter::new(app),
+        }
     }
 }
 
 impl EventSink for TauriEventSink {
     fn emit(&self, event: &AcpEvent) -> Result<EventDeliveryReceipt, EventSinkError> {
-        self.app
-            .emit(event.type_, event.payload.clone())
-            .map_err(|_| EventSinkError::delivery_failed("desktop renderer emission failed"))?;
+        self.emitter.emit_event(event.type_, event.payload.clone());
         Ok(EventDeliveryReceipt::delivered(None, false))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Coalescing Tauri emitter (WKWebView IPC flood fix)
+// ---------------------------------------------------------------------------
+
+/// Flush cadence for coalesced `acp:*` events. At ~30fps the renderer repaints
+/// smoothly while a busy agent turn produces at most ~31 IPC evaluations per
+/// second instead of one per token.
+pub const COALESCE_FLUSH_MS: u64 = 32;
+/// A merged text chunk that grows past this threshold is emitted immediately
+/// so single-message memory pressure in the pending queue stays bounded.
+pub const COALESCE_MAX_MERGED_TEXT_BYTES: usize = 32 * 1024;
+/// Hard cap on queued-but-unflushed events. When a stalled renderer/IPC pipe
+/// fills the queue, the oldest LOSSY event is dropped; reliable events are
+/// flushed through instead. This bounds Rust-side pending memory under all
+/// pathological conditions.
+pub const COALESCE_MAX_PENDING_EVENTS: usize = 1024;
+
+/// Coalescing classification of one outgoing event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CoalesceKind {
+    /// `acp:message_chunk` carrying a `text` content block: consecutive deltas
+    /// for the same `(sessionId, role, contentType)` merge by concatenation.
+    MergeableText { key: String },
+    /// Overwriteable state update (`acp:plan_update`, `acp:commands_update`,
+    /// `acp:tool_call_update` with a `toolCallId`): within one flush window
+    /// only the latest value per key matters.
+    Replaceable { key: String },
+    /// Everything else: must be delivered in order, acts as a barrier that
+    /// flushes all pending lossy events first.
+    Reliable,
+}
+
+fn payload_str<'a>(payload: &'a Value, field: &str) -> Option<&'a str> {
+    payload.get(field).and_then(Value::as_str)
+}
+
+/// Read-only `content.text` accessor for a message_chunk payload.
+fn chunk_text(payload: &Value) -> &str {
+    payload
+        .get("content")
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+/// Classify one event and derive its coalescing key from the payload. Keys
+/// intentionally include `agentId`/`sessionId` so concurrent sessions never
+/// merge across conversations.
+fn classify_event(type_: &str, payload: &Value) -> CoalesceKind {
+    match type_ {
+        "acp:message_chunk" => {
+            let content = payload.get("content").cloned().unwrap_or(Value::Null);
+            let content_type = content.get("type").and_then(Value::as_str).unwrap_or("");
+            if content_type == "text" {
+                if let (Some(agent), Some(session), Some(role)) = (
+                    payload_str(payload, "agentId"),
+                    payload_str(payload, "sessionId"),
+                    payload_str(payload, "role"),
+                ) {
+                    return CoalesceKind::MergeableText {
+                        key: format!("mc:{agent}:{session}:{role}:{content_type}"),
+                    };
+                }
+            }
+            // Non-text content blocks (images, resources, tool-embedded text)
+            // are rare and must not be reordered or merged.
+            CoalesceKind::Reliable
+        }
+        "acp:tool_call_update" => {
+            match (
+                payload_str(payload, "agentId"),
+                payload_str(payload, "sessionId"),
+                payload.get("update").and_then(|u| payload_str(u, "toolCallId")),
+            ) {
+                (Some(agent), Some(session), Some(tool_call)) => CoalesceKind::Replaceable {
+                    key: format!("tcu:{agent}:{session}:{tool_call}"),
+                },
+                // Without a toolCallId there is nothing to coalesce against —
+                // treat as reliable rather than dropping distinct updates.
+                _ => CoalesceKind::Reliable,
+            }
+        }
+        "acp:plan_update" | "acp:commands_update" => {
+            match (payload_str(payload, "agentId"), payload_str(payload, "sessionId")) {
+                (Some(agent), Some(session)) => CoalesceKind::Replaceable {
+                    key: format!("{type_}:{agent}:{session}"),
+                },
+                _ => CoalesceKind::Reliable,
+            }
+        }
+        _ => CoalesceKind::Reliable,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct QueuedEvent {
+    type_: String,
+    payload: Value,
+    key: String,
+}
+
+/// Pure coalescing core — no Tauri dependency, fully unit-testable.
+///
+/// Events enter through [`Coalescer::push`] which returns the events to emit
+/// NOW (in order). Timer-driven flushes call [`Coalescer::drain_pending`].
+/// Ordering invariant: reliable events are barriers — everything queued ahead
+/// of them flushes before them, and nothing queued behind them can overtake
+/// them within one flush window because coalescing never reorders distinct
+/// keys (the insertion sequence is the emit order).
+#[derive(Debug, Default)]
+struct Coalescer {
+    /// Insertion-ordered pending queue; each entry is a lossy event.
+    pending: VecDeque<QueuedEvent>,
+    /// key → position in `pending` for O(1) merge/replace.
+    positions: HashMap<String, usize>,
+}
+
+impl Coalescer {
+    /// Push one event. Returns `(emit_now, flush_due)` where `emit_now` must be
+    /// emitted to the renderer immediately, in order, and `flush_due` is true
+    /// when the caller must drain/emit the rest of the pending queue right
+    /// away (merged-text size cap).
+    fn push(&mut self, type_: &str, payload: Value) -> (Vec<(String, Value)>, bool) {
+        match classify_event(type_, &payload) {
+            CoalesceKind::MergeableText { key } => {
+                let mut flush_due = false;
+                match self.positions.get(&key).copied() {
+                    Some(pos) => {
+                        // Merge in place: concatenate the text delta. Pending
+                        // queue never grows — this is the hot IPC-flood path.
+                        if let Some(existing) = self.pending.get_mut(pos) {
+                            let incoming = chunk_text(&payload).to_string();
+                            let mut merged = chunk_text(&existing.payload).to_string();
+                            merged.push_str(&incoming);
+                            let cap_hit = merged.len() >= COALESCE_MAX_MERGED_TEXT_BYTES;
+                            if let Some(content) =
+                                existing.payload.get_mut("content").and_then(Value::as_object_mut)
+                            {
+                                content.insert("text".to_string(), Value::String(merged));
+                            }
+                            if cap_hit {
+                                // The merged chunk is large; emit the whole
+                                // queue now so text memory does not accrete.
+                                flush_due = true;
+                            }
+                        }
+                        (Vec::new(), flush_due)
+                    }
+                    None => {
+                        self.enqueue(QueuedEvent {
+                            type_: type_.to_string(),
+                            payload,
+                            key,
+                        });
+                        (Vec::new(), false)
+                    }
+                }
+            }
+            CoalesceKind::Replaceable { key } => {
+                if let Some(pos) = self.positions.get(&key).copied() {
+                    // Keep queue position (order stability vs other keys) but
+                    // replace the payload with the newest overwrite.
+                    if let Some(existing) = self.pending.get_mut(pos) {
+                        existing.payload = payload;
+                        existing.type_ = type_.to_string();
+                    }
+                } else {
+                    self.enqueue(QueuedEvent {
+                        type_: type_.to_string(),
+                        payload,
+                        key,
+                    });
+                }
+                (Vec::new(), false)
+            }
+            CoalesceKind::Reliable => {
+                // Barrier: flush every pending lossy event first, then this
+                // one — ordering relative to lossy updates is preserved.
+                let mut out = self.drain_pending();
+                out.push((type_.to_string(), payload));
+                (out, false)
+            }
+        }
+    }
+
+    fn enqueue(&mut self, event: QueuedEvent) {
+        if self.pending.len() >= COALESCE_MAX_PENDING_EVENTS {
+            // Drop the OLDEST lossy event: a stalled renderer must never grow
+            // the queue without bound. The dropped event is lossy by design
+            // (only lossy events ever enter `pending`).
+            if let Some(dropped) = self.pending.pop_front() {
+                self.reindex_from(0);
+                self.positions.remove(&dropped.key);
+                warn!(
+                    target: "se_manager::web::sink",
+                    "coalescer pending cap hit; dropped oldest lossy event type={}",
+                    dropped.type_
+                );
+            }
+        }
+        let pos = self.pending.len();
+        self.positions.insert(event.key.clone(), pos);
+        self.pending.push_back(event);
+    }
+
+    /// After `pop_front` shifted every index by one, rebuild the position map.
+    /// O(n) but only runs on the (rare) cap-hit path.
+    fn reindex_from(&mut self, _start: usize) {
+        self.positions.clear();
+        for (idx, event) in self.pending.iter().enumerate() {
+            self.positions.insert(event.key.clone(), idx);
+        }
+    }
+
+    /// Drain every pending lossy event in insertion order.
+    fn drain_pending(&mut self) -> Vec<(String, Value)> {
+        self.positions.clear();
+        self.pending
+            .drain(..)
+            .map(|event| (event.type_, event.payload))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+}
+
+/// Emission backend so tests can capture what the renderer would receive.
+trait TauriEmitBackend: Send + Sync {
+    fn emit_to_main(&self, event: &str, payload: Value);
+}
+
+struct TauriAppBackend {
+    app: AppHandle,
+}
+
+impl TauriEmitBackend for TauriAppBackend {
+    fn emit_to_main(&self, event: &str, payload: Value) {
+        // `emit_to("main", …)` targets the main window only. Child browser-tab
+        // webviews never listen to `acp:*`, and broadcast `app.emit` was
+        // delivering every token into them as pure IPC waste.
+        if let Err(error) = self.app.emit_to("main", event, payload) {
+            warn!(
+                target: "se_manager::web::sink",
+                %error,
+                "acp event emission to main window failed"
+            );
+        }
+    }
+}
+
+struct EmitterState {
+    coalescer: Coalescer,
+    timer_armed: bool,
+}
+
+/// Shared, bounded, coalescing emitter for `acp:*` events toward the desktop's
+/// main window. Used by both [`TauriEventSink`] (in-process ACP dispatcher)
+/// and the `desktop_acp_service` broadcast-relay loop in `lib.rs` (core
+/// process path).
+pub struct CoalescingTauriEmitter {
+    state: Arc<Mutex<EmitterState>>,
+    backend: Arc<dyn TauriEmitBackend>,
+}
+
+impl Clone for CoalescingTauriEmitter {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            backend: Arc::clone(&self.backend),
+        }
+    }
+}
+
+impl CoalescingTauriEmitter {
+    #[must_use]
+    pub fn new(app: AppHandle) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(EmitterState {
+                coalescer: Coalescer::default(),
+                timer_armed: false,
+            })),
+            backend: Arc::new(TauriAppBackend { app }),
+        }
+    }
+
+    /// Emit one event: lossy events are merged/coalesced and flushed at most
+    /// once per [`COALESCE_FLUSH_MS`]; reliable events flush pending lossy
+    /// events first (barrier) and are emitted immediately, in order.
+    pub fn emit_event(&self, type_: &str, payload: Value) {
+        let (emit_now, flush_due, arm_timer) = {
+            let mut guard = self.state.lock();
+            let (mut emit_now, flush_due) = guard.coalescer.push(type_, payload);
+            if flush_due {
+                emit_now.extend(guard.coalescer.drain_pending());
+            }
+            let needs_timer = !guard.coalescer.pending.is_empty() && !guard.timer_armed;
+            if needs_timer {
+                guard.timer_armed = true;
+            }
+            (emit_now, flush_due, needs_timer)
+        };
+        // Emission happens OUTSIDE the lock: `emit_to` can synchronously call
+        // back into the runtime on some platforms.
+        for (event, payload) in emit_now {
+            self.backend.emit_to_main(&event, payload);
+        }
+        if flush_due {
+            // Size-cap flush drained everything above; nothing left to time.
+            return;
+        }
+        if arm_timer {
+            self.arm_flush_timer();
+        }
+    }
+
+    fn arm_flush_timer(&self) {
+        let state = Arc::clone(&self.state);
+        let backend = Arc::clone(&self.backend);
+        tauri::async_runtime::spawn(async move {
+            // Single timer chain: each drain re-arms itself while lossy events
+            // keep arriving, so a continuous token stream flushes exactly once
+            // per COALESCE_FLUSH_MS without any wakeups when idle. Because
+            // `push` takes the same lock, events arriving after the drain
+            // observe `timer_armed == false` here and arm their own timer —
+            // the chain can never die with non-empty pending.
+            loop {
+                tokio::time::sleep(Duration::from_millis(COALESCE_FLUSH_MS)).await;
+                let (out, rearm) = {
+                    let mut guard = state.lock();
+                    let out = guard.coalescer.drain_pending();
+                    let rearm = !guard.coalescer.pending.is_empty();
+                    guard.timer_armed = rearm;
+                    (out, rearm)
+                };
+                for (event, payload) in out {
+                    backend.emit_to_main(&event, payload);
+                }
+                if !rearm {
+                    break;
+                }
+            }
+        });
     }
 }
 
@@ -2153,6 +2505,154 @@ pub fn broadcast_chat_history_changed(relay: &Arc<WsRelaySink>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+fn chunk(session: &str, role: &str, text: &str) -> Value {
+    json!({
+        "agentId": "agent-1",
+        "sessionId": session,
+        "role": role,
+        "content": { "type": "text", "text": text },
+    })
+}
+
+fn tool_update(session: &str, tool_call: &str, status: &str) -> Value {
+    json!({
+        "agentId": "agent-1",
+        "sessionId": session,
+        "update": { "toolCallId": tool_call, "status": status },
+    })
+}
+
+#[test]
+fn coalescer_merges_consecutive_text_deltas_for_same_session() {
+    let mut coalescer = Coalescer::default();
+    let (now, _) = coalescer.push("acp:message_chunk", chunk("s1", "agent", "Hello"));
+    assert!(now.is_empty(), "first delta buffers");
+    let (now, _) = coalescer.push("acp:message_chunk", chunk("s1", "agent", " wor"));
+    let (now2, _) = coalescer.push("acp:message_chunk", chunk("s1", "agent", "ld"));
+    assert!(now.is_empty() && now2.is_empty(), "deltas never emit immediately");
+    assert_eq!(coalescer.pending_len(), 1, "three deltas merged into one entry");
+
+    let out = coalescer.drain_pending();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0, "acp:message_chunk");
+    assert_eq!(chunk_text(&out[0].1), "Hello world");
+}
+
+#[test]
+fn coalescer_does_not_merge_across_sessions_or_roles() {
+    let mut coalescer = Coalescer::default();
+    let _ = coalescer.push("acp:message_chunk", chunk("s1", "agent", "a"));
+    let _ = coalescer.push("acp:message_chunk", chunk("s2", "agent", "b"));
+    let _ = coalescer.push("acp:message_chunk", chunk("s1", "thought", "t"));
+    assert_eq!(coalescer.pending_len(), 3, "distinct keys stay distinct");
+}
+
+#[test]
+fn coalescer_non_text_content_is_reliable_not_merged() {
+    let mut coalescer = Coalescer::default();
+    let image = json!({
+        "agentId": "agent-1",
+        "sessionId": "s1",
+        "role": "agent",
+        "content": { "type": "image", "data": "…" },
+    });
+    let (now, _) = coalescer.push("acp:message_chunk", image);
+    assert_eq!(now.len(), 1, "non-text chunk emits immediately");
+    assert_eq!(coalescer.pending_len(), 0);
+}
+
+#[test]
+fn coalescer_reliable_event_is_a_barrier_preserving_order() {
+    let mut coalescer = Coalescer::default();
+    let _ = coalescer.push("acp:message_chunk", chunk("s1", "agent", "before"));
+    let _ = coalescer.push("acp:plan_update", json!({
+        "agentId": "agent-1", "sessionId": "s1", "plan": [],
+    }));
+    let (now, _) = coalescer.push(
+        "acp:permission_request",
+        json!({"agentId": "agent-1", "sessionId": "s1", "requestId": "r1"}),
+    );
+    // Barrier: pending chunk THEN plan THEN the reliable event, in order.
+    assert_eq!(now.len(), 3);
+    assert_eq!(now[0].0, "acp:message_chunk");
+    assert_eq!(now[1].0, "acp:plan_update");
+    assert_eq!(now[2].0, "acp:permission_request");
+    assert_eq!(chunk_text(&now[0].1), "before");
+    assert_eq!(coalescer.pending_len(), 0);
+}
+
+#[test]
+fn coalescer_replaceable_updates_keep_latest_per_key() {
+    let mut coalescer = Coalescer::default();
+    let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "t1", "running"));
+    let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "t1", "completed"));
+    assert_eq!(coalescer.pending_len(), 1, "second update overwrites first");
+    let out = coalescer.drain_pending();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].1["update"]["status"], "completed");
+}
+
+#[test]
+fn coalescer_tool_call_updates_for_distinct_calls_do_not_coalesce() {
+    let mut coalescer = Coalescer::default();
+    let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "t1", "running"));
+    let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "t2", "running"));
+    assert_eq!(coalescer.pending_len(), 2);
+}
+
+#[test]
+fn coalescer_pending_cap_drops_oldest_lossy_event() {
+    let mut coalescer = Coalescer::default();
+    for idx in 0..COALESCE_MAX_PENDING_EVENTS {
+        let _ = coalescer.push(
+            "acp:tool_call_update",
+            tool_update("s1", &format!("tool-{idx}"), "running"),
+        );
+    }
+    assert_eq!(coalescer.pending_len(), COALESCE_MAX_PENDING_EVENTS);
+    // One more distinct key must evict the oldest (tool-0), never grow.
+    let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "tool-extra", "running"));
+    assert_eq!(coalescer.pending_len(), COALESCE_MAX_PENDING_EVENTS);
+    let out = coalescer.drain_pending();
+    let ids: Vec<&str> = out
+        .iter()
+        .filter_map(|(_, payload)| payload["update"]["toolCallId"].as_str())
+        .collect();
+    assert!(!ids.contains(&"tool-0"), "oldest lossy event was dropped");
+    assert!(ids.contains(&"tool-1"), "second-oldest survives");
+    assert!(ids.contains(&"tool-extra"), "newest survives");
+}
+
+#[test]
+fn coalescer_positions_stay_consistent_after_cap_eviction() {
+    let mut coalescer = Coalescer::default();
+    for idx in 0..=COALESCE_MAX_PENDING_EVENTS {
+        let _ = coalescer.push(
+            "acp:tool_call_update",
+            tool_update("s1", &format!("tool-{idx}"), "running"),
+        );
+    }
+    // Update a mid-queue key after eviction — it must merge in place, not
+    // panic or duplicate, proving the reindexed positions map is correct.
+    let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "tool-5", "completed"));
+    let out = coalescer.drain_pending();
+    let completions: Vec<&str> = out
+        .iter()
+        .filter(|(_, payload)| payload["update"]["status"] == "completed")
+        .filter_map(|(_, payload)| payload["update"]["toolCallId"].as_str())
+        .collect();
+    assert_eq!(completions, vec!["tool-5"]);
+}
+
+#[test]
+fn coalescer_merged_text_size_cap_requests_immediate_flush() {
+    let mut coalescer = Coalescer::default();
+    let big = "x".repeat(COALESCE_MAX_MERGED_TEXT_BYTES);
+    let _ = coalescer.push("acp:message_chunk", chunk("s1", "agent", &big));
+    let (_, flush_due) = coalescer.push("acp:message_chunk", chunk("s1", "agent", "y"));
+    assert!(flush_due, "merged chunk past 32KiB must flush immediately");
+}
     use crate::acp::session_persistence::{
         now_millis, PersistedEventRecord, SessionPersistence, SessionRegistration,
         SESSION_SCHEMA_VERSION,

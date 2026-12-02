@@ -7,6 +7,7 @@ import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { Button } from '@/components/ui/button'
 import { usePluginsStore } from '@/stores/plugins-store'
 import { PluginViewPanel } from '../PluginViewPanel'
+import { PluginWebViewActiveContext } from './active-context'
 
 /** Maximum number of web plugin iframes kept warm simultaneously (LRU). */
 export const MAX_KEEP_ALIVE_PLUGIN_WEB_VIEWS = 3
@@ -202,25 +203,27 @@ export function PluginWebViewKeepAliveLayer(): React.JSX.Element | null {
             className={active ? 'flex h-full min-h-0 w-full flex-1 flex-col' : 'hidden'}
             aria-hidden={active ? undefined : true}
           >
-            <ErrorBoundary
-              key={`${entry.pluginId}/${entry.viewId}/${entry.generation}`}
-              fallback={(_error, retry) => (
-                <div className="flex flex-col gap-3 p-4">
-                  <p role="alert" className="text-destructive">
-                    {t('errors.generic')}
-                  </p>
-                  <Button variant="outline" onClick={retry}>
-                    {t('view.retry')}
-                  </Button>
-                </div>
-              )}
-            >
-              <PluginViewPanel
-                pluginId={entry.pluginId}
-                viewId={entry.viewId}
-                backControl={backControl}
-              />
-            </ErrorBoundary>
+            <PluginWebViewActiveContext.Provider value={active}>
+              <ErrorBoundary
+                key={`${entry.pluginId}/${entry.viewId}/${entry.generation}`}
+                fallback={(_error, retry) => (
+                  <div className="flex flex-col gap-3 p-4">
+                    <p role="alert" className="text-destructive">
+                      {t('errors.generic')}
+                    </p>
+                    <Button variant="outline" onClick={retry}>
+                      {t('view.retry')}
+                    </Button>
+                  </div>
+                )}
+              >
+                <PluginViewPanel
+                  pluginId={entry.pluginId}
+                  viewId={entry.viewId}
+                  backControl={backControl}
+                />
+              </ErrorBoundary>
+            </PluginWebViewActiveContext.Provider>
           </div>
         )
       })}

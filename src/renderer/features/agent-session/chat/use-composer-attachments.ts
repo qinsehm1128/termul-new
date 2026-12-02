@@ -28,6 +28,13 @@ function attachmentId(): string {
   return `att-${randomUUID()}`
 }
 
+/**
+ * Longest edge retained for an OS-clipboard screenshot. A 5K screenshot is
+ * ~50 MB of raw RGBA and a multi-MB PNG; downscaling once on ingest keeps the
+ * attachment (and its base64 copies) bounded without losing legibility.
+ */
+export const MAX_CLIPBOARD_SCREENSHOT_EDGE = 2560
+
 /** Read a browser image File into an inline base64 `image` attachment. */
 function readImageAsAttachment(file: File): Promise<PendingAttachment> {
   return new Promise((resolve, reject) => {
@@ -184,12 +191,49 @@ async function readClipboardImageAttachment(): Promise<Extract<
     return null
   }
   if (rgba.length === 0 || width === 0 || height === 0) return null
-  const canvas = document.createElement('canvas')
-  canvas.width = width
-  canvas.height = height
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return null
-  ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0)
+  const imageData = new ImageData(new Uint8ClampedArray(rgba), width, height)
+  const scale = Math.min(1, MAX_CLIPBOARD_SCREENSHOT_EDGE / Math.max(width, height))
+  const targetWidth = Math.max(1, Math.round(width * scale))
+  const targetHeight = Math.max(1, Math.round(height * scale))
+  let canvas: HTMLCanvasElement
+  let ctx: CanvasRenderingContext2D | null
+  if (scale < 1 && typeof createImageBitmap === 'function') {
+    // Downscale from the decoded bitmap instead of encoding a full-resolution
+    // PNG first — avoids a second multi-MB PNG allocation for large screenshots.
+    const bitmap = await createImageBitmap(imageData)
+    try {
+      canvas = document.createElement('canvas')
+      canvas.width = targetWidth
+      canvas.height = targetHeight
+      ctx = canvas.getContext('2d')
+      if (!ctx) return null
+      ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight)
+    } finally {
+      bitmap.close()
+    }
+  } else if (scale < 1) {
+    // Older engines without createImageBitmap: rasterize once, then draw scaled
+    // into the target canvas so only the scaled PNG is encoded.
+    const source = document.createElement('canvas')
+    source.width = width
+    source.height = height
+    const sourceCtx = source.getContext('2d')
+    if (!sourceCtx) return null
+    sourceCtx.putImageData(imageData, 0, 0)
+    canvas = document.createElement('canvas')
+    canvas.width = targetWidth
+    canvas.height = targetHeight
+    ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    ctx.drawImage(source, 0, 0, targetWidth, targetHeight)
+  } else {
+    canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    ctx.putImageData(imageData, 0, 0)
+  }
   const dataUrl = canvas.toDataURL('image/png')
   const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
   if (!base64) return null

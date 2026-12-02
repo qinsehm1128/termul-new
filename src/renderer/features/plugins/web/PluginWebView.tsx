@@ -1,8 +1,9 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useContext, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { type PluginWebSession, pluginApi } from '../plugin-api'
-import { createWebBridge } from './bridge'
+import { PluginWebViewActiveContext } from './active-context'
+import { createWebBridge, type WebBridgeHandle } from './bridge'
 
 export const PLUGIN_WEB_SANDBOX =
   'allow-scripts allow-forms allow-modals allow-popups allow-downloads'
@@ -17,6 +18,8 @@ interface Props {
   generation: string | null
   available: boolean
   crashed?: boolean
+  /** False while this view is kept alive but not the foreground screen. */
+  active?: boolean
   backControl?: ReactNode
 }
 
@@ -27,9 +30,14 @@ export function PluginWebView({
   generation,
   available,
   crashed = false,
+  active,
   backControl
 }: Props): React.JSX.Element {
   const { t } = useTranslation('plugins')
+  // The keep-alive layer wraps its warm iframes in this provider; an explicit
+  // prop wins for every other mount site.
+  const contextActive = useContext(PluginWebViewActiveContext)
+  const isActive = active ?? contextActive
   const iframe = useRef<HTMLIFrameElement>(null)
   const [session, setSession] = useState<PluginWebSession | null>(null)
   const [state, setState] = useState<ViewState>('loading')
@@ -43,6 +51,10 @@ export function PluginWebView({
   useEffect(() => {
     authority.current = { available, generation }
   }, [available, generation])
+  // Read at bridge creation time; the effect below applies later transitions.
+  const activeRef = useRef(isActive)
+  activeRef.current = isActive
+  const bridgeRef = useRef<WebBridgeHandle | null>(null)
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: explicit reload rotates the session capability even when its native owner is unchanged.
   useEffect(() => {
@@ -56,6 +68,7 @@ export function PluginWebView({
     const close = (): void => {
       revoked = true
       stopBridge()
+      bridgeRef.current = null
       if (current && !closed) {
         closed = true
         void pluginApi.closeWebSession({ sessionId: current.sessionId }).catch(() => {})
@@ -141,10 +154,11 @@ export function PluginWebView({
         // Re-attaching for a reloaded document must drop the previous listener
         // set or the new document would never be welcomed.
         stopBridge()
-        stopBridge = createWebBridge({
+        const bridge = createWebBridge({
           iframe: iframe.current,
           session: current,
           api: pluginApi,
+          active: activeRef.current,
           onReady: () => {
             if (live) setState('ready')
           },
@@ -156,6 +170,8 @@ export function PluginWebView({
             fail('error')
           }
         })
+        bridgeRef.current = bridge
+        stopBridge = bridge
       }
     }
     attachBridge.current = attach
@@ -171,6 +187,9 @@ export function PluginWebView({
   useEffect(() => {
     if (session) attachBridge.current()
   }, [session])
+  useEffect(() => {
+    bridgeRef.current?.setActive(isActive)
+  }, [isActive])
 
   // Waking from an iOS suspension must not look like a fresh mount: nudge the
   // embedded plugin so it can probe or reconnect its own sockets immediately.

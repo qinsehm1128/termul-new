@@ -11,6 +11,51 @@ import { useTerminalStore } from './terminal-store'
  * same file (porcelain `MM`) do not collide. */
 export const diffKey = (cwd: string, path: string, staged: boolean) => `${cwd}:${path}:${staged}`
 
+/** Approximate byte budget for the process-lifetime diff cache. */
+export const MAX_GIT_DIFF_CACHE_BYTES = 16 * 1024 * 1024
+/** Hard entry cap so many tiny diffs cannot grow the map unbounded. */
+export const MAX_GIT_DIFF_CACHE_ENTRIES = 60
+
+/** Cheap UTF-16 byte estimate — diff text dominates the cache budget. */
+function diffByteSize(diff: string): number {
+  return diff.length * 2
+}
+
+/**
+ * Insert a diff as the most-recent entry and trim the cache to its LRU entry /
+ * byte budgets. Object key order is the LRU order: re-inserting a key moves it
+ * to the end (newest) so viewing a diff again protects it from eviction.
+ */
+function withBoundedDiff(
+  diffs: Record<string, string>,
+  key: string,
+  diff: string
+): Record<string, string> {
+  const next = { ...diffs }
+  delete next[key]
+  next[key] = diff
+  const keys = Object.keys(next)
+  let bytes = 0
+  for (const k of keys) bytes += diffByteSize(next[k])
+  if (keys.length <= MAX_GIT_DIFF_CACHE_ENTRIES && bytes <= MAX_GIT_DIFF_CACHE_BYTES) {
+    return next
+  }
+  for (const k of keys) {
+    if (
+      Object.keys(next).length <= MAX_GIT_DIFF_CACHE_ENTRIES &&
+      bytes <= MAX_GIT_DIFF_CACHE_BYTES
+    ) {
+      break
+    }
+    // Never evict the just-written newest entry: a single over-budget diff must
+    // stay viewable — the next fetch can push it out instead.
+    if (k === key) continue
+    bytes -= diffByteSize(next[k])
+    delete next[k]
+  }
+  return next
+}
+
 export interface GitStatusState {
   // statuses[cwd] = GitStatusDetail[]
   statuses: Record<string, GitStatusDetail[]>
@@ -121,7 +166,7 @@ export const useGitStatusStore = create<GitStatusState>((set, get) => ({
       const diff = await gitApi.getDiff(cwd, path, staged)
       if (!isCurrent()) return
       set((state) => ({
-        diffs: { ...state.diffs, [key]: diff }
+        diffs: withBoundedDiff(state.diffs, key, diff)
       }))
     } catch (error) {
       console.error('Failed to fetch diff:', error)
@@ -129,7 +174,7 @@ export const useGitStatusStore = create<GitStatusState>((set, get) => ({
       // Write an empty sentinel so the panel stops retrying on every render and
       // shows the "no diff available" state instead of an infinite spinner.
       set((state) => ({
-        diffs: { ...state.diffs, [key]: '' }
+        diffs: withBoundedDiff(state.diffs, key, '')
       }))
       toast.error(
         i18n.t('diff.errors.loadFailed', {

@@ -54,6 +54,28 @@ const TRANSCRIPT_COMMIT_MAX_PENDING_CHARS = 1024 * 1024
 const pendingTranscripts = new Map<string, string[]>()
 let pendingTranscriptChars = 0
 let transcriptCommitTimer: ReturnType<typeof setTimeout> | undefined
+/**
+ * A transcript is stored as a chunk ring rather than one string.
+ *
+ * Concatenating and re-trimming the whole transcript on every 50 ms commit
+ * copied ~1.5 MB several times per commit (concat, `slice(-keep)`, then the
+ * line-boundary regex). The ring only pushes the incoming chunk and, once the
+ * cap is crossed, drops whole head chunks; the joined string is produced
+ * lazily for readers (`peekTranscript` / `consumeTranscript` / a materializing
+ * snapshot commit).
+ */
+interface TranscriptRing {
+  chunks: string[]
+  totalChars: number
+  /** The `terminal.transcript` this ring was seeded from. */
+  baseTranscript: string | undefined
+  /** Chunks arrived or a head-drop happened since the last materialization. */
+  dirty: boolean
+  /** A head-drop happened since the last materialization. */
+  trimmed: boolean
+}
+
+const transcriptRings = new Map<string, TranscriptRing>()
 const LINE_BREAK_PATTERN = /\r\n|\r|\n/
 const terminalResumeInFlight = new Map<string, Promise<IpcResult<TerminalReplayCoverage | null>>>()
 const terminalCleanupRetryInFlight = new Map<string, Promise<boolean>>()
@@ -158,6 +180,111 @@ function trimTranscriptToRecentLines(transcript: string): string {
   return transcript
 }
 
+function seedTranscriptRing(transcript: string | undefined): TranscriptRing {
+  return {
+    chunks: transcript ? [transcript] : [],
+    totalChars: transcript?.length ?? 0,
+    baseTranscript: transcript,
+    dirty: false,
+    trimmed: false
+  }
+}
+
+/**
+ * Drop the oldest bytes until the ring holds `keepChars`.
+ *
+ * Whole chunks are dropped first, which is O(chunks) and never copies the
+ * retained tail. Only the head chunk that straddles the boundary is sliced,
+ * and even then the slice starts at a line break so the replayed stream does
+ * not begin mid-line.
+ */
+function dropTranscriptRingHead(ring: TranscriptRing, keepChars: number): boolean {
+  let dropped = false
+  while (ring.totalChars > keepChars && ring.chunks.length > 0) {
+    const head = ring.chunks[0]
+    const withoutHead = ring.totalChars - head.length
+    if (ring.chunks.length > 1 && withoutHead >= keepChars) {
+      ring.chunks.shift()
+      ring.totalChars = withoutHead
+      dropped = true
+      continue
+    }
+
+    const excess = ring.totalChars - keepChars
+    if (excess <= 0) break
+    if (excess >= head.length) {
+      ring.chunks.shift()
+      ring.totalChars -= head.length
+      dropped = true
+      continue
+    }
+
+    const tail = head.slice(excess)
+    const firstBreak = LINE_BREAK_PATTERN.exec(tail)
+    const nextHead = firstBreak ? tail.slice(firstBreak.index + firstBreak[0].length) : tail
+    ring.chunks[0] = nextHead
+    ring.totalChars -= head.length - nextHead.length
+    dropped = true
+    break
+  }
+  return dropped
+}
+
+function appendToTranscriptRing(
+  ptyId: string,
+  transcript: string | undefined,
+  chunks: readonly string[] | undefined
+): TranscriptRing {
+  let ring = transcriptRings.get(ptyId)
+  if (!ring || ring.baseTranscript !== transcript) {
+    // The store copy changed underneath us (consume, close, restart, or a test
+    // reset). That copy is authoritative; drop the stale ring instead of
+    // splicing unrelated bytes into it.
+    ring = seedTranscriptRing(transcript)
+  }
+
+  for (const chunk of chunks ?? []) {
+    if (!chunk) continue
+    ring.chunks.push(chunk)
+    ring.totalChars += chunk.length
+    ring.dirty = true
+  }
+
+  if (ring.totalChars > MAX_TRANSCRIPT_CHARS) {
+    const dropped = dropTranscriptRingHead(ring, MAX_TRANSCRIPT_CHARS - TRANSCRIPT_TRIM_HEADROOM)
+    if (dropped) {
+      ring.dirty = true
+      ring.trimmed = true
+    }
+  }
+
+  transcriptRings.set(ptyId, ring)
+  return ring
+}
+
+/** Join the ring once for a reader and replace it with the materialized copy. */
+function materializeTranscriptRing(ptyId: string, ring: TranscriptRing): string {
+  const joined = ring.chunks.length === 1 ? (ring.chunks[0] ?? '') : ring.chunks.join('')
+  transcriptRings.set(ptyId, {
+    chunks: joined ? [joined] : [],
+    totalChars: joined.length,
+    baseTranscript: joined,
+    dirty: false,
+    trimmed: false
+  })
+  return joined
+}
+
+/** Drop every queued and materialized byte for a PTY that is going away. */
+function forgetTranscriptRing(ptyId: string): void {
+  transcriptRings.delete(ptyId)
+  if (!pendingTranscripts.delete(ptyId)) return
+  pendingTranscriptChars = 0
+  for (const chunks of pendingTranscripts.values()) {
+    for (const chunk of chunks) pendingTranscriptChars += chunk.length
+  }
+}
+
 /**
  * Depth of the most-recently-used terminal stack. Only the head is needed for
  * jump-to-previous; the tail exists so the quick switcher can order by
@@ -169,6 +296,18 @@ const RECENT_TERMINAL_LIMIT = 20
 function promoteRecentTerminal(recent: readonly string[], id: string): string[] {
   if (!id || recent[0] === id) return [...recent]
   return [id, ...recent.filter((candidate) => candidate !== id)].slice(0, RECENT_TERMINAL_LIMIT)
+}
+
+export interface CommitTranscriptsOptions {
+  /**
+   * Join the ring into `terminal.transcript` so direct readers see it. The
+   * 50 ms background commit passes `false`: it only needs the ring, and joining
+   * the whole transcript there is exactly the allocation storm this ring exists
+   * to remove.
+   */
+  materialize?: boolean
+  /** Restrict the commit to these PTY ids (peek/consume must not flush others). */
+  ptyIds?: ReadonlySet<string>
 }
 
 export interface TerminalState {
@@ -250,8 +389,12 @@ export interface TerminalState {
   updateTerminalScrollback: (id: string, scrollback: string[] | undefined) => void
   /** Queue detached output; it reaches `transcript` at the next commit. */
   appendTranscript: (ptyId: string, data: string) => void
-  /** Commit queued detached output now. Readers in this store call it first. */
-  commitTranscripts: () => void
+  /**
+   * Commit queued detached output now. Background (timer) commits pass
+   * `materialize: false` so they update only the chunk ring; readers that
+   * actually need the joined string (snapshot, peek, consume) use the default.
+   */
+  commitTranscripts: (options?: CommitTranscriptsOptions) => void
   peekTranscript: (ptyId: string) => string
   consumeTranscript: (ptyId: string) => string
   appendDetachedOutput: (ptyId: string, data: string) => void
@@ -432,6 +575,11 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   },
 
   forgetQuickTerminal: (quickTerminalId) => {
+    for (const terminal of get().terminals) {
+      if (terminal.quickTerminalId === quickTerminalId && terminal.ptyId) {
+        forgetTranscriptRing(terminal.ptyId)
+      }
+    }
     set((state) => {
       const owned = state.terminals.filter(
         (terminal) => terminal.quickTerminalId === quickTerminalId
@@ -453,6 +601,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   closeTerminal: (id: string, projectId: string): void => {
     const { terminals, activeTerminalId, ptyIdIndex } = get()
     const closedTerminal = terminals.find((t) => t.id === id)
+    if (closedTerminal?.ptyId) forgetTranscriptRing(closedTerminal.ptyId)
     const remaining = terminals.filter((t) => t.id !== id)
     const projectTerminals = remaining.filter((t) => t.projectId === projectId)
 
@@ -649,6 +798,12 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   },
 
   setTerminals: (terminals: Terminal[]): void => {
+    const livePtyIds = new Set(
+      terminals.map((terminal) => terminal.ptyId).filter((id): id is string => Boolean(id))
+    )
+    for (const ptyId of transcriptRings.keys()) {
+      if (!livePtyIds.has(ptyId)) forgetTranscriptRing(ptyId)
+    }
     const newIndex = new Map<string, string>()
     for (const t of terminals) {
       if (t.ptyId) newIndex.set(t.ptyId, t.id)
@@ -1058,71 +1213,120 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     pendingTranscriptChars += data.length
 
     if (pendingTranscriptChars >= TRANSCRIPT_COMMIT_MAX_PENDING_CHARS) {
-      get().commitTranscripts()
+      get().commitTranscripts({ materialize: false })
     } else {
       transcriptCommitTimer ??= setTimeout(
-        () => get().commitTranscripts(),
+        () => get().commitTranscripts({ materialize: false }),
         TRANSCRIPT_COMMIT_INTERVAL_MS
       )
     }
   },
 
-  commitTranscripts: (): void => {
+  commitTranscripts: (options?: CommitTranscriptsOptions): void => {
+    const materialize = options?.materialize !== false
+    const only = options?.ptyIds
+
     if (transcriptCommitTimer !== undefined) {
       clearTimeout(transcriptCommitTimer)
       transcriptCommitTimer = undefined
     }
-    if (pendingTranscripts.size === 0) return
 
-    const batch = new Map(pendingTranscripts)
-    pendingTranscripts.clear()
-    pendingTranscriptChars = 0
+    const batch = new Map<string, string[]>()
+    for (const [ptyId, chunks] of pendingTranscripts) {
+      if (only && !only.has(ptyId)) continue
+      batch.set(ptyId, chunks)
+      pendingTranscripts.delete(ptyId)
+    }
+    if (batch.size > 0) {
+      pendingTranscriptChars = 0
+      for (const chunks of pendingTranscripts.values()) {
+        for (const chunk of chunks) pendingTranscriptChars += chunk.length
+      }
+    }
+
+    // A per-PTY commit must not strand output queued for other terminals.
+    if (pendingTranscripts.size > 0) {
+      transcriptCommitTimer ??= setTimeout(
+        () => get().commitTranscripts({ materialize: false }),
+        TRANSCRIPT_COMMIT_INTERVAL_MS
+      )
+    }
+
+    if (!materialize) {
+      if (batch.size === 0) return
+      const state = get()
+      for (const [ptyId, chunks] of batch) {
+        const target = state.terminals.find((t) => t.ptyId === ptyId)
+        if (!target) continue
+        appendToTranscriptRing(ptyId, target.transcript, chunks)
+      }
+      return
+    }
+
+    const candidates = new Set<string>(batch.keys())
+    if (only) {
+      for (const ptyId of only) {
+        if (transcriptRings.has(ptyId)) candidates.add(ptyId)
+      }
+    } else {
+      for (const ptyId of transcriptRings.keys()) candidates.add(ptyId)
+    }
+    if (candidates.size === 0) return
 
     set((state) => {
-      const hasTarget = state.terminals.some((t) => t.ptyId !== undefined && batch.has(t.ptyId))
-      if (!hasTarget) {
-        return state
-      }
+      let changed = false
+      const terminals = state.terminals.map((t) => {
+        const ptyId = t.ptyId
+        if (!ptyId || !candidates.has(ptyId)) return t
 
-      return {
-        terminals: state.terminals.map((t) => {
-          const chunks = t.ptyId === undefined ? undefined : batch.get(t.ptyId)
-          if (!chunks) {
-            return t
-          }
+        const ring = appendToTranscriptRing(ptyId, t.transcript, batch.get(ptyId))
+        if (!ring.dirty) return t
 
-          const combined = (t.transcript || '') + chunks.join('')
-          const trimmed =
-            combined.length > MAX_TRANSCRIPT_CHARS
-              ? trimTranscriptToMaxChars(combined, MAX_TRANSCRIPT_CHARS - TRANSCRIPT_TRIM_HEADROOM)
-              : combined
-
-          return {
-            ...t,
-            transcript: trimmed,
-            // A trim drops the OLDEST bytes, which may include a DEC mode
-            // transition the PTY has since left. The cached-remount replay
-            // writes the transcript raw onto a live instance — deliberately,
-            // since its modes are already current — so it has neither the
-            // `transcriptLooksPartial` heuristic nor `buildRehydrateSequences`
-            // to fall back on. That leaves trim-induced mode loss the one
-            // silently wrong replay, so mark it here and let the replay
-            // telemetry carry it.
-            transcriptTrimmed: t.transcriptTrimmed || trimmed.length !== combined.length
-          }
-        })
-      }
+        const joined = materializeTranscriptRing(ptyId, ring)
+        changed = true
+        return {
+          ...t,
+          transcript: joined,
+          // A trim drops the OLDEST bytes, which may include a DEC mode
+          // transition the PTY has since left. The cached-remount replay
+          // writes the transcript raw onto a live instance — deliberately,
+          // since its modes are already current — so it has neither the
+          // `transcriptLooksPartial` heuristic nor `buildRehydrateSequences`
+          // to fall back on. That leaves trim-induced mode loss the one
+          // silently wrong replay, so mark it here and let the replay
+          // telemetry carry it.
+          transcriptTrimmed: t.transcriptTrimmed || ring.trimmed
+        }
+      })
+      return changed ? { terminals } : state
     })
+
+    if (!only) {
+      const live = new Set(
+        get()
+          .terminals.map((t) => t.ptyId)
+          .filter((id): id is string => Boolean(id))
+      )
+      for (const ptyId of transcriptRings.keys()) {
+        if (!live.has(ptyId)) transcriptRings.delete(ptyId)
+      }
+    }
   },
 
   peekTranscript: (ptyId: string): string => {
-    get().commitTranscripts()
+    const ring = transcriptRings.get(ptyId)
+    if (pendingTranscripts.has(ptyId) || ring?.dirty) {
+      get().commitTranscripts({ materialize: true, ptyIds: new Set([ptyId]) })
+    }
     const target = get().terminals.find((t) => t.ptyId === ptyId)
     return target?.transcript ?? ''
   },
 
   consumeTranscript: (ptyId: string): string => {
-    get().commitTranscripts()
+    const ring = transcriptRings.get(ptyId)
+    if (pendingTranscripts.has(ptyId) || ring?.dirty) {
+      get().commitTranscripts({ materialize: true, ptyIds: new Set([ptyId]) })
+    }
     let consumed = ''
 
     set((state) => {
@@ -1148,6 +1352,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       }
     })
 
+    transcriptRings.delete(ptyId)
+    pendingTranscripts.delete(ptyId)
     return consumed
   },
 
@@ -1357,6 +1563,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     // PTY is explicitly terminated and re-spawned in the same Conversation.
     // Commit first, or output queued before the reset lands after it.
     get().commitTranscripts()
+    const restartPtyId = get().terminals.find((terminal) => terminal.id === id)?.ptyId
+    if (restartPtyId) forgetTranscriptRing(restartPtyId)
     set((state) => ({
       terminals: state.terminals.map((terminal) =>
         terminal.id === id
@@ -1386,6 +1594,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     }
 
     const previousPtyId = terminal.ptyId
+    forgetTranscriptRing(previousPtyId)
     set((state) => {
       const nextIndex = new Map(state.ptyIdIndex)
       nextIndex.delete(previousPtyId)
@@ -1459,6 +1668,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   },
 
   clearTerminalPtyId: (ptyId: string): void => {
+    forgetTranscriptRing(ptyId)
     set((state) => {
       const newIndex = new Map(state.ptyIdIndex)
       newIndex.delete(ptyId)

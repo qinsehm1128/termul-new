@@ -115,10 +115,12 @@ import { i18n } from '@/i18n'
 import type { PlanEntry } from '@/lib/acp-api'
 import {
   _clearPayloadCacheForTesting,
+  _payloadCacheStatsForTesting,
   getCachedSessionPayload,
   historyPagingMetrics,
   loadSessionIndex,
   loadSessionPayload,
+  markSessionPayloadPinned,
   RENDERER_HISTORY_PAGE_SIZE,
   type SessionPayload,
   setCachedSessionPayload
@@ -137,6 +139,7 @@ import {
   _resetAcpAuthForTesting,
   _resetCoalesceForTesting,
   _resetEphemeralSessionIdsForTesting,
+  _resetHotTranscriptsForTesting,
   _resetInFlightHistoryOpensForTesting,
   _resetInFlightPreparedForTesting,
   _resetLoadingOlderForTesting,
@@ -147,7 +150,10 @@ import {
   configIdFromReuseKey,
   discoveryKey,
   initAcpEventListeners,
+  MAX_HOT_TRANSCRIPT_SESSIONS,
+  MAX_LIVE_TOOL_CALLS,
   MAX_LIVE_WINDOW_MESSAGES,
+  MAX_TOOL_CALL_RAW_CHARS,
   prepareChatKey,
   selectAgentIdentity,
   selectConfigWarmState,
@@ -8708,5 +8714,174 @@ describe('acp-store: composer-selection persistence', () => {
     // Ephemeral sessions skip persistence so agent defaults don't overwrite
     // the user's real last selection.
     expect(mockPersistenceApi.writeDebounced).not.toHaveBeenCalled()
+  })
+})
+
+describe('acp-store memory bounds (tool calls + hot transcripts)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    _resetCoalesceForTesting()
+    _clearPayloadCacheForTesting()
+    _resetHotTranscriptsForTesting()
+    useAcpStore.setState(FRESH)
+  })
+
+  function seedClosedTranscript(sessionId: string): void {
+    useAcpStore.setState((s) => ({
+      sessions: {
+        ...s.sessions,
+        [sessionId]: {
+          id: sessionId,
+          agentId: 'agent-1',
+          cwd: '/work',
+          projectId: 'p1',
+          status: 'closed',
+          title: null,
+          activeTurn: false,
+          openTurnId: null,
+          modes: null,
+          models: null,
+          configOptions: [],
+          lastError: null,
+          createdAt: 1
+        }
+      },
+      messages: {
+        ...s.messages,
+        [sessionId]: [
+          {
+            id: `m-${sessionId}`,
+            role: 'user',
+            blocks: [{ type: 'text', text: 'hi' }],
+            streaming: false,
+            timestamp: 1,
+            seq: 1
+          }
+        ]
+      }
+    }))
+  }
+
+  it('caps live tool calls at MAX_LIVE_TOOL_CALLS, keeping the newest', () => {
+    const sid = 's-tools-cap'
+    seedSession(sid, 'agent-1', true)
+    const total = MAX_LIVE_TOOL_CALLS + 25
+    for (let i = 0; i < total; i++) {
+      useAcpStore.getState()._onToolCall({
+        agentId: 'agent-1',
+        sessionId: sid,
+        toolCall: { toolCallId: `tc-${i}`, title: `call ${i}`, status: 'completed' }
+      })
+      _flushCoalescedForTesting()
+    }
+    const list = useAcpStore.getState().toolCalls[sid]
+    expect(list).toHaveLength(MAX_LIVE_TOOL_CALLS)
+    expect(list[0]?.toolCallId).toBe(`tc-${total - MAX_LIVE_TOOL_CALLS}`)
+    expect(list.at(-1)?.toolCallId).toBe(`tc-${total - 1}`)
+  })
+
+  it('truncates oversized rawOutput/rawInput strings on ingest', () => {
+    const sid = 's-tools-trunc'
+    seedSession(sid, 'agent-1', true)
+    const huge = 'x'.repeat(MAX_TOOL_CALL_RAW_CHARS * 3)
+    useAcpStore.getState()._onToolCall({
+      agentId: 'agent-1',
+      sessionId: sid,
+      toolCall: {
+        toolCallId: 'tc-huge',
+        status: 'completed',
+        rawOutput: { output: huge },
+        rawInput: { command: huge, nested: { text: huge } }
+      }
+    })
+    _flushCoalescedForTesting()
+    const [call] = useAcpStore.getState().toolCalls[sid]
+    const output = (call.rawOutput as { output: string }).output
+    const input = call.rawInput as { command: string; nested: { text: string } }
+    expect(output.endsWith('... [truncated]')).toBe(true)
+    expect(output.length).toBeLessThan(huge.length)
+    expect(input.command.endsWith('... [truncated]')).toBe(true)
+    expect(input.nested.text.endsWith('... [truncated]')).toBe(true)
+  })
+
+  it('flushes coalesced updates on the timer fallback when rAF is suspended', () => {
+    vi.useFakeTimers()
+    const raf = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(() => 1)
+    const cancel = vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {})
+    try {
+      const sid = 's-hidden-window'
+      seedSession(sid, 'agent-1', true)
+      useAcpStore.getState()._onMessageChunk({
+        agentId: 'agent-1',
+        sessionId: sid,
+        role: 'agent',
+        content: { type: 'text', text: 'a' }
+      })
+      useAcpStore.getState()._onMessageChunk({
+        agentId: 'agent-1',
+        sessionId: sid,
+        role: 'agent',
+        content: { type: 'text', text: 'b' }
+      })
+      expect(_isCoalescePendingForTesting()).toBe(true)
+      expect(useAcpStore.getState().messages[sid] ?? []).toHaveLength(0)
+      vi.advanceTimersByTime(100)
+      const messages = useAcpStore.getState().messages[sid]
+      expect(messages).toHaveLength(1)
+      expect(messages[0].blocks[0]).toEqual({ type: 'text', text: 'ab' })
+      expect(_isCoalescePendingForTesting()).toBe(false)
+    } finally {
+      raf.mockRestore()
+      cancel.mockRestore()
+      _resetCoalesceForTesting()
+      vi.useRealTimers()
+    }
+  })
+
+  it('unpins the payload cache on close but keeps conversation transcripts', () => {
+    const sid = 's-conv-unpin'
+    seedSession(sid, 'agent-1', false)
+    useAcpStore.setState((s) => ({
+      sessions: {
+        ...s.sessions,
+        [sid]: { ...s.sessions[sid], conversationId: CONVERSATION_ID }
+      }
+    }))
+    setCachedSessionPayload(sid, {
+      metadata: {
+        id: sid,
+        agentId: 'agent-1',
+        title: 'T',
+        cwd: '/work',
+        projectId: 'p1',
+        createdAt: 1,
+        lastActivityAt: 2,
+        messageCount: 0,
+        status: 'closed'
+      },
+      messages: []
+    })
+    markSessionPayloadPinned(sid)
+    expect(_payloadCacheStatsForTesting().pinned).toBe(1)
+
+    useAcpStore.getState()._onSessionClosed({ agentId: 'agent-1', sessionId: sid })
+
+    expect(_payloadCacheStatsForTesting().pinned).toBe(0)
+    // Conversation-backed transcripts stay in memory on suspend.
+    expect(useAcpStore.getState().messages[sid]).toBeDefined()
+  })
+
+  it('evicts the oldest closed transcript beyond MAX_HOT_TRANSCRIPT_SESSIONS', () => {
+    for (let i = 0; i < MAX_HOT_TRANSCRIPT_SESSIONS; i++) {
+      seedClosedTranscript(`hot-${i}`)
+      useAcpStore.getState().setActiveSession(`hot-${i}`)
+    }
+    seedClosedTranscript('hot-extra')
+    useAcpStore.getState().setActiveSession('hot-extra')
+
+    const st = useAcpStore.getState()
+    expect(st.messages['hot-0']).toBeUndefined()
+    expect(st.messages['hot-extra']).toBeDefined()
+    expect(Object.keys(st.messages).length).toBeLessThanOrEqual(MAX_HOT_TRANSCRIPT_SESSIONS)
   })
 })

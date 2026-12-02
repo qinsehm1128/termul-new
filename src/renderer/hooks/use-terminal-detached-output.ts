@@ -16,6 +16,10 @@ import {
 
 const IS_DEV = import.meta.env.DEV
 const PENDING_DETACHED_MAX_CHARS = 256 * 1024
+/** A vanished PTY must not keep a 256 KiB buffer alive forever. */
+const MAX_PENDING_DETACHED_PTYS = 64
+/** Same bound for streaming UTF-8 decoders (one per PTY id seen this session). */
+const MAX_TRANSCRIPT_DECODERS = 64
 
 /**
  * Tracks transcript buffer sizes and logs warnings when they grow large.
@@ -54,6 +58,52 @@ export function useTerminalDetachedOutput(): void {
     // Some PTYs never get a record here, so each buffer keeps only its newest
     // PENDING_DETACHED_MAX_CHARS.
     const pendingDetachedBuffer = new Map<string, { chunks: string[]; length: number }>()
+    // PTY read boundaries are unrelated to UTF-8 character boundaries, so a
+    // multi-byte sequence split across two chunks degrades to U+FFFD on both
+    // sides unless one decoder carries the partial sequence across events.
+    const decoders = new Map<string, TextDecoder>()
+
+    /**
+     * Keep both side maps bounded. A PTY whose record never materialised used
+     * to keep its 256 KiB buffer (and decoder) for the life of the app. Prefer
+     * evicting ids the store no longer knows, then fall back to insertion order.
+     */
+    const boundAuxiliaryMaps = (keepPtyId: string): void => {
+      if (
+        pendingDetachedBuffer.size <= MAX_PENDING_DETACHED_PTYS &&
+        decoders.size <= MAX_TRANSCRIPT_DECODERS
+      ) {
+        return
+      }
+      const live = new Set<string>()
+      for (const terminal of useTerminalStore.getState().terminals) {
+        if (terminal.ptyId) live.add(terminal.ptyId)
+      }
+      const evict = <T>(map: Map<string, T>, cap: number): void => {
+        while (map.size > cap) {
+          let victim: string | undefined
+          for (const key of map.keys()) {
+            if (key !== keepPtyId && !live.has(key)) {
+              victim = key
+              break
+            }
+          }
+          if (victim === undefined) {
+            for (const key of map.keys()) {
+              if (key !== keepPtyId) {
+                victim = key
+                break
+              }
+            }
+          }
+          if (victim === undefined) break
+          map.delete(victim)
+        }
+      }
+      evict(pendingDetachedBuffer, MAX_PENDING_DETACHED_PTYS)
+      evict(decoders, MAX_TRANSCRIPT_DECODERS)
+    }
+
     const bufferUntilRecordExists = (ptyId: string, dataStr: string): void => {
       let buffered = pendingDetachedBuffer.get(ptyId)
       if (!buffered) {
@@ -66,11 +116,8 @@ export function useTerminalDetachedOutput(): void {
         const oldest = buffered.chunks.shift() ?? ''
         buffered.length -= oldest.length
       }
+      boundAuxiliaryMaps(ptyId)
     }
-    // PTY read boundaries are unrelated to UTF-8 character boundaries, so a
-    // multi-byte sequence split across two chunks degrades to U+FFFD on both
-    // sides unless one decoder carries the partial sequence across events.
-    const decoders = new Map<string, TextDecoder>()
     const getDecoder = (ptyId: string): TextDecoder => {
       let decoder = decoders.get(ptyId)
       if (!decoder) {
@@ -78,6 +125,7 @@ export function useTerminalDetachedOutput(): void {
         // bytes, turning a cosmetic problem into a throw inside an event callback.
         decoder = new TextDecoder('utf-8')
         decoders.set(ptyId, decoder)
+        boundAuxiliaryMaps(ptyId)
       }
       return decoder
     }

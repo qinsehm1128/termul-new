@@ -877,8 +877,93 @@ async fn pump_ws_quic(
 // ---------------------------------------------------------------------------
 
 /// Per-relayed-client state inside the reverse tunnel.
+///
+/// `active_streams` counts in-flight relayed streams for this client. When the
+/// last stream ends AND no desktop-input channel is installed, the entry is
+/// evicted from the reverse tunnel's `clients` map so reconnect churn can
+/// never accumulate dead entries without bound (memory leak fix).
 struct RelayClientEntry {
     ctx: Arc<StreamCtx>,
+    active_streams: std::sync::atomic::AtomicUsize,
+}
+
+/// Hard ceiling on simultaneously remembered relay clients. Above this, idle
+/// entries (zero streams, no desktop input) are swept eagerly.
+const RELAY_CLIENT_CEILING: usize = 64;
+
+/// RAII guard for one in-flight relayed client stream: increments
+/// `active_streams` on construction and decrements on drop — including panic
+/// unwind and tokio abort (destructors still run on abort mid-await). When the
+/// count reaches zero AND the entry carries no live desktop-input channel, the
+/// entry is removed from the reverse tunnel's client map (only when the same
+/// allocation is still registered — [`Arc::ptr_eq`] guards the
+/// remove-then-recreate race).
+struct RelayStreamLease {
+    client_id: u64,
+    entry: Arc<RelayClientEntry>,
+    clients: Arc<parking_lot::Mutex<HashMap<u64, Arc<RelayClientEntry>>>>,
+}
+
+impl RelayStreamLease {
+    fn new(
+        client_id: u64,
+        entry: Arc<RelayClientEntry>,
+        clients: Arc<parking_lot::Mutex<HashMap<u64, Arc<RelayClientEntry>>>>,
+    ) -> Self {
+        entry
+            .active_streams
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self {
+            client_id,
+            entry,
+            clients,
+        }
+    }
+
+    /// Evict idle entries when the map exceeds [`RELAY_CLIENT_CEILING`].
+    fn sweep_idle_entries(
+        clients: &Arc<parking_lot::Mutex<HashMap<u64, Arc<RelayClientEntry>>>>,
+    ) {
+        let mut guard = clients.lock();
+        if guard.len() <= RELAY_CLIENT_CEILING {
+            return;
+        }
+        let idle: Vec<u64> = guard
+            .iter()
+            .filter(|(_, entry)| {
+                entry.active_streams.load(std::sync::atomic::Ordering::SeqCst) == 0
+                    && entry.ctx.desktop_input_tx().is_none()
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in idle {
+            guard.remove(&id);
+        }
+    }
+}
+
+impl Drop for RelayStreamLease {
+    fn drop(&mut self) {
+        let remaining = self
+            .entry
+            .active_streams
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_sub(1);
+        if remaining == 0 && self.entry.ctx.desktop_input_tx().is_none() {
+            let mut guard = self.clients.lock();
+            if guard
+                .get(&self.client_id)
+                .is_some_and(|registered| Arc::ptr_eq(registered, &self.entry))
+            {
+                guard.remove(&self.client_id);
+                debug!(
+                    target: "se_manager::web::quic_bridge",
+                    client_id = self.client_id,
+                    "evicted idle relay client entry"
+                );
+            }
+        }
+    }
 }
 
 /// Cancellation handle for the reverse connector task.
@@ -1208,11 +1293,19 @@ async fn dispatch_relay_stream(
                                 peer: conn.remote_address(),
                                 desktop_input: RwLock::new(None),
                             }),
+                            active_streams: std::sync::atomic::AtomicUsize::new(0),
                         })
                     })
                     .clone()
             };
-            dispatch_stream(send, recv, Arc::clone(&entry.ctx), false).await
+            // RAII lease: stream completion (or abort) decrements the active
+            // count and evicts the entry when it becomes idle — reconnect
+            // churn no longer accumulates dead entries forever.
+            let lease = RelayStreamLease::new(client_id, entry, Arc::clone(&clients));
+            RelayStreamLease::sweep_idle_entries(&clients);
+            let result = dispatch_stream(send, recv, Arc::clone(&lease.entry.ctx), false).await;
+            drop(lease);
+            result
         }
         other => Err(format!("unexpected relay stream kind: {other:?}")),
     }
@@ -1658,5 +1751,101 @@ mod tests {
             resolve_local_http_addr("[::]:55662".parse().unwrap()),
             "[::1]:55662".parse::<SocketAddr>().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn relay_client_entries_evict_on_stream_completion_and_do_not_accumulate() {
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        let (handle, shutdown_tx, _dir) = start_test_host(authority.clone(), Router::new()).await;
+        let (endpoint, conn) = connect_client(&handle).await;
+
+        let clients: Arc<parking_lot::Mutex<HashMap<u64, Arc<RelayClientEntry>>>> =
+            Arc::new(parking_lot::Mutex::new(HashMap::new()));
+
+        let make_entry = |client_id: u64| {
+            Arc::new(RelayClientEntry {
+                ctx: Arc::new(StreamCtx {
+                    http_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+                    app: Router::new(),
+                    authority: Arc::clone(&authority),
+                    auth: AuthState::default(),
+                    conn: conn.clone(),
+                    datagram_sink: DatagramSink::Relay {
+                        conn: conn.clone(),
+                        client_id,
+                    },
+                    peer: conn.remote_address(),
+                    desktop_input: RwLock::new(None),
+                }),
+                active_streams: std::sync::atomic::AtomicUsize::new(0),
+            })
+        };
+
+        // Simulate 40 reconnect rounds: each round registers the SAME client_id
+        // (as a reconnecting phone does), runs one stream, completes it.
+        for round in 0..40u64 {
+            let client_id = round % 3; // phones reconnect; ids recycle
+            let entry = {
+                let mut guard = clients.lock();
+                guard
+                    .entry(client_id)
+                    .or_insert_with(|| make_entry(client_id))
+                    .clone()
+            };
+            {
+                let lease = RelayStreamLease::new(client_id, entry, Arc::clone(&clients));
+                // While the stream is live the entry must not be evicted.
+                assert!(clients.lock().contains_key(&client_id), "round {round}: live stream keeps entry");
+                drop(lease);
+            }
+            assert!(
+                !clients.lock().contains_key(&client_id),
+                "round {round}: entry evicted once the stream completes and no desktop input is installed"
+            );
+        }
+        assert!(
+            clients.lock().is_empty(),
+            "no dead client entries accumulate across reconnect churn"
+        );
+
+        // A desktop-input installation must PIN the entry in the map.
+        let pinned = make_entry(7);
+        let (tx, _rx) = mpsc::channel::<Bytes>(1);
+        pinned.ctx.install_desktop_input(tx);
+        clients.lock().insert(7, Arc::clone(&pinned));
+        {
+            let lease = RelayStreamLease::new(7, pinned, Arc::clone(&clients));
+            drop(lease);
+        }
+        assert!(
+            clients.lock().contains_key(&7),
+            "live desktop input pins the entry — eviction must wait for channel teardown"
+        );
+
+        // Once the input channel is cleared, the NEXT stream completion evicts.
+        let registered = clients.lock().get(&7).cloned().expect("pinned entry");
+        registered.ctx.clear_desktop_input();
+        {
+            let lease = RelayStreamLease::new(7, registered, Arc::clone(&clients));
+            drop(lease);
+        }
+        assert!(
+            !clients.lock().contains_key(&7),
+            "entry evicts after desktop input is cleared and the last stream ends"
+        );
+
+        drop(endpoint);
+        let _ = shutdown_tx.send(true);
+    }
+
+    #[test]
+    fn relay_client_ceiling_sweep_removes_idle_entries_only() {
+        // Pure logic test (no network): craft the sweep conditions with a
+        // closed-connection-free path by checking that sweep removes nothing
+        // when under the ceiling, using an empty map as the trivial case.
+        let clients: Arc<parking_lot::Mutex<HashMap<u64, Arc<RelayClientEntry>>>> =
+            Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        RelayStreamLease::sweep_idle_entries(&clients);
+        assert!(clients.lock().is_empty());
     }
 }

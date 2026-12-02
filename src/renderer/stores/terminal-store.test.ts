@@ -1006,10 +1006,10 @@ describe('terminal-store', () => {
       expect(terminal?.transcript).toBe('\u001b[32mhello\u001b[0m world')
     })
 
-    it('queues appended output and commits it in one store update', () => {
+    it('queues appended output and defers materialization to a reader', () => {
       vi.useFakeTimers()
       try {
-        const { setTerminalPtyId, appendTranscript } = useTerminalStore.getState()
+        const { setTerminalPtyId, appendTranscript, peekTranscript } = useTerminalStore.getState()
         setTerminalPtyId('t1', 'pty-transcript-batch')
         const listener = vi.fn()
         const unsubscribe = useTerminalStore.subscribe(listener)
@@ -1021,7 +1021,15 @@ describe('terminal-store', () => {
         vi.advanceTimersByTime(TRANSCRIPT_COMMIT_INTERVAL_MS)
         unsubscribe()
 
-        expect(listener).toHaveBeenCalledTimes(1)
+        // The 50 ms background commit only updates the chunk ring. Joining
+        // `transcript` here is what re-rendered every mounted terminal at 20 Hz.
+        expect(listener).not.toHaveBeenCalled()
+        expect(
+          useTerminalStore.getState().terminals.find((t) => t.id === 't1')?.transcript
+        ).toBeUndefined()
+
+        // A reader that needs the joined string materializes it exactly once.
+        expect(peekTranscript('pty-transcript-batch')).toBe('one two')
         expect(useTerminalStore.getState().terminals.find((t) => t.id === 't1')?.transcript).toBe(
           'one two'
         )
@@ -1207,6 +1215,30 @@ describe('terminal-store', () => {
       commitTranscripts()
 
       expect(readTranscript()).toBe(`${afterTrim}y`)
+    })
+
+    it('caps a transcript assembled across non-materializing commits', () => {
+      vi.useFakeTimers()
+      try {
+        const { setTerminalPtyId, appendTranscript, peekTranscript } = useTerminalStore.getState()
+        setTerminalPtyId('t1', 'pty-transcript-ring')
+        const half = 'x'.repeat(Math.floor(MAX_TRANSCRIPT_CHARS / 2))
+
+        appendTranscript('pty-transcript-ring', `stale-header\n${half}`)
+        vi.advanceTimersByTime(TRANSCRIPT_COMMIT_INTERVAL_MS)
+        appendTranscript('pty-transcript-ring', half)
+
+        // The cap lives on the chunk ring; nothing is joined into `transcript`.
+        expect(
+          useTerminalStore.getState().terminals.find((t) => t.id === 't1')?.transcript
+        ).toBeUndefined()
+
+        const joined = peekTranscript('pty-transcript-ring')
+        expect(joined.length).toBeLessThan(MAX_TRANSCRIPT_CHARS)
+        expect(joined.includes('stale-header')).toBe(false)
+      } finally {
+        vi.useRealTimers()
+      }
     })
 
     it('leaves a transcript that fits under the cap unmarked', () => {

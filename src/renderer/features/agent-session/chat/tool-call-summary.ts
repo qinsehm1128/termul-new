@@ -75,6 +75,20 @@ const TASK_NAME_KEYS = ['description', 'task', 'name', 'title']
 export const READABLE_TEXT_KEYS = ['output', 'stdout', 'result', 'text', 'content', 'message']
 
 /**
+ * Maximum characters of tool output rendered into the DOM. The store truncates
+ * on ingest, but durable history and nested metadata can still carry larger
+ * strings — clamp here so a giant text node is never mounted by the card.
+ */
+export const MAX_RENDERED_TOOL_OUTPUT_CHARS = 64 * 1024
+const RENDERED_OUTPUT_TRUNCATION_SUFFIX = '... [truncated]'
+
+function clampRenderedOutput(text: string): string {
+  return text.length > MAX_RENDERED_TOOL_OUTPUT_CHARS
+    ? `${text.slice(0, MAX_RENDERED_TOOL_OUTPUT_CHARS)}${RENDERED_OUTPUT_TRUNCATION_SUFFIX}`
+    : text
+}
+
+/**
  * Detect a subagent/Task dispatch. ACP gives no dedicated kind for these and
  * discards the raw tool name, so such calls arrive looking like a `think` chunk.
  * We discriminate on `rawInput`: a subagent dispatch carries a `subagent_type`,
@@ -154,17 +168,17 @@ function lineRange(input: Record<string, unknown> | null): string | null {
  */
 export function readableOutput(value: unknown): string {
   if (value == null) return ''
-  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'string') return clampRenderedOutput(value.trim())
   const obj = asRecord(value)
   if (!obj) return ''
   const direct = firstString(obj, READABLE_TEXT_KEYS)
-  if (direct) return direct
+  if (direct) return clampRenderedOutput(direct)
   const meta = asRecord(obj.metadata)
   const metaDiff = firstString(meta, ['diff'])
-  if (metaDiff) return metaDiff
+  if (metaDiff) return clampRenderedOutput(metaDiff)
   const fileDiff = asRecord((meta?.fileDiff ?? obj.fileDiff) as unknown)
   const patch = firstString(fileDiff, ['patch', 'diff'])
-  if (patch) return patch
+  if (patch) return clampRenderedOutput(patch)
   return ''
 }
 

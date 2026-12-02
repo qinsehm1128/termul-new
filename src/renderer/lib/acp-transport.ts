@@ -495,6 +495,12 @@ const HEARTBEAT_INTERVAL_MS = 30_000
 const HEARTBEAT_FAILURE_THRESHOLD = 2
 export const MAX_HISTORY_PAGE_TARGETS = 64
 export const HISTORY_PAGE_TARGET_TTL_MS = 300_000
+/**
+ * Idempotent prompt_complete turn ids retained per session. Without a cap a
+ * multi-hour session leaks one string per completed turn for the life of the
+ * transport; the newest ids are all reconnect-replay dedup needs.
+ */
+export const MAX_SEEN_TURN_IDS_PER_SESSION = 1000
 
 type Pending = {
   resolve: (value: unknown) => void
@@ -682,6 +688,10 @@ export class WsAcpTransport implements AcpTransport {
   historyPageTargetSizeForTesting(): number {
     this.evictHistoryPageTargets()
     return this.historyPageTargets.size
+  }
+
+  seenTurnIdCountForTesting(sessionId: string): number {
+    return this.seenTurnIds.get(sessionId)?.size ?? 0
   }
 
   rememberHistoryPageTargetForTesting(
@@ -1100,6 +1110,7 @@ export class WsAcpTransport implements AcpTransport {
     await this.request('close_session', { agentId, sessionId })
     this.subscribed.delete(sessionId)
     this.lastSeq.delete(sessionId)
+    this.seenTurnIds.delete(sessionId)
   }
 
   conversationRequest<T>(type: ConversationApplicationRequestType, payload: unknown): Promise<T> {
@@ -1828,6 +1839,10 @@ export class WsAcpTransport implements AcpTransport {
         const payload = evt.payload as ProjectSwitchCompletedEvent
         await this.subscribeSession(payload.sessionId, null)
       }
+      if (evt.type === 'session_closed') {
+        const closedId = (evt.payload as { sessionId?: string } | null)?.sessionId
+        if (closedId) this.seenTurnIds.delete(closedId)
+      }
       this.emitLocal(evt.type, evt.payload)
       return
     }
@@ -1861,6 +1876,7 @@ export class WsAcpTransport implements AcpTransport {
     // Advance the cursor to the delivered seq so live + reconnect-replay events
     // flow without duplication.
     this.deliverContiguous(sid, evt)
+    if (evt.type === 'session_closed') this.seenTurnIds.delete(sid)
     return
   }
 
@@ -1873,6 +1889,11 @@ export class WsAcpTransport implements AcpTransport {
         if (!seen) {
           seen = new Set()
           this.seenTurnIds.set(sid, seen)
+        }
+        if (seen.size >= MAX_SEEN_TURN_IDS_PER_SESSION) {
+          // Insertion-order Set: drop the oldest id once the cap is reached.
+          const oldest = seen.values().next().value
+          if (oldest !== undefined) seen.delete(oldest)
         }
         seen.add(turnId)
       }

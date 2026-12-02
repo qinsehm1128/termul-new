@@ -671,6 +671,32 @@ describe('ConnectedTerminal', () => {
     })
   })
 
+  it('contains a thrown xterm write and warns at most once per interval', async () => {
+    render(<ConnectedTerminal />)
+    await vi.waitFor(() => {
+      expect(mockTerminalStoreState.setTerminalClaim).toHaveBeenCalledWith(
+        'terminal-123',
+        'lease-claim-connected'
+      )
+    })
+
+    vi.mocked(logFrontendError).mockClear()
+    const writeBufferOverflow = (): never => {
+      throw new Error('WriteBuffer has reached its maximum size')
+    }
+    mockTerminalInstance.write.mockImplementationOnce(writeBufferOverflow)
+    expect(() => dispatchPrimaryData('terminal-123', new Uint8Array([65]))).not.toThrow()
+    mockTerminalInstance.write.mockImplementationOnce(writeBufferOverflow)
+    expect(() => dispatchPrimaryData('terminal-123', new Uint8Array([66]))).not.toThrow()
+
+    // The throw must not escape into `dispatchTerminalData` and starve other
+    // terminals' sidecars; the rate limit keeps an output flood from spamming.
+    expect(vi.mocked(logFrontendError)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(logFrontendError)).toHaveBeenCalledWith(
+      expect.objectContaining({ level: 'warn', source: 'ConnectedTerminal:write' })
+    )
+  })
+
   // The crash surface used to be `absolute inset-0 z-50` with no
   // `pointer-events-none`, so it sat on top of the xterm element and ate every
   // click, wheel and drag while the scrollback stayed legible through its
@@ -3534,6 +3560,33 @@ describe('ConnectedTerminal', () => {
       expect(webglAddonCreateCount).toBe(2)
     })
 
+    it('loses the WebGL context before disposing the addon', async () => {
+      const view = render(<ConnectedTerminal className="renderer-webgl" />)
+      await vi.waitFor(() => {
+        expect(webglAddonCreateCount).toBe(1)
+      })
+
+      // In production xterm appends its renderer canvas to this element, which
+      // lives inside `containerRef`; the mock leaves it detached.
+      const host = mockTerminalInstance.element as HTMLDivElement | undefined
+      expect(host).toBeTruthy()
+      const canvas = document.createElement('canvas')
+      host?.appendChild(canvas)
+      const loseContext = vi.fn()
+      const getContext = vi.fn(() => ({
+        getExtension: (name: string) => (name === 'WEBGL_lose_context' ? { loseContext } : null)
+      }))
+      Object.defineProperty(canvas, 'getContext', { value: getContext })
+
+      view.unmount()
+
+      // WebKit frees the GPU texture only when the context is explicitly lost;
+      // disposing the addon alone leaves it allocated in the GPU process.
+      expect(lastCreatedWebglInstance?.dispose).toHaveBeenCalled()
+      expect(getContext).toHaveBeenCalled()
+      expect(loseContext).toHaveBeenCalledTimes(1)
+    })
+
     it('should load the WebGL addon on terminal during init', async () => {
       render(<ConnectedTerminal />)
 
@@ -3662,6 +3715,42 @@ describe('ConnectedTerminal', () => {
         expect(warnSpy).toHaveBeenCalledWith(
           'WebGL recovery attempts exhausted, falling back to DOM renderer'
         )
+      } finally {
+        warnSpy.mockRestore()
+      }
+    })
+
+    it('does not reset the recovery budget on a visibility show', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+      try {
+        const { rerender } = render(<ConnectedTerminal isVisible />)
+        await vi.waitFor(() => {
+          expect(vi.mocked(terminalApi).spawn).toHaveBeenCalled()
+        })
+        expect(webglAddonCreateCount).toBe(1)
+
+        vi.useFakeTimers()
+        for (let i = 0; i < 2; i++) {
+          capturedContextLossCallback!()
+          await vi.advanceTimersByTimeAsync(150)
+        }
+        expect(webglAddonCreateCount).toBe(3)
+
+        capturedContextLossCallback!()
+        await vi.advanceTimersByTimeAsync(150)
+        expect(webglAddonCreateCount).toBe(3)
+        expect(warnSpy).toHaveBeenCalledWith(
+          'WebGL recovery attempts exhausted, falling back to DOM renderer'
+        )
+
+        // Hide/show used to refill the budget on every show, so a terminal that
+        // lost its context once per tab switch rebuilt a context forever.
+        rerender(<ConnectedTerminal isVisible={false} />)
+        rerender(<ConnectedTerminal isVisible />)
+        await vi.advanceTimersByTimeAsync(150)
+        expect(webglAddonCreateCount).toBe(3)
+        vi.useRealTimers()
       } finally {
         warnSpy.mockRestore()
       }
