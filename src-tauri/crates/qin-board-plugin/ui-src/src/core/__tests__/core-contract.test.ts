@@ -182,7 +182,7 @@ describe('qin-board v0.2 core contracts', () => {
       {
         session_id: 'cmd-1',
         title: 'Hub Commander',
-        working_dir: '/work/a',
+        working_dir: '/Users/u/.qin-code/hub',
         kind: 'root',
         role: 'hub-commander',
         is_commander: true,
@@ -881,11 +881,13 @@ describe('hub commander selection', () => {
     expect(buildModel(sessions, { filter: 'all' }).commander?.root.session_id).toBe('hub-cmd')
   })
 
-  it('pins the commander the user last opened', () => {
-    expect(buildModel(sessions, { filter: 'all', commanderId: 'project-cmd' }).commander?.root.session_id).toBe(
-      'project-cmd'
-    )
+  it('pins the commander the user last opened among hub commanders', () => {
     expect(buildModel(sessions, { filter: 'all', commanderId: 'hub-old' }).commander?.root.session_id).toBe('hub-old')
+  })
+
+  it('never lets a project-scoped commander own the entry, even when pinned and live', () => {
+    expect(buildModel(sessions, { filter: 'all', commanderId: 'project-cmd' }).commander?.root.session_id).toBe('hub-cmd')
+    expect(buildModel([sessions[0]], { filter: 'all' }).commander).toBeNull()
   })
 
   it('falls back to anchor/liveness when the pinned commander is gone', () => {

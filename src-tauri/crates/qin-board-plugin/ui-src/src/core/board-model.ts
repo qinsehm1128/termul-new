@@ -374,8 +374,10 @@ export function buildModel(
     return { root: r, subs, active, latest, dir: normPath(r.working_dir), isCommander: isCommander(r) }
   })
 
+  // Only commanders anchored in the commander dir (default `~/.qin-code/hub`) may own the
+  // Hub Commander entry; project-scoped ones stay ordinary cards.
   const commanderCards = cards
-    .filter((c) => c.isCommander)
+    .filter((c) => c.isCommander && isCommanderAnchorDir(c.dir, o.commanderDir || null))
     .sort(commanderComparator(o.commanderId || null, o.commanderDir || null))
   const commander = commanderCards.length ? commanderCards[0] : null
   const regularCards = commander ? cards.filter((c) => c !== commander) : cards
