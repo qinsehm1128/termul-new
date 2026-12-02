@@ -238,13 +238,9 @@ final class DesktopSocket {
 
     private func flushPointer() {
         guard let pointer = pointerCoalescer.take() else { return }
-        // High-frequency pointer moves ride QUIC unreliable datagrams (0x11)
-        // when available; everything else stays ordered on the control stream.
-        if isOnQuic, let quic, case .pointer = pointer,
-           let data = try? WireJSON.data(from: pointer.json) {
-            quic.sendDatagramPointer(data)
-            return
-        }
+        // Keep pointer moves on the ordered text control stream so clicks/drags
+        // never overtake the preceding pointer position and older hosts whose
+        // QUIC bridge forwarded 0x11 datagrams as binary WS frames accept them.
         enqueue(pointer.json)
     }
 

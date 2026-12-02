@@ -13,6 +13,7 @@ struct DesktopFeatureView: View {
     @State private var hasCustomInteractionMode = false
     @State private var didApplyDefaultInteractionMode = false
     @State private var keyboardVisible = false
+    @AppStorage("se.desktop.keyboardMode") private var keyboardModeRaw = DesktopKeyboardMode.computer.rawValue
     @State private var helpVisible = false
     @State private var screenshotBusy = false
     @State private var screenshotError: String?
@@ -21,6 +22,23 @@ struct DesktopFeatureView: View {
     @State private var previousIdleTimerDisabled = false
 
     private var socket: DesktopSocket { session.desktopSocket }
+    private var keyboardMode: DesktopKeyboardMode {
+        DesktopKeyboardMode(rawValue: keyboardModeRaw) ?? .computer
+    }
+    private var phoneKeyboardVisibleBinding: Binding<Bool> {
+        Binding(
+            get: { keyboardVisible && keyboardMode == .phone },
+            set: { desired in
+                if desired {
+                    keyboardModeRaw = DesktopKeyboardMode.phone.rawValue
+                    keyboardVisible = true
+                } else if keyboardMode == .phone {
+                    // Ignore resignFirstResponder callbacks triggered while switching to `.computer`.
+                    keyboardVisible = false
+                }
+            }
+        )
+    }
     private var allowsView: Bool { deviceLink?.allows("screen.view") ?? true }
     private var allowsControl: Bool { deviceLink?.allows("screen.control") ?? true }
     private var streaming: Bool { socket.state == .streaming && scenePhase == .active }
@@ -67,10 +85,24 @@ struct DesktopFeatureView: View {
                 }
             }
             .overlay(alignment: .topLeading) {
-                DesktopKeyboardBridge(visible: $keyboardVisible, enabled: acceptsInput, onInput: send)
-                    .frame(width: 1, height: 1)
-                    .opacity(0.01)
-                    .accessibilityHidden(!keyboardVisible)
+                DesktopKeyboardBridge(
+                    visible: phoneKeyboardVisibleBinding,
+                    enabled: acceptsInput,
+                    onInput: send,
+                    onSwitchToComputerKeyboard: { switchKeyboardMode(to: .computer) }
+                )
+                .frame(width: 1, height: 1)
+                .opacity(0.01)
+                .accessibilityHidden(!(keyboardVisible && keyboardMode == .phone))
+            }
+            if keyboardVisible && keyboardMode == .computer && acceptsInput {
+                DesktopVirtualKeyboardView(
+                    enabled: acceptsInput,
+                    onInput: send,
+                    onSwitchToPhoneKeyboard: { switchKeyboardMode(to: .phone) },
+                    onHide: { keyboardVisible = false }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             guidance
         }
@@ -228,12 +260,33 @@ struct DesktopFeatureView: View {
     }
 
     private var keyboardButton: some View {
-        iconButton(keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard",
-                   label: keyboardVisible ? String(localized: "Hide keyboard") : String(localized: "Show keyboard")) {
-            keyboardVisible.toggle()
+        iconButton(keyboardVisible ? "keyboard.chevron.compact.down" : keyboardMode.iconName,
+                   label: keyboardVisible ? String(localized: "Hide keyboard") : keyboardMode.shortTitle) {
+            withAnimation(.easeOut(duration: 0.18)) {
+                keyboardVisible.toggle()
+            }
         }
         .disabled(!acceptsInput)
+        .contextMenu {
+            Button {
+                switchKeyboardMode(to: .computer)
+            } label: {
+                Label(DesktopKeyboardMode.computer.shortTitle, systemImage: DesktopKeyboardMode.computer.iconName)
+            }
+            Button {
+                switchKeyboardMode(to: .phone)
+            } label: {
+                Label(DesktopKeyboardMode.phone.shortTitle, systemImage: DesktopKeyboardMode.phone.iconName)
+            }
+        }
         .accessibilityIdentifier("desktop.keyboard")
+    }
+
+    private func switchKeyboardMode(to mode: DesktopKeyboardMode) {
+        withAnimation(.easeOut(duration: 0.18)) {
+            keyboardModeRaw = mode.rawValue
+            if acceptsInput { keyboardVisible = true }
+        }
     }
 
     private var screenshotButton: some View {

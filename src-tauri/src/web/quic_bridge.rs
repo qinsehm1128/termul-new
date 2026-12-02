@@ -860,7 +860,8 @@ async fn pump_ws_quic(
             } => {
                 match input {
                     Some(payload) => {
-                        if ws_stream.send(Message::Binary(payload.to_vec().into())).await.is_err() {
+                        let ws_msg = desktop_input_datagram_to_ws_message(payload);
+                        if ws_stream.send(ws_msg).await.is_err() {
                             break;
                         }
                     }
@@ -870,6 +871,18 @@ async fn pump_ws_quic(
         }
     }
     Ok(())
+}
+
+/// Convert a `0x11` desktop pointer datagram payload into the WebSocket frame
+/// expected by `/remote/desktop/stream`. The desktop stream speaks JSON over
+/// `Message::Text`; non-UTF-8 payloads stay `Message::Binary` so the downstream
+/// parser can reject them with `INVALID_REQUEST`.
+fn desktop_input_datagram_to_ws_message(payload: Bytes) -> tokio_tungstenite::tungstenite::Message {
+    use tokio_tungstenite::tungstenite::Message;
+    match std::str::from_utf8(&payload) {
+        Ok(text) => Message::Text(text.to_owned().into()),
+        Err(_) => Message::Binary(payload.to_vec().into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1847,5 +1860,23 @@ mod tests {
             Arc::new(parking_lot::Mutex::new(HashMap::new()));
         RelayStreamLease::sweep_idle_entries(&clients);
         assert!(clients.lock().is_empty());
+    }
+
+    #[test]
+    fn desktop_input_datagram_converts_utf8_json_to_text_frame() {
+        use tokio_tungstenite::tungstenite::Message;
+        let json = br#"{"type":"pointer","display":"macos:1","u":0.5,"v":0.25}"#;
+        let msg = desktop_input_datagram_to_ws_message(Bytes::from_static(json));
+        assert!(
+            matches!(msg, Message::Text(ref text) if text.as_str() == std::str::from_utf8(json).unwrap()),
+            "UTF-8 desktop pointer datagram must be forwarded as Message::Text, got {msg:?}"
+        );
+
+        let invalid = Bytes::from_static(&[0xff, 0xfe, 0xfd]);
+        let msg = desktop_input_datagram_to_ws_message(invalid);
+        assert!(
+            matches!(msg, Message::Binary(ref bytes) if bytes.as_ref() == [0xff, 0xfe, 0xfd]),
+            "Non-UTF-8 datagram stays Message::Binary for downstream rejection"
+        );
     }
 }

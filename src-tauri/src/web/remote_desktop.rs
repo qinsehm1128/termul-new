@@ -667,10 +667,17 @@ async fn run_with_input(
             message = source.next() => {
                 let text = match message {
                     Some(Ok(Message::Text(text))) => text,
+                    Some(Ok(Message::Binary(bytes))) => match decode_binary_json_frame(&bytes) {
+                        Ok(text) => text.into(),
+                        Err(reason) => {
+                            log::warn!("desktop_invalid_frame reason={reason} bytes={}", bytes.len());
+                            if !send_error(&tx, "INVALID_REQUEST") { break }
+                            continue;
+                        }
+                    },
                     Some(Ok(Message::Ping(bytes))) => { if tx.try_send(Message::Pong(bytes)).is_err(){break} continue },
                     Some(Ok(Message::Pong(_))) => continue,
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => { if !send_error(&tx,"INVALID_REQUEST") {break} continue },
                 };
                 let msg = match serde_json::from_str::<ClientMessage>(&text) { Ok(msg) => msg, Err(_) => { if !send_error(&tx,"INVALID_REQUEST") {break} continue } };
                 if let ClientMessage::Authenticate { id: request_id, payload } = msg {
@@ -860,6 +867,14 @@ fn inject(
     result.map_err(|e| e.code())
 }
 
+fn decode_binary_json_frame(bytes: &[u8]) -> Result<String, &'static str> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "binary_non_utf8")?;
+    if !text.trim_start().starts_with('{') {
+        return Err("binary_non_json");
+    }
+    Ok(text.to_owned())
+}
+
 #[cfg(test)]
 #[path = "remote_desktop_shutdown_tests.rs"]
 mod shutdown_tests;
@@ -920,5 +935,14 @@ mod tests {
         assert!(!send_frame(&tx, vec![3], || panic!(
             "closed transport is not pressure"
         )));
+    }
+    #[test]
+    fn binary_json_pointer_frame_decodes_cleanly_and_rejects_non_json() {
+        let pointer = br#"{"type":"pointer","display":"macos:1","u":0.25,"v":0.75}"#;
+        let text = decode_binary_json_frame(pointer).expect("valid UTF-8 JSON binary frame");
+        assert!(serde_json::from_str::<ClientMessage>(&text).is_ok());
+
+        assert_eq!(decode_binary_json_frame(&[0xff, 0xfe]), Err("binary_non_utf8"));
+        assert_eq!(decode_binary_json_frame(b"not-json"), Err("binary_non_json"));
     }
 }

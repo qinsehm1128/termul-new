@@ -9,16 +9,19 @@ struct DesktopKeyboardBridge: UIViewRepresentable {
     @Binding var visible: Bool
     let enabled: Bool
     let onInput: (DesktopInputMessage) -> Void
+    var onSwitchToComputerKeyboard: (() -> Void)?
 
     func makeUIView(context: Context) -> DesktopKeyboardTextView {
         let view = DesktopKeyboardTextView()
         view.onVisibility = { value in if visible != value { visible = value } }
+        view.onSwitchToComputerKeyboard = onSwitchToComputerKeyboard
         return view
     }
 
     func updateUIView(_ view: DesktopKeyboardTextView, context: Context) {
         view.onInput = onInput
         view.onVisibility = { value in if visible != value { visible = value } }
+        view.onSwitchToComputerKeyboard = onSwitchToComputerKeyboard
         view.inputEnabled = enabled
         view.wantsKeyboard = visible
         view.applyTheme(background: UIColor(theme.barSurface), foreground: UIColor(palette.ink),
@@ -45,6 +48,7 @@ struct DesktopKeyboardBridge: UIViewRepresentable {
 final class DesktopKeyboardTextView: UITextView, UITextViewDelegate {
     var onInput: ((DesktopInputMessage) -> Void)?
     var onVisibility: ((Bool) -> Void)?
+    var onSwitchToComputerKeyboard: (() -> Void)?
     var inputEnabled = false
     var wantsKeyboard = false
     private var sticky = DesktopModifiers()
@@ -143,6 +147,20 @@ final class DesktopKeyboardTextView: UITextView, UITextViewDelegate {
         ])
         let main = accessoryRow()
         rows.addArrangedSubview(main.scroll)
+        let switchButton = accessoryButton(
+            title: String(localized: "电脑"),
+            label: String(localized: "Switch to computer keyboard")
+        )
+        switchButton.configuration?.image = UIImage(systemName: "laptopcomputer")
+        switchButton.configuration?.imagePadding = 4
+        switchButton.accessibilityIdentifier = "desktop.phoneKeyboard.switchToComputer"
+        switchButton.addAction(UIAction { [weak self] _ in
+            guard let self, self.inputEnabled else { return }
+            self.releaseModifiers()
+            UISelectionFeedbackGenerator().selectionChanged()
+            self.onSwitchToComputerKeyboard?()
+        }, for: .touchUpInside)
+        main.stack.addArrangedSubview(switchButton)
         for (title, key, label) in [
             ("⇧", "shift", String(localized: "Shift modifier")),
             ("Ctrl", "control", String(localized: "Control modifier")),
