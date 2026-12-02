@@ -139,6 +139,13 @@ final class TerminalSocket {
     var onExit: (@MainActor (String) -> Void)?
     var onCatalogChanged: (@MainActor () -> Void)?
     var onDisplayModeChanged: (@MainActor (String, String, Int, Int) -> Void)?
+    /// Measured request/ping RTT sample (zero extra wire traffic).
+    var onRTT: (@MainActor (Duration) -> Void)?
+    /// Inbound payload byte count per received terminal frame.
+    var onInboundSample: (@MainActor (Int) -> Void)?
+
+    /// True while the live terminal channel rides QUIC instead of WebSocket.
+    var usingQuic: Bool { isOnQuic }
 
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
@@ -360,6 +367,7 @@ final class TerminalSocket {
                 let data = frame.payload
                 inboundFrameCount &+= 1
                 inboundByteCount &+= data.count
+                onInboundSample?(data.count)
                 if frame.type == .binary, let output = Self.binaryOutputFrame(from: data) {
                     deliverOutput(output)
                 } else {
@@ -526,6 +534,7 @@ final class TerminalSocket {
         guard isConnected, (task != nil || quicStream != nil) else {
             throw HostError.network(String(localized: "Disconnected from the host."))
         }
+        let started = ContinuousClock.now
         do {
             _ = try await request(
                 "write",
@@ -534,6 +543,7 @@ final class TerminalSocket {
                 timeoutSeconds: 10,
                 unsentAsNetwork: false
             )
+            onRTT?(started.duration(to: .now))
         } catch let unsent as TerminalFrameNotSent {
             throw HostError.network(unsent.message)
         } catch HostError.network {
@@ -923,6 +933,7 @@ final class TerminalSocket {
                 }
                 inboundFrameCount &+= 1
                 inboundByteCount &+= data.count
+                onInboundSample?(data.count)
                 if case .data = message, let frame = Self.binaryOutputFrame(from: data) {
                     deliverOutput(frame)
                 } else {

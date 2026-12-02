@@ -118,6 +118,9 @@ struct SettingsScreen: View {
                     SeRowItem(title: String(localized: "Haptics")) {
                         SeToggle(isOn: $settings.hapticsEnabled, label: String(localized: "Haptics"))
                     }
+                    SeRowItem(title: String(localized: "Network & FPS")) {
+                        SeToggle(isOn: $settings.showNetworkTelemetry, label: String(localized: "Network & FPS"))
+                    }
                     SeRowItem(title: String(localized: "Terminal font size")) {
                         HStack(spacing: 4) {
                             scaleButton("A−", direction: -1)

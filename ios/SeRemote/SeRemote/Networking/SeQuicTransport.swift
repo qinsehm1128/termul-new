@@ -101,6 +101,11 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     private var controlHandlers: [UUID: @Sendable (ControlEvent) -> Void] = [:]
     private var datagramHandlers: [UUID: @Sendable (Data) -> Void] = [:]
     private var pathHandlers: [UUID: @Sendable (PathEvent) -> Void] = [:]
+    private var pingRTTHandler: (@Sendable (Duration) -> Void)?
+
+    func setPingRTTHandler(_ handler: (@Sendable (Duration) -> Void)?) {
+        lock.withLock { pingRTTHandler = handler }
+    }
     private var openStreams: [ObjectIdentifier: SeQuicStreamCore] = [:]
 
     // MARK: Init
@@ -598,6 +603,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     /// LAN pong arriving before the waiter task runs is never dropped.
     func ping() async throws {
         let core = try controlStreamOrThrow()
+        let started = ContinuousClock.now
         let slot = PendingPingSlot()
         let nonce: UInt64 = try lock.withLock {
             guard state == .ready else { throw TransportError.notReady }
@@ -624,6 +630,9 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             do {
                 try await group.next()
                 group.cancelAll()
+                let elapsed = started.duration(to: .now)
+                let handler = lock.withLock { pingRTTHandler }
+                handler?(elapsed)
             } catch {
                 group.cancelAll()
                 let removed = lock.withLock { pendingPings.removeValue(forKey: nonce) }

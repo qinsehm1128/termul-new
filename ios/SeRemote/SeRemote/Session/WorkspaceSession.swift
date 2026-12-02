@@ -56,6 +56,7 @@ final class WorkspaceSession {
     let quickTerminals = QuickTerminalStore()
     let search = SearchStore()
     let liveAgents = LiveAgentSessionStore()
+    let telemetry = ConnectionTelemetry()
 
     var workspace: WorkspaceKind = .home
     var phase: SessionPhase = .idle
@@ -99,6 +100,8 @@ final class WorkspaceSession {
     /// Host-backed running state (live terminals + live agent processes) is
     /// polled: the host does not push a terminal-started event to the phone.
     private var runningRefreshTask: Task<Void, Never>?
+    private var quicUpgradeTask: Task<Void, Never>?
+    private var bootstrapRefreshTask: Task<Void, Never>?
     private var startEpoch = 0
     private let notificationSettings: AppSettings?
     /// Stable host id for notification payloads; `nil` on hosts that predate it.
@@ -127,6 +130,18 @@ final class WorkspaceSession {
         search.attach(http: http)
         terminals.attach(socket: terminalSocket, origin: origin, credentials: credentials)
         desktopSocket.configure(http: http)
+        terminalSocket.onRTT = { [weak self] duration in
+            self?.telemetry.recordRTT(duration)
+        }
+        terminalSocket.onInboundSample = { [weak self] bytes in
+            self?.telemetry.recordTerminalFrame(bytes: bytes)
+        }
+        desktopSocket.onFrameRendered = { [weak self] codec in
+            self?.telemetry.recordDesktopFrame(codec: codec)
+        }
+        desktopSocket.onStreamStopped = { [weak self] in
+            self?.telemetry.resetDesktopStream()
+        }
         let originString = origin.absoluteString
         revocationObserver = NotificationCenter.default.addObserver(
             forName: .hostDeviceRevoked, object: nil, queue: .main
@@ -204,7 +219,11 @@ final class WorkspaceSession {
         }
         if !recovering {
             phase = .connecting
+        } else {
+            telemetry.recordReconnect()
         }
+        telemetry.setTransport(.connecting)
+        let connectStarted = ContinuousClock.now
         needsRePairing = false
         // Start path monitoring immediately so even if the initial handshake
         // lands on `.failed` while Wi-Fi/tunnel is still coming up, the next
@@ -212,43 +231,76 @@ final class WorkspaceSession {
         startPathMonitor()
         HostLog.session.info("Host connect started")
         do {
-            await HostNetwork.waitUntilReady()
+            await HostNetwork.waitUntilReady(timeoutSeconds: 4)
             try Task.checkCancellation()
             guard startEpoch == epoch else { return }
-            try await http.probeHealth()
+
+            // Parallelize health probe and QUIC transport discovery so cold
+            // connects save a full round-trip on high-latency Tailscale/cellular links.
+            let probeStarted = ContinuousClock.now
+            let descriptorOrigin = origin
+            let descriptorCredentials = credentials
+            async let healthProbe: Void = http.probeHealth()
+            async let descriptorFetch: SeWireTransportDescriptor? = HostTransportClient().fetch(
+                origin: descriptorOrigin,
+                credentials: descriptorCredentials,
+                timeout: 2.5
+            )
+            try await healthProbe
+            telemetry.recordRTT(probeStarted.duration(to: .now))
+            let prefetchedDescriptor = await descriptorFetch
             try Task.checkCancellation()
             guard startEpoch == epoch else { return }
-            // Bounded QUIC race before the channel handshakes. Losing it is
-            // normal (old host / UDP blocked) and must never delay the connect.
-            await establishQuicIfAvailable()
+
+            // Fast foreground QUIC race (1.2 s): wins immediately on LAN while
+            // never stalling "Connecting to host…" on slower links. If QUIC is
+            // still handshaking, continue in the background and bind seamlessly.
+            await establishQuicIfAvailable(
+                prefetchedDescriptor: prefetchedDescriptor,
+                fastTimeout: .milliseconds(1200),
+                epoch: epoch
+            )
             guard startEpoch == epoch else { return }
-            try await connectAgent()
+
+            // Open ACP and Terminal channels concurrently instead of serially.
+            async let agentConnect: Void = connectAgent()
+            async let terminalsConnect: Void = ensureTerminalsConnected()
+            try await agentConnect
+            await terminalsConnect
             guard startEpoch == epoch else { return }
+
             conversations.errorMessage = nil
             projects.errorMessage = nil
             files.errorMessage = nil
             chat.errorMessage = nil
             terminals.errorMessage = nil
-            // Structured concurrency: these four fetches are independent, so
-            // run them concurrently instead of a serial waterfall.
-            async let conversationsRefresh: Void = conversations.refresh()
-            async let projectsRefresh: Void = projects.refresh()
-            async let liveAgentsRefresh: Void = liveAgents.refresh()
-            async let terminalsConnect: Void = ensureTerminalsConnected()
-            _ = await (conversationsRefresh, projectsRefresh, liveAgentsRefresh, terminalsConnect)
-            guard startEpoch == epoch else { return }
+
             let wasEstablished = hasEstablishedConnection
             hasEstablishedConnection = true
             phase = .connected
+            telemetry.recordConnectDuration(connectStarted.duration(to: .now))
+            refreshTransportTelemetry()
             startRunningRefresh()
-            await refreshDesktopSupport()
-            if wasEstablished {
-                await restoreWorkspaceAfterReconnect()
-            } else {
-                await terminals.recoverAfterReconnect()
-            }
             connectionEpoch &+= 1
             HostLog.session.info("Host connect succeeded")
+
+            // Populate secondary catalogs and post-connect recovery asynchronously
+            // so the workspace opens right away instead of blocking on the spinner.
+            bootstrapRefreshTask?.cancel()
+            bootstrapRefreshTask = Task { @MainActor [weak self] in
+                guard let self, self.startEpoch == epoch else { return }
+                async let conversationsRefresh: Void = self.conversations.refresh()
+                async let projectsRefresh: Void = self.projects.refresh()
+                async let liveAgentsRefresh: Void = self.liveAgents.refresh()
+                async let desktopRefresh: Void = self.refreshDesktopSupport()
+                _ = await (conversationsRefresh, projectsRefresh, liveAgentsRefresh, desktopRefresh)
+                guard !Task.isCancelled, self.startEpoch == epoch else { return }
+                if wasEstablished {
+                    await self.restoreWorkspaceAfterReconnect()
+                } else {
+                    await self.terminals.recoverAfterReconnect()
+                }
+            }
         } catch is CancellationError {
             HostLog.session.info("Host connect cancelled")
         } catch {
@@ -262,11 +314,13 @@ final class WorkspaceSession {
                 // other scopes and the mounted workspace remain usable.
                 hasEstablishedConnection = true
                 phase = .connected
+                refreshTransportTelemetry()
                 startRunningRefresh()
                 await refreshDesktopSupport()
                 return
             }
             HostLog.session.error("Host connect failed after restart-safe retries")
+            telemetry.setTransport(.offline)
             // The origin is the classifier's evidence: a timeout on a private
             // LAN address means the host moved, not that the Mac is slow.
             needsRePairing = PairingRecovery.needsRePairing(error, origin: origin)
@@ -294,59 +348,107 @@ final class WorkspaceSession {
         throw lastError ?? HostError.network(String(localized: "The phone could not open the host WebSocket."))
     }
 
-    /// Discover the host's `se-wire/1` descriptor and race a bounded QUIC
-    /// connect. On success the one transport is attached to every channel and
-    /// the shared `HostHTTP` binding; on any failure we stay on HTTP/WS without
-    /// slowing the connect down (3 s cap, transport torn down on loss).
-    private func establishQuicIfAvailable() async {
-        if let existing = http.quicTransport, existing.isReady { return }
-        let descriptor = await HostTransportClient().fetch(origin: origin, credentials: credentials)
+    /// Discover the host's `se-wire/1` descriptor and race a short foreground
+    /// QUIC connect. If QUIC finishes within `fastTimeout` it binds immediately;
+    /// otherwise the caller proceeds over HTTP/WS while the in-flight QUIC
+    /// handshake continues in the background up to its full 5 s deadline and
+    /// upgrades seamlessly if it succeeds.
+    private func establishQuicIfAvailable(
+        prefetchedDescriptor: SeWireTransportDescriptor? = nil,
+        fastTimeout: Duration = .milliseconds(1200),
+        epoch: Int
+    ) async {
+        if let existing = http.quicTransport, existing.isReady {
+            refreshTransportTelemetry()
+            return
+        }
+        quicUpgradeTask?.cancel()
+        quicUpgradeTask = nil
+        let descriptor: SeWireTransportDescriptor?
+        if let prefetchedDescriptor {
+            descriptor = prefetchedDescriptor
+        } else {
+            descriptor = await HostTransportClient().fetch(origin: origin, credentials: credentials, timeout: 2.5)
+        }
         guard let descriptor, descriptor.isUsable else {
             HostLog.session.info("Host advertises no usable QUIC transport; using HTTP/WS")
             return
         }
         let transport = SeQuicTransport(descriptor: descriptor, origin: origin, credentials: credentials)
-        let connected = await Self.raceQuicConnect(transport, timeout: .seconds(5))
-        guard connected, phase != .revoked else {
-            HostLog.session.info("QUIC connect race lost; staying on HTTP/WS")
+        transport.setPingRTTHandler { [weak self] rtt in
+            Task { @MainActor in
+                self?.telemetry.recordRTT(rtt)
+            }
+        }
+        let connectHandle = Task<Bool, Never> {
+            do {
+                try await transport.connect()
+                return true
+            } catch {
+                HostLog.session.error("QUIC connect failed before fallback: \(String(describing: error), privacy: .public)")
+                return false
+            }
+        }
+        let fastOutcome: Bool? = await withTaskGroup(of: Bool?.self) { group in
+            group.addTask { await connectHandle.value }
+            group.addTask {
+                try? await Task.sleep(for: fastTimeout)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+        if let connected = fastOutcome {
+            if connected, phase != .revoked, startEpoch == epoch {
+                bindReadyQuicTransport(transport)
+            } else {
+                transport.cancel()
+            }
             return
         }
-        // Replacing an existing (degraded or superseded) transport: cancel it
-        // FIRST so its streams/keepalives stop before the new binding takes
-        // over — otherwise both connections stay alive and leak.
-        if let stale = http.quicTransport {
+        // Still handshaking at `fastTimeout`: let the caller enter the workspace
+        // on HTTP/WS now and complete QUIC upgrade quietly in the background.
+        HostLog.session.info("QUIC handshake still in flight after fast window; continuing on HTTP/WS while upgrading in background")
+        quicUpgradeTask = Task { @MainActor [weak self] in
+            let settled = await withTaskGroup(of: Bool.self) { group in
+                group.addTask { await connectHandle.value }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(4))
+                    return false
+                }
+                let winner = await group.next() ?? false
+                group.cancelAll()
+                return winner
+            }
+            guard let self, settled, !Task.isCancelled, self.phase != .revoked, self.startEpoch == epoch else {
+                connectHandle.cancel()
+                transport.cancel()
+                return
+            }
+            self.bindReadyQuicTransport(transport)
+        }
+    }
+
+    private func bindReadyQuicTransport(_ transport: SeQuicTransport) {
+        if let stale = http.quicTransport, stale !== transport {
             stale.cancel()
         }
-        // One shared binding: every store already holding a copy of `http`
-        // starts using QUIC as soon as this returns.
         http.bindQuic(transport)
         acp.attachQuic(transport)
         terminalSocket.attachQuic(transport)
         desktopSocket.attachQuic(transport)
+        refreshTransportTelemetry()
         HostLog.session.info("QUIC transport attached to http/acp/terminal/desktop")
     }
 
-    /// Race `connect()` against a hard deadline. The loser is torn down so a
-    /// UDP-blocked handshake can never outlive the HTTP/WS fallback.
-    private static func raceQuicConnect(_ transport: SeQuicTransport, timeout: Duration) async -> Bool {
-        await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                do {
-                    try await transport.connect()
-                    return true
-                } catch {
-                    HostLog.session.error("QUIC connect failed before fallback: \(String(describing: error), privacy: .public)")
-                    return false
-                }
-            }
-            group.addTask {
-                try? await Task.sleep(for: timeout)
-                return false
-            }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            if !first { transport.cancel() }
-            return first
+    private func refreshTransportTelemetry() {
+        if http.quicTransport?.isReady == true || terminalSocket.usingQuic {
+            telemetry.setTransport(.quic)
+        } else if phase == .connected {
+            telemetry.setTransport(.webSocket)
+        } else {
+            telemetry.setTransport(.offline)
         }
     }
 
@@ -378,9 +480,14 @@ final class WorkspaceSession {
         pathRefreshTask = nil
         runningRefreshTask?.cancel()
         runningRefreshTask = nil
+        quicUpgradeTask?.cancel()
+        quicUpgradeTask = nil
+        bootstrapRefreshTask?.cancel()
+        bootstrapRefreshTask = nil
         acp.stop()
         terminalSocket.stop()
         desktopSocket.close()
+        telemetry.setTransport(.offline)
     }
 
     /// Re-bind the active ACP conversation and refresh scoped terminals on a
@@ -423,9 +530,14 @@ final class WorkspaceSession {
         lastPathWasSatisfied = nil
         runningRefreshTask?.cancel()
         runningRefreshTask = nil
+        quicUpgradeTask?.cancel()
+        quicUpgradeTask = nil
+        bootstrapRefreshTask?.cancel()
+        bootstrapRefreshTask = nil
         acp.stop()
         terminalSocket.stop()
         desktopSocket.close()
+        telemetry.setTransport(.offline)
         // Full teardown: release the shared transport and every channel.
         // (`retry()` keeps it bound so the reconnect can reuse a live QUIC.)
         http.quicTransport?.cancel()

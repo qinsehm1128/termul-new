@@ -38,6 +38,7 @@ struct TerminalWorkbenchScreen: View {
     var stripItems: [TerminalHubIndex.StripItem] = []
     var onSelectStripItem: (String) -> Void = { _ in }
 
+    @Environment(AppSettings.self) private var settings
     @Environment(\.remoteDeviceLink) private var deviceLink
     @Environment(\.sePalette) private var palette
 
@@ -207,6 +208,13 @@ struct TerminalWorkbenchScreen: View {
             }
             .duoVisibilityPriority(.high)
             .duoAxisBehavior(.verticalPreferred)
+        }
+
+        if settings.showNetworkTelemetry {
+            ToolbarItem(placement: .topBarTrailing) {
+                ConnectionTelemetryBadge(telemetry: session.telemetry)
+            }
+            .duoVisibilityPriority(.low)
         }
 
         if showsInspectorToggle, let onToggleInspector {

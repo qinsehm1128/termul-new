@@ -41,6 +41,10 @@ final class DesktopSocket {
     private(set) var issue: DesktopIssue?
     private(set) var controlEnabled = false
     private(set) var controlActive = false
+    /// Fired each time a decoded frame is published to the canvas (for live FPS telemetry).
+    var onFrameRendered: (@MainActor (DesktopCodec) -> Void)?
+    /// Fired when streaming stops/closes so telemetry resets FPS cleanly.
+    var onStreamStopped: (@MainActor () -> Void)?
 
     @ObservationIgnored private var http: HostHTTP?
     @ObservationIgnored private var socket: URLSessionWebSocketTask?
@@ -97,6 +101,11 @@ final class DesktopSocket {
     private func publish(image: CGImage?) {
         self.image = image
         imageUpdatedAt = image == nil ? nil : Date()
+        if image != nil {
+            onFrameRendered?(activeCodec)
+        } else {
+            onStreamStopped?()
+        }
     }
 
     deinit { frameWorker.finish() }

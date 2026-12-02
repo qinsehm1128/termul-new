@@ -66,6 +66,7 @@ final class AppSettings {
     private static let appearanceKey = "se.app.appearance"
     private static let notificationsKey = "se.app.notifications"
     private static let hapticsKey = "se.app.haptics"
+    private static let networkTelemetryKey = "se.app.networkTelemetry"
 
     /// Pre-rename keys. Read-only: the first launch after the rename falls back
     /// to them so a chosen language and appearance survive. Never written again
@@ -94,6 +95,11 @@ final class AppSettings {
         didSet { defaults.set(hapticsEnabled, forKey: Self.hapticsKey) }
     }
 
+    /// Minimalist network latency / transport / FPS badge in toolbars. On by default.
+    var showNetworkTelemetry: Bool {
+        didSet { defaults.set(showNetworkTelemetry, forKey: Self.networkTelemetryKey) }
+    }
+
     /// `defaults` is injectable so tests can resolve the defaults without
     /// touching the real app domain.
     init(defaults: UserDefaults = .standard) {
@@ -104,6 +110,7 @@ final class AppSettings {
         appearance = AppAppearance(rawValue: Self.stored(defaults, Self.appearanceKey, legacy: Self.legacyAppearanceKey) ?? "") ?? .default
         notificationsEnabled = defaults.bool(forKey: Self.notificationsKey)
         hapticsEnabled = defaults.object(forKey: Self.hapticsKey) as? Bool ?? true
+        showNetworkTelemetry = defaults.object(forKey: Self.networkTelemetryKey) as? Bool ?? true
     }
 
     /// The current key if it has ever been written, otherwise the pre-rename one.

@@ -703,6 +703,13 @@ struct ConnectedShellScreen: View {
         }
         .duoVisibilityPriority(.standard)
 
+        if settings.showNetworkTelemetry {
+            ToolbarItem(placement: .topBarTrailing) {
+                ConnectionTelemetryBadge(telemetry: session.telemetry)
+            }
+            .duoVisibilityPriority(.low)
+        }
+
         ToolbarItem(placement: DuoToolbarPlacement.pinnedTrailing) {
             Button {
                 showsCommand = true

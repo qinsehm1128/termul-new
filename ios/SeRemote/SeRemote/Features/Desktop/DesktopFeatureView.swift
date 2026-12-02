@@ -3,6 +3,7 @@ import UIKit
 
 struct DesktopFeatureView: View {
     let session: WorkspaceSession
+    @Environment(AppSettings.self) private var settings
     @Environment(\.remoteDeviceLink) private var deviceLink
     @Environment(\.sePalette) private var palette
     @Environment(\.seThemeMode) private var theme
@@ -135,6 +136,13 @@ struct DesktopFeatureView: View {
                 .accessibilityHidden(true)
             Text(statusTitle).font(SeNocturneType.font(11, mono: true))
                 .accessibilityIdentifier("desktop.connectionStatus")
+            if settings.showNetworkTelemetry {
+                DesktopTelemetryBadge(
+                    telemetry: session.telemetry,
+                    codec: socket.activeCodec,
+                    isStreaming: socket.state == .streaming
+                )
+            }
             Spacer(minLength: 8)
             if socket.displays.count >= 2 {
                 Menu {
