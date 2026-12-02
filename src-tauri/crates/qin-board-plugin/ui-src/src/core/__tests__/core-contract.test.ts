@@ -4,10 +4,14 @@ import { createFilesApi, parseFileRef, relativeToRoot } from '../files'
 import { transcriptMarkdown } from '../../components/ChatView'
 import {
   buildModel,
+  cleanSummaryText,
   DEFAULT_COMMANDER_CONFIG,
   isActive,
   isCommander,
+  isTempUuidDir,
   normalizeCommanderConfig,
+  partitionSubAgents,
+  sessionDisplayInfo,
   sessionPresence,
   shouldKeepHeadlessOnDetach
 } from '../board-model'
@@ -759,5 +763,98 @@ describe('window turn notices', () => {
     )
     expect(blocks.map((b) => b.kind)).toEqual(['user', 'data'])
     expect((blocks[1] as any).label).toBe('窗口回合失败 · ape')
+  })
+})
+
+describe('board declutter helpers', () => {
+  it('strips prompt template prefixes and collapses multiline summaries', () => {
+    expect(cleanSummaryText('PURPOSE: Complete the second half of terminal fixes\nDETAILS: ignored')).toBe(
+      'Complete the second half of terminal fixes'
+    )
+    expect(cleanSummaryText('## TASK: 优化看板界面层级')).toBe('优化看板界面层级')
+  })
+
+  it('eliminates generic unnamed session titles via task, sub-agents, or friendly slug', () => {
+    const withSub = sessionDisplayInfo(
+      {
+        session_id: 'session_proud-calf_1795881778597_ac6f96221841e2c5',
+        kind: 'root',
+        state: 'idle',
+        live: true,
+        title: '未命名会话'
+      },
+      [
+        {
+          depth: 1,
+          session: {
+            session_id: 'sub-1',
+            kind: 'teammate',
+            friendly_name: 'fix-mem-terminals',
+            state: 'idle',
+            live: true
+          }
+        }
+      ]
+    )
+    expect(withSub.title).toBe('fix-mem-terminals（1 个子代理）')
+    expect(withSub.subtitle).toBe('proud-calf · ac6f')
+
+    const bare = sessionDisplayInfo({
+      session_id: 'session_proud-calf_1795881778597_ac6f96221841e2c5',
+      kind: 'root',
+      state: 'idle',
+      live: true
+    })
+    expect(bare.title).toBe('proud-calf · ac6f')
+    expect(bare.title).not.toContain('未命名会话')
+  })
+
+  it('partitions active sub-agents separately from idle/failed history sub-agents', () => {
+    const res = partitionSubAgents([
+      {
+        depth: 1,
+        session: { session_id: 'a', kind: 'teammate', state: 'running', live: true }
+      },
+      {
+        depth: 1,
+        session: { session_id: 'b', kind: 'teammate', state: 'idle', live: true }
+      },
+      {
+        depth: 1,
+        session: { session_id: 'c', kind: 'teammate', state: 'failed', live: false }
+      }
+    ])
+    expect(res.active.map((s) => s.session.session_id)).toEqual(['a'])
+    expect(res.history.map((s) => s.session.session_id)).toEqual(['b', 'c'])
+    expect(res.failedHistory).toBe(1)
+  })
+
+  it('detects UUID temp directories and sorts named projects ahead of temp workspaces', () => {
+    expect(isTempUuidDir('/tmp/f1f1209c-6ff1-4662-b9a1-1234567890ab')).toBe(true)
+    expect(isTempUuidDir('/Users/qs/project/me/termul')).toBe(false)
+
+    const model = buildModel([
+      {
+        session_id: 's-uuid',
+        title: '排查临时问题',
+        working_dir: '/tmp/f1f1209c-6ff1-4662-b9a1-1234567890ab',
+        kind: 'root',
+        state: 'idle',
+        live: false,
+        last_active_ms: 9999
+      },
+      {
+        session_id: 's-proj',
+        title: '主项目开发',
+        working_dir: '/Users/qs/project/me/termul',
+        kind: 'root',
+        state: 'idle',
+        live: true,
+        last_active_ms: 1000
+      }
+    ])
+    expect(model.dirs.map((d) => d.isTemp)).toEqual([false, true])
+    expect(model.dirs[0].displayLabel).toBe('termul')
+    expect(model.dirs[1].displayLabel).toBe('排查临时问题 (f1f1209c)')
   })
 })

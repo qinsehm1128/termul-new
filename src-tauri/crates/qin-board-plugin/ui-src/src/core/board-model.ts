@@ -1,5 +1,5 @@
 import type { BoardSession, CommanderConfig, ReasoningEffort } from './types'
-import { normalizeStateKey, stateInfo } from './utils'
+import { basename, normalizeStateKey, shortId, stateInfo } from './utils'
 
 const ACTIVE_STATES = new Set([
   'streaming',
@@ -96,6 +96,145 @@ export function sessionPresence(s?: BoardSession | null): SessionPresence {
   return { kind: 'live', label: '在线' }
 }
 
+const UUID_DIR_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const HEX_DIR_PATTERN = /^[0-9a-f]{16,}$/i
+const SESSION_SLUG_PATTERN = /^session_([a-z0-9-]+?)_\d+_([0-9a-f]{4,})$/i
+const PROMPT_TEMPLATE_PREFIX =
+  /^(?:[#*\-\s>]*)(?:PURPOSE|TASK|FIND|SCOPE|CONTEXT|EXPECTED|CONSTRAINTS|OBJECTIVE|GOAL|BACKGROUND|PROMPT)\s*[:：]\s*/i
+const GENERIC_SESSION_TITLES = new Set(['未命名会话', 'untitled', 'untitled session', 'new session', 'session'])
+
+/** Detect ephemeral UUID / raw-hash workspace directories that clutter the sidebar. */
+export function isTempUuidDir(path?: string | null): boolean {
+  const base = basename(normPath(path))
+  if (!base) return false
+  return UUID_DIR_PATTERN.test(base) || HEX_DIR_PATTERN.test(base) || SESSION_SLUG_PATTERN.test(base)
+}
+
+/**
+ * Strip prompt-template boilerplate (`PURPOSE:`, `TASK:`, leading markdown) and
+ * collapse multiline blobs into one clean scannable summary line.
+ */
+export function cleanSummaryText(raw?: string | null, maxLen = 140): string {
+  if (typeof raw !== 'string') return ''
+  let text = raw.replace(/\r\n?/g, '\n').trim()
+  if (!text) return ''
+  // Take the first meaningful non-empty line, stripping template labels.
+  const lines = text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  text = lines[0] ?? ''
+  // Strip repeated template prefixes (e.g. "## PURPOSE: ...")
+  for (let i = 0; i < 3; i += 1) {
+    const stripped = text.replace(PROMPT_TEMPLATE_PREFIX, '').replace(/^[#*\->\s]+/, '').trim()
+    if (stripped === text) break
+    text = stripped
+  }
+  text = text.replace(/\s+/g, ' ').trim()
+  if (text.length > maxLen) {
+    return `${text.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`
+  }
+  return text
+}
+
+/** Friendly fallback identifier derived from a session ID (never blank or identical). */
+export function sessionFriendlyAlias(sessionId?: string | null): string {
+  if (!sessionId) return '会话'
+  const match = SESSION_SLUG_PATTERN.exec(sessionId.trim())
+  if (match) {
+    return `${match[1]} · ${match[2].slice(0, 4)}`
+  }
+  return `会话 #${shortId(sessionId).slice(0, 8)}`
+}
+
+export interface SessionDisplayInfo {
+  title: string
+  subtitle: string
+  isFallback: boolean
+}
+
+/**
+ * Resolve a meaningful, non-duplicative primary title and secondary subtitle for
+ * a root or teammate session, eliminating generic "未命名会话" rows wherever possible.
+ */
+export function sessionDisplayInfo(session: BoardSession, subs: SubItem[] = []): SessionDisplayInfo {
+  const explicitTitle = cleanSummaryText(session.title, 120)
+  const hasExplicitTitle = explicitTitle.length > 0 && !GENERIC_SESSION_TITLES.has(explicitTitle.toLowerCase())
+  const cleanedTask = cleanSummaryText(session.current_task, 140)
+  const friendlyName = cleanSummaryText(session.friendly_name, 80)
+
+  if (session.kind === 'teammate') {
+    const title = friendlyName || (hasExplicitTitle ? explicitTitle : '') || sessionFriendlyAlias(session.session_id)
+    const subtitle = cleanedTask && cleanedTask !== title ? cleanedTask : cleanSummaryText(session.output_tail, 120)
+    return { title, subtitle: subtitle === title ? '' : subtitle, isFallback: !friendlyName && !hasExplicitTitle }
+  }
+
+  if (hasExplicitTitle) {
+    const subtitle = cleanedTask && cleanedTask !== explicitTitle ? cleanedTask : ''
+    return { title: explicitTitle, subtitle, isFallback: false }
+  }
+
+  if (cleanedTask) {
+    return { title: cleanedTask, subtitle: '', isFallback: false }
+  }
+
+  if (friendlyName && !GENERIC_SESSION_TITLES.has(friendlyName.toLowerCase())) {
+    return { title: friendlyName, subtitle: '', isFallback: false }
+  }
+
+  // Try deriving context from the most relevant sub-agent (active first, then latest).
+  if (subs.length > 0) {
+    const primarySub = subs.find((item) => isActive(item.session)) ?? subs[0]
+    const subLabel =
+      cleanSummaryText(primarySub.session.friendly_name, 60) ||
+      cleanSummaryText(primarySub.session.title, 80) ||
+      cleanSummaryText(primarySub.session.current_task, 80)
+    if (subLabel) {
+      const alias = sessionFriendlyAlias(session.session_id)
+      return {
+        title: `${subLabel}（${subs.length} 个子代理）`,
+        subtitle: alias,
+        isFallback: true
+      }
+    }
+  }
+
+  const tailSummary = cleanSummaryText(session.output_tail, 100)
+  if (tailSummary) {
+    return { title: tailSummary, subtitle: '', isFallback: true }
+  }
+
+  return {
+    title: sessionFriendlyAlias(session.session_id),
+    subtitle: '',
+    isFallback: true
+  }
+}
+
+export interface PartitionedSubAgents {
+  active: SubItem[]
+  history: SubItem[]
+  failedHistory: number
+}
+
+/** Partition sub-agents into live/active rows (expanded by default) and idle/historical rows (collapsed by default). */
+export function partitionSubAgents(subs: SubItem[]): PartitionedSubAgents {
+  const active: SubItem[] = []
+  const history: SubItem[] = []
+  let failedHistory = 0
+  for (const item of subs) {
+    if (isActive(item.session)) {
+      active.push(item)
+    } else {
+      history.push(item)
+      if (stateInfo(item.session.state).tone === 'fail') {
+        failedHistory += 1
+      }
+    }
+  }
+  return { active, history, failedHistory }
+}
+
 export interface SubItem {
   session: BoardSession
   depth: number
@@ -116,11 +255,15 @@ export interface BoardDir {
   total: number
   latest: number
   isProject: boolean
+  isTemp: boolean
+  displayLabel: string
 }
 
 export interface BoardGroup {
   path: string
   isProject: boolean
+  isTemp: boolean
+  displayLabel: string
   cards: BoardCard[]
 }
 
@@ -199,18 +342,50 @@ export function buildModel(
 
   const project = normPath(o.projectPath)
   const dirMap = new Map<string, BoardDir>()
+  const dirLatestCard = new Map<string, BoardCard>()
   regularCards.forEach((c) => {
+    const prevBest = dirLatestCard.get(c.dir)
+    if (!prevBest || (c.active ? 1 : 0) > (prevBest.active ? 1 : 0) || c.latest > prevBest.latest) {
+      dirLatestCard.set(c.dir, c)
+    }
     if (!dirMap.has(c.dir)) {
-      dirMap.set(c.dir, { path: c.dir, active: 0, total: 0, latest: 0, isProject: !!project && c.dir === project })
+      const isProj = !!project && c.dir === project
+      const temp = !isProj && isTempUuidDir(c.dir)
+      dirMap.set(c.dir, {
+        path: c.dir,
+        active: 0,
+        total: 0,
+        latest: 0,
+        isProject: isProj,
+        isTemp: temp,
+        displayLabel: c.dir ? basename(c.dir) : '未知目录'
+      })
     }
     const d = dirMap.get(c.dir)!
     d.total += 1
     if (c.active) d.active += 1
     d.latest = Math.max(d.latest, c.latest)
   })
+
+  // Give temp UUID directories a readable label derived from their latest session title.
+  dirMap.forEach((d, dirPath) => {
+    if (!d.isTemp) return
+    const shortTag = basename(dirPath).slice(0, 8)
+    const best = dirLatestCard.get(dirPath)
+    if (best) {
+      const info = sessionDisplayInfo(best.root, best.subs)
+      if (!info.isFallback && info.title) {
+        d.displayLabel = `${cleanSummaryText(info.title, 20)} (${shortTag})`
+        return
+      }
+    }
+    d.displayLabel = `临时 #${shortTag}`
+  })
+
   const dirs = Array.from(dirMap.values()).sort(
     (a, b) =>
       Number(b.isProject) - Number(a.isProject) ||
+      Number(a.isTemp) - Number(b.isTemp) ||
       Number(b.active > 0) - Number(a.active > 0) ||
       b.latest - a.latest ||
       a.path.localeCompare(b.path)
@@ -230,7 +405,16 @@ export function buildModel(
 
   const groupMap = new Map<string, BoardGroup>()
   visible.forEach((c) => {
-    if (!groupMap.has(c.dir)) groupMap.set(c.dir, { path: c.dir, isProject: !!project && c.dir === project, cards: [] })
+    if (!groupMap.has(c.dir)) {
+      const meta = dirMap.get(c.dir)
+      groupMap.set(c.dir, {
+        path: c.dir,
+        isProject: !!project && c.dir === project,
+        isTemp: meta?.isTemp ?? isTempUuidDir(c.dir),
+        displayLabel: meta?.displayLabel ?? (c.dir ? basename(c.dir) : '未知目录'),
+        cards: []
+      })
+    }
     groupMap.get(c.dir)!.cards.push(c)
   })
   const order = new Map(dirs.map((d, i) => [d.path, i]))

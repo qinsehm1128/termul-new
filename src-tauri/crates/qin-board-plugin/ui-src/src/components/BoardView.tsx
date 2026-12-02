@@ -1,6 +1,9 @@
 import {
   Bot,
   Brain,
+  ChevronDown,
+  ChevronRight,
+  Clock,
   Cpu,
   Folder,
   Play,
@@ -10,10 +13,20 @@ import {
   Sparkles,
   Zap
 } from 'lucide-react'
-import React from 'react'
-import { type BoardCard, type BoardModel, sessionPresence } from '@qb/core/board-model'
+import React, { useMemo, useState } from 'react'
+import {
+  type BoardCard,
+  type BoardDir,
+  type BoardGroup,
+  type BoardModel,
+  cleanSummaryText,
+  partitionSubAgents,
+  sessionDisplayInfo,
+  sessionPresence,
+  type SubItem
+} from '@qb/core/board-model'
 import type { BoardSession, CommanderConfig } from '@qb/core/types'
-import { basename, cn, relTime, shortId, stateInfo } from '@qb/core/utils'
+import { cn, relTime, stateInfo } from '@qb/core/utils'
 
 function StatusDot({ tone }: { tone: 'run' | 'wait' | 'done' | 'fail' | 'idle' }) {
   return (
@@ -41,7 +54,7 @@ function PresenceBadge({ session }: { session: BoardSession }) {
           ? 'bg-[color-mix(in_srgb,var(--qb-run)_14%,transparent)] text-[var(--qb-run)]'
           : p.kind === 'headless'
             ? 'bg-[color-mix(in_srgb,var(--qb-wait)_15%,transparent)] text-[var(--qb-wait)]'
-            : 'bg-secondary/75 text-muted-foreground'
+            : 'bg-secondary/60 text-muted-foreground/80'
       )}
     >
       {p.label}
@@ -66,6 +79,61 @@ function ProgressPill({ session }: { session: BoardSession }) {
   )
 }
 
+function SubAgentRow({
+  sub,
+  now,
+  muted,
+  onOpen
+}: {
+  sub: SubItem
+  now: number
+  muted: boolean
+  onOpen: (s: BoardSession) => void
+}) {
+  const subInfo = stateInfo(sub.session.state)
+  const display = sessionDisplayInfo(sub.session)
+  const showStatePill = subInfo.tone === 'run' || subInfo.tone === 'wait' || subInfo.tone === 'fail'
+
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(sub.session)}
+      style={{ paddingLeft: `${14 + (sub.depth - 1) * 12}px` }}
+      className={cn(
+        'flex w-full items-center gap-2 py-1.5 pr-3 text-left text-[12px] transition-colors hover:bg-secondary/35',
+        muted && 'text-muted-foreground'
+      )}
+    >
+      <StatusDot tone={subInfo.tone} />
+      <Bot className="size-3 shrink-0 text-muted-foreground/75" />
+      <span className={cn('max-w-[200px] shrink-0 truncate font-medium', muted ? 'text-foreground/80' : 'text-foreground')}>
+        {display.title}
+      </span>
+      {showStatePill ? (
+        <span
+          className={cn(
+            'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium',
+            subInfo.tone === 'run'
+              ? 'bg-[color-mix(in_srgb,var(--qb-run)_14%,transparent)] text-[var(--qb-run)]'
+              : subInfo.tone === 'wait'
+                ? 'bg-[color-mix(in_srgb,var(--qb-wait)_15%,transparent)] text-[var(--qb-wait)]'
+                : 'bg-destructive/15 text-destructive'
+          )}
+        >
+          {subInfo.label}
+        </span>
+      ) : null}
+      {sub.session.role && !muted ? (
+        <span className="hidden shrink-0 rounded-full bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground sm:inline">
+          {sub.session.role}
+        </span>
+      ) : null}
+      <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted-foreground/85">{display.subtitle}</span>
+      <span className="shrink-0 text-[10.5px] text-muted-foreground/80">{relTime(sub.session.last_active_ms, now)}</span>
+    </button>
+  )
+}
+
 function SessionCard({
   card,
   now,
@@ -75,30 +143,45 @@ function SessionCard({
   now: number
   onOpen: (s: BoardSession) => void
 }) {
+  const [historyExpanded, setHistoryExpanded] = useState(false)
   const s = card.root
   const info = stateInfo(s.state)
-  const taskAsTitle = !s.title && s.kind !== 'teammate' && !!s.current_task
-  const title = s.title || (s.kind === 'teammate' ? s.friendly_name || '子代理' : s.current_task || '未命名会话')
-  const taskText = taskAsTitle ? '' : s.current_task || ''
+  const display = useMemo(() => sessionDisplayInfo(s, card.subs), [s, card.subs])
+  const { active: activeSubs, history: historySubs, failedHistory } = useMemo(
+    () => partitionSubAgents(card.subs),
+    [card.subs]
+  )
+  const isOffline = !s.live
+  const showStatePill = info.tone === 'run' || info.tone === 'wait' || info.tone === 'fail' || info.tone === 'done'
 
   return (
     <article
       className={cn(
-        'overflow-hidden rounded-xl border border-border/75 bg-card transition-colors hover:border-border',
-        card.active && 'border-primary/40'
+        'overflow-hidden rounded-xl border transition-colors',
+        card.active
+          ? 'border-primary/45 bg-card shadow-[0_1px_8px_color-mix(in_srgb,var(--qb-accent)_8%,transparent)]'
+          : isOffline
+            ? 'border-border/45 bg-card/45 hover:border-border/75 hover:bg-card/70'
+            : 'border-border/80 bg-card hover:border-border'
       )}
     >
       <button
         type="button"
         onClick={() => onOpen(s)}
-        className="flex w-full flex-col gap-1.5 px-3.5 py-3 text-left transition-colors hover:bg-secondary/25"
+        className="flex w-full flex-col gap-1 px-3.5 py-2.5 text-left transition-colors hover:bg-secondary/20"
       >
         <div className="flex items-center gap-2">
           <StatusDot tone={info.tone} />
-          <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground" title={`${title}\n${s.session_id}`}>
-            {title}
+          <span
+            className={cn(
+              'min-w-0 flex-1 truncate text-[13px] font-medium',
+              isOffline ? 'text-foreground/80' : 'text-foreground'
+            )}
+            title={`${display.title}\n${s.session_id}`}
+          >
+            {display.title}
           </span>
-          {info.tone !== 'idle' || (s.state && s.state !== 'idle') ? (
+          {showStatePill ? (
             <span
               className={cn(
                 'shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium',
@@ -108,9 +191,7 @@ function SessionCard({
                     ? 'bg-[color-mix(in_srgb,var(--qb-wait)_15%,transparent)] text-[var(--qb-wait)]'
                     : info.tone === 'fail'
                       ? 'bg-destructive/15 text-destructive'
-                      : info.tone === 'done'
-                        ? 'bg-primary/12 text-primary'
-                        : 'bg-secondary/75 text-muted-foreground'
+                      : 'bg-primary/12 text-primary'
               )}
             >
               {info.label}
@@ -118,74 +199,139 @@ function SessionCard({
           ) : null}
           <PresenceBadge session={s} />
           {s.kind === 'teammate' ? (
-            <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[10.5px] text-muted-foreground">子代理</span>
+            <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[10.5px] text-muted-foreground">
+              子代理
+            </span>
           ) : null}
           {s.model ? (
-            <span className="hidden max-w-[140px] shrink-0 truncate font-mono text-[11px] text-muted-foreground sm:inline">
+            <span className="hidden max-w-[140px] shrink-0 truncate font-mono text-[11px] text-muted-foreground/85 sm:inline">
               {s.model}
             </span>
           ) : null}
-          <span className="shrink-0 text-[11px] text-muted-foreground">{relTime(s.last_active_ms, now)}</span>
+          <span className="shrink-0 text-[11px] text-muted-foreground/80">{relTime(s.last_active_ms, now)}</span>
         </div>
 
-        {taskText || (s.todo_total || 0) > 0 ? (
+        {display.subtitle || (s.todo_total || 0) > 0 ? (
           <div className="flex items-center justify-between gap-3 pl-4">
-            <span className="min-w-0 flex-1 truncate text-[12px] text-muted-foreground">{taskText}</span>
+            <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted-foreground/85">{display.subtitle}</span>
             <ProgressPill session={s} />
           </div>
         ) : null}
       </button>
 
-      {card.subs.length > 0 ? (
-        <div className="border-t border-border/50 bg-background/30 divide-y divide-border/40">
-          {card.subs.map((sub) => {
-            const subInfo = stateInfo(sub.session.state)
-            const name = sub.session.friendly_name || sub.session.title || shortId(sub.session.session_id)
-            return (
+      {activeSubs.length > 0 || historySubs.length > 0 ? (
+        <div className="divide-y divide-border/35 border-t border-border/45 bg-background/25">
+          {activeSubs.map((sub) => (
+            <SubAgentRow key={sub.session.session_id} sub={sub} now={now} muted={false} onOpen={onOpen} />
+          ))}
+
+          {historySubs.length > 0 ? (
+            <div>
               <button
-                key={sub.session.session_id}
                 type="button"
-                onClick={() => onOpen(sub.session)}
-                style={{ paddingLeft: `${14 + (sub.depth - 1) * 14}px` }}
-                className="flex w-full flex-col gap-0.5 py-2 pr-3 text-left text-[12px] transition-colors hover:bg-secondary/30"
+                aria-expanded={historyExpanded}
+                onClick={() => setHistoryExpanded((v) => !v)}
+                className="flex w-full items-center gap-1.5 px-3.5 py-1.5 text-left text-[11.5px] text-muted-foreground transition-colors hover:bg-secondary/30 hover:text-foreground"
               >
-                <div className="flex items-center gap-2">
-                  <StatusDot tone={subInfo.tone} />
-                  <Bot className="size-3 shrink-0 text-muted-foreground" />
-                  <span className="font-medium text-foreground">{name}</span>
-                  <span
-                    className={cn(
-                      'shrink-0 rounded-full px-1.5 py-0.5 text-[10px]',
-                      subInfo.tone === 'run'
-                        ? 'bg-[color-mix(in_srgb,var(--qb-run)_14%,transparent)] text-[var(--qb-run)]'
-                        : subInfo.tone === 'wait'
-                          ? 'bg-[color-mix(in_srgb,var(--qb-wait)_15%,transparent)] text-[var(--qb-wait)]'
-                          : subInfo.tone === 'fail'
-                            ? 'bg-destructive/15 text-destructive'
-                            : 'bg-secondary text-muted-foreground'
-                    )}
-                  >
-                    {subInfo.label}
+                {historyExpanded ? (
+                  <ChevronDown className="size-3.5 shrink-0" />
+                ) : (
+                  <ChevronRight className="size-3.5 shrink-0" />
+                )}
+                <Bot className="size-3 shrink-0 opacity-75" />
+                <span>
+                  {historyExpanded
+                    ? `收起 ${historySubs.length} 个历史子代理`
+                    : `已折叠 ${historySubs.length} 个历史子代理`}
+                </span>
+                {failedHistory > 0 ? (
+                  <span className="rounded-full bg-destructive/15 px-1.5 py-0.2 text-[10px] font-medium text-destructive">
+                    {failedHistory} 失败
                   </span>
-                  {sub.session.role ? (
-                    <span className="rounded-full bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                      {sub.session.role}
-                    </span>
-                  ) : null}
-                  <span className="min-w-0 flex-1 truncate text-muted-foreground">{sub.session.current_task || ''}</span>
-                  <span className="shrink-0 text-[10.5px] text-muted-foreground">{relTime(sub.session.last_active_ms, now)}</span>
-                </div>
-                {sub.session.output_tail ? (
-                  <div className="truncate pl-5 font-mono text-[11px] text-muted-foreground/80">
-                    {sub.session.output_tail}
-                  </div>
                 ) : null}
               </button>
-            )
-          })}
+              {historyExpanded ? (
+                <div className="divide-y divide-border/30 border-t border-border/35 bg-background/20">
+                  {historySubs.map((sub) => (
+                    <SubAgentRow key={sub.session.session_id} sub={sub} now={now} muted onOpen={onOpen} />
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </article>
+  )
+}
+
+function GroupSection({
+  group,
+  now,
+  onOpenSession
+}: {
+  group: BoardGroup
+  now: number
+  onOpenSession: (s: BoardSession) => void
+}) {
+  return (
+    <section className="space-y-2">
+      <div className="flex items-baseline gap-2 px-0.5">
+        <h2
+          className={cn(
+            'truncate text-[12.5px] font-semibold',
+            group.isProject ? 'text-primary' : group.isTemp ? 'text-muted-foreground' : 'text-foreground'
+          )}
+        >
+          {group.displayLabel}
+        </h2>
+        {!group.isTemp && group.path ? (
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground/75">{group.path}</span>
+        ) : null}
+      </div>
+      <div className="space-y-2">
+        {group.cards.map((c) => (
+          <SessionCard key={c.root.session_id} card={c} now={now} onOpen={onOpenSession} />
+        ))}
+      </div>
+    </section>
+  )
+}
+
+function SidebarDirButton({
+  dir,
+  selected,
+  onSelect
+}: {
+  dir: BoardDir
+  selected: boolean
+  onSelect: (path: string) => void
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(dir.path)}
+      title={dir.path || '未知目录'}
+      className={cn(
+        'flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[12.5px] transition-colors',
+        selected
+          ? 'bg-primary/14 font-medium text-primary'
+          : 'text-muted-foreground hover:bg-secondary/50 hover:text-foreground'
+      )}
+    >
+      <span className="flex min-w-0 items-center gap-1.5">
+        {dir.isTemp ? (
+          <Clock className="size-3 shrink-0 opacity-70" />
+        ) : (
+          <Folder className={cn('size-3.5 shrink-0', dir.isProject && 'text-primary')} />
+        )}
+        <span className="truncate">{dir.displayLabel}</span>
+      </span>
+      <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px]">
+        {dir.active > 0 ? <span className="text-[var(--qb-run)]">{dir.active}</span> : null}
+        <span>{dir.total}</span>
+      </span>
+    </button>
   )
 }
 
@@ -212,7 +358,55 @@ export function BoardView({
   onRestartService: () => void
   onRetry: () => void
 }) {
+  const [tempSidebarOpen, setTempSidebarOpen] = useState(false)
+  const [tempGroupsOpen, setTempGroupsOpen] = useState(false)
   const now = Date.now()
+
+  const { namedDirs, tempDirs, tempActiveCount, selectedIsTemp } = useMemo(() => {
+    if (!model) {
+      return { namedDirs: [] as BoardDir[], tempDirs: [] as BoardDir[], tempActiveCount: 0, selectedIsTemp: false }
+    }
+    const named: BoardDir[] = []
+    const temp: BoardDir[] = []
+    let tempActive = 0
+    for (const d of model.dirs) {
+      if (d.isTemp) {
+        temp.push(d)
+        tempActive += d.active
+      } else {
+        named.push(d)
+      }
+    }
+    const selIsTemp = model.selected != null && temp.some((d) => d.path === model.selected)
+    return { namedDirs: named, tempDirs: temp, tempActiveCount: tempActive, selectedIsTemp: selIsTemp }
+  }, [model])
+
+  const { primaryGroups, collapsedTempGroups, collapsedTempCards } = useMemo(() => {
+    if (!model) {
+      return {
+        primaryGroups: [] as BoardGroup[],
+        collapsedTempGroups: [] as BoardGroup[],
+        collapsedTempCards: 0
+      }
+    }
+    // When user explicitly selected a directory, show it directly without collapsing.
+    if (model.selected != null) {
+      return { primaryGroups: model.groups, collapsedTempGroups: [] as BoardGroup[], collapsedTempCards: 0 }
+    }
+    const primary: BoardGroup[] = []
+    const collapsed: BoardGroup[] = []
+    let collapsedCards = 0
+    for (const g of model.groups) {
+      const hasActive = g.cards.some((c) => c.active)
+      if (g.isTemp && !hasActive) {
+        collapsed.push(g)
+        collapsedCards += g.cards.length
+      } else {
+        primary.push(g)
+      }
+    }
+    return { primaryGroups: primary, collapsedTempGroups: collapsed, collapsedTempCards: collapsedCards }
+  }, [model])
 
   const renderProblem = (p: { kind: string; text?: string | null }) => (
     <div className="mx-auto my-8 flex max-w-md flex-col items-center gap-3 rounded-2xl border border-border/70 bg-card/70 px-6 py-8 text-center">
@@ -262,12 +456,14 @@ export function BoardView({
 
   const cmd = model.commander
   const cmdInfo = cmd ? stateInfo(cmd.root.state) : null
+  const cmdTask = cleanSummaryText(cmd?.root.current_task, 90)
   const shownModel = cmd?.root.model || commanderConfig.model
   const shownPerm = cmd?.root.permission_mode === 'ask' || commanderConfig.permissionMode === 'ask' ? 'ask' : 'auto'
+  const showTempInSidebar = tempSidebarOpen || selectedIsTemp || tempActiveCount > 0
 
   return (
     <main className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
-      {/* Mobile: the directory switcher stays reachable as a horizontal strip. */}
+      {/* Mobile: horizontal directory switcher showing named projects first + collapsible temp dirs. */}
       <div
         aria-label="项目目录"
         role="group"
@@ -289,7 +485,8 @@ export function BoardView({
           ) : null}
           <span className="font-mono text-[11px]">{model.totals.total}</span>
         </button>
-        {model.dirs.map((d) => {
+
+        {namedDirs.map((d) => {
           const selected = model.selected === d.path
           return (
             <button
@@ -305,7 +502,7 @@ export function BoardView({
               )}
             >
               <Folder className={cn('size-3 shrink-0', d.isProject && 'text-primary')} />
-              <span>{d.path ? basename(d.path) : '未知目录'}</span>
+              <span>{d.displayLabel}</span>
               {d.active > 0 ? (
                 <span className="font-mono text-[11px] text-[var(--qb-run)]">{d.active}</span>
               ) : null}
@@ -313,9 +510,52 @@ export function BoardView({
             </button>
           )
         })}
+
+        {tempDirs.length > 0 ? (
+          <button
+            type="button"
+            onClick={() => setTempSidebarOpen((v) => !v)}
+            className={cn(
+              'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-1 text-[12px] transition-colors',
+              showTempInSidebar
+                ? 'border-border bg-secondary/70 text-foreground'
+                : 'border-border/60 text-muted-foreground hover:text-foreground'
+            )}
+          >
+            <Clock className="size-3 shrink-0" />
+            <span>临时 {tempDirs.length}</span>
+          </button>
+        ) : null}
+
+        {showTempInSidebar
+          ? tempDirs.map((d) => {
+              const selected = model.selected === d.path
+              return (
+                <button
+                  key={d.path}
+                  type="button"
+                  onClick={() => onSelectDir(d.path)}
+                  title={d.path}
+                  className={cn(
+                    'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1 text-[12px] transition-colors',
+                    selected
+                      ? 'border-primary/40 bg-primary/14 font-medium text-primary'
+                      : 'border-border/60 text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  <span>{d.displayLabel}</span>
+                  <span className="font-mono text-[11px]">{d.total}</span>
+                </button>
+              )
+            })
+          : null}
       </div>
 
-      <nav aria-label="项目目录" className="hidden w-52 shrink-0 flex-col gap-1 overflow-y-auto border-r border-border/60 bg-card/30 p-2.5 md:flex">
+      {/* Desktop sidebar: named projects pinned at top, bare UUID temp workspaces grouped below. */}
+      <nav
+        aria-label="项目目录"
+        className="hidden w-56 shrink-0 flex-col gap-1 overflow-y-auto border-r border-border/60 bg-card/30 p-2.5 md:flex"
+      >
         <button
           type="button"
           onClick={() => onSelectDir(null)}
@@ -333,42 +573,61 @@ export function BoardView({
           </span>
         </button>
 
-        {model.dirs.map((d) => {
-          const selected = model.selected === d.path
-          return (
+        {namedDirs.map((d) => (
+          <SidebarDirButton
+            key={d.path || '__unknown__'}
+            dir={d}
+            selected={model.selected === d.path}
+            onSelect={onSelectDir}
+          />
+        ))}
+
+        {tempDirs.length > 0 ? (
+          <div className="mt-2 border-t border-border/50 pt-2">
             <button
-              key={d.path || '__unknown__'}
               type="button"
-              onClick={() => onSelectDir(d.path)}
-              title={d.path || '未知目录'}
-              className={cn(
-                'flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[12.5px] transition-colors',
-                selected
-                  ? 'bg-primary/14 font-medium text-primary'
-                  : 'text-muted-foreground hover:bg-secondary/50 hover:text-foreground'
-              )}
+              aria-expanded={showTempInSidebar}
+              onClick={() => setTempSidebarOpen((v) => !v)}
+              className="flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-[11.5px] font-medium text-muted-foreground transition-colors hover:bg-secondary/40 hover:text-foreground"
             >
-              <span className="flex min-w-0 items-center gap-1.5">
-                <Folder className={cn('size-3.5 shrink-0', d.isProject && 'text-primary')} />
-                <span className="truncate">{d.path ? basename(d.path) : '未知目录'}</span>
+              <span className="flex items-center gap-1.5 truncate">
+                {showTempInSidebar ? (
+                  <ChevronDown className="size-3.5 shrink-0" />
+                ) : (
+                  <ChevronRight className="size-3.5 shrink-0" />
+                )}
+                <span className="truncate">临时会话</span>
               </span>
               <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px]">
-                {d.active > 0 ? <span className="text-[var(--qb-run)]">{d.active}</span> : null}
-                <span>{d.total}</span>
+                {tempActiveCount > 0 ? <span className="text-[var(--qb-run)]">{tempActiveCount}</span> : null}
+                <span>{tempDirs.length}</span>
               </span>
             </button>
-          )
-        })}
+
+            {showTempInSidebar ? (
+              <div className="mt-1 flex flex-col gap-0.5 pl-1">
+                {tempDirs.map((d) => (
+                  <SidebarDirButton
+                    key={d.path}
+                    dir={d}
+                    selected={model.selected === d.path}
+                    onSelect={onSelectDir}
+                  />
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </nav>
 
-      <div className="min-w-0 flex-1 overflow-y-auto px-4 py-5 sm:px-7">
-        <div className="mx-auto max-w-4xl space-y-6">
+      <div className="min-w-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">
+        <div className="mx-auto max-w-4xl space-y-5">
           {problem && problem.kind !== 'connecting' ? renderProblem(problem) : null}
 
           {/* Pinned Hub Commander Hero Card */}
           <section aria-label="主总控">
             <div className="overflow-hidden rounded-2xl border border-primary/35 bg-[color-mix(in_srgb,var(--qb-accent)_6%,var(--qb-surface))] shadow-sm">
-              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
                 <button
                   type="button"
                   onClick={() => onOpenCommander(cmd ? cmd.root : null)}
@@ -408,9 +667,7 @@ export function BoardView({
                         {shownPerm === 'auto' ? <Zap className="size-3" /> : <ShieldAlert className="size-3" />}
                         {shownPerm === 'auto' ? '自动执行' : '需审批'}
                       </span>
-                      {cmd?.root.current_task ? (
-                        <span className="truncate text-foreground/80">· {cmd.root.current_task}</span>
-                      ) : null}
+                      {cmdTask ? <span className="truncate text-foreground/80">· {cmdTask}</span> : null}
                     </div>
                   </div>
                 </button>
@@ -445,23 +702,40 @@ export function BoardView({
             </div>
           ) : null}
 
-          {model.groups.map((g) => (
-            <section key={g.path || '__unknown__'} className="space-y-2.5">
-              <div className="flex items-baseline gap-2.5 px-0.5">
-                <h2 className={cn('text-[13px] font-semibold', g.isProject ? 'text-primary' : 'text-foreground')}>
-                  {g.path ? basename(g.path) : '未知目录'}
-                </h2>
-                <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">
-                  {g.path}
-                </span>
-              </div>
-              <div className="space-y-2">
-                {g.cards.map((c) => (
-                  <SessionCard key={c.root.session_id} card={c} now={now} onOpen={onOpenSession} />
-                ))}
-              </div>
-            </section>
+          {primaryGroups.map((g) => (
+            <GroupSection key={g.path || '__unknown__'} group={g} now={now} onOpenSession={onOpenSession} />
           ))}
+
+          {collapsedTempGroups.length > 0 ? (
+            <section className="space-y-3 border-t border-border/50 pt-3">
+              <button
+                type="button"
+                aria-expanded={tempGroupsOpen}
+                onClick={() => setTempGroupsOpen((v) => !v)}
+                className="flex w-full items-center justify-between gap-2 rounded-xl border border-border/55 bg-card/35 px-3.5 py-2 text-left text-[12px] text-muted-foreground transition-colors hover:border-border hover:bg-card/65 hover:text-foreground"
+              >
+                <span className="flex items-center gap-1.5">
+                  {tempGroupsOpen ? (
+                    <ChevronDown className="size-3.5 shrink-0" />
+                  ) : (
+                    <ChevronRight className="size-3.5 shrink-0" />
+                  )}
+                  <Clock className="size-3.5 shrink-0 opacity-75" />
+                  <span>
+                    {tempGroupsOpen ? '收起临时工作区' : `临时工作区（${collapsedTempGroups.length} 个目录 · ${collapsedTempCards} 个会话）`}
+                  </span>
+                </span>
+              </button>
+
+              {tempGroupsOpen ? (
+                <div className="space-y-4">
+                  {collapsedTempGroups.map((g) => (
+                    <GroupSection key={g.path} group={g} now={now} onOpenSession={onOpenSession} />
+                  ))}
+                </div>
+              ) : null}
+            </section>
+          ) : null}
         </div>
       </div>
     </main>
