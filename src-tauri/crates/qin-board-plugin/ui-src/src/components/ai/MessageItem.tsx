@@ -17,13 +17,14 @@ import {
   X,
   Zap
 } from 'lucide-react'
-import React, { memo, useCallback, useEffect, useState } from 'react'
+import React, { memo, useCallback, useContext, useEffect, useState } from 'react'
 import { prettyMaybeJson } from '@qb/core/chat-model'
 import { formatMsgTime } from '@qb/core/chat-nav'
 import type { ChatItem } from '@qb/core/types'
 import { cn } from '@qb/core/utils'
 import { HighlightText } from './HighlightText'
 import { MarkdownRenderer } from './MarkdownRenderer'
+import { MediaLightboxContext } from './MediaLightbox'
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false)
@@ -201,6 +202,8 @@ export const MessageItem = memo(function MessageItem({
   onRewind?: (historyIndex: number, text: string) => void
   onCancelSoft?: () => void
 }) {
+  const openLightbox = useContext(MediaLightboxContext)
+
   if (item.kind === 'user') {
     const canRewind = !busy && !item.pending && typeof item.historyIndex === 'number' && item.historyIndex >= 1 && !!onRewind
     const timeText = formatMsgTime(item.timestamp)
@@ -228,7 +231,16 @@ export const MessageItem = memo(function MessageItem({
                   key={`${img.name || 'img'}-${i}`}
                   src={img.dataUrl}
                   alt={img.name || `图片 ${i + 1}`}
-                  className="max-h-40 max-w-[200px] rounded-lg border border-border/60 object-cover"
+                  title={openLightbox ? '点击放大查看' : img.name}
+                  onClick={
+                    openLightbox
+                      ? () => openLightbox({ kind: 'image', src: img.dataUrl, alt: img.name || `图片 ${i + 1}` })
+                      : undefined
+                  }
+                  className={cn(
+                    'max-h-48 max-w-[240px] rounded-lg border border-border/60 bg-background/40 object-contain',
+                    openLightbox && 'cursor-zoom-in transition-opacity hover:opacity-95'
+                  )}
                 />
               ))}
             </div>
@@ -315,7 +327,16 @@ export const MessageItem = memo(function MessageItem({
                   key={`${img.name || 'out'}-${i}`}
                   src={img.dataUrl}
                   alt={img.name || `输出图片 ${i + 1}`}
-                  className="max-h-64 max-w-full rounded-xl border border-border/60 object-contain"
+                  title={openLightbox ? '点击放大查看' : img.name}
+                  onClick={
+                    openLightbox
+                      ? () => openLightbox({ kind: 'image', src: img.dataUrl, alt: img.name || `输出图片 ${i + 1}` })
+                      : undefined
+                  }
+                  className={cn(
+                    'max-h-80 max-w-full rounded-xl border border-border/60 bg-background/40 object-contain',
+                    openLightbox && 'cursor-zoom-in transition-opacity hover:opacity-95'
+                  )}
                 />
               ))}
             </div>

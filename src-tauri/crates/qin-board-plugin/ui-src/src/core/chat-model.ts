@@ -141,7 +141,7 @@ export interface ChatModel {
   readonly state: ChatState
   snapshot: () => ChatState
   apply: (ev: any) => boolean
-  loadHistory: (messages: any[], opts?: { keepLive?: boolean }) => void
+  loadHistory: (messages: any[], opts?: { keepLive?: boolean; images?: any[] }) => void
   clearItems: () => void
   addUser: (text: string, opts?: AddUserOptions) => number
   removePendingUser: (itemId: number) => void
@@ -281,7 +281,56 @@ export function createChatModel(): ChatModel {
     return t
   }
 
-  function loadHistory(messages: any[], opts?: { keepLive?: boolean }) {
+  function normalizeImageRef(img: any): ChatImageRef | null {
+    if (!img || typeof img !== 'object') return null
+    if (typeof img.dataUrl === 'string' && img.dataUrl) {
+      return {
+        name: typeof img.name === 'string' ? img.name : typeof img.label === 'string' ? img.label : undefined,
+        mediaType: typeof img.mediaType === 'string' ? img.mediaType : 'image/png',
+        dataUrl: img.dataUrl
+      }
+    }
+    const mediaType =
+      typeof img.media_type === 'string'
+        ? img.media_type
+        : typeof img.mediaType === 'string'
+          ? img.mediaType
+          : 'image/png'
+    const data = typeof img.data === 'string' ? img.data : typeof img.base64 === 'string' ? img.base64 : ''
+    if (!data) return null
+    return {
+      name: typeof img.label === 'string' ? img.label : typeof img.name === 'string' ? img.name : undefined,
+      mediaType,
+      dataUrl: data.startsWith('data:') ? data : `data:${mediaType};base64,${data}`
+    }
+  }
+
+  function parseImageAnchor(
+    raw: any
+  ): { kind: 'user_prompt'; ordinal: number } | { kind: 'tool_call'; id: string } | null {
+    if (!raw || typeof raw !== 'object') return null
+    if (raw.UserPrompt && Number.isInteger(raw.UserPrompt.ordinal)) {
+      return { kind: 'user_prompt', ordinal: raw.UserPrompt.ordinal }
+    }
+    if (raw.user_prompt && Number.isInteger(raw.user_prompt.ordinal)) {
+      return { kind: 'user_prompt', ordinal: raw.user_prompt.ordinal }
+    }
+    if (raw.type === 'user_prompt' && Number.isInteger(raw.ordinal)) {
+      return { kind: 'user_prompt', ordinal: raw.ordinal }
+    }
+    if (raw.ToolCall && typeof raw.ToolCall.id === 'string' && raw.ToolCall.id) {
+      return { kind: 'tool_call', id: raw.ToolCall.id }
+    }
+    if (raw.tool_call && typeof raw.tool_call.id === 'string' && raw.tool_call.id) {
+      return { kind: 'tool_call', id: raw.tool_call.id }
+    }
+    if (raw.type === 'tool_call' && typeof raw.id === 'string' && raw.id) {
+      return { kind: 'tool_call', id: raw.id }
+    }
+    return null
+  }
+
+  function loadHistory(messages: any[], opts?: { keepLive?: boolean; images?: any[] }) {
     const keep = opts?.keepLive && s.busy ? liveTail.slice() : []
     const list = Array.isArray(messages) ? messages : []
     const toolMsgIds = new Set<string>()
@@ -299,6 +348,7 @@ export function createChatModel(): ChatModel {
     curReason = null
     lastLiveTool = null
     historyMsgCount = 0
+    const userPromptItems: Array<Extract<ChatItem, { kind: 'user' }>> = []
 
     list.forEach((m, idx) => {
       if (!m || typeof m !== 'object') return
@@ -321,7 +371,12 @@ export function createChatModel(): ChatModel {
         return
       }
       const msgHistoryIdx = m.role === 'user' || m.role === 'assistant' ? ++historyMsgCount : null
+      const msgImages = Array.isArray(m.images)
+        ? (m.images.map(normalizeImageRef).filter(Boolean) as ChatImageRef[])
+        : []
       const blocks = extractMessageBlocks(m.role, text)
+      let attachedMsgImages = false
+      let recordedUserPrompt = false
       blocks.forEach((blk) => {
         if ((blk.kind === 'user' || blk.kind === 'assistant') && msgHistoryIdx != null) {
           ;(blk as any).historyIndex = msgHistoryIdx
@@ -329,8 +384,25 @@ export function createChatModel(): ChatModel {
         if (msgTs && !(blk as any).timestamp) {
           ;(blk as any).timestamp = msgTs
         }
-        add(blk, false)
+        if (!attachedMsgImages && msgImages.length && (blk.kind === 'user' || blk.kind === 'assistant')) {
+          ;(blk as any).images = msgImages
+          attachedMsgImages = true
+        }
+        const added = add(blk, false)
+        if (!recordedUserPrompt && m.role === 'user' && added.kind === 'user') {
+          userPromptItems.push(added)
+          recordedUserPrompt = true
+        }
       })
+      if (!attachedMsgImages && msgImages.length && (m.role === 'user' || m.role === 'assistant')) {
+        const added = add(
+          m.role === 'user'
+            ? { kind: 'user', text: '', timestamp: msgTs, historyIndex: msgHistoryIdx, images: msgImages }
+            : { kind: 'assistant', text: '', timestamp: msgTs, streaming: false, historyIndex: msgHistoryIdx, images: msgImages },
+          false
+        )
+        if (!recordedUserPrompt && added.kind === 'user') userPromptItems.push(added)
+      }
       if (m.role === 'assistant') {
         const calls = Array.isArray(m.tool_calls) ? m.tool_calls : []
         calls.forEach((raw: unknown) => {
@@ -346,6 +418,64 @@ export function createChatModel(): ChatModel {
         })
       }
     })
+
+    // Attach daemon-provided RenderedImages to their anchored user prompt / tool call / tail.
+    const histImages = Array.isArray(opts?.images) ? opts.images : []
+    const unanchored: ChatImageRef[] = []
+    histImages.forEach((rawImg) => {
+      const ref = normalizeImageRef(rawImg)
+      if (!ref) return
+      const anchor = parseImageAnchor(rawImg?.anchor)
+      if (anchor?.kind === 'user_prompt') {
+        const target = userPromptItems[anchor.ordinal]
+        if (target) {
+          target.images = [...(target.images || []), ref]
+          return
+        }
+      } else if (anchor?.kind === 'tool_call') {
+        const toolIdx = s.items.findIndex((it) => it.kind === 'tool' && it.callId === anchor.id)
+        if (toolIdx !== -1) {
+          let insertAt = toolIdx + 1
+          while (
+            insertAt < s.items.length &&
+            (s.items[insertAt].kind === 'tool' || s.items[insertAt].kind === 'reasoning')
+          ) {
+            insertAt += 1
+          }
+          const next = s.items[insertAt]
+          if (next && next.kind === 'assistant') {
+            next.images = [...(next.images || []), ref]
+          } else {
+            const imgItem = {
+              id: ++seq,
+              rev: 1,
+              kind: 'assistant',
+              text: '',
+              streaming: false,
+              images: [ref]
+            } as ChatItem
+            s.items.splice(insertAt, 0, imgItem)
+          }
+          return
+        }
+      }
+      unanchored.push(ref)
+    })
+    if (unanchored.length) {
+      let lastAssistant: Extract<ChatItem, { kind: 'assistant' }> | null = null
+      for (let i = s.items.length - 1; i >= 0; i -= 1) {
+        const it = s.items[i]
+        if (it.kind === 'assistant') {
+          lastAssistant = it
+          break
+        }
+      }
+      if (lastAssistant) {
+        lastAssistant.images = [...(lastAssistant.images || []), ...unanchored]
+      } else {
+        add({ kind: 'assistant', text: '', streaming: false, images: unanchored }, false)
+      }
+    }
 
     liveTail = []
     keep.forEach((item) => {
@@ -577,18 +707,7 @@ export function createChatModel(): ChatModel {
       }
       case 'side_pane_images': {
         const imgs = Array.isArray(ev.images) ? ev.images : []
-        const refs: ChatImageRef[] = imgs
-          .map((img: any) => {
-            const mediaType = typeof img?.media_type === 'string' ? img.media_type : 'image/png'
-            const data = typeof img?.data === 'string' ? img.data : typeof img?.base64 === 'string' ? img.base64 : ''
-            if (!data) return null
-            return {
-              name: typeof img?.label === 'string' ? img.label : undefined,
-              mediaType,
-              dataUrl: data.startsWith('data:') ? data : `data:${mediaType};base64,${data}`
-            }
-          })
-          .filter(Boolean) as ChatImageRef[]
+        const refs = imgs.map(normalizeImageRef).filter(Boolean) as ChatImageRef[]
         if (!refs.length) return false
         if (!curText) {
           curText = add(

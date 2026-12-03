@@ -33,12 +33,12 @@ export default defineConfig({
           groups: [
             {
               name: 'react-vendor',
-              test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
-              priority: 20
+              test: /node_modules[\\/](?:react|react-dom|scheduler|clsx|tailwind-merge)[\\/]|preload-helper/,
+              priority: 25
             },
             {
               name: 'markdown-vendor',
-              test: /node_modules[\\/](?:streamdown|micromark|mdast|hast|remark|rehype|unist|vfile|katex|shiki)[\\/]/,
+              test: /node_modules[\\/](?:streamdown|micromark|mdast|hast|remark|rehype|unist|vfile|shiki)[\\/]/,
               priority: 15
             },
             {

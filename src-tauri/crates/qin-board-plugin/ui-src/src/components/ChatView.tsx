@@ -61,7 +61,8 @@ import { basename, cn, stateInfo } from '@qb/core/utils'
 import { AskCard } from './ai/AskCard'
 import { ChainOfThought } from './ai/ChainOfThought'
 import { MessageItem } from './ai/MessageItem'
-import { FileLinkContext } from './ai/MarkdownRenderer'
+import { FileLinkContext, WorkspaceImageContext } from './ai/MarkdownRenderer'
+import { MediaLightboxContext, MediaLightboxModal, type MediaLightboxTarget } from './ai/MediaLightbox'
 import { PromptComposer } from './ai/PromptComposer'
 import { FilePreviewSheet, type PanelTab, type PreviewTarget, SidePanel } from './SidePanel'
 
@@ -222,6 +223,7 @@ export function ChatView({
   const [follow, setFollow] = useState(true)
   const followRef = useRef(true)
   const [preview, setPreview] = useState<PreviewTarget | null>(null)
+  const [lightbox, setLightbox] = useState<MediaLightboxTarget | null>(null)
   // Live width while dragging; persisted only on release to avoid a storage write per frame.
   const [dragWidth, setDragWidth] = useState<number | null>(null)
   const [copiedAll, setCopiedAll] = useState(false)
@@ -258,6 +260,7 @@ export function ChatView({
 
   useEffect(() => {
     setPreview(null)
+    setLightbox(null)
     setWindowStart(null)
     setLoadingOlder(false)
     loadingOlderRef.current = false
@@ -501,14 +504,16 @@ export function ChatView({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
-        if (preview) return
+        if (preview || lightbox) return
         e.preventDefault()
         openSearch()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [openSearch, preview])
+  }, [openSearch, preview, lightbox])
+
+  const workspaceImageCtx = useMemo(() => ({ root, api: filesApi }), [root, filesApi])
 
   const toggleSideTab = useCallback(
     (targetTab: PanelTab) => {
@@ -1116,6 +1121,8 @@ export function ChatView({
 
         {/* Transcript Stream */}
         <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3 sm:px-4 sm:py-5">
+          <MediaLightboxContext.Provider value={setLightbox}>
+          <WorkspaceImageContext.Provider value={workspaceImageCtx}>
           <FileLinkContext.Provider value={root && filesApi ? openFileRef : null}>
           <div className={cn('mx-auto flex flex-col gap-3 sm:gap-3.5', columnClass)}>
             {displayEntries.length === 0 && linkState === 'attaching' ? (
@@ -1194,6 +1201,8 @@ export function ChatView({
             ) : null}
           </div>
           </FileLinkContext.Provider>
+          </WorkspaceImageContext.Provider>
+          </MediaLightboxContext.Provider>
         </div>
 
         {/* Interactive Ask Prompt Cards */}
@@ -1298,6 +1307,8 @@ export function ChatView({
           onReference={onReferencePath}
         />
       ) : null}
+
+      {lightbox ? <MediaLightboxModal target={lightbox} onClose={() => setLightbox(null)} /> : null}
     </main>
   )
 }

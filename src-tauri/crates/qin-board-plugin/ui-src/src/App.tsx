@@ -489,7 +489,10 @@ export function App() {
         if (myGen !== chatGenRef.current) return
 
         if (histRes.status === 'fulfilled') {
-          chatModelRef.current.loadHistory(histRes.value.messages, { keepLive: true })
+          chatModelRef.current.loadHistory(histRes.value.messages, {
+            keepLive: true,
+            images: histRes.value.images
+          })
         }
         if (modelsRes.status === 'fulfilled') {
           const list = modelsRes.value.models
@@ -549,7 +552,7 @@ export function App() {
       try {
         const hist = await api.history(sid)
         if (disposedRef.current || activeSessionRef.current?.session_id !== sid) return
-        chatModelRef.current.loadHistory(hist.messages, { keepLive: true })
+        chatModelRef.current.loadHistory(hist.messages, { keepLive: true, images: hist.images })
         syncChatSnapshot()
         setLinkState('ready')
         setLinkError(null)
@@ -1004,7 +1007,7 @@ export function App() {
           setCanUndoRewind(false)
         } else {
           const hist = await api.rewind(s.session_id, historyIndex - 1)
-          chatModelRef.current.loadHistory(hist.messages, { keepLive: false })
+          chatModelRef.current.loadHistory(hist.messages, { keepLive: false, images: hist.images })
           setCanUndoRewind(true)
         }
         syncChatSnapshot()
@@ -1023,7 +1026,7 @@ export function App() {
     if (!api || !s) return
     try {
       const hist = await api.rewindUndo(s.session_id)
-      chatModelRef.current.loadHistory(hist.messages, { keepLive: false })
+      chatModelRef.current.loadHistory(hist.messages, { keepLive: false, images: hist.images })
       setCanUndoRewind(false)
       syncChatSnapshot()
       notify('已恢复刚才撤回的对话')

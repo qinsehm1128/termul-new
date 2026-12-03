@@ -265,3 +265,16 @@ textarea::-webkit-resizer {
 .qb-no-scrollbar {
   scrollbar-width: none;
 }
+
+.qb-mermaid-svg svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+
+.qb-mermaid-lightbox svg {
+  max-width: 88vw;
+  max-height: 78vh;
+  width: auto;
+  height: auto;
+}
