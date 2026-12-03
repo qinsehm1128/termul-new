@@ -16,28 +16,59 @@ import { removeSessionBookmark, toggleSessionBookmark } from '@qb/core/chat-nav'
 import { createFilesApi, type FilesApi } from '@qb/core/files'
 import { createRefresher, type Refresher } from '@qb/core/refresh'
 import { createTransport, type Transport } from '@qb/core/transport'
-import type {
-  AskAnswerPayload,
-  BoardPrefs,
-  BoardReply,
-  BoardSession,
-  BookmarksBySession,
-  ChatImageRef,
-  CommanderConfig,
-  ConnectionState,
-  MessageBookmark,
-  ModelRouteInfo,
-  PanelTab,
-  PermissionMode,
-  SendPayload,
-  SlashCatalogItem,
-  TodoItem
+import {
+  PANEL_MAX_WIDTH,
+  PANEL_MIN_WIDTH,
+  type AskAnswerPayload,
+  type BoardPrefs,
+  type BoardReply,
+  type BoardSession,
+  type BookmarksBySession,
+  type ChatImageRef,
+  type CommanderConfig,
+  type ConnectionState,
+  type MessageBookmark,
+  type ModelRouteInfo,
+  type PanelTab,
+  type PermissionMode,
+  type SendPayload,
+  type SlashCatalogItem,
+  type TodoItem
 } from '@qb/core/types'
 import { cn, errorMessage, relTime } from '@qb/core/utils'
+import { useViewportMode, useVisualViewportSync } from '@qb/core/viewport'
 import { BoardView } from './components/BoardView'
-import { ChatView } from './components/ChatView'
-import { CommanderSettingsDialog } from './components/CommanderSettingsDialog'
-import { PANEL_MAX_WIDTH, PANEL_MIN_WIDTH } from './components/SidePanel'
+
+const loadChatView = () => import('./components/ChatView').then((m) => ({ default: m.ChatView }))
+const ChatView = React.lazy(loadChatView)
+const CommanderSettingsDialog = React.lazy(() =>
+  import('./components/CommanderSettingsDialog').then((m) => ({ default: m.CommanderSettingsDialog }))
+)
+
+function ChatLoadingSkeleton({ onBack }: { onBack: () => void }) {
+  return (
+    <main className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background" aria-busy="true" aria-label="正在加载会话">
+      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border/60 bg-card/45 px-3">
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground hover:bg-secondary hover:text-foreground"
+          aria-label="返回看板"
+        >
+          <ArrowLeft className="size-4" />
+        </button>
+        <div className="h-3.5 w-36 animate-pulse rounded bg-secondary/70" />
+      </div>
+      <div className="flex-1 space-y-4 overflow-hidden px-4 py-5">
+        <div className="mx-auto max-w-3xl space-y-3">
+          <div className="ml-auto h-10 w-2/3 animate-pulse rounded-2xl bg-secondary/60" />
+          <div className="h-24 w-4/5 animate-pulse rounded-2xl bg-card/70" />
+          <div className="ml-auto h-9 w-1/2 animate-pulse rounded-2xl bg-secondary/60" />
+        </div>
+      </div>
+    </main>
+  )
+}
 
 const PREFS_KEY = 'qin-board.prefs'
 const BOARD_PERIOD_MS = 10000
@@ -65,12 +96,15 @@ function clampPanelWidth(raw: unknown): number {
 
 export function App() {
   const se = window.se
+  const { embedded, compact } = useViewportMode()
+  useVisualViewportSync()
   const [standaloneError, setStandaloneError] = useState<string | null>(
     !se || !se.ready ? '请从 Se 打开此插件视图' : null
   )
   const [page, setPage] = useState<'board' | 'chat'>('board')
   const [connState, setConnState] = useState<ConnectionState>('idle')
   const [boardData, setBoardData] = useState<BoardReply | null>(null)
+  const hasBoardDataRef = useRef(false)
   const [problem, setProblem] = useState<{ kind: string; text?: string | null } | null>({
     kind: 'connecting',
     text: '连接中…'
@@ -233,6 +267,7 @@ export function App() {
       if (disposedRef.current) return
       setProblem(null)
       setLastRefresh(Date.now())
+      hasBoardDataRef.current = true
       setBoardData(reply)
 
       // Collect seen models from sessions as fallback hints
@@ -260,9 +295,16 @@ export function App() {
       }
     } catch (error: any) {
       if (disposedRef.current) return
-      if (isUpgradeError(error)) setProblem({ kind: 'upgrade', text: null })
-      else if (error?.code === 'not_connected') setProblem({ kind: 'connecting', text: null })
-      else setProblem({ kind: 'qin', text: errorMessage(error) })
+      if (isUpgradeError(error)) {
+        setProblem({ kind: 'upgrade', text: null })
+      } else if (hasBoardDataRef.current) {
+        // Board already rendered: keep it visible on transient network blips; header badge tracks reconnect.
+        console.warn('qin-board: transient board refresh failure', error)
+      } else if (error?.code === 'not_connected' || error?.code === 'timeout' || error?.code === 'chan_closed') {
+        setProblem({ kind: 'connecting', text: '网络较慢，正在重连…' })
+      } else {
+        setProblem({ kind: 'qin', text: errorMessage(error) })
+      }
       throw error
     }
   }, [savePrefs])
@@ -624,7 +666,9 @@ export function App() {
     cleanups.push(
       transport.on('state', (st: ConnectionState, info: any) => {
         setConnState(st)
-        if (st === 'failed') setProblem({ kind: 'down', text: info?.error || '服务未就绪' })
+        if (st === 'failed' && !hasBoardDataRef.current) {
+          setProblem({ kind: 'down', text: info?.error || '服务未就绪' })
+        }
         boardRefresher.sync('transport')
         todoRefresher.sync('transport')
       })
@@ -647,8 +691,13 @@ export function App() {
         if (info?.local) return
         const cur = activeSessionRef.current
         if (cur && chan === api.sessionChan(cur.session_id) && transport.state === 'open') {
-          setLinkState('error')
-          setLinkError(reason || '会话连接断开')
+          if (chatModelRef.current.state.items.length > 0) {
+            // Transcript already visible: recover silently instead of flashing an error banner.
+            void resumeSession(cur)
+          } else {
+            setLinkState('error')
+            setLinkError(reason || '会话连接断开')
+          }
         }
       })
     )
@@ -739,17 +788,9 @@ export function App() {
       }
       if (disposedRef.current) return
 
-      try {
-        const theme = await se.theme.get()
-        if (theme?.appearance) document.documentElement.dataset.appearance = theme.appearance
-        cleanups.push(
-          se.theme.onChange((t) => {
-            if (t?.appearance) document.documentElement.dataset.appearance = t.appearance
-          })
-        )
-      } catch {
-        // default dark
-      }
+      // Start the sidecar WebSocket immediately without waiting for secondary host RPCs
+      // (theme / prefs / bookmarks / project), eliminating a 3-round-trip waterfall on mobile.
+      void transport.start()
 
       cleanups.push(
         se.onInvalidate((ev) => {
@@ -769,15 +810,31 @@ export function App() {
         })
       )
 
+      const loadTheme = async () => {
+        try {
+          const theme = await se.theme.get()
+          if (disposedRef.current) return
+          if (theme?.appearance) document.documentElement.dataset.appearance = theme.appearance
+          cleanups.push(
+            se.theme.onChange((t) => {
+              if (t?.appearance) document.documentElement.dataset.appearance = t.appearance
+            })
+          )
+        } catch {
+          // default dark
+        }
+      }
+
       const bmStore = createBookmarksPersistence(se, makeRequestId)
       bookmarksStoreRef.current = bmStore
-      const [loadedBookmarks] = await Promise.all([bmStore.load(), loadPrefs()])
-      if (disposedRef.current) return
-      bookmarksRef.current = loadedBookmarks
-      setBookmarksBySession(loadedBookmarks)
-      await readProject()
-      if (disposedRef.current) return
-      void transport.start()
+      const loadBookmarks = async () => {
+        const loaded = await bmStore.load()
+        if (disposedRef.current) return
+        bookmarksRef.current = loaded
+        setBookmarksBySession(loaded)
+      }
+
+      void Promise.allSettled([loadTheme(), loadPrefs(), loadBookmarks(), readProject()])
     })()
 
     return () => {
@@ -1226,103 +1283,126 @@ export function App() {
     return boardData?.sessions.find((s) => s.session_id === activeSession.parent_session_id) || null
   }, [activeSession, boardData])
 
+  // Idle-prefetch ChatView once the initial board has rendered so entering a session feels instant.
+  useEffect(() => {
+    if (!boardData) return
+    const timer = window.setTimeout(() => {
+      void loadChatView().catch(() => {})
+    }, 1200)
+    return () => window.clearTimeout(timer)
+  }, [boardData])
+
   if (standaloneError) {
     return (
-      <div className="flex h-full w-full items-center justify-center p-6 text-center text-[13px] text-muted-foreground">
-        {standaloneError}
+      <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center">
+        <div className="text-[13px] text-muted-foreground">{standaloneError}</div>
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-secondary/60 px-3 py-1.5 text-[12px] text-foreground hover:bg-secondary"
+        >
+          <RefreshCw className="size-3.5" />
+          <span>重新加载</span>
+        </button>
       </div>
     )
   }
 
+  const compactChatHeader = page === 'chat' && (compact || embedded)
+
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      {/* Top Navigation Bar */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-card/65 px-3.5 py-2 sm:h-11 sm:flex-nowrap sm:gap-3 sm:py-0">
-        <div className="order-1 flex min-w-0 items-center gap-2.5">
-          {page === 'chat' ? (
-            <button
-              type="button"
-              onClick={backToBoard}
-              className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
-              title="返回看板"
-              aria-label="返回看板"
-            >
-              <ArrowLeft className="size-4" />
-            </button>
-          ) : null}
-          <span className="text-[13.5px] font-semibold tracking-tight">qin-code</span>
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-secondary/45 px-2 py-0.5 text-[11px] text-muted-foreground">
-            <span
-              className={cn(
-                'inline-block size-1.5 rounded-full',
-                connBadge.tone === 'run'
-                  ? 'bg-[var(--qb-run)]'
-                  : connBadge.tone === 'wait'
-                    ? 'bg-[var(--qb-wait)]'
-                    : 'bg-destructive'
-              )}
-            />
-            <span>{connBadge.text}</span>
-          </span>
-        </div>
-
-        {page === 'board' ? (
-          <div className="order-3 flex w-full min-w-0 items-center gap-2 sm:order-2 sm:w-auto sm:flex-1 sm:justify-center">
-            <div className="relative flex w-full min-w-0 items-center sm:max-w-xs">
-              <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索会话、目录、任务"
-                aria-label="搜索会话"
-                className="h-7 w-full rounded-lg border border-border/70 bg-background/60 pl-8 pr-2.5 text-[12px] text-foreground outline-none placeholder:text-muted-foreground focus:border-primary/60"
+      {/* Top Navigation Bar (collapsed into ChatView's unified 1-row bar on mobile / embedded) */}
+      {!compactChatHeader ? (
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-border/60 bg-card/65 px-2.5 py-1.5 sm:h-11 sm:flex-nowrap sm:gap-3 sm:px-3.5 sm:py-0">
+          <div className="order-1 flex min-w-0 items-center gap-2">
+            {page === 'chat' ? (
+              <button
+                type="button"
+                onClick={backToBoard}
+                className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                title="返回看板"
+                aria-label="返回看板"
+              >
+                <ArrowLeft className="size-4" />
+              </button>
+            ) : null}
+            <span className="text-[13px] font-semibold tracking-tight sm:text-[13.5px]">qin-code</span>
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-secondary/45 px-2 py-0.5 text-[10.5px] text-muted-foreground sm:text-[11px]">
+              <span
+                className={cn(
+                  'inline-block size-1.5 rounded-full',
+                  connBadge.tone === 'run'
+                    ? 'bg-[var(--qb-run)]'
+                    : connBadge.tone === 'wait'
+                      ? 'bg-[var(--qb-wait)]'
+                      : 'bg-destructive'
+                )}
               />
-            </div>
-            <div className="inline-flex rounded-lg border border-border/70 bg-background/50 p-0.5 text-[11.5px]" role="group">
-              <button
-                type="button"
-                aria-pressed={prefs.filter === 'active'}
-                onClick={() => savePrefs({ ...prefs, filter: 'active' })}
-                className={cn(
-                  'rounded-md px-2.5 py-0.5 transition-colors',
-                  prefs.filter === 'active' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'
-                )}
-              >
-                活跃
-              </button>
-              <button
-                type="button"
-                aria-pressed={prefs.filter === 'all'}
-                onClick={() => savePrefs({ ...prefs, filter: 'all' })}
-                className={cn(
-                  'rounded-md px-2.5 py-0.5 transition-colors',
-                  prefs.filter === 'all' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'
-                )}
-              >
-                全部
-              </button>
-            </div>
+              <span>{connBadge.text}</span>
+            </span>
           </div>
-        ) : (
-          <div className="order-3 hidden flex-1 sm:block" />
-        )}
 
-        <div className="order-2 flex shrink-0 items-center gap-2 sm:order-3">
-          {lastRefresh ? (
-            <span className="hidden text-[11px] text-muted-foreground sm:inline">{relTime(lastRefresh)}</span>
+          {page === 'board' ? (
+            <div className="order-3 flex w-full min-w-0 items-center gap-1.5 sm:order-2 sm:w-auto sm:flex-1 sm:justify-center sm:gap-2">
+              <div className="relative flex w-full min-w-0 items-center sm:max-w-xs">
+                <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
+                <input
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜索会话、目录、任务"
+                  aria-label="搜索会话"
+                  className="h-7 w-full rounded-lg border border-border/70 bg-background/60 pl-8 pr-2.5 text-[12px] text-foreground outline-none placeholder:text-muted-foreground focus:border-primary/60"
+                />
+              </div>
+              <div className="inline-flex shrink-0 rounded-lg border border-border/70 bg-background/50 p-0.5 text-[11.5px]" role="group">
+                <button
+                  type="button"
+                  aria-pressed={prefs.filter === 'active'}
+                  onClick={() => savePrefs({ ...prefs, filter: 'active' })}
+                  className={cn(
+                    'rounded-md px-2 py-0.5 transition-colors sm:px-2.5',
+                    prefs.filter === 'active' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  活跃
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={prefs.filter === 'all'}
+                  onClick={() => savePrefs({ ...prefs, filter: 'all' })}
+                  className={cn(
+                    'rounded-md px-2 py-0.5 transition-colors sm:px-2.5',
+                    prefs.filter === 'all' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  全部
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="order-3 hidden flex-1 sm:block" />
+          )}
+
+          {!embedded ? (
+            <div className="order-2 flex shrink-0 items-center gap-2 sm:order-3">
+              {lastRefresh ? (
+                <span className="hidden text-[11px] text-muted-foreground sm:inline">{relTime(lastRefresh)}</span>
+              ) : null}
+              <button
+                type="button"
+                onClick={handleRefresh}
+                className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                title="刷新"
+                aria-label="刷新"
+              >
+                <RefreshCw className="size-3.5" />
+              </button>
+            </div>
           ) : null}
-          <button
-            type="button"
-            onClick={handleRefresh}
-            className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
-            title="刷新"
-            aria-label="刷新"
-          >
-            <RefreshCw className="size-3.5" />
-          </button>
-        </div>
-      </header>
+        </header>
+      ) : null}
 
       {/* Main Content */}
       {page === 'board' || !activeSession ? (
@@ -1345,68 +1425,78 @@ export function App() {
           onRetry={handleRefresh}
         />
       ) : (
-        <ChatView
-          meta={activeSession}
-          chatState={chatState}
-          linkState={linkState}
-          linkError={linkError}
-          models={mergedModels}
-          routes={mergedRoutes}
-          permissionMode={activePermissionMode}
-          skills={slashCatalog.skills}
-          commands={slashCatalog.commands}
-          todos={todos}
-          todoError={todoError}
-          todoOpen={prefs.todoOpen}
-          panelTab={prefs.panelTab}
-          panelWidth={prefs.panelWidth}
-          chatWidth={prefs.chatWidth}
-          filesApi={filesApi}
-          fsRev={fsRev}
-          bookmarks={bookmarksBySession[activeSession.session_id] || []}
-          onToggleBookmark={handleToggleBookmark}
-          onRemoveBookmark={handleRemoveBookmark}
-          parentSession={parentSession}
-          onToggleTodo={() => savePrefs({ ...prefs, todoOpen: !prefs.todoOpen })}
-          onPanelTab={(panelTab) => savePrefs({ ...prefsRef.current, panelTab, todoOpen: true })}
-          onPanelWidth={(w) => savePrefs({ ...prefsRef.current, panelWidth: clampPanelWidth(w) })}
-          onChatWidth={(chatWidth) => savePrefs({ ...prefsRef.current, chatWidth })}
-          onReferencePath={(path) => appendDraft(`\`${path}\` `)}
-          onOpenParent={openSession}
-          onOpenCommanderSettings={() => {
-            void refreshCatalogModels()
-            setSettingsOpen(true)
-          }}
-          onSend={(payload) => void handleSend(payload)}
-          onStop={() => void handleStop()}
-          onCancelSoftInterrupts={() => void handleCancelSoftInterrupts()}
-          onRewind={(idx, txt) => void handleRewind(idx, txt)}
-          onUndoRewind={() => void handleUndoRewind()}
-          onNotice={notify}
-          canUndoRewind={canUndoRewind}
-          externalDraft={composerDraft}
-          onRespondPermission={(reqId, dec) => void handleRespondPermission(reqId, dec)}
-          onRespondAsk={(reqId, answers, cancelled) => void handleRespondAsk(reqId, answers, cancelled)}
-          onSelectModel={(m) => void handleSelectModel(m)}
-          onSelectEffort={(eff) => void handleSelectEffort(eff)}
-          onTogglePermission={(mode) => void handleTogglePermission(mode)}
-          onCompact={() => void handleCompact()}
-          onClear={() => void handleClear()}
-          onRename={() => void handleRename()}
-        />
+        <React.Suspense fallback={<ChatLoadingSkeleton onBack={backToBoard} />}>
+          <ChatView
+            meta={activeSession}
+            chatState={chatState}
+            linkState={linkState}
+            linkError={linkError}
+            compactHeader={compactChatHeader}
+            connTone={connBadge.tone}
+            connLabel={connBadge.text}
+            onBack={backToBoard}
+            models={mergedModels}
+            routes={mergedRoutes}
+            permissionMode={activePermissionMode}
+            skills={slashCatalog.skills}
+            commands={slashCatalog.commands}
+            todos={todos}
+            todoError={todoError}
+            todoOpen={prefs.todoOpen}
+            panelTab={prefs.panelTab}
+            panelWidth={prefs.panelWidth}
+            chatWidth={prefs.chatWidth}
+            filesApi={filesApi}
+            fsRev={fsRev}
+            bookmarks={bookmarksBySession[activeSession.session_id] || []}
+            onToggleBookmark={handleToggleBookmark}
+            onRemoveBookmark={handleRemoveBookmark}
+            parentSession={parentSession}
+            onToggleTodo={() => savePrefs({ ...prefs, todoOpen: !prefs.todoOpen })}
+            onPanelTab={(panelTab) => savePrefs({ ...prefsRef.current, panelTab, todoOpen: true })}
+            onPanelWidth={(w) => savePrefs({ ...prefsRef.current, panelWidth: clampPanelWidth(w) })}
+            onChatWidth={(chatWidth) => savePrefs({ ...prefsRef.current, chatWidth })}
+            onReferencePath={(path) => appendDraft(`\`${path}\` `)}
+            onOpenParent={openSession}
+            onOpenCommanderSettings={() => {
+              void refreshCatalogModels()
+              setSettingsOpen(true)
+            }}
+            onSend={(payload) => void handleSend(payload)}
+            onStop={() => void handleStop()}
+            onCancelSoftInterrupts={() => void handleCancelSoftInterrupts()}
+            onRewind={(idx, txt) => void handleRewind(idx, txt)}
+            onUndoRewind={() => void handleUndoRewind()}
+            onNotice={notify}
+            canUndoRewind={canUndoRewind}
+            externalDraft={composerDraft}
+            onRespondPermission={(reqId, dec) => void handleRespondPermission(reqId, dec)}
+            onRespondAsk={(reqId, answers, cancelled) => void handleRespondAsk(reqId, answers, cancelled)}
+            onSelectModel={(m) => void handleSelectModel(m)}
+            onSelectEffort={(eff) => void handleSelectEffort(eff)}
+            onTogglePermission={(mode) => void handleTogglePermission(mode)}
+            onCompact={() => void handleCompact()}
+            onClear={() => void handleClear()}
+            onRename={() => void handleRename()}
+          />
+        </React.Suspense>
       )}
 
-      {/* Commander Settings Modal */}
-      <CommanderSettingsDialog
-        open={settingsOpen}
-        onOpenChange={setSettingsOpen}
-        config={prefs.commander}
-        models={mergedModels}
-        routes={mergedRoutes}
-        hasLiveCommander={!!(boardModel?.commander?.root.live || (activeSession && isCommander(activeSession)))}
-        activeProjectPath={projectPath}
-        onSave={handleSaveCommanderConfig}
-      />
+      {/* Commander Settings Modal (lazy-loaded on first open) */}
+      {settingsOpen ? (
+        <React.Suspense fallback={null}>
+          <CommanderSettingsDialog
+            open={settingsOpen}
+            onOpenChange={setSettingsOpen}
+            config={prefs.commander}
+            models={mergedModels}
+            routes={mergedRoutes}
+            hasLiveCommander={!!(boardModel?.commander?.root.live || (activeSession && isCommander(activeSession)))}
+            activeProjectPath={projectPath}
+            onSave={handleSaveCommanderConfig}
+          />
+        </React.Suspense>
+      ) : null}
 
       {/* Toast */}
       {toastMsg ? (

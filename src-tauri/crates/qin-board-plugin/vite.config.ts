@@ -24,11 +24,30 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
     target: 'es2022',
-    rollupOptions: {
+    rolldownOptions: {
       output: {
         entryFileNames: 'assets/[name]-[hash].js',
         chunkFileNames: 'assets/[name]-[hash].js',
-        assetFileNames: 'assets/[name]-[hash][extname]'
+        assetFileNames: 'assets/[name]-[hash][extname]',
+        codeSplitting: {
+          groups: [
+            {
+              name: 'react-vendor',
+              test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
+              priority: 20
+            },
+            {
+              name: 'markdown-vendor',
+              test: /node_modules[\\/](?:streamdown|micromark|mdast|hast|remark|rehype|unist|vfile|katex|shiki)[\\/]/,
+              priority: 15
+            },
+            {
+              name: 'radix-vendor',
+              test: /node_modules[\\/]@radix-ui[\\/]/,
+              priority: 10
+            }
+          ]
+        }
       }
     }
   }

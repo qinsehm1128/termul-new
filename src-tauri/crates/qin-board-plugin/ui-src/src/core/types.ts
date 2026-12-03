@@ -88,6 +88,9 @@ export interface CommanderConfig {
 
 export type PanelTab = 'outline' | 'bookmarks' | 'todo' | 'files' | 'changes'
 
+export const PANEL_MIN_WIDTH = 240
+export const PANEL_MAX_WIDTH = 760
+
 export interface BoardPrefs {
   dir: string | null
   filter: 'active' | 'all'

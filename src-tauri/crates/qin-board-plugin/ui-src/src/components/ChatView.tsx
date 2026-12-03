@@ -1,6 +1,8 @@
+import * as Popover from '@radix-ui/react-popover'
 import {
   Activity,
   ArrowDown,
+  ArrowLeft,
   Bookmark,
   Check,
   ChevronDown,
@@ -13,6 +15,7 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  MoreHorizontal,
   MoveHorizontal,
   PanelRight,
   RotateCcw,
@@ -120,6 +123,10 @@ export function ChatView({
   chatState,
   linkState,
   linkError,
+  compactHeader = false,
+  connTone,
+  connLabel,
+  onBack,
   models,
   routes,
   permissionMode,
@@ -165,6 +172,10 @@ export function ChatView({
   chatState: ChatState
   linkState: 'idle' | 'attaching' | 'ready' | 'error'
   linkError: string | null
+  compactHeader?: boolean
+  connTone?: string
+  connLabel?: string
+  onBack?: () => void
   models: string[]
   routes: ModelRouteInfo[]
   permissionMode: PermissionMode
@@ -214,6 +225,7 @@ export function ChatView({
   // Live width while dragging; persisted only on release to avoid a storage write per frame.
   const [dragWidth, setDragWidth] = useState<number | null>(null)
   const [copiedAll, setCopiedAll] = useState(false)
+  const [headerMoreOpen, setHeaderMoreOpen] = useState(false)
 
   // Pagination window (default recent 300 entries; load older upward without scroll jump)
   const [windowStart, setWindowStart] = useState<number | null>(null)
@@ -519,79 +531,70 @@ export function ChatView({
     ? `${chatState.bgTask.label}${chatState.bgTask.summary ? ` · ${chatState.bgTask.summary}` : ''}`
     : chatState.phase || chatState.statusDetail || (chatState.busy ? '正在生成…' : null)
 
+  const copyTranscript = useCallback(() => {
+    const md = transcriptMarkdown(title, chatState.items)
+    void navigator.clipboard
+      ?.writeText(md)
+      .then(() => {
+        setCopiedAll(true)
+        window.setTimeout(() => setCopiedAll(false), 1500)
+      })
+      .catch(() => onNotice('复制失败'))
+  }, [title, chatState.items, onNotice])
+
+  const effectiveDotTone = connTone === 'fail' ? 'fail' : connTone === 'wait' ? 'wait' : info.tone
+  const drawerBadgeCount = activeTodoCount + bookmarks.length
+
   return (
     <main className="flex min-h-0 flex-1 overflow-hidden">
       <section className="relative flex min-w-0 flex-1 flex-col">
-        {/* Session Header */}
-        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-card/45 px-4 py-2.5">
-          <div className="flex min-w-0 items-center gap-2">
-            {cmdFlag ? <Sparkles className="size-4 shrink-0 text-primary" /> : null}
-            <h1 className="truncate text-[14px] font-semibold text-foreground" title={`${title}\n${meta.session_id}`}>
+        {/* Session Header: single 44px row on mobile/embedded, full toolbar on desktop */}
+        {compactHeader ? (
+          <header className="flex h-11 shrink-0 flex-nowrap items-center gap-1.5 border-b border-border/60 bg-card/55 px-2">
+            {onBack ? (
+              <button
+                type="button"
+                onClick={onBack}
+                className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                title="返回看板"
+                aria-label="返回看板"
+              >
+                <ArrowLeft className="size-4" />
+              </button>
+            ) : null}
+
+            <span
+              className={cn(
+                'inline-block size-2 shrink-0 rounded-full',
+                effectiveDotTone === 'run'
+                  ? 'bg-[var(--qb-run)] qb-dot-pulse'
+                  : effectiveDotTone === 'wait'
+                    ? 'bg-[var(--qb-wait)]'
+                    : effectiveDotTone === 'done'
+                      ? 'bg-primary/80'
+                      : effectiveDotTone === 'fail'
+                        ? 'bg-destructive'
+                        : 'bg-[var(--qb-idle)]'
+              )}
+              title={connLabel && connTone !== 'run' ? `${connLabel} · ${info.label}` : info.label}
+            />
+
+            <h1
+              className="min-w-0 flex-1 truncate text-[13.5px] font-semibold text-foreground"
+              title={`${title}\n${meta.session_id}`}
+            >
               {title}
             </h1>
-            {isSub ? (
-              <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[10.5px] text-muted-foreground">
-                子代理{meta.role ? ` · ${meta.role}` : ''}
-              </span>
-            ) : cmdFlag ? (
-              <span className="shrink-0 rounded-full bg-primary/15 px-2 py-0.5 text-[10.5px] font-semibold text-primary">
-                主总控
-              </span>
-            ) : isHeadless ? (
-              <span className="shrink-0 rounded-full bg-[color-mix(in_srgb,var(--qb-wait)_15%,transparent)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--qb-wait)]">
-                无头托管
-              </span>
-            ) : null}
+
             {parentSession ? (
               <button
                 type="button"
                 onClick={() => onOpenParent(parentSession)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-primary/10 px-2 py-0.5 text-[11px] text-primary hover:bg-primary/20"
+                className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-primary hover:bg-primary/15"
+                title="返回父会话"
+                aria-label="返回父会话"
               >
-                <CornerUpLeft className="size-3" />
-                <span>返回父会话</span>
-              </button>
-            ) : null}
-          </div>
-
-          <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
-              <span
-                className={cn(
-                  'inline-block size-2 rounded-full',
-                  info.tone === 'run'
-                    ? 'bg-[var(--qb-run)] qb-dot-pulse'
-                    : info.tone === 'wait'
-                      ? 'bg-[var(--qb-wait)]'
-                      : info.tone === 'done'
-                        ? 'bg-primary/80'
-                        : info.tone === 'fail'
-                          ? 'bg-destructive'
-                          : 'bg-[var(--qb-idle)]'
-                )}
-              />
-              <span>{info.label}</span>
-            </span>
-
-            {meta.working_dir ? (
-              <span
-                className="hidden max-w-[160px] items-center gap-1 truncate rounded-md bg-secondary/60 px-2 py-0.5 font-mono text-[11px] text-muted-foreground sm:inline-flex"
-                title={meta.working_dir}
-              >
-                <Folder className="size-3 shrink-0" />
-                <span className="truncate">{basename(meta.working_dir)}</span>
-              </span>
-            ) : null}
-
-            {cmdFlag ? (
-              <button
-                type="button"
-                onClick={onOpenCommanderSettings}
-                className="inline-flex h-7 items-center gap-1 rounded-lg border border-border/70 bg-secondary/50 px-2 text-[11.5px] text-foreground hover:bg-secondary"
-                title="主总控默认配置"
-              >
-                <Settings2 className="size-3.5 text-primary" />
-                <span>总控配置</span>
+                <CornerUpLeft className="size-3.5" />
               </button>
             ) : null}
 
@@ -599,109 +602,293 @@ export function ChatView({
               type="button"
               onClick={() => (searchOpen ? closeSearch() : openSearch())}
               className={cn(
-                'inline-flex size-7 items-center justify-center rounded-lg transition-colors',
+                'inline-flex size-8 shrink-0 items-center justify-center rounded-lg transition-colors',
                 searchOpen
                   ? 'bg-primary/15 text-primary'
                   : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
               )}
-              title="搜索消息 (⌘F)"
+              title="搜索消息"
               aria-label="搜索消息"
               aria-pressed={searchOpen}
             >
-              <Search className="size-3.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => toggleSideTab('outline')}
-              className={cn(
-                'inline-flex h-7 items-center gap-1 rounded-lg px-1.5 text-[11.5px] transition-colors',
-                todoOpen && panelTab === 'outline'
-                  ? 'bg-primary/15 text-primary'
-                  : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
-              )}
-              title="发送节点大纲"
-              aria-label="发送节点大纲"
-              aria-pressed={todoOpen && panelTab === 'outline'}
-            >
-              <ListTree className="size-3.5" />
-              {sendNodes.length > 0 ? <span className="hidden font-mono text-[10.5px] sm:inline">{sendNodes.length}</span> : null}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => toggleSideTab('bookmarks')}
-              className={cn(
-                'inline-flex h-7 items-center gap-1 rounded-lg px-1.5 text-[11.5px] transition-colors',
-                todoOpen && panelTab === 'bookmarks'
-                  ? 'bg-primary/15 text-primary'
-                  : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
-              )}
-              title="已标记消息"
-              aria-label="已标记消息"
-              aria-pressed={todoOpen && panelTab === 'bookmarks'}
-            >
-              <Bookmark className={cn('size-3.5', bookmarks.length > 0 && 'fill-current text-primary')} />
-              {bookmarks.length > 0 ? <span className="font-mono text-[10.5px] text-primary">{bookmarks.length}</span> : null}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onChatWidth(NEXT_WIDTH[chatWidth] || 'normal')}
-              className="hidden size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground md:inline-flex"
-              title={`对话宽度：${WIDTH_LABEL[chatWidth]}（点击切换）`}
-              aria-label={`对话宽度：${WIDTH_LABEL[chatWidth]}`}
-            >
-              {chatWidth === 'full' ? (
-                <Minimize2 className="size-3.5" />
-              ) : chatWidth === 'wide' ? (
-                <Maximize2 className="size-3.5" />
-              ) : (
-                <MoveHorizontal className="size-3.5" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                const md = transcriptMarkdown(title, chatState.items)
-                void navigator.clipboard
-                  ?.writeText(md)
-                  .then(() => {
-                    setCopiedAll(true)
-                    window.setTimeout(() => setCopiedAll(false), 1500)
-                  })
-                  .catch(() => onNotice('复制失败'))
-              }}
-              className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
-              title="复制整段对话（Markdown）"
-              aria-label="复制整段对话"
-            >
-              {copiedAll ? <Check className="size-3.5 text-[var(--qb-run)]" /> : <ClipboardCopy className="size-3.5" />}
+              <Search className="size-4" />
             </button>
 
             <button
               type="button"
               onClick={onToggleTodo}
               className={cn(
-                'inline-flex h-7 items-center gap-1.5 rounded-lg border px-2 text-[11.5px] transition-colors',
+                'relative inline-flex size-8 shrink-0 items-center justify-center rounded-lg transition-colors',
                 todoOpen
-                  ? 'border-primary/40 bg-primary/12 text-primary'
-                  : 'border-border/70 bg-secondary/40 text-muted-foreground hover:text-foreground'
+                  ? 'bg-primary/15 text-primary'
+                  : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
               )}
               aria-expanded={todoOpen}
               title="侧栏：大纲 / 标记 / Todo / 文件 / 变更"
+              aria-label="侧栏"
             >
-              <PanelRight className="size-3.5" />
-              <span>侧栏</span>
-              {activeTodoCount > 0 ? (
-                <span className="rounded-full bg-primary/20 px-1.5 text-[10px] font-mono text-primary">
-                  {activeTodoCount}
+              <PanelRight className="size-4" />
+              {drawerBadgeCount > 0 ? (
+                <span className="absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-primary px-0.5 font-mono text-[9px] font-semibold text-primary-foreground">
+                  {drawerBadgeCount > 99 ? '99' : drawerBadgeCount}
                 </span>
               ) : null}
             </button>
-          </div>
-        </header>
+
+            <Popover.Root open={headerMoreOpen} onOpenChange={setHeaderMoreOpen}>
+              <Popover.Trigger asChild>
+                <button
+                  type="button"
+                  className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                  title="更多操作"
+                  aria-label="更多操作"
+                >
+                  <MoreHorizontal className="size-4" />
+                </button>
+              </Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Content
+                  side="bottom"
+                  align="end"
+                  sideOffset={6}
+                  className="z-50 w-44 rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-xl"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHeaderMoreOpen(false)
+                      onPanelTab('outline')
+                    }}
+                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] hover:bg-secondary"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <ListTree className="size-3.5 text-muted-foreground" />
+                      <span>发送大纲</span>
+                    </span>
+                    {sendNodes.length > 0 ? (
+                      <span className="font-mono text-[10.5px] text-muted-foreground">{sendNodes.length}</span>
+                    ) : null}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHeaderMoreOpen(false)
+                      onPanelTab('bookmarks')
+                    }}
+                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] hover:bg-secondary"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Bookmark className={cn('size-3.5', bookmarks.length > 0 ? 'fill-current text-primary' : 'text-muted-foreground')} />
+                      <span>已标记消息</span>
+                    </span>
+                    {bookmarks.length > 0 ? (
+                      <span className="font-mono text-[10.5px] text-primary">{bookmarks.length}</span>
+                    ) : null}
+                  </button>
+                  {cmdFlag ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHeaderMoreOpen(false)
+                        onOpenCommanderSettings()
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] hover:bg-secondary"
+                    >
+                      <Settings2 className="size-3.5 text-primary" />
+                      <span>总控配置</span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHeaderMoreOpen(false)
+                      copyTranscript()
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] hover:bg-secondary"
+                  >
+                    {copiedAll ? (
+                      <Check className="size-3.5 text-[var(--qb-run)]" />
+                    ) : (
+                      <ClipboardCopy className="size-3.5 text-muted-foreground" />
+                    )}
+                    <span>{copiedAll ? '已复制对话' : '复制对话'}</span>
+                  </button>
+                </Popover.Content>
+              </Popover.Portal>
+            </Popover.Root>
+          </header>
+        ) : (
+          <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-card/45 px-4 py-2.5">
+            <div className="flex min-w-0 items-center gap-2">
+              {cmdFlag ? <Sparkles className="size-4 shrink-0 text-primary" /> : null}
+              <h1 className="truncate text-[14px] font-semibold text-foreground" title={`${title}\n${meta.session_id}`}>
+                {title}
+              </h1>
+              {isSub ? (
+                <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[10.5px] text-muted-foreground">
+                  子代理{meta.role ? ` · ${meta.role}` : ''}
+                </span>
+              ) : cmdFlag ? (
+                <span className="shrink-0 rounded-full bg-primary/15 px-2 py-0.5 text-[10.5px] font-semibold text-primary">
+                  主总控
+                </span>
+              ) : isHeadless ? (
+                <span className="shrink-0 rounded-full bg-[color-mix(in_srgb,var(--qb-wait)_15%,transparent)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--qb-wait)]">
+                  无头托管
+                </span>
+              ) : null}
+              {parentSession ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenParent(parentSession)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md bg-primary/10 px-2 py-0.5 text-[11px] text-primary hover:bg-primary/20"
+                >
+                  <CornerUpLeft className="size-3" />
+                  <span>返回父会话</span>
+                </button>
+              ) : null}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+                <span
+                  className={cn(
+                    'inline-block size-2 rounded-full',
+                    info.tone === 'run'
+                      ? 'bg-[var(--qb-run)] qb-dot-pulse'
+                      : info.tone === 'wait'
+                        ? 'bg-[var(--qb-wait)]'
+                        : info.tone === 'done'
+                          ? 'bg-primary/80'
+                          : info.tone === 'fail'
+                            ? 'bg-destructive'
+                            : 'bg-[var(--qb-idle)]'
+                  )}
+                />
+                <span>{info.label}</span>
+              </span>
+
+              {meta.working_dir ? (
+                <span
+                  className="hidden max-w-[160px] items-center gap-1 truncate rounded-md bg-secondary/60 px-2 py-0.5 font-mono text-[11px] text-muted-foreground sm:inline-flex"
+                  title={meta.working_dir}
+                >
+                  <Folder className="size-3 shrink-0" />
+                  <span className="truncate">{basename(meta.working_dir)}</span>
+                </span>
+              ) : null}
+
+              {cmdFlag ? (
+                <button
+                  type="button"
+                  onClick={onOpenCommanderSettings}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-border/70 bg-secondary/50 px-2 text-[11.5px] text-foreground hover:bg-secondary"
+                  title="主总控默认配置"
+                >
+                  <Settings2 className="size-3.5 text-primary" />
+                  <span>总控配置</span>
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                onClick={() => (searchOpen ? closeSearch() : openSearch())}
+                className={cn(
+                  'inline-flex size-7 items-center justify-center rounded-lg transition-colors',
+                  searchOpen
+                    ? 'bg-primary/15 text-primary'
+                    : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
+                )}
+                title="搜索消息 (⌘F)"
+                aria-label="搜索消息"
+                aria-pressed={searchOpen}
+              >
+                <Search className="size-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => toggleSideTab('outline')}
+                className={cn(
+                  'inline-flex h-7 items-center gap-1 rounded-lg px-1.5 text-[11.5px] transition-colors',
+                  todoOpen && panelTab === 'outline'
+                    ? 'bg-primary/15 text-primary'
+                    : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
+                )}
+                title="发送节点大纲"
+                aria-label="发送节点大纲"
+                aria-pressed={todoOpen && panelTab === 'outline'}
+              >
+                <ListTree className="size-3.5" />
+                {sendNodes.length > 0 ? <span className="hidden font-mono text-[10.5px] sm:inline">{sendNodes.length}</span> : null}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => toggleSideTab('bookmarks')}
+                className={cn(
+                  'inline-flex h-7 items-center gap-1 rounded-lg px-1.5 text-[11.5px] transition-colors',
+                  todoOpen && panelTab === 'bookmarks'
+                    ? 'bg-primary/15 text-primary'
+                    : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
+                )}
+                title="已标记消息"
+                aria-label="已标记消息"
+                aria-pressed={todoOpen && panelTab === 'bookmarks'}
+              >
+                <Bookmark className={cn('size-3.5', bookmarks.length > 0 && 'fill-current text-primary')} />
+                {bookmarks.length > 0 ? <span className="font-mono text-[10.5px] text-primary">{bookmarks.length}</span> : null}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onChatWidth(NEXT_WIDTH[chatWidth] || 'normal')}
+                className="hidden size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground md:inline-flex"
+                title={`对话宽度：${WIDTH_LABEL[chatWidth]}（点击切换）`}
+                aria-label={`对话宽度：${WIDTH_LABEL[chatWidth]}`}
+              >
+                {chatWidth === 'full' ? (
+                  <Minimize2 className="size-3.5" />
+                ) : chatWidth === 'wide' ? (
+                  <Maximize2 className="size-3.5" />
+                ) : (
+                  <MoveHorizontal className="size-3.5" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={copyTranscript}
+                className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                title="复制整段对话（Markdown）"
+                aria-label="复制整段对话"
+              >
+                {copiedAll ? <Check className="size-3.5 text-[var(--qb-run)]" /> : <ClipboardCopy className="size-3.5" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleTodo}
+                className={cn(
+                  'inline-flex h-7 items-center gap-1.5 rounded-lg border px-2 text-[11.5px] transition-colors',
+                  todoOpen
+                    ? 'border-primary/40 bg-primary/12 text-primary'
+                    : 'border-border/70 bg-secondary/40 text-muted-foreground hover:text-foreground'
+                )}
+                aria-expanded={todoOpen}
+                title="侧栏：大纲 / 标记 / Todo / 文件 / 变更"
+              >
+                <PanelRight className="size-3.5" />
+                <span>侧栏</span>
+                {activeTodoCount > 0 ? (
+                  <span className="rounded-full bg-primary/20 px-1.5 text-[10px] font-mono text-primary">
+                    {activeTodoCount}
+                  </span>
+                ) : null}
+              </button>
+            </div>
+          </header>
+        )}
 
         {/* In-session Message Search Bar */}
         {searchOpen ? (
@@ -928,9 +1115,16 @@ export function ChatView({
         ) : null}
 
         {/* Transcript Stream */}
-        <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
+        <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3 sm:px-4 sm:py-5">
           <FileLinkContext.Provider value={root && filesApi ? openFileRef : null}>
-          <div className={cn('mx-auto flex flex-col gap-3.5', columnClass)}>
+          <div className={cn('mx-auto flex flex-col gap-3 sm:gap-3.5', columnClass)}>
+            {displayEntries.length === 0 && linkState === 'attaching' ? (
+              <div className="space-y-3 py-4" aria-busy="true" aria-label="正在加载历史消息">
+                <div className="ml-auto h-9 w-2/3 animate-pulse rounded-2xl bg-secondary/60" />
+                <div className="h-20 w-4/5 animate-pulse rounded-2xl bg-card/70" />
+                <div className="ml-auto h-8 w-1/2 animate-pulse rounded-2xl bg-secondary/60" />
+              </div>
+            ) : null}
             {effectiveStart > 0 ? (
               <div className="flex justify-center pb-1">
                 <button
@@ -1021,7 +1215,7 @@ export function ChatView({
           <button
             type="button"
             onClick={scrollToBottom}
-            className="absolute bottom-28 right-6 z-20 inline-flex items-center gap-1 rounded-full border border-border bg-popover/95 px-3 py-1.5 text-[11.5px] text-foreground shadow-lg transition-transform hover:scale-[1.02]"
+            className="absolute bottom-16 right-4 z-20 inline-flex items-center gap-1 rounded-full border border-border bg-popover/95 px-3 py-1.5 text-[11.5px] text-foreground shadow-lg transition-transform hover:scale-[1.02] sm:bottom-28 sm:right-6"
           >
             <ArrowDown className="size-3.5 text-primary" />
             <span>最新消息</span>

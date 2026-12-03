@@ -6,6 +6,7 @@ import {
   MoreHorizontal,
   Paperclip,
   Pencil,
+  Plus,
   Settings2,
   Slash,
   Square,
@@ -136,6 +137,7 @@ export function PromptComposer({
   const [slashDismissed, setSlashDismissed] = useState(false)
   const [slashIdx, setSlashIdx] = useState(0)
   const [moreOpen, setMoreOpen] = useState(false)
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const lastDraftSeqRef = useRef<number>(0)
@@ -429,7 +431,7 @@ export function PromptComposer({
   let cursor = 0
 
   return (
-    <footer className="shrink-0 border-t border-border/60 bg-background/90 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-sm">
+    <footer className="shrink-0 border-t border-border/60 bg-background/90 px-2 pt-1.5 pb-[max(0.45rem,env(safe-area-inset-bottom))] backdrop-blur-sm sm:px-4 sm:pt-3 sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
       <div className={cn('relative mx-auto', columnClass)}>
         {flatEntries.length > 0 ? (
           <div
@@ -537,7 +539,145 @@ export function PromptComposer({
             </div>
           ) : null}
 
-          <div className="px-3.5 pt-2.5 pb-1.5">
+          {pendingSoftCount > 0 && onCancelSoftInterrupts ? (
+            <div className="flex items-center justify-between gap-2 border-b border-border/40 px-2.5 py-1 text-[11px] text-primary sm:hidden">
+              <span>排队插队中（{pendingSoftCount}）</span>
+              <button
+                type="button"
+                onClick={onCancelSoftInterrupts}
+                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-destructive hover:bg-destructive/10"
+              >
+                <X className="size-3" />
+                <span>撤回</span>
+              </button>
+            </div>
+          ) : null}
+
+          {/* Mobile: compact 1-row input (left '+' popover + textarea + right icon send/stop). Desktop: textarea above full toolbar. */}
+          <div className="flex items-end gap-1.5 px-2 py-1.5 sm:block sm:px-3.5 sm:pt-2.5 sm:pb-1.5">
+            <Popover.Root open={mobileToolsOpen} onOpenChange={setMobileToolsOpen}>
+              <Popover.Trigger asChild>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  className={cn(
+                    'inline-flex size-8 shrink-0 items-center justify-center rounded-xl border border-border/70 bg-secondary/45 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-40 sm:hidden',
+                    mobileToolsOpen && 'border-primary/50 bg-primary/15 text-primary'
+                  )}
+                  title="附件、模型与会话选项"
+                  aria-label="附件、模型与会话选项"
+                >
+                  <Plus className={cn('size-4 transition-transform', mobileToolsOpen && 'rotate-45')} />
+                </button>
+              </Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Content
+                  side="top"
+                  align="start"
+                  sideOffset={8}
+                  className="z-50 w-[min(92vw,320px)] space-y-2.5 rounded-2xl border border-border bg-popover p-2.5 text-popover-foreground shadow-2xl"
+                >
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => {
+                        setMobileToolsOpen(false)
+                        fileInputRef.current?.click()
+                      }}
+                      className="flex items-center justify-center gap-1.5 rounded-xl border border-border/70 bg-secondary/45 px-2.5 py-2 text-[12px] text-foreground hover:bg-secondary disabled:opacity-40"
+                    >
+                      <Paperclip className="size-3.5 text-primary" />
+                      <span>图片 / 文件</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => {
+                        setMobileToolsOpen(false)
+                        setText((prev) => (prev.startsWith('/') ? '' : `/${prev}`))
+                        setSlashDismissed(false)
+                        textareaRef.current?.focus()
+                      }}
+                      className="flex items-center justify-center gap-1.5 rounded-xl border border-border/70 bg-secondary/45 px-2.5 py-2 text-[12px] text-foreground hover:bg-secondary disabled:opacity-40"
+                    >
+                      <Slash className="size-3.5 text-primary" />
+                      <span>命令 / 技能</span>
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2">
+                    <ModelPicker
+                      models={models}
+                      routes={routes}
+                      current={currentModel}
+                      disabled={disabled}
+                      onSelect={(m) => {
+                        if (m) onSelectModel(m)
+                      }}
+                    />
+                    <EffortPicker current={currentEffort} disabled={disabled} onSelect={onSelectEffort} />
+                    <PermissionToggle mode={permissionMode} disabled={disabled} onToggle={onTogglePermission} />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1 border-t border-border/50 pt-2">
+                    {isCommander && onOpenCommanderSettings ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMobileToolsOpen(false)
+                          onOpenCommanderSettings()
+                        }}
+                        className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12px] hover:bg-secondary"
+                      >
+                        <Settings2 className="size-3.5 text-primary" />
+                        <span>总控配置</span>
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileToolsOpen(false)
+                        onCompact()
+                      }}
+                      className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12px] hover:bg-secondary"
+                    >
+                      <Minimize2 className="size-3.5 text-muted-foreground" />
+                      <span>压缩上下文</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileToolsOpen(false)
+                        onRename()
+                      }}
+                      className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12px] hover:bg-secondary"
+                    >
+                      <Pencil className="size-3.5 text-muted-foreground" />
+                      <span>重命名</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileToolsOpen(false)
+                        onClear()
+                      }}
+                      className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12px] text-destructive hover:bg-destructive/10"
+                    >
+                      <Trash2 className="size-3.5" />
+                      <span>清空对话</span>
+                    </button>
+                  </div>
+
+                  {usage && (usage.input > 0 || usage.output > 0) ? (
+                    <div className="border-t border-border/50 pt-1.5 text-right font-mono text-[10.5px] text-muted-foreground">
+                      {formatTokens(usage.input)}↑ {formatTokens(usage.output)}↓
+                    </div>
+                  ) : null}
+                </Popover.Content>
+              </Popover.Portal>
+            </Popover.Root>
+
             <textarea
               ref={textareaRef}
               rows={1}
@@ -549,19 +689,51 @@ export function PromptComposer({
                 setSlashDismissed(false)
               }}
               onKeyDown={onKeyDown}
-              placeholder={
-                busy
-                  ? '输入消息：Enter 插队 · Alt+Enter 立即打断'
-                  : isCommander
-                    ? '向主总控下达任务，可粘贴图片或拖入文件，/ 呼出命令…'
-                    : '输入消息，可粘贴图片或拖入文件，/ 切换模型与技能…'
-              }
+              placeholder={busy ? '输入插队消息…' : isCommander ? '向主总控下达任务…' : '输入消息…'}
               aria-label="消息输入框"
-              className="max-h-44 min-h-[26px] w-full resize-none bg-transparent text-[13.5px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-50"
+              className="max-h-28 min-h-[28px] min-w-0 flex-1 resize-none bg-transparent py-1 text-[14px] leading-snug text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-50 sm:max-h-44 sm:min-h-[26px] sm:w-full sm:py-0 sm:text-[13.5px] sm:leading-relaxed"
             />
+
+            <div className="flex shrink-0 items-center gap-1 sm:hidden">
+              {busy ? (
+                <button
+                  type="button"
+                  onClick={onStop}
+                  className="inline-flex size-8 items-center justify-center rounded-xl bg-destructive/15 text-destructive transition-colors hover:bg-destructive/25"
+                  title="停止当前生成"
+                  aria-label="停止当前生成"
+                >
+                  <Square className="size-3.5 fill-current" />
+                </button>
+              ) : null}
+
+              {busy && hasContent ? (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => submitWithMode('urgent')}
+                  className="inline-flex size-8 items-center justify-center rounded-xl border border-[color-mix(in_srgb,var(--qb-wait)_50%,transparent)] bg-[color-mix(in_srgb,var(--qb-wait)_16%,transparent)] text-[var(--qb-wait)] disabled:opacity-35"
+                  title="立即打断"
+                  aria-label="立即打断"
+                >
+                  <Zap className="size-3.5" />
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                disabled={disabled || !hasContent}
+                onClick={() => submitWithMode()}
+                className="inline-flex size-8 items-center justify-center rounded-xl bg-primary text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-35"
+                title={busy ? '排队插队' : '发送'}
+                aria-label={busy ? '排队插队' : '发送'}
+              >
+                <ArrowUp className="size-4" />
+              </button>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/40 px-2.5 py-1.5">
+          <div className="hidden flex-wrap items-center justify-between gap-2 border-t border-border/40 px-2.5 py-1.5 sm:flex">
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"

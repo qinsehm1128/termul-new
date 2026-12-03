@@ -41,10 +41,11 @@ import {
   type SearchHit,
   formatBytes
 } from '@qb/core/files'
-import type { PanelTab, TodoItem } from '@qb/core/types'
+import { PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, type PanelTab, type TodoItem } from '@qb/core/types'
 import { cn, errorMessage } from '@qb/core/utils'
 import { MarkdownRenderer } from './ai/MarkdownRenderer'
 
+export { PANEL_MAX_WIDTH, PANEL_MIN_WIDTH }
 export type { PanelTab }
 
 export interface PreviewTarget {
@@ -52,9 +53,6 @@ export interface PreviewTarget {
   line?: number | null
   mode: 'file' | 'diff'
 }
-
-export const PANEL_MIN_WIDTH = 240
-export const PANEL_MAX_WIDTH = 760
 
 const TODO_ORDER: Record<string, number> = { in_progress: 0, pending: 1, completed: 2, cancelled: 3 }
 

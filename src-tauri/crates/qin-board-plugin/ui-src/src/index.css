@@ -1,4 +1,5 @@
-@import "tailwindcss";
+@import "tailwindcss" source(none);
+@source "./";
 @source "../../../../../node_modules/streamdown/dist/*.js";
 
 @theme inline {
@@ -63,8 +64,8 @@ body,
 #root {
   width: 100%;
   height: 100%;
-  /* Mobile browsers: match the visual viewport and never scroll sideways. */
-  height: 100dvh;
+  /* Mobile browsers: match the visual viewport (and iOS keyboard height) without sideways scroll. */
+  height: var(--qb-vh, 100dvh);
   margin: 0;
   overflow: hidden;
   overflow-x: hidden;

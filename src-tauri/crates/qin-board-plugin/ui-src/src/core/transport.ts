@@ -3,8 +3,10 @@ import type { ConnectionState, SlashCatalogItem } from './types'
 const ENDPOINT_TRIES = 15
 const ENDPOINT_DELAY_MS = 1000
 const BACKOFF_CAP_MS = 10000
-const READY_TIMEOUT_MS = 8000
-const CHAN_OPEN_TIMEOUT_MS = 12000
+const LOCAL_READY_TIMEOUT_MS = 8000
+const REMOTE_READY_TIMEOUT_MS = 18000
+const LOCAL_CHAN_OPEN_TIMEOUT_MS = 12000
+const REMOTE_CHAN_OPEN_TIMEOUT_MS = 22000
 const PING_EVERY_MS = 15000
 const SILENCE_LIMIT_MS = 40000
 /** How long a resume probe waits for any inbound frame before declaring the socket dead. */
@@ -33,6 +35,36 @@ const REMOTE_UI_PREFIX = /^\/plugin-ui\/([^/]+)\/([^/]+)\/([^/]+)/
  *   to the host's same-origin reverse proxy `/plugin-ui-ws/{id}/{gen}/{session}`;
  *   no loopback port or token crosses to the client.
  */
+/** True when the plugin is served over HTTP(S) through the host's remote `/plugin-ui/` proxy. */
+export function isRemoteProxyLocation(locationLike?: LocationLike | null): boolean {
+  if (!locationLike) return false
+  const remote = locationLike.protocol === 'http:' || locationLike.protocol === 'https:'
+  return remote && REMOTE_UI_PREFIX.test(locationLike.pathname)
+}
+
+/**
+ * Returns handshake/channel/probe timeouts tuned for either local loopback or
+ * higher-latency remote tunnels (mobile / se-relay / Tailscale).
+ */
+export function transportTimeouts(locationLike?: LocationLike | null): {
+  readyMs: number
+  chanOpenMs: number
+  fastProbeMs: number
+} {
+  if (isRemoteProxyLocation(locationLike)) {
+    return {
+      readyMs: REMOTE_READY_TIMEOUT_MS,
+      chanOpenMs: REMOTE_CHAN_OPEN_TIMEOUT_MS,
+      fastProbeMs: FAST_PROBE_MS
+    }
+  }
+  return {
+    readyMs: LOCAL_READY_TIMEOUT_MS,
+    chanOpenMs: LOCAL_CHAN_OPEN_TIMEOUT_MS,
+    fastProbeMs: FAST_PROBE_MS
+  }
+}
+
 export function resolveSocketUrl(
   locationLike: LocationLike,
   endpoint: EndpointInfo | null
@@ -212,7 +244,7 @@ export function createTransport(deps: {
    *   reconnect immediately instead of waiting for the periodic ping timeout.
    * - Not open (backoff/connecting/closed): skip the probe and reconnect now.
    */
-  function probeOrReconnect(fastTimeoutMs: number = FAST_PROBE_MS) {
+  function probeOrReconnect(fastTimeoutMs?: number) {
     if (state === 'disposed') return
     if (state !== 'open') {
       cancelFastProbe()
@@ -226,8 +258,11 @@ export function createTransport(deps: {
     const my = gen
     cancelFastProbe()
     if (!rawSend({ op: 'ping' })) return
+    const defaultMs = transportTimeouts(window.location).fastProbeMs
     const timeout =
-      Number.isFinite(fastTimeoutMs) && fastTimeoutMs > 0 ? fastTimeoutMs : FAST_PROBE_MS
+      typeof fastTimeoutMs === 'number' && Number.isFinite(fastTimeoutMs) && fastTimeoutMs > 0
+        ? fastTimeoutMs
+        : defaultMs
     fastProbeTimer = window.setTimeout(() => {
       fastProbeTimer = null
       if (my !== gen || state !== 'open') return
@@ -391,7 +426,7 @@ export function createTransport(deps: {
           // noop
         }
       }
-    }, READY_TIMEOUT_MS)
+    }, transportTimeouts(window.location).readyMs)
     sock.onmessage = (event) => {
       if (my !== gen) return
       lastSeen = Date.now()
@@ -470,7 +505,7 @@ export function createTransport(deps: {
         chans.delete(chan)
         rawSend({ op: 'close', chan })
         entry.waiters.forEach((w) => w.reject(Object.assign(new Error('连接 qin-code 超时'), { code: 'timeout' })))
-      }, CHAN_OPEN_TIMEOUT_MS)
+      }, transportTimeouts(window.location).chanOpenMs)
       if (!rawSend({ op: 'open', chan })) {
         if (entry.timer != null) window.clearTimeout(entry.timer)
         chans.delete(chan)

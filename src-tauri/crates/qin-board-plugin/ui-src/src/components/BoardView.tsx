@@ -447,9 +447,27 @@ export function BoardView({
   )
 
   if (!model) {
+    if (!problem || problem.kind === 'connecting') {
+      return (
+        <main className="flex flex-1 flex-col overflow-auto px-4 py-4 sm:px-6" aria-busy="true" aria-label="正在加载会话看板">
+          <div className="mx-auto w-full max-w-4xl space-y-4">
+            <div className="flex items-center gap-2 text-[12px] text-muted-foreground">
+              <span className="inline-block size-2 rounded-full bg-[var(--qb-wait)] animate-pulse" />
+              <span>{problem?.text || '正在连接看板…'}</span>
+            </div>
+            <div className="h-24 animate-pulse rounded-2xl border border-border/50 bg-card/65" />
+            <div className="space-y-2.5">
+              <div className="h-4 w-28 animate-pulse rounded bg-secondary/60" />
+              <div className="h-20 animate-pulse rounded-xl border border-border/40 bg-card/45" />
+              <div className="h-20 animate-pulse rounded-xl border border-border/40 bg-card/45" />
+            </div>
+          </div>
+        </main>
+      )
+    }
     return (
       <main className="flex flex-1 items-center justify-center overflow-auto p-6">
-        {renderProblem(problem || { kind: 'connecting', text: '连接中…' })}
+        {renderProblem(problem)}
       </main>
     )
   }
