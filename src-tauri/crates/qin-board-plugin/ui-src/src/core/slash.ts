@@ -118,7 +118,8 @@ const STRIPPED_XML_TAGS = [
   'available_teammate_agents',
   'teammate_dispatch_guidelines',
   'teammate_collaboration_guidelines',
-  'teammate_nesting_context'
+  'teammate_nesting_context',
+  'skills_delta'
 ]
 
 function parseBackgroundTaskBlock(trimmed: string): DraftBlock | null {
@@ -312,8 +313,63 @@ function parseProactiveBlock(trimmed: string): DraftBlock | null {
   }
 }
 
+/**
+ * Daemon runtime notices injected into a session as `[tag] text…` (restart recovery,
+ * stall/spin watchdogs, delivery failures, provider failover…). Labels are the card titles.
+ */
+const RUNTIME_NOTICE_LABEL: Record<string, string> = {
+  'restart-recovery': '重启后恢复',
+  'teammate-restart': '子代理重启恢复',
+  'stall-sweep': '停滞巡检',
+  'stall-watchdog': '进度提醒',
+  'spin-watchdog': '空转提醒',
+  'orphan-stop': '孤儿清理',
+  'teammate-delivery-failed': '消息投递失败',
+  'teammate-retarget': '模型回退',
+  'steer-expired': '插话已过期',
+  'mode-advisory': '模式建议',
+  'route-outcome': '路由结果',
+  'jcode-provider-failover': '供应商切换',
+  'wrap-up': '收尾提醒',
+  'window-waiting-input': '窗口等待输入',
+  'bg-started': '后台启动',
+  'bg-progress': '后台进度',
+  'bg-stalled': '后台停滞'
+}
+const RUNTIME_NOTICE_TAGS = Object.keys(RUNTIME_NOTICE_LABEL)
+const RUNTIME_NOTICE_RE = new RegExp(`^\\[(${RUNTIME_NOTICE_TAGS.join('|')})\\][ \\t]*([\\s\\S]*)$`)
+
+/** Boundaries where an injected notice starts inside a user message. */
+const INJECTED_SPLIT_RE = new RegExp(
+  '(?=\\[\\d{4}-\\d{2}-\\d{2}T[\\d:.+\\-Z]+\\]\\s*\\[(?:workspace|teammate):' +
+    '|\\n\\[teammate-complete\\]|\\n\\[window-turn-[a-z_-]+\\]|\\n\\[proactive-(?:p0|digest|ledger)\\]' +
+    `|\\n\\[(?:${RUNTIME_NOTICE_TAGS.join('|')})\\])`
+)
+
+function parseRuntimeNotice(trimmed: string): DraftBlock | null {
+  const m = RUNTIME_NOTICE_RE.exec(trimmed)
+  if (!m) return null
+  const tag = m[1]
+  const body = unfenceUntrusted(m[2]).trim()
+  const first = body.split('\n').find((l) => l.trim()) || ''
+  const reason = /\breason=([\w-]+)/.exec(first)?.[1]
+  const attempt = /\(automatic resume (\d+\/\d+)\)/.exec(first)?.[1]
+  return {
+    kind: 'data',
+    subtype: tag.startsWith('bg-') ? 'background' : tag === 'window-waiting-input' ? 'workspace' : 'runtime',
+    label: RUNTIME_NOTICE_LABEL[tag],
+    summary: oneLine(first.replace(/\s*·\s*reason=[\w-]+/, ''), 82),
+    badge: reason || attempt || '',
+    meta: '',
+    detail: body || tag,
+    open: false
+  }
+}
+
 function parsePeerOrTeammate(segment: string): DraftBlock | null {
   const trimmed = segment.trim()
+  const runtime = parseRuntimeNotice(trimmed)
+  if (runtime) return runtime
   const proactive = parseProactiveBlock(trimmed)
   if (proactive) return proactive
   const win = parseWindowTurnBlock(trimmed)
@@ -410,6 +466,15 @@ export function extractMessageBlocks(role: string, rawText: string): DraftBlock[
 
   if (role === 'user') {
     const out: DraftBlock[] = []
+    // Each chunk may hold the user's own text plus injected notices; split and card them.
+    const pushSegments = (chunk: string) => {
+      const segments = chunk.trim().split(INJECTED_SPLIT_RE)
+      for (const seg of segments) {
+        const clean = seg.trim().replace(USER_TS_PREFIX, '').trim()
+        if (!clean) continue
+        out.push(parsePeerOrTeammate(clean) || { kind: 'user', text: clean, pending: false })
+      }
+    }
     const reqOpen = '<requirement-evidence>'
     const reqClose = '</requirement-evidence>'
     let rest = text
@@ -419,31 +484,14 @@ export function extractMessageBlocks(role: string, rawText: string): DraftBlock[
       if (before.trimEnd().endsWith(REQ_PREAMBLE)) {
         before = before.trimEnd().slice(0, -REQ_PREAMBLE.length)
       }
-      if (before.trim()) {
-        const cleaned = before.trim().replace(USER_TS_PREFIX, '').trim()
-        if (cleaned) out.push({ kind: 'user', text: cleaned, pending: false })
-      }
+      if (before.trim()) pushSegments(before)
       const closeIdx = rest.indexOf(reqClose, idx + reqOpen.length)
       const end = closeIdx === -1 ? rest.length : closeIdx + reqClose.length
       out.push(parseRequirementCard(rest.slice(idx, end)))
       rest = rest.slice(end)
     }
 
-    const segments = rest
-      .trim()
-      .split(
-        /(?=\[\d{4}-\d{2}-\d{2}T[\d:.+\-Z]+\]\s*\[(?:workspace|teammate):|\n\[teammate-complete\]|\n\[window-turn-[a-z_-]+\]|\n\[proactive-(?:p0|digest|ledger)\])/
-      )
-    for (const seg of segments) {
-      const clean = seg.trim().replace(USER_TS_PREFIX, '').trim()
-      if (!clean) continue
-      const peer = parsePeerOrTeammate(clean)
-      if (peer) {
-        out.push(peer)
-      } else {
-        out.push({ kind: 'user', text: clean, pending: false })
-      }
-    }
+    pushSegments(rest)
     return out
   }
 

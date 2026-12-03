@@ -945,3 +945,30 @@ describe('proactive patrol reports', () => {
     )
   })
 })
+
+describe('daemon runtime notices', () => {
+  it.each([
+    ['[restart-recovery] A server restart interrupted you (automatic resume 1/3). Check the current state.', '重启后恢复', '1/3'],
+    ['[teammate-restart] A server restart interrupted 3 teammate(s) of this session:\n- a (debugger): resuming', '子代理重启恢复', ''],
+    ['[stall-sweep] 2 more stalled this sweep (deliveries capped at 5): x, y', '停滞巡检', ''],
+    ['[window-waiting-input] ape (repo) · reason=ask\nPrompt: pick one', '窗口等待输入', 'ask'],
+    ['[jcode-provider-failover] AGY failed, switched to deepseek', '供应商切换', ''],
+    ['[bg-stalled] build: no output for 120s', '后台停滞', '']
+  ])('folds %s into a card', (raw, label, badge) => {
+    for (const role of ['user', 'system']) {
+      const blocks = extractMessageBlocks(role, raw)
+      expect(blocks).toHaveLength(1)
+      expect(blocks[0]).toMatchObject({ kind: 'data', label, badge, detail: raw.replace(/^\[[^\]]+\]\s*/, '') })
+    }
+  })
+
+  it('splits a user message followed by a runtime notice', () => {
+    const blocks = extractMessageBlocks('user', '继续做\n[restart-recovery] A server restart interrupted you (automatic resume 2/3).')
+    expect(blocks.map((b) => b.kind)).toEqual(['user', 'data'])
+  })
+
+  it('strips <skills_delta> blocks from user bubbles', () => {
+    const blocks = extractMessageBlocks('user', 'hi\n<skills_delta>\n- new skill\n</skills_delta>')
+    expect(blocks).toEqual([{ kind: 'user', text: 'hi', pending: false }])
+  })
+})
