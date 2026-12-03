@@ -39,18 +39,32 @@ const SECRET_DIRS: &[&str] = &[
     ".kube",
     ".docker",
     ".password-store",
+    "Keychains",
+    "gcloud",
+    "gh",
+];
+const BLOCKED_OPEN_EXTS: &[&str] = &[
+    "app", "command", "tool", "sh", "bash", "zsh", "bat", "cmd", "exe", "msi", "pkg", "dmg",
 ];
 
-/// Dispatches one side-panel request. `params.root` is the session working directory.
+/// Dispatches one side-panel or host-action request.
 pub fn handle(method: &str, params: &Value) -> Result<Value, String> {
-    let root = workspace_root(params["root"].as_str())?;
     match method {
-        "list_dir" => list_dir(&root, params["path"].as_str().unwrap_or("")),
-        "read_file" => read_file(&root, required(params, "path")?),
-        "search_files" => search_files(&root, required(params, "query")?),
-        "git_status" => git_status(&root),
-        "git_diff" => git_diff(&root, required(params, "path")?),
-        other => Err(format!("unknown method: {other}")),
+        "open_url" => open_url(required(params, "url")?),
+        "file_preview" => file_preview(params["root"].as_str(), required(params, "path")?),
+        "reveal_file" => reveal_file(params["root"].as_str(), required(params, "path")?),
+        "open_file" => open_file(params["root"].as_str(), required(params, "path")?),
+        _ => {
+            let root = workspace_root(params["root"].as_str())?;
+            match method {
+                "list_dir" => list_dir(&root, params["path"].as_str().unwrap_or("")),
+                "read_file" => read_file(&root, required(params, "path")?),
+                "search_files" => search_files(&root, required(params, "query")?),
+                "git_status" => git_status(&root),
+                "git_diff" => git_diff(&root, required(params, "path")?),
+                other => Err(format!("unknown method: {other}")),
+            }
+        }
     }
 }
 
@@ -241,40 +255,196 @@ fn image_mime(path: &Path) -> Option<&'static str> {
     })
 }
 
-fn read_file(root: &Path, rel: &str) -> Result<Value, String> {
-    let path = resolve(root, rel)?;
-    let meta = fs::metadata(&path).map_err(|e| format!("无法读取文件：{e}"))?;
+pub fn validate_external_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() || url.len() > 4096 {
+        return Err("链接无效或过长".into());
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("链接包含非法字符".into());
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    {
+        Ok(url.to_owned())
+    } else {
+        Err("仅支持打开 http/https/mailto 链接".into())
+    }
+}
+
+fn spawn_os_open(arg: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let status = Command::new("open").arg(arg).status();
+    #[cfg(target_os = "linux")]
+    let status = Command::new("xdg-open").arg(arg).status();
+    #[cfg(target_os = "windows")]
+    let status = Command::new("cmd").args(["/C", "start", "", arg]).status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("系统打开失败（退出码 {:?}）", s.code())),
+        Err(e) => Err(format!("无法调用系统打开：{e}")),
+    }
+}
+
+fn open_url(raw: &str) -> Result<Value, String> {
+    let url = validate_external_url(raw)?;
+    spawn_os_open(&url)?;
+    Ok(json!({ "opened": true, "url": url }))
+}
+
+fn expand_tilde(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return dirs::home_dir().ok_or_else(|| String::from("无法解析主目录"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = dirs::home_dir().ok_or_else(|| String::from("无法解析主目录"))?;
+        return Ok(home.join(rest));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+/// Resolves an absolute, `~/`-prefixed, or `root`-relative local path for preview / Finder actions.
+pub fn resolve_local_path(
+    root: Option<&str>,
+    raw: &str,
+    block_secrets: bool,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("缺少路径".into());
+    }
+    let expanded = expand_tilde(trimmed)?;
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else if let Some(r) = root.filter(|s| !s.trim().is_empty()) {
+        Path::new(r).join(expanded)
+    } else {
+        return Err("相对路径需要会话工作目录".into());
+    };
+    let real = fs::canonicalize(&candidate).map_err(|_| format!("文件不存在：{trimmed}"))?;
+    if block_secrets && is_secret_rel(&real) {
+        return Err("该文件可能包含凭据，已拒绝读取".into());
+    }
+    Ok(real)
+}
+
+fn preview_payload(path: &Path, display_path: String) -> Result<Value, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("无法读取文件：{e}"))?;
     if meta.is_dir() {
         return Err("这是一个目录".into());
     }
     let size = meta.len();
-    let rel_path = rel_string(root, &path);
-    if let Some(mime) = image_mime(&path) {
+    let abs_path = path.to_string_lossy().into_owned();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| display_path.clone());
+    if let Some(mime) = image_mime(path) {
         if size > MAX_IMAGE_BYTES {
-            return Ok(json!({"kind":"binary","path":rel_path,"size":size,"reason":"图片过大"}));
+            return Ok(json!({
+                "kind": "binary",
+                "path": display_path,
+                "abs_path": abs_path,
+                "name": name,
+                "size": size,
+                "reason": "图片过大"
+            }));
         }
-        let bytes = fs::read(&path).map_err(|e| format!("无法读取文件：{e}"))?;
+        let bytes = fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
         return Ok(json!({
             "kind": "image",
-            "path": rel_path,
+            "path": display_path,
+            "abs_path": abs_path,
+            "name": name,
             "size": size,
+            "mime": mime,
             "data_url": format!("data:{mime};base64,{}", base64(&bytes)),
         }));
     }
     let mut buf = Vec::new();
-    fs::File::open(&path)
+    fs::File::open(path)
         .and_then(|f| f.take(MAX_TEXT_BYTES).read_to_end(&mut buf))
         .map_err(|e| format!("无法读取文件：{e}"))?;
     if buf.iter().take(8000).any(|b| *b == 0) {
-        return Ok(json!({"kind":"binary","path":rel_path,"size":size}));
+        return Ok(json!({
+            "kind": "binary",
+            "path": display_path,
+            "abs_path": abs_path,
+            "name": name,
+            "size": size
+        }));
     }
     Ok(json!({
         "kind": "text",
-        "path": rel_path,
+        "path": display_path,
+        "abs_path": abs_path,
+        "name": name,
         "size": size,
         "truncated": size > MAX_TEXT_BYTES,
         "content": String::from_utf8_lossy(&buf),
     }))
+}
+
+fn file_preview(root: Option<&str>, raw: &str) -> Result<Value, String> {
+    let real = resolve_local_path(root, raw, true)?;
+    let display_path = root
+        .and_then(|r| fs::canonicalize(r).ok())
+        .filter(|base| real.starts_with(base))
+        .map(|base| rel_string(&base, &real))
+        .unwrap_or_else(|| real.to_string_lossy().into_owned());
+    preview_payload(&real, display_path)
+}
+
+fn reveal_file(root: Option<&str>, raw: &str) -> Result<Value, String> {
+    let real = resolve_local_path(root, raw, false)?;
+    let abs_str = real.to_string_lossy().into_owned();
+    #[cfg(target_os = "macos")]
+    let status = Command::new("open").arg("-R").arg(&real).status();
+    #[cfg(target_os = "linux")]
+    let status = {
+        let dir = if real.is_dir() {
+            real.as_path()
+        } else {
+            real.parent().unwrap_or(real.as_path())
+        };
+        Command::new("xdg-open").arg(dir).status()
+    };
+    #[cfg(target_os = "windows")]
+    let status = Command::new("explorer")
+        .arg(format!("/select,{}", abs_str))
+        .status();
+    match status {
+        Ok(s) if s.success() => Ok(json!({ "revealed": true, "path": abs_str })),
+        Ok(s) => Err(format!("无法在文件管理器中显示（退出码 {:?}）", s.code())),
+        Err(e) => Err(format!("无法调用文件管理器：{e}")),
+    }
+}
+
+pub fn is_blocked_open_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            BLOCKED_OPEN_EXTS
+                .iter()
+                .any(|b| ext.eq_ignore_ascii_case(b))
+        })
+}
+
+fn open_file(root: Option<&str>, raw: &str) -> Result<Value, String> {
+    let real = resolve_local_path(root, raw, true)?;
+    if is_blocked_open_ext(&real) {
+        return Err("为安全起见，拒绝直接执行脚本或安装包，请使用“在 Finder 中显示”".into());
+    }
+    let abs_str = real.to_string_lossy().into_owned();
+    spawn_os_open(&abs_str)?;
+    Ok(json!({ "opened": true, "path": abs_str }))
+}
+
+fn read_file(root: &Path, rel: &str) -> Result<Value, String> {
+    let path = resolve(root, rel)?;
+    let rel_path = rel_string(root, &path);
+    preview_payload(&path, rel_path)
 }
 
 fn search_files(root: &Path, query: &str) -> Result<Value, String> {
@@ -588,5 +758,53 @@ mod tests {
         assert_eq!(files[1]["status"], "renamed");
         assert_eq!(files[2]["status"], "untracked");
         assert_eq!(files[2]["locked"], true);
+    }
+
+    #[test]
+    fn validates_external_urls_strictly() {
+        assert_eq!(
+            validate_external_url("  https://example.com/a?b=1#c  ").unwrap(),
+            "https://example.com/a?b=1#c"
+        );
+        assert!(validate_external_url("http://127.0.0.1:8080/test").is_ok());
+        assert!(validate_external_url("mailto:a@example.com").is_ok());
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>",
+            "https://example.com/a\nb",
+            "https://example.com/with space",
+        ] {
+            assert!(validate_external_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn file_preview_supports_external_paths_and_blocks_secrets_and_scripts() {
+        let root = scratch("preview");
+        let outside = scratch("outside");
+        let outside_file = outside.join("src/main.rs");
+
+        // Relative inside root
+        let rel_res = file_preview(root.to_str(), "src/main.rs").unwrap();
+        assert_eq!(rel_res["kind"], "text");
+        assert_eq!(rel_res["path"], "src/main.rs");
+        assert_eq!(rel_res["name"], "main.rs");
+
+        // Absolute outside root works for preview, while secrets stay blocked
+        let abs_res = file_preview(root.to_str(), outside_file.to_str().unwrap()).unwrap();
+        assert_eq!(abs_res["kind"], "text");
+        assert_eq!(abs_res["content"], "fn main() {}\n");
+        assert!(file_preview(root.to_str(), outside.join(".env").to_str().unwrap()).is_err());
+
+        // Executable scripts blocked for direct open_file
+        assert!(is_blocked_open_ext(Path::new("/tmp/run.sh")));
+        assert!(is_blocked_open_ext(Path::new("/Applications/Foo.app")));
+        assert!(!is_blocked_open_ext(Path::new("/tmp/report.pdf")));
+        assert!(!is_blocked_open_ext(Path::new("/tmp/main.rs")));
+
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(outside);
     }
 }

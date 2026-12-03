@@ -20,10 +20,11 @@ import {
 import React, { memo, useCallback, useContext, useEffect, useState } from 'react'
 import { prettyMaybeJson } from '@qb/core/chat-model'
 import { formatMsgTime } from '@qb/core/chat-nav'
+import { splitTextWithFileRefs } from '@qb/core/files'
 import type { ChatItem } from '@qb/core/types'
 import { cn } from '@qb/core/utils'
 import { HighlightText } from './HighlightText'
-import { MarkdownRenderer } from './MarkdownRenderer'
+import { FileLinkContext, MarkdownRenderer } from './MarkdownRenderer'
 import { MediaLightboxContext } from './MediaLightbox'
 
 function CopyButton({ text }: { text: string }) {
@@ -203,6 +204,7 @@ export const MessageItem = memo(function MessageItem({
   onCancelSoft?: () => void
 }) {
   const openLightbox = useContext(MediaLightboxContext)
+  const openFile = useContext(FileLinkContext)
 
   if (item.kind === 'user') {
     const canRewind = !busy && !item.pending && typeof item.historyIndex === 'number' && item.historyIndex >= 1 && !!onRewind
@@ -260,7 +262,27 @@ export const MessageItem = memo(function MessageItem({
               ))}
             </div>
           ) : null}
-          <HighlightText text={item.text} query={searchQuery} active={activeSearchHit} />
+          {openFile ? (
+            splitTextWithFileRefs(item.text).map((seg, idx) =>
+              seg.kind === 'file' ? (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => openFile(seg.path, seg.line)}
+                  title="预览本地文件"
+                  className="inline cursor-pointer rounded px-0.5 font-mono text-[0.92em] text-primary underline decoration-primary/45 decoration-dotted underline-offset-2 transition-colors hover:bg-primary/10 hover:decoration-primary"
+                >
+                  <HighlightText text={seg.text} query={searchQuery} active={activeSearchHit} />
+                </button>
+              ) : (
+                <React.Fragment key={idx}>
+                  <HighlightText text={seg.text} query={searchQuery} active={activeSearchHit} />
+                </React.Fragment>
+              )
+            )
+          ) : (
+            <HighlightText text={item.text} query={searchQuery} active={activeSearchHit} />
+          )}
         </div>
         <div className="flex items-center gap-1.5 pr-1">
           {timeText ? (

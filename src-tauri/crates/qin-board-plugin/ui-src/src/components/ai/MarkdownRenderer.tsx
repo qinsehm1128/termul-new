@@ -1,13 +1,16 @@
 import { Check, Copy, ImageOff, Loader2 } from 'lucide-react'
 import React, { createContext, memo, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import { type Components, Streamdown } from 'streamdown'
-import { type FilesApi, parseFileRef, relativeToRoot } from '@qb/core/files'
+import { type FilesApi, parseFileRef, relativeToRoot, splitTextWithFileRefs } from '@qb/core/files'
 import { isDirectImageUrl, isMermaidLanguage, isWorkspaceImagePath } from '@qb/core/mermaid'
-import { highlightReactNode } from './HighlightText'
+import { HighlightText, highlightReactNode } from './HighlightText'
 import { MediaLightboxContext } from './MediaLightbox'
 
-/** Opens a workspace file preview; provided by the chat view, absent elsewhere. */
+/** Opens a local/workspace file preview; provided by the chat view, absent elsewhere. */
 export const FileLinkContext = createContext<((path: string, line: number | null) => void) | null>(null)
+
+/** Opens an external http(s)/mailto URL via sidecar (`open_url`), bypassing iframe restrictions. */
+export const ExternalUrlContext = createContext<((url: string) => void) | null>(null)
 
 /** Provides read-only workspace access for Markdown inline images using local/relative paths. */
 export const WorkspaceImageContext = createContext<{ root: string | null; api: FilesApi | null }>({
@@ -36,60 +39,30 @@ function MermaidFallback({ code }: { code: string }) {
   )
 }
 
-function InlineCode({ children, className, ...rest }: React.ComponentProps<'code'> & Record<string, unknown>) {
-  const open = useContext(FileLinkContext)
-  const text = typeof children === 'string' ? children : extractCodeText(children as React.ReactNode)
-  const ref = open ? parseFileRef(text) : null
-  delete (rest as Record<string, unknown>).node
-  if (!open || !ref) {
-    return (
-      <code className={className} {...rest}>
-        {children}
-      </code>
-    )
-  }
-  return (
-    <code
-      role="button"
-      tabIndex={0}
-      title="预览文件"
-      onClick={() => open(ref.path, ref.line)}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault()
-          open(ref.path, ref.line)
-        }
-      }}
-      className={`${className || ''} cursor-pointer underline decoration-primary/40 decoration-dotted underline-offset-2 hover:text-primary hover:decoration-primary`}
-    >
-      {children}
-    </code>
-  )
-}
-
-function extractCodeText(node: React.ReactNode): string {
+function extractCodeText(node: React.ReactNode, astNode?: unknown): string {
+  const astVal = (astNode as { value?: unknown } | null | undefined)?.value
+  if (typeof astVal === 'string') return astVal
   if (typeof node === 'string') return node
   if (typeof node === 'number') return String(node)
-  if (Array.isArray(node)) return node.map(extractCodeText).join('')
+  if (Array.isArray(node)) return node.map((c) => extractCodeText(c)).join('')
   if (React.isValidElement(node)) {
     return extractCodeText((node.props as { children?: React.ReactNode }).children)
   }
   return ''
 }
 
-function CodeBlock({ children }: { children?: React.ReactNode }) {
+function CodeBlockCard({
+  lang,
+  raw,
+  highlightQuery,
+  activeHighlight
+}: {
+  lang: string
+  raw: string
+  highlightQuery?: string
+  activeHighlight?: boolean
+}) {
   const [copied, setCopied] = useState(false)
-  const meta = useContext(MarkdownMetaContext)
-
-  const { lang, raw } = useMemo(() => {
-    let language = ''
-    if (React.isValidElement(children)) {
-      const cls = String((children.props as { className?: string }).className || '')
-      const m = /language-([^\s]+)/.exec(cls)
-      if (m) language = m[1]
-    }
-    return { lang: language, raw: extractCodeText(children).replace(/\n$/, '') }
-  }, [children])
 
   const onCopy = useCallback(() => {
     if (!raw) return
@@ -98,19 +71,6 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
       window.setTimeout(() => setCopied(false), 1600)
     })
   }, [raw])
-
-  if (isMermaidLanguage(lang)) {
-    return (
-      <React.Suspense fallback={<MermaidFallback code={raw} />}>
-        <LazyMermaidDiagram
-          code={raw}
-          streaming={meta.streaming}
-          highlightQuery={meta.highlightQuery}
-          activeHighlight={meta.activeHighlight}
-        />
-      </React.Suspense>
-    )
-  }
 
   return (
     <div className="my-2.5 overflow-hidden rounded-lg border border-border/80 bg-[color-mix(in_srgb,var(--qb-page)_82%,var(--qb-surface))]">
@@ -127,8 +87,207 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
           <span>{copied ? '已复制' : '复制'}</span>
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 text-[12px] leading-relaxed">{children}</pre>
+      <pre className="overflow-x-auto p-3 text-[12px] leading-relaxed">
+        <code>
+          {highlightQuery ? (
+            <HighlightText text={raw} query={highlightQuery} active={activeHighlight} />
+          ) : (
+            raw
+          )}
+        </code>
+      </pre>
     </div>
+  )
+}
+
+/**
+ * Streamdown 2.5 `components.code` override:
+ * - Inline code (`!('data-block' in props)`): recognizes local file paths as clickable preview links.
+ * - Fenced code (`'data-block' in props`): routes `mermaid`/`mmd` fences directly to LazyMermaidDiagram
+ *   and other languages to CodeBlockCard.
+ */
+function MarkdownCode({
+  children,
+  className,
+  node,
+  ...rest
+}: React.ComponentProps<'code'> & Record<string, unknown>) {
+  const openFile = useContext(FileLinkContext)
+  const meta = useContext(MarkdownMetaContext)
+  const isBlock = 'data-block' in rest
+  const cleanRest = { ...rest }
+  delete cleanRest['data-block']
+
+  if (isBlock) {
+    const langMatch = /language-([^\s]+)/.exec(String(className || ''))
+    const lang = langMatch ? langMatch[1] : ''
+    const raw = extractCodeText(children, node).replace(/\n$/, '')
+
+    if (isMermaidLanguage(lang)) {
+      return (
+        <React.Suspense fallback={<MermaidFallback code={raw} />}>
+          <LazyMermaidDiagram
+            code={raw}
+            streaming={meta.streaming}
+            highlightQuery={meta.highlightQuery}
+            activeHighlight={meta.activeHighlight}
+          />
+        </React.Suspense>
+      )
+    }
+
+    return (
+      <CodeBlockCard
+        lang={lang}
+        raw={raw}
+        highlightQuery={meta.highlightQuery}
+        activeHighlight={meta.activeHighlight}
+      />
+    )
+  }
+
+  const text = extractCodeText(children, node)
+  const ref = openFile ? parseFileRef(text) : null
+  const rendered = meta.highlightQuery
+    ? highlightReactNode(children, meta.highlightQuery, meta.activeHighlight)
+    : children
+
+  if (!openFile || !ref) {
+    return (
+      <code className={className} {...cleanRest}>
+        {rendered}
+      </code>
+    )
+  }
+
+  return (
+    <code
+      role="button"
+      tabIndex={0}
+      title="预览文件"
+      onClick={() => openFile(ref.path, ref.line)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          openFile(ref.path, ref.line)
+        }
+      }}
+      className={`${className || ''} cursor-pointer underline decoration-primary/45 decoration-dotted underline-offset-2 hover:text-primary hover:decoration-primary`}
+    >
+      {rendered}
+    </code>
+  )
+}
+
+function linkifyLocalPathsNode(
+  node: React.ReactNode,
+  openFile: ((path: string, line: number | null) => void) | null,
+  highlightQuery?: string,
+  activeHighlight?: boolean
+): React.ReactNode {
+  if (!openFile || node == null || typeof node === 'boolean') {
+    return highlightQuery ? highlightReactNode(node, highlightQuery, activeHighlight) : node
+  }
+  if (typeof node === 'string') {
+    const segs = splitTextWithFileRefs(node)
+    if (segs.length === 1 && segs[0].kind === 'text') {
+      return highlightQuery ? highlightReactNode(node, highlightQuery, activeHighlight) : node
+    }
+    return segs.map((seg, idx) =>
+      seg.kind === 'file' ? (
+        <button
+          key={idx}
+          type="button"
+          onClick={() => openFile(seg.path, seg.line)}
+          title="预览本地文件"
+          className="inline cursor-pointer rounded px-0.5 font-mono text-[0.92em] text-primary/95 underline decoration-primary/45 decoration-dotted underline-offset-2 transition-colors hover:bg-primary/10 hover:text-primary hover:decoration-primary"
+        >
+          {highlightQuery ? (
+            <HighlightText text={seg.text} query={highlightQuery} active={activeHighlight} />
+          ) : (
+            seg.text
+          )}
+        </button>
+      ) : (
+        <React.Fragment key={idx}>
+          {highlightQuery ? (
+            <HighlightText text={seg.text} query={highlightQuery} active={activeHighlight} />
+          ) : (
+            seg.text
+          )}
+        </React.Fragment>
+      )
+    )
+  }
+  if (Array.isArray(node)) {
+    return node.map((child, idx) => (
+      <React.Fragment key={idx}>
+        {linkifyLocalPathsNode(child, openFile, highlightQuery, activeHighlight)}
+      </React.Fragment>
+    ))
+  }
+  return highlightQuery ? highlightReactNode(node, highlightQuery, activeHighlight) : node
+}
+
+function ProseTag<K extends keyof React.JSX.IntrinsicElements>(Tag: K) {
+  return function WrappedProse({
+    children,
+    node: _node,
+    ...props
+  }: React.ComponentPropsWithoutRef<K> & { node?: unknown }) {
+    const openFile = useContext(FileLinkContext)
+    const meta = useContext(MarkdownMetaContext)
+    const El = Tag as any
+    return (
+      <El {...props}>
+        {linkifyLocalPathsNode(children, openFile, meta.highlightQuery, meta.activeHighlight)}
+      </El>
+    )
+  }
+}
+
+function MarkdownLink({
+  href,
+  children,
+  node: _node,
+  ...props
+}: React.ComponentProps<'a'> & { node?: unknown }) {
+  const openUrl = useContext(ExternalUrlContext)
+  const openFile = useContext(FileLinkContext)
+  const meta = useContext(MarkdownMetaContext)
+  const url = typeof href === 'string' ? href.trim() : ''
+  const isExternal = /^(?:https?:\/\/|mailto:)/i.test(url)
+  const localRef = !isExternal && url ? parseFileRef(url.replace(/^file:\/\//i, '')) : null
+
+  const onClick = useCallback(
+    (e: React.MouseEvent<HTMLAnchorElement>) => {
+      if (isExternal && openUrl) {
+        e.preventDefault()
+        openUrl(url)
+        return
+      }
+      if (localRef && openFile) {
+        e.preventDefault()
+        openFile(localRef.path, localRef.line)
+      }
+    },
+    [isExternal, openUrl, url, localRef, openFile]
+  )
+
+  const content = meta.highlightQuery
+    ? highlightReactNode(children, meta.highlightQuery, meta.activeHighlight)
+    : children
+
+  return (
+    <a
+      href={url || undefined}
+      target={isExternal ? '_blank' : undefined}
+      rel={isExternal ? 'noreferrer noopener' : undefined}
+      onClick={onClick}
+      {...props}
+    >
+      {content}
+    </a>
   )
 }
 
@@ -158,13 +317,14 @@ function MarkdownImage({
       setLoadingLocal(false)
       return
     }
-    if (isWorkspaceImagePath(rawSrc) && root && api) {
+    if (isWorkspaceImagePath(rawSrc) && api) {
       let cancelled = false
       setLoadingLocal(true)
       setResolvedSrc(null)
-      const rel = relativeToRoot(root, rawSrc.split(/[?#]/)[0])
+      const cleaned = rawSrc.split(/[?#]/)[0]
+      const targetPath = root ? relativeToRoot(root, cleaned) : cleaned
       api
-        .readFile(root, rel)
+        .filePreview(targetPath, root)
         .then((res) => {
           if (cancelled) return
           if (res.kind === 'image' && res.data_url) {
@@ -227,49 +387,27 @@ function MarkdownImage({
 }
 
 const STREAMDOWN_COMPONENTS: Components = {
-  pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-  inlineCode: InlineCode as Components['inlineCode'],
+  pre: ({ children }) =>
+    React.isValidElement(children)
+      ? React.cloneElement(children as React.ReactElement<Record<string, unknown>>, { 'data-block': 'true' })
+      : children,
+  code: MarkdownCode as Components['code'],
   img: MarkdownImage as Components['img'],
-  a: ({ href, children, ...props }) => (
-    <a href={href} target="_blank" rel="noreferrer noopener" {...props}>
-      {children}
-    </a>
-  )
-}
-
-function buildHighlightedComponents(query: string, active?: boolean): Components {
-  const wrap =
-    <K extends keyof React.JSX.IntrinsicElements>(Tag: K) =>
-    ({ children, node: _node, ...props }: any) => {
-      const El = Tag as any
-      return <El {...props}>{highlightReactNode(children, query, active)}</El>
-    }
-  return {
-    pre: ({ children }) => <CodeBlock>{highlightReactNode(children, query, active)}</CodeBlock>,
-    inlineCode: (({ children, ...props }: any) => (
-      <InlineCode {...props}>{highlightReactNode(children, query, active)}</InlineCode>
-    )) as Components['inlineCode'],
-    img: MarkdownImage as Components['img'],
-    a: ({ href, children, node: _node, ...props }: any) => (
-      <a href={href} target="_blank" rel="noreferrer noopener" {...props}>
-        {highlightReactNode(children, query, active)}
-      </a>
-    ),
-    p: wrap('p'),
-    li: wrap('li'),
-    td: wrap('td'),
-    th: wrap('th'),
-    blockquote: wrap('blockquote'),
-    h1: wrap('h1'),
-    h2: wrap('h2'),
-    h3: wrap('h3'),
-    h4: wrap('h4'),
-    h5: wrap('h5'),
-    h6: wrap('h6'),
-    strong: wrap('strong'),
-    em: wrap('em'),
-    del: wrap('del')
-  }
+  a: MarkdownLink as Components['a'],
+  p: ProseTag('p'),
+  li: ProseTag('li'),
+  td: ProseTag('td'),
+  th: ProseTag('th'),
+  blockquote: ProseTag('blockquote'),
+  h1: ProseTag('h1'),
+  h2: ProseTag('h2'),
+  h3: ProseTag('h3'),
+  h4: ProseTag('h4'),
+  h5: ProseTag('h5'),
+  h6: ProseTag('h6'),
+  strong: ProseTag('strong'),
+  em: ProseTag('em'),
+  del: ProseTag('del')
 }
 
 export const MarkdownRenderer = memo(function MarkdownRenderer({
@@ -284,10 +422,6 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   activeHighlight?: boolean
 }) {
   const trimmedQuery = !streaming && highlightQuery ? highlightQuery.trim() : ''
-  const components = useMemo(
-    () => (trimmedQuery ? buildHighlightedComponents(trimmedQuery, activeHighlight) : STREAMDOWN_COMPONENTS),
-    [trimmedQuery, activeHighlight]
-  )
   const meta = useMemo(
     () => ({ streaming, highlightQuery: trimmedQuery, activeHighlight }),
     [streaming, trimmedQuery, activeHighlight]
@@ -296,7 +430,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   return (
     <MarkdownMetaContext.Provider value={meta}>
       <div className="qb-markdown">
-        <Streamdown isAnimating={!!streaming} components={components}>
+        <Streamdown isAnimating={!!streaming} components={STREAMDOWN_COMPONENTS}>
           {content}
         </Streamdown>
         {streaming ? (

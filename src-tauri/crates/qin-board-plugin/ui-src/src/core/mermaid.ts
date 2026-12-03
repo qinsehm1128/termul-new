@@ -36,7 +36,9 @@ export function buildMermaidConfig(appearance: BoardAppearance): Record<string, 
     theme: 'base',
     fontFamily,
     flowchart: {
-      htmlLabels: true,
+      // Pure SVG <text>/<tspan> labels avoid WKWebView / sandboxed-iframe <foreignObject>
+      // clipping and DOMPurify stripping under securityLevel: 'strict'.
+      htmlLabels: false,
       useMaxWidth: true,
       curve: 'basis'
     },
@@ -110,6 +112,48 @@ export function buildMermaidConfig(appearance: BoardAppearance): Record<string, 
           signalTextColor: '#1e1b2e'
         }
   }
+}
+
+/**
+ * Normalizes Mermaid's generated `<svg>` so Safari / WKWebView inside sandboxed
+ * iframes never collapse `width="100%"` diagrams to 0px: derives explicit pixel
+ * width/height from `viewBox` while keeping `max-width: 100%; height: auto;`.
+ */
+export function normalizeMermaidSvg(rawSvg: string): string {
+  const svg = rawSvg.trim()
+  if (!svg) return svg
+  const openTagMatch = /^<svg\b[^>]*>/i.exec(svg)
+  if (!openTagMatch) return svg
+  const openTag = openTagMatch[0]
+  const vbMatch = /\bviewBox=["']\s*([+-]?[\d.]+)[,\s]+([+-]?[\d.]+)[,\s]+([+-]?[\d.]+)[,\s]+([+-]?[\d.]+)\s*["']/i.exec(
+    openTag
+  )
+  if (!vbMatch) return svg
+  const vbW = Math.ceil(Number(vbMatch[3]))
+  const vbH = Math.ceil(Number(vbMatch[4]))
+  if (!Number.isFinite(vbW) || !Number.isFinite(vbH) || vbW <= 0 || vbH <= 0) return svg
+
+  let nextTag = openTag
+  if (/\bwidth=["'][^"']*["']/i.test(nextTag)) {
+    nextTag = nextTag.replace(/\bwidth=["'][^"']*["']/i, `width="${vbW}"`)
+  } else {
+    nextTag = nextTag.replace(/^<svg\b/i, `<svg width="${vbW}"`)
+  }
+  if (/\bheight=["'][^"']*["']/i.test(nextTag)) {
+    nextTag = nextTag.replace(/\bheight=["'][^"']*["']/i, `height="${vbH}"`)
+  } else {
+    nextTag = nextTag.replace(/^<svg\b/i, `<svg height="${vbH}"`)
+  }
+  if (/\bstyle=["']([^"']*)["']/i.test(nextTag)) {
+    nextTag = nextTag.replace(
+      /\bstyle=["']([^"']*)["']/i,
+      (_m, existing: string) =>
+        `style="${existing.replace(/max-width\s*:[^;]*;?/gi, '').trim()};max-width:100%;height:auto;"`
+    )
+  } else {
+    nextTag = nextTag.replace(/^<svg\b/i, '<svg style="max-width:100%;height:auto;"')
+  }
+  return nextTag + svg.slice(openTag.length)
 }
 
 let renderQueue: Promise<unknown> = Promise.resolve()

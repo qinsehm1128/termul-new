@@ -4,6 +4,7 @@ import {
   type BoardAppearance,
   buildMermaidConfig,
   detectAppearance,
+  normalizeMermaidSvg,
   serializeMermaidRender
 } from '@qb/core/mermaid'
 import { HighlightText } from './HighlightText'
@@ -11,7 +12,7 @@ import { MediaLightboxContext } from './MediaLightbox'
 
 type MermaidApi = {
   initialize: (config: Record<string, unknown>) => void
-  render: (id: string, text: string) => Promise<{ svg: string }>
+  render: (id: string, text: string, container?: Element) => Promise<{ svg: string }>
 }
 
 let mermaidLoader: Promise<MermaidApi> | null = null
@@ -99,11 +100,19 @@ export function MermaidDiagram({
         const api = await loadMermaid()
         api.initialize(buildMermaidConfig(appearance))
         const id = `qb-mmd-${++diagramSeq}`
+        let scratchHost: HTMLDivElement | undefined
+        if (typeof document !== 'undefined' && document.body) {
+          scratchHost = document.createElement('div')
+          scratchHost.setAttribute('aria-hidden', 'true')
+          scratchHost.style.cssText =
+            'position:fixed;left:-99999px;top:-99999px;width:1200px;visibility:hidden;pointer-events:none;'
+          document.body.appendChild(scratchHost)
+        }
         try {
-          const out = await api.render(id, trimmed)
-          return out.svg
+          const out = await api.render(id, trimmed, scratchHost)
+          return normalizeMermaidSvg(out.svg)
         } finally {
-          // Mermaid may append a temporary `#d<id>` error element into document.body on failure.
+          scratchHost?.remove()
           if (typeof document !== 'undefined') {
             document.getElementById(`d${id}`)?.remove()
             document.getElementById(id)?.remove()
@@ -254,8 +263,8 @@ export function MermaidDiagram({
           title={openLightbox ? '点击放大查看' : undefined}
           className={
             openLightbox
-              ? 'qb-mermaid-svg flex cursor-zoom-in justify-center overflow-x-auto bg-card/45 p-3 transition-colors hover:bg-card/70'
-              : 'qb-mermaid-svg flex justify-center overflow-x-auto bg-card/45 p-3'
+              ? 'qb-mermaid-svg w-full cursor-zoom-in overflow-x-auto bg-card/45 p-3 transition-colors hover:bg-card/70'
+              : 'qb-mermaid-svg w-full overflow-x-auto bg-card/45 p-3'
           }
           // biome-ignore lint/security/noDangerouslySetInnerHtml: SVG produced by trusted mermaid runtime with securityLevel=strict
           dangerouslySetInnerHTML={{ __html: svg }}

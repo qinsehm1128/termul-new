@@ -37,6 +37,11 @@ export default defineConfig({
               priority: 25
             },
             {
+              name: 'mermaid-vendor',
+              test: /node_modules[\\/](?:mermaid|dagre-d3-es|@mermaid-js|d3|d3-[^\\/]+|khroma|stylis|dompurify|roughjs|lodash-es)[\\/]/,
+              priority: 18
+            },
+            {
               name: 'markdown-vendor',
               test: /node_modules[\\/](?:streamdown|micromark|mdast|hast|remark|rehype|unist|vfile|shiki)[\\/]/,
               priority: 15

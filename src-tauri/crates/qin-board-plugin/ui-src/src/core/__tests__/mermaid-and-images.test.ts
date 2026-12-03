@@ -1,13 +1,16 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { FileLinkContext, MarkdownRenderer } from '../../components/ai/MarkdownRenderer'
 import { MermaidDiagram } from '../../components/ai/MermaidDiagram'
 import { createChatModel } from '../chat-model'
+import { createFilesApi, splitTextWithFileRefs } from '../files'
 import {
   buildMermaidConfig,
   isDirectImageUrl,
   isMermaidLanguage,
   isWorkspaceImagePath,
+  normalizeMermaidSvg,
   serializeMermaidRender
 } from '../mermaid'
 
@@ -28,11 +31,48 @@ describe('mermaid helpers & theme config', () => {
     expect(dark.suppressErrorRendering).toBe(true)
     expect(dark.themeVariables.darkMode).toBe(true)
     expect(dark.fontFamily).toContain('PingFang SC')
-    expect(dark.flowchart.htmlLabels).toBe(true)
+    expect(dark.flowchart.htmlLabels).toBe(false)
 
     expect(light.securityLevel).toBe('strict')
     expect(light.themeVariables.darkMode).toBe(false)
     expect(light.themeVariables.primaryTextColor).not.toBe(dark.themeVariables.primaryTextColor)
+  })
+
+  it('normalizes Mermaid SVG dimensions from viewBox so WKWebView never collapses width=100%', () => {
+    const raw = '<svg id="m1" width="100%" viewBox="0 0 420.4 260.2" style="max-width: 420.4px;"><g/></svg>'
+    const norm = normalizeMermaidSvg(raw)
+    expect(norm).toContain('width="421"')
+    expect(norm).toContain('height="261"')
+    expect(norm).toContain('max-width:100%;height:auto;')
+  })
+
+  it('routes ```mermaid, inline code file paths and plain-text local paths through MarkdownRenderer', () => {
+    const md = [
+      '请看 `/Users/qs/demo/a.ts:12` 以及 /Users/qs/demo/report.md。',
+      '',
+      '外链：[文档](https://example.com/docs)',
+      '',
+      '```mermaid',
+      'flowchart TD',
+      '  A[开始] --> B[结束]',
+      '```'
+    ].join('\n')
+    const html = renderToStaticMarkup(
+      React.createElement(
+        FileLinkContext.Provider,
+        { value: () => {} },
+        React.createElement(MarkdownRenderer, { content: md })
+      )
+    )
+    // Inline code path is interactive (`role="button" title="预览文件"`)
+    expect(html).toContain('title="预览文件"')
+    // Plain-text local path is linkified (`title="预览本地文件"`)
+    expect(html).toContain('title="预览本地文件"')
+    expect(html).toContain('/Users/qs/demo/report.md')
+    // Mermaid fence enters lazy Mermaid fallback (not generic CodeBlockCard)
+    expect(html).toContain('加载图表引擎…')
+    // External link rendered properly
+    expect(html).toContain('href="https://example.com/docs"')
   })
 
   it('serializes concurrent renders and recovers after a render error', async () => {
@@ -183,5 +223,39 @@ describe('history image anchoring in chat-model', () => {
       mediaType: 'image/png',
       dataUrl: 'data:image/png;base64,DDDD'
     })
+  })
+})
+
+describe('plain-text local path parsing & host file/url APIs', () => {
+  it('extracts absolute, tilde and relative file paths while ignoring URLs and trailing punctuation', () => {
+    const segs = splitTextWithFileRefs(
+      '结果见 /Users/qs/Desktop/report.xlsx、~/notes/plan.md:18，以及 src/core/files.ts:42。不要误伤 https://example.com/a/b.ts。'
+    )
+    const files = segs.filter((s) => s.kind === 'file')
+    expect(files).toEqual([
+      { kind: 'file', text: '/Users/qs/Desktop/report.xlsx', path: '/Users/qs/Desktop/report.xlsx', line: null },
+      { kind: 'file', text: '~/notes/plan.md:18', path: '~/notes/plan.md', line: 18 },
+      { kind: 'file', text: 'src/core/files.ts:42', path: 'src/core/files.ts', line: 42 }
+    ])
+  })
+
+  it('forwards openUrl, filePreview, revealFile and openFile over transport.files', async () => {
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = []
+    const api = createFilesApi({
+      files: async (method, params) => {
+        calls.push({ method, params })
+        return { ok: true }
+      }
+    })
+    await api.openUrl('https://example.com')
+    await api.filePreview('/Users/qs/a.md', '/repo')
+    await api.revealFile('/Users/qs/a.md', '/repo')
+    await api.openFile('/Users/qs/a.pdf', null)
+    expect(calls).toEqual([
+      { method: 'open_url', params: { url: 'https://example.com' } },
+      { method: 'file_preview', params: { root: '/repo', path: '/Users/qs/a.md' } },
+      { method: 'reveal_file', params: { root: '/repo', path: '/Users/qs/a.md' } },
+      { method: 'open_file', params: { path: '/Users/qs/a.pdf' } }
+    ])
   })
 })

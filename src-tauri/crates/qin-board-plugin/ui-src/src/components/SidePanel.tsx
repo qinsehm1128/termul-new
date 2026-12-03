@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Circle,
   Copy,
+  ExternalLink,
   File,
   FileText,
   Folder,
@@ -807,7 +808,8 @@ export function FilePreviewSheet({
   api,
   onClose,
   onReference,
-  onSwitch
+  onSwitch,
+  onNotice
 }: {
   target: PreviewTarget
   root: string | null
@@ -815,16 +817,22 @@ export function FilePreviewSheet({
   onClose: () => void
   onReference: (path: string) => void
   onSwitch: (target: PreviewTarget) => void
+  onNotice?: (msg: string) => void
 }) {
   const [file, setFile] = useState<FilePreview | null>(null)
   const [diff, setDiff] = useState<GitDiff | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [rendered, setRendered] = useState(true)
   const [copied, setCopied] = useState(false)
+  const [busyAction, setBusyAction] = useState<'reveal' | 'open' | null>(null)
 
   useEffect(() => {
-    if (!root || !api) {
-      setError('会话没有工作目录')
+    if (!api) {
+      setError('文件服务未连接')
+      return
+    }
+    if (target.mode === 'diff' && !root) {
+      setError('会话没有工作目录，无法查看改动')
       return
     }
     let cancelled = false
@@ -833,8 +841,8 @@ export function FilePreviewSheet({
     setError(null)
     const job =
       target.mode === 'diff'
-        ? api.gitDiff(root, target.path).then((d) => !cancelled && setDiff(d))
-        : api.readFile(root, target.path).then((f) => !cancelled && setFile(f))
+        ? api.gitDiff(root!, target.path).then((d) => !cancelled && setDiff(d))
+        : api.filePreview(target.path, root).then((f) => !cancelled && setFile(f))
     job.catch((err) => {
       if (!cancelled) setError(errorMessage(err))
     })
@@ -852,13 +860,35 @@ export function FilePreviewSheet({
   }, [onClose])
 
   const shownPath = file?.path || diff?.path || target.path
+  const actionPath = file?.abs_path || target.path
+  const inWorkspace = !!root && !shownPath.startsWith('/') && !shownPath.startsWith('~/')
   const isMarkdown = /\.mdx?$/i.test(shownPath)
 
   const copyPath = () => {
-    void navigator.clipboard?.writeText(shownPath).then(() => {
+    void navigator.clipboard?.writeText(actionPath).then(() => {
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1400)
     })
+  }
+
+  const handleReveal = () => {
+    if (!api || busyAction) return
+    setBusyAction('reveal')
+    void api
+      .revealFile(actionPath, root)
+      .then(() => onNotice?.('已在 Finder 中显示'))
+      .catch((err) => onNotice?.(`显示失败：${errorMessage(err)}`))
+      .finally(() => setBusyAction(null))
+  }
+
+  const handleOpen = () => {
+    if (!api || busyAction) return
+    setBusyAction('open')
+    void api
+      .openFile(actionPath, root)
+      .then(() => onNotice?.('已用默认应用打开'))
+      .catch((err) => onNotice?.(`打开失败：${errorMessage(err)}`))
+      .finally(() => setBusyAction(null))
   }
 
   let body: React.ReactNode
@@ -880,7 +910,31 @@ export function FilePreviewSheet({
           <img src={file.data_url} alt={file.path} className="max-h-full max-w-full rounded-lg border border-border/60 object-contain" />
         </div>
       ) : file.kind === 'binary' ? (
-        <div className="p-4 text-[12.5px] text-muted-foreground">{file.reason || '二进制文件，无法预览'}</div>
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+          <div className="text-[13px] text-muted-foreground">
+            {file.reason || '二进制文件，不支持文本预览'}（{formatBytes(file.size)}）
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              disabled={!!busyAction}
+              onClick={handleReveal}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-secondary/60 px-3 text-[12px] text-foreground hover:bg-secondary disabled:opacity-50"
+            >
+              <FolderOpen className="size-3.5 text-primary" />
+              <span>在 Finder 中显示</span>
+            </button>
+            <button
+              type="button"
+              disabled={!!busyAction}
+              onClick={handleOpen}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-[12px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+            >
+              <ExternalLink className="size-3.5" />
+              <span>默认应用打开</span>
+            </button>
+          </div>
+        </div>
       ) : isMarkdown && rendered ? (
         <div className="min-h-0 flex-1 overflow-auto px-5 py-4">
           <MarkdownRenderer content={file.content} />
@@ -897,7 +951,7 @@ export function FilePreviewSheet({
   }
 
   const btn =
-    'inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11.5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground'
+    'inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11.5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-45'
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-background/55 backdrop-blur-[1px]" onClick={onClose}>
@@ -907,19 +961,19 @@ export function FilePreviewSheet({
         onClick={(e) => e.stopPropagation()}
         className="flex h-full w-full flex-col border-l border-border bg-card shadow-2xl sm:w-[min(920px,78vw)]"
       >
-        <header className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-2">
+        <header className="flex shrink-0 items-center gap-1.5 border-b border-border/60 px-3 py-2">
           {target.mode === 'diff' ? (
             <GitCompare className="size-4 shrink-0 text-primary" />
           ) : (
             <FileText className="size-4 shrink-0 text-primary" />
           )}
           <div className="min-w-0 flex-1">
-            <div className="truncate font-mono text-[12.5px] font-medium" title={shownPath}>
+            <div className="truncate font-mono text-[12.5px] font-medium" title={actionPath}>
               {shownPath}
             </div>
           </div>
           {file && file.kind !== 'image' ? (
-            <span className="hidden shrink-0 text-[11px] text-muted-foreground sm:inline">
+            <span className="hidden shrink-0 text-[11px] text-muted-foreground md:inline">
               {formatBytes(file.size)}
               {file.kind === 'text' && file.truncated ? ' · 已截断' : ''}
             </span>
@@ -929,16 +983,40 @@ export function FilePreviewSheet({
               {rendered ? '源码' : '渲染'}
             </button>
           ) : null}
+          {inWorkspace ? (
+            <button
+              type="button"
+              className={btn}
+              onClick={() => onSwitch({ path: target.path, mode: target.mode === 'diff' ? 'file' : 'diff' })}
+              title={target.mode === 'diff' ? '查看文件' : '查看改动'}
+            >
+              {target.mode === 'diff' ? <FileText className="size-3.5" /> : <GitCompare className="size-3.5" />}
+              <span className="hidden sm:inline">{target.mode === 'diff' ? '文件' : '改动'}</span>
+            </button>
+          ) : null}
           <button
             type="button"
+            disabled={!!busyAction}
             className={btn}
-            onClick={() => onSwitch({ path: target.path, mode: target.mode === 'diff' ? 'file' : 'diff' })}
-            title={target.mode === 'diff' ? '查看文件' : '查看改动'}
+            onClick={handleReveal}
+            title="在 Finder 中显示"
+            aria-label="在 Finder 中显示"
           >
-            {target.mode === 'diff' ? <FileText className="size-3.5" /> : <GitCompare className="size-3.5" />}
-            <span className="hidden sm:inline">{target.mode === 'diff' ? '文件' : '改动'}</span>
+            <FolderOpen className="size-3.5" />
+            <span className="hidden sm:inline">Finder</span>
           </button>
-          <button type="button" className={btn} onClick={copyPath} title="复制路径">
+          <button
+            type="button"
+            disabled={!!busyAction}
+            className={btn}
+            onClick={handleOpen}
+            title="用默认应用打开"
+            aria-label="用默认应用打开"
+          >
+            <ExternalLink className="size-3.5" />
+            <span className="hidden sm:inline">打开</span>
+          </button>
+          <button type="button" className={btn} onClick={copyPath} title="复制路径" aria-label="复制路径">
             {copied ? <Check className="size-3.5 text-[var(--qb-run)]" /> : <Copy className="size-3.5" />}
           </button>
           <button

@@ -57,11 +57,11 @@ import type {
   SlashCatalogItem,
   TodoItem
 } from '@qb/core/types'
-import { basename, cn, stateInfo } from '@qb/core/utils'
+import { basename, cn, errorMessage, stateInfo } from '@qb/core/utils'
 import { AskCard } from './ai/AskCard'
 import { ChainOfThought } from './ai/ChainOfThought'
 import { MessageItem } from './ai/MessageItem'
-import { FileLinkContext, WorkspaceImageContext } from './ai/MarkdownRenderer'
+import { ExternalUrlContext, FileLinkContext, WorkspaceImageContext } from './ai/MarkdownRenderer'
 import { MediaLightboxContext, MediaLightboxModal, type MediaLightboxTarget } from './ai/MediaLightbox'
 import { PromptComposer } from './ai/PromptComposer'
 import { FilePreviewSheet, type PanelTab, type PreviewTarget, SidePanel } from './SidePanel'
@@ -256,6 +256,19 @@ export function ChatView({
       setPreview({ path: relativeToRoot(root, path), line, mode: 'file' })
     },
     [root]
+  )
+
+  const openExternalUrl = useCallback(
+    (url: string) => {
+      if (!filesApi) {
+        window.open(url, '_blank', 'noopener,noreferrer')
+        return
+      }
+      void filesApi.openUrl(url).catch((err) => {
+        onNotice(`打开链接失败：${errorMessage(err)}`)
+      })
+    },
+    [filesApi, onNotice]
   )
 
   useEffect(() => {
@@ -1122,8 +1135,9 @@ export function ChatView({
         {/* Transcript Stream */}
         <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3 sm:px-4 sm:py-5">
           <MediaLightboxContext.Provider value={setLightbox}>
+          <ExternalUrlContext.Provider value={openExternalUrl}>
           <WorkspaceImageContext.Provider value={workspaceImageCtx}>
-          <FileLinkContext.Provider value={root && filesApi ? openFileRef : null}>
+          <FileLinkContext.Provider value={filesApi ? openFileRef : null}>
           <div className={cn('mx-auto flex flex-col gap-3 sm:gap-3.5', columnClass)}>
             {displayEntries.length === 0 && linkState === 'attaching' ? (
               <div className="space-y-3 py-4" aria-busy="true" aria-label="正在加载历史消息">
@@ -1202,6 +1216,7 @@ export function ChatView({
           </div>
           </FileLinkContext.Provider>
           </WorkspaceImageContext.Provider>
+          </ExternalUrlContext.Provider>
           </MediaLightboxContext.Provider>
         </div>
 
@@ -1305,6 +1320,7 @@ export function ChatView({
           onClose={() => setPreview(null)}
           onSwitch={setPreview}
           onReference={onReferencePath}
+          onNotice={onNotice}
         />
       ) : null}
 
