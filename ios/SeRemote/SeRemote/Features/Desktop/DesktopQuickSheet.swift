@@ -213,8 +213,7 @@ struct DesktopQuickSheet: View {
     }
 
     private var imageSize: CGSize {
-        guard let image = socket.image else { return .zero }
-        return CGSize(width: image.width, height: image.height)
+        socket.frameSize
     }
 
     private var pixelLabel: String {
@@ -235,15 +234,19 @@ struct DesktopQuickSheet: View {
                 ZStack(alignment: .top) {
                     Color.black
                     DesktopCanvasView(
-                        image: socket.image,
+                        frame: socket.frame,
                         displayID: socket.selectedDisplay,
+                        cursorHidden: socket.cursorHidden,
+                        displays: socket.displays,
                         mode: .trackpad,
                         acceptsInput: acceptsDesktopInput,
                         allowsNavigation: !viewfinder,
                         zoom: zoom(in: bounds),
                         contentMode: contentMode,
                         onInput: { socket.send($0) },
-                        onKeyboard: { toggleKeyboard() }
+                        onKeyboard: { toggleKeyboard() },
+                        onAutoSwitchDisplay: { display, _ in socket.selectDisplay(display) },
+                        onNeedsKeyframe: { socket.requestKeyframe() }
                     )
                     if viewfinder, imageSize.width > 0 {
                         DesktopViewfinderOverlay(
@@ -254,7 +257,7 @@ struct DesktopQuickSheet: View {
                         )
                         .transition(.opacity)
                     }
-                    if socket.image == nil {
+                    if socket.frame == nil {
                         VStack(spacing: 10) {
                             if let issue = socket.issue {
                                 Image(systemName: "exclamationmark.triangle")
@@ -367,7 +370,7 @@ struct DesktopQuickSheet: View {
     private var operateBar: some View {
         HStack(spacing: 9) {
             Circle()
-                .fill(socket.image == nil ? palette.inkTertiary : palette.live)
+                .fill(socket.frame == nil ? palette.inkTertiary : palette.live)
                 .frame(width: 6, height: 6)
             Text(hostName)
                 .font(SeNocturneType.font(12, mono: true))
@@ -669,7 +672,7 @@ struct DesktopQuickSheet: View {
     /// is scaled onto that image's pixel size so the crop still matches it.
     private func captureSelection() async -> (image: CGImage, rect: CGRect)? {
         let displayed = imageSize
-        if DesktopFrameFreshness.isFresh(updatedAt: socket.imageUpdatedAt), let frame = socket.image {
+        if DesktopFrameFreshness.isFresh(updatedAt: socket.imageUpdatedAt), let frame = socket.snapshotImage() {
             return (frame, DesktopShotGeometry.prepared(selection, in: displayed))
         }
         guard let display = socket.selectedDisplay,

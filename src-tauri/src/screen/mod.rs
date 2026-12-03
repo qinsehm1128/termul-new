@@ -8,12 +8,15 @@
 mod codec;
 mod h264;
 mod input;
+pub mod sck;
 mod stream;
+mod topology;
 
 pub use codec::*;
 pub use h264::*;
 pub use input::*;
 pub use stream::*;
+pub use topology::*;
 
 use image::{DynamicImage, RgbaImage};
 use serde::{Deserialize, Serialize};
@@ -131,6 +134,17 @@ pub fn list_displays() -> Result<Vec<DisplayInfo>, ScreenError> {
     {
         Err(ScreenError::Unsupported)
     }
+}
+
+/// Physical pixel dimensions of an enumerated display. ScreenCaptureKit works
+/// in pixels, so the streaming path resolves geometry from the same
+/// `DisplayInfo` values the client sees.
+pub(crate) fn display_pixel_size(display_id: &str) -> Result<(u32, u32), ScreenError> {
+    list_displays()?
+        .into_iter()
+        .find(|display| display.id == display_id)
+        .map(|display| (display.pixel_width, display.pixel_height))
+        .ok_or(ScreenError::DisplayNotFound)
 }
 
 /// Maximum UTF-8 payload for one clipboard sync (256 KiB). Enforced on both

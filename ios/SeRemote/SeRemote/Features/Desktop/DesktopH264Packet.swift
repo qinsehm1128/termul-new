@@ -1,8 +1,9 @@
 import Foundation
 
-/// Frozen P1 H.264 packet: big-endian header length, JSON header, then SPS, PPS
-/// (key frames only) and one AVCC sample. Every length is validated with
-/// subtraction before any payload slice is allocated.
+/// Frozen P1 video packet: big-endian header length, JSON header, then the
+/// parameter sets (key frames only) and one length-prefixed sample. H.264
+/// carries 2 sets (SPS, PPS), HEVC carries 3 (VPS, SPS, PPS). Every length is
+/// validated with subtraction before any payload slice is allocated.
 nonisolated struct DesktopH264Packet: Sendable {
     /// Matches the host cap (`h264.rs` rejects SPS/PPS above 1024 bytes), so a
     /// packet cannot make this client allocate 1 MiB per parameter set.
@@ -13,9 +14,14 @@ nonisolated struct DesktopH264Packet: Sendable {
     let width: Int
     let height: Int
     let isKey: Bool
-    /// SPS + PPS for key frames; empty for delta frames.
+    /// Wire codec of this packet (`.h264` or `.hevc`).
+    let codec: DesktopCodec
+    /// Parameter sets for key frames (H.264: SPS+PPS; HEVC: VPS+SPS+PPS);
+    /// empty for delta frames.
     let parameterSets: [Data]
-    /// AVCC sample: repeated 4-byte big-endian NAL length followed by the NAL.
+    /// Length-prefixed sample: repeated 4-byte big-endian NAL length followed
+    /// by the NAL. (AVCC layout for H.264, the same 4-byte-prefix layout HEVC
+    /// decoders consume with `nalUnitHeaderLength: 4`.)
     let sample: Data
 
     private nonisolated struct Header: Decodable {
@@ -44,8 +50,13 @@ nonisolated struct DesktopH264Packet: Sendable {
         do { header = try JSONDecoder().decode(Header.self, from: headerData) }
         catch { throw DesktopProtocolError.invalidPacket }
 
-        guard header.type == "h264",
-              !header.display.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        let codec: DesktopCodec
+        switch header.type {
+        case DesktopCodec.h264.rawValue: codec = .h264
+        case DesktopCodec.hevc.rawValue: codec = .hevc
+        default: throw DesktopProtocolError.invalidPacket
+        }
+        guard !header.display.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               header.display.utf8.count <= 256,
               header.w > 0, header.h > 0,
               header.w <= DesktopPacket.maxDimension, header.h <= DesktopPacket.maxDimension,
@@ -54,7 +65,10 @@ nonisolated struct DesktopH264Packet: Sendable {
             throw DesktopProtocolError.invalidPacket
         }
         if header.key {
-            guard header.ps.count == 2 else { throw DesktopProtocolError.invalidPacket }
+            // H.264 key frames carry SPS+PPS; HEVC key frames carry VPS+SPS+PPS.
+            guard header.ps.count == (codec == .hevc ? 3 : 2) else {
+                throw DesktopProtocolError.invalidPacket
+            }
         } else {
             guard header.ps.isEmpty else { throw DesktopProtocolError.invalidPacket }
         }
@@ -86,7 +100,7 @@ nonisolated struct DesktopH264Packet: Sendable {
         try validateAVCC(sample)
         return DesktopH264Packet(display: header.display, seq: header.seq,
                                  width: header.w, height: header.h,
-                                 isKey: header.key, parameterSets: parameterSets,
+                                 isKey: header.key, codec: codec, parameterSets: parameterSets,
                                  sample: sample)
     }
 

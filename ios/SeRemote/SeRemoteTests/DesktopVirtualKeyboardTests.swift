@@ -114,8 +114,8 @@ struct DesktopQualityPresetTests {
         let table: [(DesktopQualityPreset, Int, Int, Int, Int)] = [
             (.smooth, 15, 1200, 1280, 65),
             (.balanced, 30, 4000, 1920, 80),
-            (.hd, 30, 8000, 2560, 88),
-            (.original, 30, 14000, 3840, 95),
+            (.hd, 60, 8000, 2560, 88),
+            (.original, 60, 14000, 3840, 95),
         ]
         for (preset, fps, bitrate, maxWidth, quality) in table {
             #expect(preset.fps == fps, "\(preset) fps")
@@ -443,3 +443,303 @@ struct DesktopFullscreenPolicyTests {
         #expect(untouched == degenerate)
     }
 }
+
+// MARK: - Phase 2: HEVC, zero-copy frames, ABR stats, edge-switch roaming
+
+struct DesktopHEVCPacketTests {
+    private func header(type: String, key: Bool, ps: [Int], len: Int, seq: UInt64 = 1) -> [String: Any] {
+        ["type": type, "display": "display-1", "seq": seq, "w": 1280, "h": 720,
+         "key": key, "ps": ps, "len": len]
+    }
+
+    private func wire(_ header: [String: Any], parameterSets: [Data], sample: Data) -> Data {
+        let headerData = (try? JSONSerialization.data(withJSONObject: header)) ?? Data()
+        var data = Data()
+        let length = UInt32(headerData.count)
+        data.append(contentsOf: [
+            UInt8((length >> 24) & 0xff), UInt8((length >> 16) & 0xff),
+            UInt8((length >> 8) & 0xff), UInt8(length & 0xff),
+        ])
+        data.append(headerData)
+        parameterSets.forEach { data.append($0) }
+        data.append(sample)
+        return data
+    }
+
+    private func avcc(_ bytes: [UInt8]) -> Data {
+        var data = Data()
+        let length = UInt32(bytes.count)
+        data.append(contentsOf: [
+            UInt8((length >> 24) & 0xff), UInt8((length >> 16) & 0xff),
+            UInt8((length >> 8) & 0xff), UInt8(length & 0xff),
+        ])
+        data.append(contentsOf: bytes)
+        return data
+    }
+
+    @Test func hevcKeyframeCarriesVpsSpsPps() throws {
+        let vps = Data([0x40, 0x01, 0x0c])
+        let sps = Data([0x42, 0x01, 0x01])
+        let pps = Data([0x44, 0x01])
+        let sample = avcc([0x26, 0x01, 0xaf])
+        let data = wire(header(type: "hevc", key: true, ps: [vps.count, sps.count, pps.count], len: sample.count),
+                        parameterSets: [vps, sps, pps], sample: sample)
+        let packet = try DesktopH264Packet.decode(data)
+        #expect(packet.codec == .hevc)
+        #expect(packet.isKey)
+        #expect(packet.parameterSets == [vps, sps, pps])
+        #expect(packet.sample == sample)
+    }
+
+    @Test func hevcDeltaHasNoParameterSets() throws {
+        let sample = avcc([0x02, 0x01, 0xd0])
+        let data = wire(header(type: "hevc", key: false, ps: [], len: sample.count, seq: 9),
+                        parameterSets: [], sample: sample)
+        let packet = try DesktopH264Packet.decode(data)
+        #expect(packet.codec == .hevc)
+        #expect(!packet.isKey)
+        #expect(packet.parameterSets.isEmpty)
+        #expect(packet.seq == 9)
+    }
+
+    @Test func hevcRejectsMissingThirdParameterSet() {
+        // A HEVC key frame with only VPS+SPS must be rejected, not decoded.
+        let vps = Data([0x40, 0x01])
+        let sps = Data([0x42, 0x01])
+        let sample = avcc([0x26, 0x01])
+        let data = wire(header(type: "hevc", key: true, ps: [vps.count, sps.count], len: sample.count),
+                        parameterSets: [vps, sps], sample: sample)
+        #expect(throws: DesktopProtocolError.invalidPacket) { try DesktopH264Packet.decode(data) }
+    }
+
+    @Test func h264StillRejectsThreeParameterSets() {
+        let sets = [Data([0x67]), Data([0x68]), Data([0x41])]
+        let sample = avcc([0x65])
+        let data = wire(header(type: "h264", key: true, ps: sets.map(\.count), len: sample.count),
+                        parameterSets: sets, sample: sample)
+        #expect(throws: DesktopProtocolError.invalidPacket) { try DesktopH264Packet.decode(data) }
+    }
+
+    @Test func h264PacketCarriesCodecTag() throws {
+        let sps = Data([0x67, 0x42])
+        let pps = Data([0x68, 0xce])
+        let sample = avcc([0x65, 0x88])
+        let data = wire(header(type: "h264", key: true, ps: [sps.count, pps.count], len: sample.count),
+                        parameterSets: [sps, pps], sample: sample)
+        let packet = try DesktopH264Packet.decode(data)
+        #expect(packet.codec == .h264)
+        #expect(packet.parameterSets.count == 2)
+    }
+}
+
+struct DesktopCodecFallbackTests {
+    @Test func hevcWinsThenH264ThenJPEG() {
+        let hevc = DesktopCodec(wire: "hevc")
+        let h264 = DesktopCodec(wire: "h264")
+        let unknown = DesktopCodec(wire: "av1")
+        #expect(hevc == .hevc)
+        #expect(h264 == .h264)
+        #expect(unknown == .jpeg)
+        #expect(DesktopCodec(wire: nil) == .jpeg)
+
+        // Tier 1: host advertises HEVC and the device can hardware-decode it.
+        let startHEVC = DesktopStartRequest.message(display: "d1", codecs: ["jpeg", "h264", "hevc"],
+                                                    h264Available: true, hevcAvailable: true)
+        #expect(startHEVC["codec"] as? String == "hevc")
+        #expect(startHEVC["fps"] as? Int == 30)
+        #expect(startHEVC["bitrate"] as? Int == 4000)
+
+        // Tier 2: HEVC unavailable -> H.264.
+        let startH264 = DesktopStartRequest.message(display: "d1", codecs: ["jpeg", "h264", "hevc"],
+                                                    h264Available: true, hevcAvailable: false)
+        #expect(startH264["codec"] as? String == "h264")
+
+        // Tier 3: neither video codec -> legacy JPEG request with no codec key.
+        let startJPEG = DesktopStartRequest.message(display: "d1", codecs: ["jpeg", "hevc"],
+                                                    h264Available: false, hevcAvailable: false)
+        #expect(startJPEG["codec"] == nil)
+        #expect(startJPEG["fps"] as? Int == 3)
+        #expect(Set(startJPEG.keys) == ["type", "display", "fps", "maxWidth", "quality"])
+
+        // A host that never advertises HEVC is never asked for it.
+        let noHEVC = DesktopStartRequest.message(display: "d1", codecs: ["jpeg", "h264"],
+                                                 h264Available: true, hevcAvailable: true)
+        #expect(noHEVC["codec"] as? String == "h264")
+    }
+
+    @Test func metaCarriesOptionalCursorHiddenFlag() throws {
+        let legacy = try JSONDecoder().decode(DesktopStreamMeta.self, from: Data(#"{"codec":"h264"}"#.utf8))
+        #expect(legacy.cursorHidden == nil, "old hosts omit the cursor flag")
+        let hevc = try JSONDecoder().decode(
+            DesktopStreamMeta.self,
+            from: Data(#"{"codec":"hevc","cursorHidden":true}"#.utf8))
+        #expect(hevc.codec == .hevc)
+        #expect(hevc.cursorHidden == true)
+    }
+}
+
+struct DesktopDisplayTopologyTests {
+    private func display(_ id: String, x: Double, y: Double, w: Int, h: Int, scale: Double) -> DesktopDisplay {
+        DesktopDisplay(id: id, name: id, pixelWidth: w, pixelHeight: h, scale: scale,
+                       originX: x, originY: y, isPrimary: id == "primary")
+    }
+
+    @Test func sideBySideMonitorsMapProportionallyAcrossTheSharedEdge() {
+        // Retina 2x MacBook (960x540 pt) with a 1x 1920x1080 external to its right.
+        let topology = DesktopDisplayTopology(displays: [
+            display("primary", x: 0, y: 0, w: 1920, h: 1080, scale: 2),
+            display("external", x: 960, y: 0, w: 1920, h: 1080, scale: 1),
+        ])
+        #expect(topology.isTraversable)
+        #expect(topology.rect(for: "primary") == CGRect(x: 0, y: 0, width: 960, height: 540))
+
+        let right = topology.adjacentDisplay(from: "primary", u: 1, v: 0.5, pushingTo: .right)
+        #expect(right?.id == "external")
+        #expect(abs((right?.u ?? 0) - 0.02) < 1e-9, "lands just inside the target's left edge")
+        // Global y = 0 + 0.5 * 540 = 270 -> 270 / 1080 = 0.25.
+        #expect(abs((right?.v ?? 0) - 0.25) < 1e-9)
+
+        let left = topology.adjacentDisplay(from: "external", u: 0, v: 0.5, pushingTo: .left)
+        #expect(left?.id == "primary")
+        #expect(abs((left?.u ?? 0) - 0.98) < 1e-9, "lands just inside the target's right edge")
+    }
+
+    @Test func negativeOriginMonitorIsFoundToTheLeft() {
+        // A display placed to the left of the primary has a negative x origin.
+        let topology = DesktopDisplayTopology(displays: [
+            display("primary", x: 0, y: 0, w: 1440, h: 900, scale: 2),
+            display("left", x: -1920, y: 0, w: 1920, h: 1080, scale: 1),
+        ])
+        let left = topology.adjacentDisplay(from: "primary", u: 0, v: 0.4, pushingTo: .left)
+        #expect(left?.id == "left")
+        #expect(abs((left?.u ?? 0) - 0.98) < 1e-9)
+        // Global y = 0.4 * 450 = 180 -> 180 / 1080 = 0.1666...
+        #expect(abs((left?.v ?? 0) - 180.0 / 1080.0) < 1e-9)
+        // Nothing touches the right edge, so a right push finds no neighbour.
+        #expect(topology.adjacentDisplay(from: "primary", u: 1, v: 0.4, pushingTo: .right) == nil)
+    }
+
+    @Test func verticallyStackedMonitorsLandInsideOppositeEdges() {
+        let topology = DesktopDisplayTopology(displays: [
+            display("primary", x: 0, y: 0, w: 1920, h: 1080, scale: 2),
+            display("below", x: 0, y: 540, w: 1920, h: 1080, scale: 1),
+            display("above", x: 0, y: -540, w: 1920, h: 540, scale: 1),
+        ])
+        let below = topology.adjacentDisplay(from: "primary", u: 0.5, v: 1, pushingTo: .bottom)
+        #expect(below?.id == "below")
+        #expect(abs((below?.v ?? 0) - 0.98) < 1e-9, "lands near the target's top edge")
+        #expect(abs((below?.u ?? 0) - 0.25) < 1e-9)
+
+        let above = topology.adjacentDisplay(from: "primary", u: 0.25, v: 0, pushingTo: .top)
+        #expect(above?.id == "above")
+        #expect(abs((above?.v ?? 0) - 0.02) < 1e-9, "lands near the target's bottom edge")
+        #expect(abs((above?.u ?? 0) - 0.125) < 1e-9)
+    }
+
+    @Test func mismatchedPerpendicularCoordinatesFindNoNeighbour() {
+        // Two monitors touch at x but share only part of their vertical span.
+        let topology = DesktopDisplayTopology(displays: [
+            display("primary", x: 0, y: 0, w: 1920, h: 1080, scale: 2),
+            display("high", x: 960, y: 200, w: 1920, h: 800, scale: 1),
+        ])
+        #expect(topology.adjacentDisplay(from: "primary", u: 1, v: 0.1, pushingTo: .right) == nil)
+        let hit = topology.adjacentDisplay(from: "primary", u: 1, v: 0.9, pushingTo: .right)
+        #expect(hit?.id == "high")
+    }
+
+    @Test func singleDisplayDisablesTraversalAndDegenerateScaleIsSafe() {
+        let single = DesktopDisplayTopology(displays: [display("only", x: 0, y: 0, w: 1920, h: 1080, scale: 2)])
+        #expect(!single.isTraversable)
+        #expect(single.adjacentDisplay(from: "only", u: 1, v: 0.5, pushingTo: .right) == nil)
+        let zeroScale = DesktopDisplayTopology(displays: [display("bad", x: 0, y: 0, w: 1920, h: 1080, scale: 0)])
+        #expect(zeroScale.rect(for: "bad")?.width == 1920, "zero scale is clamped to 1, never divides by zero")
+    }
+}
+
+struct DesktopEdgeSwitchTrackerTests {
+    @Test func dwellFiresOnceAfterOneHundredTwentyMilliseconds() {
+        var tracker = DesktopEdgeSwitchTracker()
+        // `#expect` expands its expression into a non-mutating closure, so a
+        // mutating `push` must land in a local before being asserted.
+        var fired = tracker.push(.right, at: 0)
+        #expect(!fired)
+        fired = tracker.push(.right, at: 0.06)
+        #expect(!fired)
+        fired = tracker.push(.right, at: 0.12)
+        #expect(fired, "continuous 120 ms push fires")
+        // The 600 ms cooldown blocks immediate re-triggers.
+        fired = tracker.push(.right, at: 0.2)
+        #expect(!fired)
+        fired = tracker.push(.right, at: 0.5)
+        #expect(!fired)
+        // After the cooldown the dwell re-arms instead of firing immediately.
+        fired = tracker.push(.right, at: 0.75)
+        #expect(!fired)
+        fired = tracker.push(.right, at: 0.87)
+        #expect(fired)
+    }
+
+    @Test func pullingAwayResetsTheDwellButKeepsTheCooldown() {
+        var tracker = DesktopEdgeSwitchTracker()
+        var fired = tracker.push(.left, at: 0)
+        #expect(!fired)
+        tracker.reset()
+        fired = tracker.push(.left, at: 0.5)
+        #expect(!fired, "a released push must restart the dwell")
+        fired = tracker.push(.left, at: 0.55)
+        #expect(!fired)
+        fired = tracker.push(.left, at: 0.62)
+        #expect(fired)
+        #expect(tracker.isCoolingDown != nil)
+        tracker.resetAll()
+        #expect(tracker.isCoolingDown == nil)
+    }
+
+    @Test func switchingEdgeRestartsTheDwell() {
+        var tracker = DesktopEdgeSwitchTracker()
+        var fired = tracker.push(.right, at: 0)
+        #expect(!fired)
+        fired = tracker.push(.left, at: 0.06)
+        #expect(!fired, "a different edge is a fresh dwell")
+        fired = tracker.push(.left, at: 0.18)
+        #expect(fired, "0.12s on the new edge fires")
+    }
+
+    @Test func constantsMatchTheSharedContract() {
+        #expect(DesktopEdgeSwitchTracker.dwellDuration == 0.12)
+        #expect(DesktopEdgeSwitchTracker.cooldownDuration == 0.60)
+    }
+}
+
+struct DesktopABRStatsTests {
+    @Test func payloadMatchesTheSharedWireContract() throws {
+        let snapshot = DesktopReceiveStatsBox.Snapshot(
+            ackedSeq: 42, receivedFrames: 30, lostFrames: 2, jitterMs: 3.6, rttMs: 0)
+        let payload = DesktopReceiveStatsBox.payload(snapshot)
+        #expect(payload["type"] as? String == "stats")
+        #expect(payload["ackedSeq"] as? UInt64 == 42)
+        #expect(payload["receivedFrames"] as? UInt64 == 30)
+        #expect(payload["lostFrames"] as? UInt64 == 2)
+        #expect(payload["jitterMs"] as? Int == 4, "jitter is reported rounded to whole milliseconds")
+        #expect(payload["rttMs"] as? Int == 0)
+        #expect(Set(payload.keys) == ["type", "ackedSeq", "lostFrames", "receivedFrames", "jitterMs", "rttMs"])
+        #expect(JSONSerialization.isValidJSONObject(payload))
+    }
+
+    @Test func sequenceGapsCountLostFramesAndWindowResets() {
+        let stats = DesktopReceiveStatsBox()
+        _ = stats.takeWindow(rttMs: 0)
+        stats.recordArrival(seq: 10, atMs: 0)
+        stats.recordArrival(seq: 12, atMs: 16) // one gap: 11 lost
+        let window = stats.takeWindow(rttMs: 0)
+        #expect(window.receivedFrames == 2)
+        #expect(window.lostFrames == 1)
+        #expect(window.ackedSeq == 12)
+        // The next window starts from zero counters but keeps ackedSeq.
+        let next = stats.takeWindow(rttMs: 0)
+        #expect(next.receivedFrames == 0)
+        #expect(next.lostFrames == 0)
+        #expect(next.ackedSeq == 12)
+    }
+}
+

@@ -50,6 +50,8 @@ nonisolated enum SeWire {
         case desktopFrameChunk = 0x10
         /// High-frequency pointer input.
         case desktopPointer = 0x11
+        /// Striped XOR parity packet for `desktopFrameChunk` stripes.
+        case desktopFrameFec = 0x15
     }
 
     nonisolated enum CodecError: Error, Equatable, Sendable {
@@ -449,6 +451,8 @@ nonisolated struct SeWireDatagramReassembler {
     private var pendingBytes = 0
     private(set) var droppedStaleCount = 0
     private(set) var completedCount = 0
+    /// Waiting `0x15` parity packets for the pending frame, keyed by stripe start.
+    private var fecPackets: [UInt16: SeWireFecPacket] = [:]
 
     init(maxFrameBytes: Int = SeWire.maxDesktopFrameSize) {
         self.maxFrameBytes = maxFrameBytes
@@ -463,8 +467,7 @@ nonisolated struct SeWireDatagramReassembler {
         // A newer sequence retires whatever was pending: stale frames are
         // dropped immediately so a lost chunk never stalls the stream.
         if let pending = pendingSequence, datagram.sequence != pending {
-            let isOlder = Self.isNewer(datagram.sequence, than: pending)
-            if isOlder {
+            if !Self.isNewer(datagram.sequence, than: pending) {
                 droppedStaleCount += 1
                 return .droppedStale(sequence: datagram.sequence)
             }
@@ -475,6 +478,7 @@ nonisolated struct SeWireDatagramReassembler {
             pendingTotal = datagram.chunkTotal
             pendingBytes = 0
             chunks.removeAll(keepingCapacity: true)
+            fecPackets.removeAll(keepingCapacity: true)
         }
         guard datagram.sequence == pendingSequence else { return nil }
         if chunks[datagram.chunkIndex] == nil {
@@ -485,13 +489,80 @@ nonisolated struct SeWireDatagramReassembler {
             }
         }
         chunks[datagram.chunkIndex] = datagram.payload
-        guard chunks.count == Int(pendingTotal) else { return nil }
+        // A waiting parity packet may now have exactly one chunk missing.
+        return recoverPending()
+    }
+
+    /// Feed one `0x15` FEC parity packet.
+    ///
+    /// Parity may arrive before any data chunk: the packet then arms the
+    /// pending sequence from its header so later chunks of that frame join it.
+    /// Returns the completion event when the parity packet supplies the last
+    /// missing chunk of the pending frame.
+    mutating func ingestFec(_ packet: SeWireFecPacket) -> Event? {
+        if let pending = pendingSequence, packet.sequence != pending {
+            if !Self.isNewer(packet.sequence, than: pending) {
+                droppedStaleCount += 1
+                return .droppedStale(sequence: packet.sequence)
+            }
+            dropPending()
+        }
+        if pendingSequence == nil {
+            pendingSequence = packet.sequence
+            pendingTotal = packet.chunkTotal
+            pendingBytes = 0
+            chunks.removeAll(keepingCapacity: true)
+            fecPackets.removeAll(keepingCapacity: true)
+        }
+        guard packet.sequence == pendingSequence,
+              Int(packet.groupStart) + Int(packet.groupCount) <= Int(pendingTotal) else { return nil }
+        // Duplicate parity is idempotent: keep the first copy.
+        if fecPackets[packet.groupStart] == nil {
+            fecPackets[packet.groupStart] = packet
+        }
+        return recoverPending()
+    }
+
+    /// Reconstruct missing chunks from any stripe that has exactly one hole
+    /// plus its parity packet, then assemble the frame when it is complete.
+    private mutating func recoverPending() -> Event? {
+        guard pendingSequence != nil else { return nil }
+        // Iterate a copy: recovering mutates `chunks`, `pendingBytes`, or drops
+        // the whole pending frame (which clears `fecPackets`).
+        let stripes = fecPackets
+        for (groupStart, packet) in stripes {
+            let start = Int(groupStart)
+            let count = Int(packet.groupCount)
+            guard start + count <= Int(pendingTotal) else { continue }
+            // `chunks` is keyed by `UInt16`, so build the stripe view with the
+            // same index type instead of counting in `Int`.
+            var missing: [UInt16] = []
+            var present: [Data] = []
+            for offset in 0 ..< count {
+                guard let index = UInt16(exactly: start + offset) else { break }
+                if let chunk = chunks[index] {
+                    present.append(chunk)
+                } else {
+                    missing.append(index)
+                }
+            }
+            // No hole needs nothing; two or more can never be rebuilt by one XOR stripe.
+            guard missing.count == 1 else { continue }
+            let hole = missing[0]
+            guard let payload = SeWireFecPacket.recoverChunk(parity: packet.xor, present: present) else { continue }
+            chunks[hole] = payload
+            pendingBytes += payload.count
+            if pendingBytes > maxFrameBytes {
+                dropPending()
+                return .oversize(sequence: packet.sequence)
+            }
+        }
+        guard let sequence = pendingSequence, chunks.count == Int(pendingTotal) else { return nil }
         var assembled = Data(capacity: pendingBytes)
         for index in 0 ..< pendingTotal {
             guard let chunk = chunks[index] else { return nil }
             assembled.append(chunk)
         }
-        let sequence = pendingSequence ?? 0
         completedCount += 1
         dropPending()
         return .completed(sequence: sequence, payload: assembled)
@@ -506,12 +577,74 @@ nonisolated struct SeWireDatagramReassembler {
         pendingTotal = 0
         pendingBytes = 0
         chunks.removeAll(keepingCapacity: true)
+        fecPackets.removeAll(keepingCapacity: true)
     }
 
     /// QUIC sequence numbers wrap; compare with the standard serial-number
     /// arithmetic so a wrap from `UInt32.max` to 0 is still "newer".
     nonisolated static func isNewer(_ candidate: UInt32, than current: UInt32) -> Bool {
         candidate != current && candidate &- current != 0 && (candidate &- current) < UInt32.max / 2
+    }
+}
+
+// MARK: - Striped XOR FEC
+
+/// `[kind=0x15][seq: u32 BE][group_start: u16 BE][group_count: u16 BE][chunk_total: u16 BE][xor...]`
+///
+/// Striped XOR parity for desktop frame chunks. `xor` is the byte-wise XOR over
+/// every chunk of the stripe `groupStart ..< groupStart + groupCount`, each
+/// encoded as `[chunk_len: u16 BE][chunk_payload]` and zero-padded to the
+/// widest encoding in the stripe. Because the length prefix is inside the XOR,
+/// recovering one lost chunk also recovers its exact original length.
+/// Byte-compatible with the Rust `0x15` encoder in `se-transport`.
+nonisolated struct SeWireFecPacket: Equatable, Sendable {
+    static let headerLength = 11
+
+    let sequence: UInt32
+    let groupStart: UInt16
+    let groupCount: UInt16
+    let chunkTotal: UInt16
+    let xor: Data
+
+    static func decode(_ data: Data) -> SeWireFecPacket? {
+        guard data.count >= headerLength else { return nil }
+        let bytes = [UInt8](data.prefix(headerLength))
+        guard bytes[0] == SeWire.DatagramKind.desktopFrameFec.rawValue else { return nil }
+        let sequence = UInt32(bytes[1]) << 24 | UInt32(bytes[2]) << 16 | UInt32(bytes[3]) << 8 | UInt32(bytes[4])
+        let groupStart = UInt16(bytes[5]) << 8 | UInt16(bytes[6])
+        let groupCount = UInt16(bytes[7]) << 8 | UInt16(bytes[8])
+        let chunkTotal = UInt16(bytes[9]) << 8 | UInt16(bytes[10])
+        // A stripe must be non-empty and fit inside its frame.
+        guard groupCount > 0, chunkTotal > 0,
+              UInt32(groupStart) + UInt32(groupCount) <= UInt32(chunkTotal) else { return nil }
+        let xor = Data(data[(data.startIndex + headerLength)...])
+        return SeWireFecPacket(
+            sequence: sequence, groupStart: groupStart, groupCount: groupCount,
+            chunkTotal: chunkTotal, xor: xor
+        )
+    }
+
+    /// Reconstruct the single chunk missing from a stripe.
+    ///
+    /// Returns `nil` when the stripe is inconsistent or the recovered chunk
+    /// fails validation (embedded length out of range, or non-zero padding),
+    /// so corrupt or multi-loss parity can never yield a corrupt chunk.
+    static func recoverChunk(parity: Data, present: [Data]) -> Data? {
+        let width = parity.count
+        guard width >= 2 else { return nil }
+        var accumulator = [UInt8](parity)
+        for chunk in present {
+            guard let length = UInt16(exactly: chunk.count), chunk.count + 2 <= width else { return nil }
+            accumulator[0] ^= UInt8(length >> 8)
+            accumulator[1] ^= UInt8(length & 0xFF)
+            for (offset, byte) in chunk.enumerated() {
+                accumulator[2 + offset] ^= byte
+            }
+        }
+        let chunkLength = Int(UInt16(accumulator[0]) << 8 | UInt16(accumulator[1]))
+        guard chunkLength + 2 <= width else { return nil }
+        guard accumulator[(chunkLength + 2)...].allSatisfy({ $0 == 0 }) else { return nil }
+        return Data(accumulator[2 ..< (chunkLength + 2)])
     }
 }
 

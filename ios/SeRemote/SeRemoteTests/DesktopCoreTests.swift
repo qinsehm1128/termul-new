@@ -94,7 +94,7 @@ struct DesktopCoreTests {
         var sequences: [UInt64] = []
         await worker.run { update in
             MainActor.preconditionIsolated()
-            #expect(!update.needsKeyframe && update.image != nil)
+            #expect(!update.needsKeyframe && update.frame != nil)
             if let sequence = update.sequence { sequences.append(sequence) }
             if update.sequence == 1 {
                 #expect(!worker.submit(second, generation: 1))
@@ -125,7 +125,7 @@ struct DesktopCoreTests {
         }
         #expect(updates.count == 2)
         #expect(updates.last?.needsKeyframe == true)
-        #expect(updates.last?.image == nil)
+        #expect(updates.last?.frame == nil)
     }
 
     @Test func workerDropsStaleGenerationBeforeDecodeOrPublication() async throws {
@@ -157,7 +157,7 @@ struct DesktopCoreTests {
         #expect(updates.count == 1)
         #expect(updates.first?.generation == 2)
         #expect(updates.first?.needsKeyframe == true)
-        #expect(updates.first?.image == nil)
+        #expect(updates.first?.frame == nil)
     }
 
     @Test func workerDoesNotReplayPreMetaPacketAfterAcknowledgement() async throws {

@@ -37,6 +37,22 @@ use crate::{
 
 const VIDEO_QUEUE: usize = 4;
 static NEXT_VIEWER: AtomicU64 = AtomicU64::new(1);
+
+/// Live desktop loss rate in permille (0..=1000), updated from client `stats`
+/// reports and host queue drops. The QUIC transport reads it to toggle FEC
+/// without depending on any streaming internals.
+static DESKTOP_LOSS_PERMILLE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Live loss rate for transport FEC. Reset to 0 when a stream starts/stops.
+pub(crate) fn current_loss_permille() -> u32 {
+    DESKTOP_LOSS_PERMILLE.load(Ordering::Relaxed)
+}
+
+fn record_desktop_loss_permille(value: u32) {
+    DESKTOP_LOSS_PERMILLE.store(value.min(1000), Ordering::Relaxed);
+}
+
 type DesktopResult<T> = Result<T, &'static str>;
 
 /// Test-only capture override: the transport start path runs on the test
@@ -201,6 +217,9 @@ pub async fn info(
     } else {
         vec![]
     };
+    // Seams are additive: clients that do not know `displayTopology` keep the
+    // flat `displays` list and stay on the per-display pointer model.
+    value["displayTopology"] = json!(screen::Topology::new(displays.iter().cloned()).links());
     value["displays"] = json!(displays);
     // `codecs` is additive: old clients ignore it, new clients only send
     // `codec`/`bitrate` when `h264` is listed. Probed once and cached.
@@ -439,6 +458,20 @@ enum ClientMessage {
         max_width: Option<u32>,
         bitrate: Option<u32>,
         quality: Option<u32>,
+    },
+    /// Client reception report for closed-loop ABR. View-only: a viewer that
+    /// cannot control the desktop still reports loss so the host can adapt.
+    Stats {
+        #[serde(rename = "ackedSeq")]
+        acked_seq: u32,
+        #[serde(rename = "lostFrames")]
+        lost_frames: u32,
+        #[serde(rename = "receivedFrames")]
+        received_frames: u32,
+        #[serde(rename = "jitterMs")]
+        jitter_ms: u32,
+        #[serde(rename = "rttMs")]
+        rtt_ms: u32,
     },
 }
 
@@ -735,7 +768,7 @@ async fn run_with_input(
                 if let Some(live) = &stream {
                     if !service.view_enabled() { close=DesktopClose::failure(AccessFailure::new("DESKTOP_DISABLED","screen.view")); break; }
                     match live.receiver.try_recv() {
-                        Ok(StreamEvent::Frame(packet)) => { if !send_frame(&tx,packet,|| live.session.request_keyframe()) { break; } }
+                        Ok(StreamEvent::Frame(packet)) => { if !send_frame(&tx,packet,|| { live.session.note_host_queue_drop(); record_desktop_loss_permille(live.session.loss_permille()); live.session.request_keyframe(); }) { break; } }
                         Ok(StreamEvent::Error(e)) => { send_error(&tx,e.code()); stop_stream(&mut stream,&service,id,&principal,"CAPTURE_FAILED"); }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => { stop_stream(&mut stream,&service,id,&principal,"OK"); }
                         Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -835,6 +868,7 @@ async fn run_with_input(
                                 clipboard_active=false;
                                 last_clipboard=None;
                                 stop_stream(&mut stream,&service,id,&principal,"OK");
+                                record_desktop_loss_permille(0);
                                 match start_session(StreamConfig {
                                     display:display.clone(),
                                     fps:fps.unwrap_or(0),
@@ -861,8 +895,9 @@ async fn run_with_input(
                                                 p.device_id(),requested_codec.as_str(),codec.as_str()
                                             );
                                         }
+                                        let cursor_hidden=session.cursor_hidden();
                                         stream=Some(LiveStream{session,receiver,display:display.clone()});
-                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":display,"fps":fps,"codec":codec.as_str()})) {break}
+                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":display,"fps":fps,"codec":codec.as_str(),"bitrate":bitrate_kbps,"maxWidth":max_width.unwrap_or(1920),"cursorHidden":cursor_hidden})) {break}
                                         if !send_json(&tx,json!({"type":"control_state","enabled":service.control_enabled(),"active":false})) {break}
                                         Ok(())
                                     }
@@ -885,7 +920,7 @@ async fn run_with_input(
                                         service.set_viewer_display(id,display.clone());
                                         let settings=live.session.settings();
                                         if !send_json(&tx,json!({"type":"control_state","enabled":service.control_enabled() && authority.require_scope(p,"screen.control").is_ok(),"active":control_active && input.is_some()})){break}
-                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":display,"fps":settings.fps,"codec":live.session.codec().as_str(),"bitrate":settings.bitrate_kbps,"maxWidth":settings.max_width})){break}
+                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":display,"fps":settings.fps,"codec":live.session.codec().as_str(),"bitrate":settings.bitrate_kbps,"maxWidth":settings.max_width,"cursorHidden":live.session.cursor_hidden()})){break}
                                         Ok(())
                                     }
                                 }
@@ -905,7 +940,7 @@ async fn run_with_input(
                                             "desktop_stream_reconfigure device_id={} display={} stable_code=OK fps={} max_width={} bitrate_kbps={} quality={}",
                                             p.device_id(),live.display,settings.fps,settings.max_width,settings.bitrate_kbps,settings.quality
                                         );
-                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":live.display,"fps":settings.fps,"codec":live.session.codec().as_str(),"bitrate":settings.bitrate_kbps,"maxWidth":settings.max_width})){break}
+                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":live.display,"fps":settings.fps,"codec":live.session.codec().as_str(),"bitrate":settings.bitrate_kbps,"maxWidth":settings.max_width,"cursorHidden":live.session.cursor_hidden()})){break}
                                         Ok(())
                                     }
                                 }
@@ -971,6 +1006,23 @@ async fn run_with_input(
                         }
                     }
                     ClientMessage::Keyframe => { if let Some(live)=&stream {live.session.request_keyframe();Ok(())} else {Err("INVALID_REQUEST")} }
+                    ClientMessage::Stats{acked_seq,lost_frames,received_frames,jitter_ms,rtt_ms} => {
+                        // View-only telemetry: no `screen.control` required.
+                        match &stream {
+                            None => Ok(()),
+                            Some(live) => {
+                                let permille=live.session.report_stats(screen::ClientStats {
+                                    acked_seq,lost_frames,received_frames,jitter_ms,rtt_ms,
+                                });
+                                record_desktop_loss_permille(permille);
+                                log::debug!(
+                                    "desktop_stats device_id={} loss_permille={permille} rtt_ms={rtt_ms} jitter_ms={jitter_ms}",
+                                    p.device_id()
+                                );
+                                Ok(())
+                            }
+                        }
+                    }
                     ClientMessage::Stop => { close=DesktopClose::stopped(); break; }
                     msg => {
                         let result=inject(msg,&stream,&mut input,&authority,p);
@@ -1026,6 +1078,7 @@ fn stop_stream(
         );
         drop(live);
     }
+    record_desktop_loss_permille(0);
     service.viewer_stopped(id);
 }
 fn inject(

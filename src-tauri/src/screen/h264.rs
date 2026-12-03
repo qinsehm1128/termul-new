@@ -1,7 +1,8 @@
-//! H.264 (AVC) encoding through macOS VideoToolbox.
+//! H.264 (AVC) and H.265 (HEVC) encoding through macOS VideoToolbox.
 //!
-//! This module only turns an `RgbaImage` into an AVCC access unit plus SPS/PPS.
-//! Wire framing, keyframe policy and packet validation live in [`super::codec`].
+//! This module only turns an `RgbaImage` (or a hardware-retained
+//! `CVPixelBuffer`) into an AVCC access unit plus parameter sets. Wire framing,
+//! keyframe policy and packet validation live in [`super::codec`].
 //! Hardware encoding is preferred but never required: when no
 //! `VTCompressionSession` can be created the host advertises `codecs: ["jpeg"]`
 //! and the JPEG path is unchanged. Frame bytes are never logged.
@@ -11,13 +12,41 @@
 
 use std::fmt;
 
-/// One encoded H.264 access unit.
+/// Hardware video codec selected for a streaming session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+}
+
+impl VideoCodec {
+    pub fn stream_codec(self) -> super::codec::StreamCodec {
+        match self {
+            Self::H264 => super::codec::StreamCodec::H264,
+            Self::Hevc => super::codec::StreamCodec::Hevc,
+        }
+    }
+
+    pub fn from_stream(codec: super::codec::StreamCodec) -> Option<Self> {
+        match codec {
+            super::codec::StreamCodec::H264 => Some(Self::H264),
+            super::codec::StreamCodec::Hevc => Some(Self::Hevc),
+            super::codec::StreamCodec::Jpeg => None,
+        }
+    }
+}
+
+/// One encoded H.264/HEVC access unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedH264 {
+    /// Codec that produced this access unit.
+    pub codec: VideoCodec,
     /// True for an IDR sample; parameter sets are present only on keyframes.
     pub keyframe: bool,
     pub width: u32,
     pub height: u32,
+    /// Raw VPS NAL without start code (HEVC keyframes only; empty for H.264).
+    pub vps: Vec<u8>,
     /// Raw SPS NAL without start code (keyframes only).
     pub sps: Vec<u8>,
     /// Raw PPS NAL without start code (keyframes only).
@@ -29,7 +58,10 @@ pub struct EncodedH264 {
 impl EncodedH264 {
     /// Packet payload for [`super::codec::H264Frame`]: SPS + PPS + sample.
     pub fn payload(&self) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(self.sps.len() + self.pps.len() + self.sample.len());
+        let mut payload = Vec::with_capacity(
+            self.vps.len() + self.sps.len() + self.pps.len() + self.sample.len(),
+        );
+        payload.extend_from_slice(&self.vps);
         payload.extend_from_slice(&self.sps);
         payload.extend_from_slice(&self.pps);
         payload.extend_from_slice(&self.sample);
@@ -75,7 +107,7 @@ pub fn available() -> bool {
     #[cfg(target_os = "macos")]
     {
         static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *AVAILABLE.get_or_init(|| match macos::probe() {
+        *AVAILABLE.get_or_init(|| match macos::probe(VideoCodec::H264) {
             Ok(()) => true,
             Err(reason) => {
                 log::warn!("desktop_h264_unavailable reason={reason}");
@@ -89,9 +121,34 @@ pub fn available() -> bool {
     }
 }
 
+/// HEVC (H.265) hardware/software encoder availability, probed once and cached.
+pub fn available_hevc() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_HEVC_AVAILABILITY.with(std::cell::Cell::get) {
+        return forced;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| match macos::probe(VideoCodec::Hevc) {
+            Ok(()) => true,
+            Err(reason) => {
+                log::warn!("desktop_hevc_unavailable reason={reason}");
+                false
+            }
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_AVAILABILITY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_HEVC_AVAILABILITY: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Test-only override for the cached probe. Session starts run on the caller's
@@ -101,12 +158,18 @@ pub fn force_availability_for_tests(value: Option<bool>) -> Option<bool> {
     TEST_AVAILABILITY.with(|slot| slot.replace(value))
 }
 
+#[cfg(test)]
+pub fn force_hevc_availability_for_tests(value: Option<bool>) -> Option<bool> {
+    TEST_HEVC_AVAILABILITY.with(|slot| slot.replace(value))
+}
+
 /// Value advertised by `GET /remote/desktop/info`.
 pub fn available_codecs() -> Vec<&'static str> {
-    if available() {
-        vec!["h264", "jpeg"]
-    } else {
-        vec!["jpeg"]
+    match (available_hevc(), available()) {
+        (true, true) => vec!["hevc", "h264", "jpeg"],
+        (true, false) => vec!["hevc", "jpeg"],
+        (false, true) => vec!["h264", "jpeg"],
+        (false, false) => vec!["jpeg"],
     }
 }
 
@@ -144,11 +207,24 @@ pub struct H264Encoder {
     inner: macos::Encoder,
     width: u32,
     height: u32,
+    codec: VideoCodec,
 }
 
 impl H264Encoder {
-    /// Creates a session at the given capture size (cropped to even dimensions).
+    /// Creates an H.264 session at the given capture size (cropped to even dimensions).
     pub fn new(width: u32, height: u32, bitrate_kbps: u32, fps: u32) -> Result<Self, H264Error> {
+        Self::new_with_codec(VideoCodec::H264, width, height, bitrate_kbps, fps)
+    }
+
+    /// Creates a session for `codec` at the given capture size (cropped to
+    /// even dimensions; VideoToolbox requires both codecs to be even).
+    pub fn new_with_codec(
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        fps: u32,
+    ) -> Result<Self, H264Error> {
         let width = even_dimension(width);
         let height = even_dimension(height);
         if width == 0 || height == 0 {
@@ -156,16 +232,17 @@ impl H264Encoder {
         }
         #[cfg(target_os = "macos")]
         {
-            let inner = macos::Encoder::new(width, height, bitrate_kbps, fps.max(1))?;
+            let inner = macos::Encoder::new(codec, width, height, bitrate_kbps, fps.max(1))?;
             Ok(Self {
                 inner,
                 width,
                 height,
+                codec,
             })
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (bitrate_kbps, fps);
+            let _ = (codec, bitrate_kbps, fps);
             Err(H264Error::Unavailable)
         }
     }
@@ -173,6 +250,11 @@ impl H264Encoder {
     /// Even dimensions this session encodes; callers recreate on changes.
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Codec this session encodes.
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
     }
 
     /// Updates the live session bitrate in kbps without recreating the socket
@@ -210,6 +292,31 @@ impl H264Encoder {
             let _ = (image, force_keyframe);
             Err(H264Error::Unavailable)
         }
+    }
+
+    /// Encodes a hardware-retained `CVPixelBuffer` (BGRA, from ScreenCaptureKit)
+    /// without any CPU copy or resize. `buffer` must stay valid for the call;
+    /// VideoToolbox retains it internally. Only available on macOS.
+    #[cfg(target_os = "macos")]
+    pub fn encode_pixel_buffer(
+        &mut self,
+        buffer: *mut objc2_core_video::CVPixelBuffer,
+        force_keyframe: bool,
+    ) -> Result<Option<EncodedH264>, H264Error> {
+        if buffer.is_null() {
+            return Err(H264Error::Rejected("null_pixel_buffer".into()));
+        }
+        self.inner.encode_pixel_buffer(buffer, force_keyframe)
+    }
+
+    /// Non-macOS stub so cross-platform call sites compile unchanged.
+    #[cfg(not(target_os = "macos"))]
+    pub fn encode_pixel_buffer(
+        &mut self,
+        _buffer: *mut std::ffi::c_void,
+        _force_keyframe: bool,
+    ) -> Result<Option<EncodedH264>, H264Error> {
+        Err(H264Error::Unavailable)
     }
 }
 
@@ -288,6 +395,7 @@ mod macos {
     type CMImageBufferRef = *const c_void;
 
     const K_CM_VIDEO_CODEC_TYPE_H264: u32 = 0x6176_6331; // 'avc1'
+    const K_CM_VIDEO_CODEC_TYPE_HEVC: u32 = 0x6876_6331; // 'hvc1'
     /// Hard cap for one access unit; a 4K keyframe is well below this.
     const MAX_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
     const AVCC_HEADER_BYTES: i32 = 4;
@@ -344,6 +452,9 @@ mod macos {
         static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: *const CFString;
         static kVTProfileLevel_H264_High_AutoLevel: *const CFString;
         static kVTProfileLevel_H264_Main_AutoLevel: *const CFString;
+        /// HEVC Main profile, automatic level. Present on every HEVC-capable
+        /// macOS (10.13+), so a null value simply means "do not set a profile".
+        static kVTProfileLevel_HEVC_Main_AutoLevel: *const CFString;
         static kVTEncodeFrameOptionKey_ForceKeyFrame: *const CFString;
 
         fn VTCompressionSessionCreate(
@@ -437,15 +548,21 @@ mod macos {
         ctx: Box<CallbackCtx>,
         fps: u32,
         frame_index: i64,
+        codec: super::VideoCodec,
     }
 
     impl Encoder {
         pub(super) fn new(
+            codec: super::VideoCodec,
             width: u32,
             height: u32,
             bitrate_kbps: u32,
             fps: u32,
         ) -> Result<Self, H264Error> {
+            let codec_type = match codec {
+                super::VideoCodec::H264 => K_CM_VIDEO_CODEC_TYPE_H264,
+                super::VideoCodec::Hevc => K_CM_VIDEO_CODEC_TYPE_HEVC,
+            };
             let mut ctx = Box::new(CallbackCtx {
                 samples: Mutex::new(Vec::new()),
                 dropped: AtomicU64::new(0),
@@ -470,7 +587,7 @@ mod macos {
                     ptr::null(),
                     width as i32,
                     height as i32,
-                    K_CM_VIDEO_CODEC_TYPE_H264,
+                    codec_type,
                     CFRetained::as_ptr(&specification).as_ptr() as CFTypeRef,
                     ptr::null(),
                     ptr::null(),
@@ -489,7 +606,7 @@ mod macos {
                         ptr::null(),
                         width as i32,
                         height as i32,
-                        K_CM_VIDEO_CODEC_TYPE_H264,
+                        codec_type,
                         CFRetained::as_ptr(&fallback).as_ptr() as CFTypeRef,
                         ptr::null(),
                         ptr::null(),
@@ -511,6 +628,7 @@ mod macos {
                 ctx,
                 fps,
                 frame_index: 0,
+                codec,
             };
             if let Err(error) = encoder.configure(bitrate_kbps) {
                 // Explicit teardown nulls the session so Drop does not release it twice.
@@ -572,18 +690,38 @@ mod macos {
                 CFRetained::as_ptr(&interval).as_ptr() as CFTypeRef,
                 "MaxKeyFrameIntervalDuration",
             );
-            // High profile first; Main is the documented fallback on older GPUs.
-            let high = unsafe { kVTProfileLevel_H264_High_AutoLevel };
-            if !high.is_null() {
-                let status = unsafe {
-                    VTSessionSetProperty(
-                        self.session,
-                        kVTCompressionPropertyKey_ProfileLevel as CFTypeRef,
-                        high as CFTypeRef,
-                    )
-                };
-                if status != 0 {
-                    let main = unsafe { kVTProfileLevel_H264_Main_AutoLevel };
+            match self.codec {
+                super::VideoCodec::H264 => {
+                    // High profile first; Main is the documented fallback on
+                    // older GPUs.
+                    let high = unsafe { kVTProfileLevel_H264_High_AutoLevel };
+                    if !high.is_null() {
+                        let status = unsafe {
+                            VTSessionSetProperty(
+                                self.session,
+                                kVTCompressionPropertyKey_ProfileLevel as CFTypeRef,
+                                high as CFTypeRef,
+                            )
+                        };
+                        if status != 0 {
+                            let main = unsafe { kVTProfileLevel_H264_Main_AutoLevel };
+                            if !main.is_null() {
+                                let status = unsafe {
+                                    VTSessionSetProperty(
+                                        self.session,
+                                        kVTCompressionPropertyKey_ProfileLevel as CFTypeRef,
+                                        main as CFTypeRef,
+                                    )
+                                };
+                                if status != 0 {
+                                    failures.push(format!("ProfileLevel:{status}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                super::VideoCodec::Hevc => {
+                    let main = unsafe { kVTProfileLevel_HEVC_Main_AutoLevel };
                     if !main.is_null() {
                         let status = unsafe {
                             VTSessionSetProperty(
@@ -662,6 +800,32 @@ mod macos {
             force_keyframe: bool,
         ) -> Result<Option<EncodedH264>, H264Error> {
             let pixel_buffer = copy_to_pixel_buffer(image, width, height)?;
+            self.encode_buffer(pixel_buffer.as_ptr(), width, height, force_keyframe)
+        }
+
+        /// Zero-copy path: ScreenCaptureKit hands us a retained BGRA
+        /// `CVPixelBuffer`; encode it in place. VideoToolbox retains the buffer
+        /// for the duration of the call, so the caller keeps ownership.
+        pub(super) fn encode_pixel_buffer(
+            &mut self,
+            pixel_buffer: *mut CVPixelBuffer,
+            force_keyframe: bool,
+        ) -> Result<Option<EncodedH264>, H264Error> {
+            let width = objc2_core_video::CVPixelBufferGetWidth(unsafe { &*pixel_buffer }) as u32;
+            let height = objc2_core_video::CVPixelBufferGetHeight(unsafe { &*pixel_buffer }) as u32;
+            if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+                return Err(H264Error::Rejected("invalid_pixel_buffer_dimensions".into()));
+            }
+            self.encode_buffer(pixel_buffer, width, height, force_keyframe)
+        }
+
+        fn encode_buffer(
+            &mut self,
+            pixel_buffer: *mut CVPixelBuffer,
+            width: u32,
+            height: u32,
+            force_keyframe: bool,
+        ) -> Result<Option<EncodedH264>, H264Error> {
             let pts = CMTime::seconds(self.frame_index * 1_000 / i64::from(self.fps.max(1)), 1_000);
             let duration = CMTime::seconds(1_000 / i64::from(self.fps.max(1)), 1_000);
             self.frame_index = self.frame_index.wrapping_add(1);
@@ -678,7 +842,7 @@ mod macos {
             let status = unsafe {
                 VTCompressionSessionEncodeFrame(
                     self.session,
-                    pixel_buffer.as_ptr(),
+                    pixel_buffer,
                     pts,
                     duration,
                     frame_properties_ref,
@@ -686,7 +850,6 @@ mod macos {
                     &mut info_flags,
                 )
             };
-            drop(pixel_buffer);
             if status != 0 {
                 return Err(H264Error::Rejected(format!(
                     "VTCompressionSessionEncodeFrame(status={status})"
@@ -711,7 +874,7 @@ mod macos {
             };
             let mut encoded = None;
             for sample in samples {
-                let result = unsafe { extract(sample) };
+                let result = unsafe { extract(sample, self.codec) };
                 unsafe { CFRelease(sample as CFTypeRef) };
                 match result? {
                     Some(mut frame) => {
@@ -849,7 +1012,10 @@ mod macos {
         }
     }
 
-    unsafe fn extract(sample: *mut c_void) -> Result<Option<EncodedH264>, H264Error> {
+    unsafe fn extract(
+        sample: *mut c_void,
+        codec: super::VideoCodec,
+    ) -> Result<Option<EncodedH264>, H264Error> {
         let sample: &CMSampleBuffer = unsafe { &*(sample as *const CMSampleBuffer) };
         // A sample without a format description or data buffer is not "no
         // output": it is a broken access unit. Return an error so the caller
@@ -890,15 +1056,17 @@ mod macos {
             )));
         }
         let keyframe = unsafe { is_keyframe(sample) };
-        let (sps, pps) = if keyframe {
-            unsafe { parameter_sets(&format)? }
+        let (vps, sps, pps) = if keyframe {
+            unsafe { parameter_sets(&format, codec)? }
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         };
         Ok(Some(EncodedH264 {
+            codec,
             keyframe,
             width: 0, // filled by the caller from the session
             height: 0,
+            vps,
             sps,
             pps,
             sample: bytes,
@@ -931,54 +1099,129 @@ mod macos {
 
     unsafe fn parameter_sets(
         format: &CMFormatDescription,
-    ) -> Result<(Vec<u8>, Vec<u8>), H264Error> {
-        // CMFormatDescription is an opaque CF type; the H.264 accessor accepts it.
-        let mut sps = Vec::new();
-        let mut pps = Vec::new();
+        codec: super::VideoCodec,
+    ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), H264Error> {
+        match codec {
+            super::VideoCodec::H264 => {
+                // CMFormatDescription is an opaque CF type; the H.264 accessor
+                // accepts it directly.
+                let mut sps = Vec::new();
+                let mut pps = Vec::new();
+                let mut count = 0usize;
+                let mut header_length = 0i32;
+                for index in 0..2usize {
+                    let mut pointer: *const u8 = ptr::null();
+                    let mut size = 0usize;
+                    let status = unsafe {
+                        objc2_core_media::CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                            format,
+                            index,
+                            &mut pointer,
+                            &mut size,
+                            &mut count,
+                            &mut header_length,
+                        )
+                    };
+                    if status != 0 {
+                        return Err(H264Error::Rejected(format!(
+                            "CMVideoFormatDescriptionGetH264ParameterSetAtIndex(index={index},status={status})"
+                        )));
+                    }
+                    if pointer.is_null() || size == 0 || size > 1024 {
+                        return Err(H264Error::Rejected("invalid_parameter_set".into()));
+                    }
+                    let bytes = unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec();
+                    if index == 0 {
+                        sps = bytes;
+                    } else {
+                        pps = bytes;
+                    }
+                }
+                if count < 2 {
+                    return Err(H264Error::Rejected("missing_parameter_sets".into()));
+                }
+                if header_length != AVCC_HEADER_BYTES {
+                    return Err(H264Error::Rejected(format!(
+                        "unexpected_nal_length_size:{header_length}"
+                    )));
+                }
+                Ok((Vec::new(), sps, pps))
+            }
+            super::VideoCodec::Hevc => unsafe { hevc_parameter_sets(format) },
+        }
+    }
+
+    /// HEVC carries VPS/SPS/PPS. The decoder-configuration record order is
+    /// defined by ISO/IEC 14496-15 (indices 0/1/2), but classify by NAL type so
+    /// a record carrying extra NALs still yields the three required sets.
+    unsafe fn hevc_parameter_sets(
+        format: &CMFormatDescription,
+    ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), H264Error> {
         let mut count = 0usize;
         let mut header_length = 0i32;
-        for index in 0..2usize {
+        let status = unsafe {
+            objc2_core_media::CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                format,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut count,
+                &mut header_length,
+            )
+        };
+        if status != 0 || count == 0 {
+            return Err(H264Error::Rejected(format!(
+                "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(count,status={status})"
+            )));
+        }
+        let mut vps: Option<Vec<u8>> = None;
+        let mut sps: Option<Vec<u8>> = None;
+        let mut pps: Option<Vec<u8>> = None;
+        for index in 0..count {
             let mut pointer: *const u8 = ptr::null();
             let mut size = 0usize;
             let status = unsafe {
-                objc2_core_media::CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                objc2_core_media::CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
                     format,
                     index,
                     &mut pointer,
                     &mut size,
-                    &mut count,
-                    &mut header_length,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
                 )
             };
-            if status != 0 {
+            if status != 0 || pointer.is_null() || size == 0 || size > 1024 {
                 return Err(H264Error::Rejected(format!(
-                    "CMVideoFormatDescriptionGetH264ParameterSetAtIndex(index={index},status={status})"
+                    "invalid_hevc_parameter_set(index={index},status={status})"
                 )));
             }
-            if pointer.is_null() || size == 0 || size > 1024 {
-                return Err(H264Error::Rejected("invalid_parameter_set".into()));
-            }
             let bytes = unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec();
-            if index == 0 {
-                sps = bytes;
-            } else {
-                pps = bytes;
+            match hevc_nal_type(&bytes) {
+                32 => vps = Some(bytes),
+                33 => sps = Some(bytes),
+                34 => pps = Some(bytes),
+                _ => {}
             }
-        }
-        if count < 2 {
-            return Err(H264Error::Rejected("missing_parameter_sets".into()));
         }
         if header_length != AVCC_HEADER_BYTES {
             return Err(H264Error::Rejected(format!(
                 "unexpected_nal_length_size:{header_length}"
             )));
         }
-        Ok((sps, pps))
+        match (vps, sps, pps) {
+            (Some(vps), Some(sps), Some(pps)) => Ok((vps, sps, pps)),
+            _ => Err(H264Error::Rejected("missing_hevc_parameter_sets".into())),
+        }
     }
 
-    /// Cheap session lifecycle check used by `available()` and tests.
-    pub(super) fn probe() -> Result<(), String> {
-        let encoder = Encoder::new(320, 240, 1_000, 30).map_err(|error| error.reason())?;
+    /// HEVC NAL unit type: forbidden_zero_bit(1) + nal_unit_type(6).
+    fn hevc_nal_type(nal: &[u8]) -> u8 {
+        nal.first().map_or(0, |byte| (byte >> 1) & 0x3f)
+    }
+
+    /// Cheap session lifecycle check used by `available()`/`available_hevc()`.
+    pub(super) fn probe(codec: super::VideoCodec) -> Result<(), String> {
+        let encoder = Encoder::new(codec, 320, 240, 1_000, 30).map_err(|error| error.reason())?;
         drop(encoder);
         Ok(())
     }
@@ -1182,6 +1425,137 @@ mod tests {
             .unwrap();
         assert!(forced.keyframe, "forced keyframe must be an IDR");
         assert!(!forced.sps.is_empty() && !forced.pps.is_empty());
+    }
+
+    /// HEVC hardware encoding: a keyframe must carry VPS/SPS/PPS (NAL types
+    /// 32/33/34) and round-trip through the shared 3-slot wire framing.
+    #[test]
+    fn video_toolbox_encodes_hevc_idr_with_three_parameter_sets() {
+        let _guard = lock_test_encoder();
+        if !available_hevc() {
+            eprintln!("skipping: HEVC VideoToolbox unavailable on this host");
+            return;
+        }
+        let (width, height) = (640, 360);
+        let mut encoder =
+            H264Encoder::new_with_codec(VideoCodec::Hevc, width, height, 2_000, 30)
+                .expect("create HEVC encoder");
+        let encoded = encoder
+            .encode(&synthetic(width, height, 0), true)
+            .expect("encode HEVC keyframe")
+            .expect("HEVC encoder returned a frame");
+        assert_eq!(encoded.codec, VideoCodec::Hevc);
+        assert!(encoded.keyframe, "the first frame must be an IDR");
+        assert_eq!(encoded.vps[0] >> 1 & 0x3f, 32, "VPS NAL type");
+        assert_eq!(encoded.sps[0] >> 1 & 0x3f, 33, "SPS NAL type");
+        assert_eq!(encoded.pps[0] >> 1 & 0x3f, 34, "PPS NAL type");
+        // Exactly the frozen 3-slot contract, verified end to end.
+        let frame = super::super::codec::H264Frame {
+            header: super::super::codec::H264Header {
+                r#type: super::super::codec::H264FrameType::Hevc,
+                display: "1".into(),
+                seq: 0,
+                w: encoded.width,
+                h: encoded.height,
+                key: true,
+                ps: vec![
+                    encoded.vps.len() as u32,
+                    encoded.sps.len() as u32,
+                    encoded.pps.len() as u32,
+                ],
+                len: encoded.sample.len() as u32,
+            },
+            payload: encoded.payload(),
+        };
+        let packet = super::super::codec::encode_h264_frame(&frame).expect("valid HEVC frame");
+        let decoded = super::super::codec::decode_h264_frame(&packet).expect("round-trips");
+        assert_eq!(
+            decoded.codec(),
+            super::super::codec::StreamCodec::Hevc
+        );
+        assert_eq!(decoded.header.ps.len(), 3);
+
+        // A follow-up frame must still encode after the IDR.
+        let delta = encoder
+            .encode(&synthetic(width, height, 7), false)
+            .expect("encode HEVC delta")
+            .expect("HEVC delta produced");
+        assert!(!delta.sample.is_empty());
+        if !delta.keyframe {
+            assert!(delta.vps.is_empty() && delta.sps.is_empty() && delta.pps.is_empty());
+        }
+    }
+
+    /// Zero-copy path: encode a BGRA `CVPixelBuffer` directly (no RGBA copy),
+    /// as ScreenCaptureKit delivers it.
+    #[test]
+    fn video_toolbox_encodes_a_retained_pixel_buffer_without_copy() {
+        let _guard = lock_test_encoder();
+        if !available() {
+            eprintln!("skipping: VideoToolbox unavailable on this host");
+            return;
+        }
+        let (width, height) = (320u32, 240u32);
+        let mut encoder = H264Encoder::new(width, height, 1_000, 30).expect("create encoder");
+        let pixel_buffer = fill_pixel_buffer(width, height);
+        let encoded = encoder
+            .encode_pixel_buffer(pixel_buffer.0, true)
+            .expect("encode CVPixelBuffer")
+            .expect("frame produced");
+        assert!(encoded.keyframe);
+        assert_eq!((encoded.width, encoded.height), (width, height));
+        assert!(!encoded.sample.is_empty());
+        assert_eq!(encoded.sps[0] & 0x1f, 7);
+        assert_eq!(encoded.pps[0] & 0x1f, 8);
+    }
+
+    /// A retained BGRA CVPixelBuffer holding a deterministic gradient.
+    struct TestPixelBuffer(*mut objc2_core_video::CVPixelBuffer);
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const std::ffi::c_void);
+    }
+
+    impl Drop for TestPixelBuffer {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0 as *const std::ffi::c_void) };
+        }
+    }
+
+    fn fill_pixel_buffer(width: u32, height: u32) -> TestPixelBuffer {
+        use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA};
+        use std::ptr::NonNull;
+        let mut raw: *mut CVPixelBuffer = std::ptr::null_mut();
+        let status = unsafe {
+            objc2_core_video::CVPixelBufferCreate(
+                None,
+                width as usize,
+                height as usize,
+                kCVPixelFormatType_32BGRA,
+                None,
+                NonNull::new_unchecked(&mut raw),
+            )
+        };
+        assert_eq!(status, 0, "CVPixelBufferCreate");
+        let buffer = TestPixelBuffer(raw);
+        let view = unsafe { &*raw };
+        assert_eq!(unsafe { CVPixelBufferLockBaseAddress(view, CVPixelBufferLockFlags(0)) }, 0);
+        let base = CVPixelBufferGetBaseAddress(view) as *mut u8;
+        let stride = CVPixelBufferGetBytesPerRow(view);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let offset = y * stride + x * 4;
+                unsafe {
+                    *base.add(offset) = (x & 0xff) as u8;
+                    *base.add(offset + 1) = (y & 0xff) as u8;
+                    *base.add(offset + 2) = ((x + y) & 0xff) as u8;
+                    *base.add(offset + 3) = 255;
+                }
+            }
+        }
+        assert_eq!(unsafe { CVPixelBufferUnlockBaseAddress(view, CVPixelBufferLockFlags(0)) }, 0);
+        buffer
     }
 
     /// A live session must accept a new bitrate and keep encoding afterwards.

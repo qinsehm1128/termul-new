@@ -993,6 +993,21 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     /// Feed one received datagram through the reassembler; completed frames
     /// are delivered to `observeDatagramFrames` handlers.
     func ingestDatagram(_ data: Data) {
+        if data.first == SeWire.DatagramKind.desktopFrameFec.rawValue {
+            // `0x15` parity packets share the datagram kind space but not the
+            // chunk header layout: decode them as FEC and hand them to the
+            // reassembler so a single lost chunk is rebuilt transparently and
+            // recovered frames emit through `observeDatagramFrames`.
+            guard let packet = SeWireFecPacket.decode(data) else { return }
+            let (event, handlers): (SeWireDatagramReassembler.Event?, [@Sendable (Data) -> Void]) = lock.withLock {
+                let event = reassembler.ingestFec(packet)
+                return (event, Array(datagramHandlers.values))
+            }
+            if case .completed(_, let payload) = event {
+                for handler in handlers { handler(payload) }
+            }
+            return
+        }
         guard let datagram = SeWireDatagram.decode(data) else { return }
         switch datagram.kind {
         case .desktopFrameChunk:
@@ -1005,6 +1020,9 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             }
         case .desktopPointer:
             // Pointer input is client -> host only; ignore inbound.
+            break
+        case .desktopFrameFec:
+            // Handled above; never reached here.
             break
         }
     }

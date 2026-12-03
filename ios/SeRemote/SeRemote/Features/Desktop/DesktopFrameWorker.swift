@@ -1,5 +1,119 @@
 import CoreGraphics
+import CoreMedia
+import CoreVideo
 import Foundation
+
+/// One rendered desktop frame crossing worker -> socket -> canvas. Video
+/// frames carry the decoded pixel buffer inside a `CMSampleBuffer` so the
+/// canvas can enqueue it straight into AVSampleBufferDisplayLayer with zero
+/// CPU memcpy; JPEG tiles still composite into a plain `CGImage`.
+nonisolated enum DesktopRenderedFrame: @unchecked Sendable {
+    case sampleBuffer(CMSampleBuffer, size: CGSize)
+    case image(CGImage)
+
+    var size: CGSize {
+        switch self {
+        case .sampleBuffer(_, let size): return size
+        case .image(let image): return CGSize(width: image.width, height: image.height)
+        }
+    }
+
+    /// The composited bitmap for JPEG frames; nil while video is streaming.
+    var cgImage: CGImage? {
+        if case .image(let image) = self { return image }
+        return nil
+    }
+
+    var isVideo: Bool {
+        if case .sampleBuffer = self { return true }
+        return false
+    }
+
+    /// One-shot CPU copy for screenshots/crops. Never on the live render path.
+    func snapshotCGImage() -> CGImage? {
+        switch self {
+        case .image(let image): return image
+        case .sampleBuffer(let buffer, _):
+            guard let pixelBuffer = CMSampleBufferGetImageBuffer(buffer) else { return nil }
+            return DesktopH264Decoder.cgImage(from: pixelBuffer)
+        }
+    }
+}
+
+/// Per-window receive statistics feeding the 500 ms closed-loop ABR report.
+/// Lives behind a lock so the socket's timer can read and reset it without
+/// hopping onto the worker actor for every packet.
+nonisolated final class DesktopReceiveStatsBox: @unchecked Sendable {
+    struct Snapshot: Equatable, Sendable {
+        var ackedSeq: UInt64 = 0
+        var receivedFrames: UInt64 = 0
+        var lostFrames: UInt64 = 0
+        /// RFC3550-style interarrival jitter estimate in milliseconds.
+        var jitterMs: Double = 0
+        var rttMs: Int = 0
+    }
+
+    private let lock = NSLock()
+    private var ackedSeq: UInt64 = 0
+    private var received: UInt64 = 0
+    private var lost: UInt64 = 0
+    private var jitterMs: Double = 0
+    private var lastSeq: UInt64?
+    private var lastArrivalMs: Double?
+
+    /// Pure accounting for one arrived video/JPEG frame; called on the worker.
+    func recordArrival(seq: UInt64, atMs now: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let previous = lastSeq, seq > previous + 1, previous != UInt64.max {
+            lost += seq - previous - 1
+        }
+        if seq != 0 || lastSeq == nil { lastSeq = seq }
+        if seq > ackedSeq || ackedSeq == 0 { ackedSeq = seq }
+        received += 1
+        if let before = lastArrivalMs {
+            let interval = now - before
+            if let previousInterval = pendingInterval {
+                let deviation = abs(interval - previousInterval)
+                jitterMs += (deviation - jitterMs) / 16
+            }
+            pendingInterval = interval
+        }
+        lastArrivalMs = now
+    }
+
+    /// Marks a frame fully processed (decoded or composited); ackedSeq follows it.
+    func recordCompletion(seq: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if seq > ackedSeq || ackedSeq == 0 { ackedSeq = seq }
+    }
+
+    private var pendingInterval: Double?
+
+    /// Returns the window counters and zeroes received/lost for the next window.
+    func takeWindow(rttMs: Int) -> Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        let snapshot = Snapshot(ackedSeq: ackedSeq, receivedFrames: received,
+                                lostFrames: lost, jitterMs: jitterMs, rttMs: rttMs)
+        received = 0
+        lost = 0
+        return snapshot
+    }
+
+    /// Wire JSON for the `{"type":"stats",...}` ABR report.
+    static func payload(_ snapshot: Snapshot) -> [String: Any] {
+        [
+            "type": "stats",
+            "ackedSeq": snapshot.ackedSeq,
+            "lostFrames": snapshot.lostFrames,
+            "receivedFrames": snapshot.receivedFrames,
+            "jitterMs": Int(snapshot.jitterMs.rounded()),
+            "rttMs": snapshot.rttMs,
+        ]
+    }
+}
 
 /// One serial compositor and one pending *raw* packet, not an unbounded Task per
 /// frame. Replacing a delta may break ancestry: the compositor then requests a
@@ -15,18 +129,20 @@ actor DesktopFrameWorker {
         let generation: Int
         let display: String
         let sequence: UInt64?
-        let image: CGImage?
+        let frame: DesktopRenderedFrame?
         let needsKeyframe: Bool
-        let restartWithJPEG: Bool
+        /// Codec that exhausted its three-strike budget; the socket drops down
+        /// one tier (hevc -> h264 -> jpeg) and restarts the stream.
+        let fallbackFromCodec: DesktopCodec?
 
-        init(generation: Int, display: String, sequence: UInt64?, image: CGImage?,
-             needsKeyframe: Bool, restartWithJPEG: Bool = false) {
+        init(generation: Int, display: String, sequence: UInt64?, frame: DesktopRenderedFrame?,
+             needsKeyframe: Bool, fallbackFromCodec: DesktopCodec? = nil) {
             self.generation = generation
             self.display = display
             self.sequence = sequence
-            self.image = image
+            self.frame = frame
             self.needsKeyframe = needsKeyframe
-            self.restartWithJPEG = restartWithJPEG
+            self.fallbackFromCodec = fallbackFromCodec
         }
     }
 
@@ -56,16 +172,32 @@ actor DesktopFrameWorker {
     private let packets: AsyncStream<Job>
     private nonisolated let continuation: AsyncStream<Job>.Continuation
     private let compositor: DesktopFrameCompositor
-    private let h264Decoder = DesktopH264Decoder()
+    private var decoders: [DesktopCodec: DesktopH264Decoder] = [:]
+    private nonisolated let stats = DesktopReceiveStatsBox()
     private var generation = 0
     private var selectedDisplay: String?
     private var displayFence = DesktopDisplayFence()
     private var forceJPEG = false
+    /// Codecs that already fell back during this stream; their late packets are
+    /// dropped silently instead of re-publishing the fallback every frame.
+    private var fallbackSent: Set<DesktopCodec> = []
     private var running = false
 
     init(imageByteBudget: Int = 96 * 1024 * 1024) {
         (packets, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
         compositor = DesktopFrameCompositor(imageByteBudget: imageByteBudget)
+    }
+
+    private func decoder(for codec: DesktopCodec) -> DesktopH264Decoder {
+        if let existing = decoders[codec] { return existing }
+        let created = DesktopH264Decoder(codec: codec)
+        decoders[codec] = created
+        return created
+    }
+
+    /// Receive-stats access for the socket's 500 ms ABR timer.
+    nonisolated func takeStatsWindow(rttMs: Int) -> DesktopReceiveStatsBox.Snapshot {
+        stats.takeWindow(rttMs: rttMs)
     }
 
     /// Nonisolated, bounded enqueue only. Decoding, JPEG work and CG snapshots
@@ -89,9 +221,10 @@ actor DesktopFrameWorker {
         selectedDisplay = display
         if newStream {
             forceJPEG = false
-            h264Decoder.reset()
+            fallbackSent = []
+            for decoder in decoders.values { decoder.reset() }
         } else if display != previousDisplay {
-            h264Decoder.reset()
+            for decoder in decoders.values { decoder.reset() }
         }
         if newStream || display == nil {
             displayFence.reset()
@@ -111,7 +244,7 @@ actor DesktopFrameWorker {
         // Reset sequence ancestry, but do not synchronously decode on MainActor.
         compositor.beginStream()
         // A new meta can also restart sequence numbers; wait for the new key.
-        h264Decoder.reset()
+        for decoder in decoders.values { decoder.reset() }
         admission.set(generation: generation, ready: true)
     }
 
@@ -122,14 +255,17 @@ actor DesktopFrameWorker {
         for await job in packets {
             guard !Task.isCancelled else { return }
             guard job.generation == generation, let display = selectedDisplay else { continue }
+            let nowMs = ProcessInfo.processInfo.systemUptime * 1000
             let update: Update
             if let packet = try? DesktopPacket.decode(job.data) {
+                stats.recordArrival(seq: packet.seq, atMs: nowMs)
                 update = applyJPEG(packet, display: display)
             } else if let packet = try? DesktopH264Packet.decode(job.data) {
-                update = applyH264(packet, display: display)
+                stats.recordArrival(seq: packet.seq, atMs: nowMs)
+                update = applyVideo(packet, display: display)
             } else {
                 update = Update(generation: generation, display: display, sequence: nil,
-                                image: nil, needsKeyframe: true)
+                                frame: nil, needsKeyframe: true)
             }
             // This is the only executor hop for a frame. The receiver must also
             // compare the token: selection may change while this hop is queued.
@@ -145,51 +281,56 @@ actor DesktopFrameWorker {
             guard try compositor.apply(packet) else {
                 return updateWithoutFrame(display: display)
             }
+            stats.recordCompletion(seq: packet.seq)
+            let image = compositor.image(for: display)
             return Update(generation: generation, display: display, sequence: packet.seq,
-                          image: compositor.image(for: display), needsKeyframe: false)
+                          frame: image.map { .image($0) }, needsKeyframe: false)
         } catch {
             return Update(generation: generation, display: display, sequence: nil,
-                          image: nil, needsKeyframe: true)
+                          frame: nil, needsKeyframe: true)
         }
     }
 
-    private func applyH264(_ packet: DesktopH264Packet, display: String) -> Update {
-        guard !forceJPEG, packet.display == display,
-              displayFence.accepts(packet.display) else {
+    private func applyVideo(_ packet: DesktopH264Packet, display: String) -> Update {
+        // A codec that already fell back drops its late packets silently; the
+        // restart is in flight and every further fallback report would restart again.
+        guard packet.display == display, displayFence.accepts(packet.display) else {
             return updateWithoutFrame(display: display)
         }
-        let outcome = h264Decoder.decode(packet)
-        if let image = outcome.image {
-            do {
-                guard try compositor.applyDecodedFrame(
-                    display: display, sequence: packet.seq, width: packet.width,
-                    height: packet.height, image: image) else {
-                    return updateWithoutFrame(display: display)
-                }
-                return Update(generation: generation, display: display, sequence: packet.seq,
-                              image: compositor.image(for: display), needsKeyframe: false)
-            } catch {
-                return Update(generation: generation, display: display, sequence: nil,
-                              image: nil, needsKeyframe: true)
-            }
+        guard !fallbackSent.contains(packet.codec) else {
+            return updateWithoutFrame(display: display)
         }
-        if outcome.fallbackToJPEG {
+        if packet.codec == .h264, forceJPEG {
+            return updateWithoutFrame(display: display)
+        }
+        let outcome = decoder(for: packet.codec).decode(packet)
+        if let frame = outcome.frame {
+            stats.recordCompletion(seq: packet.seq)
+            return Update(generation: generation, display: display, sequence: packet.seq,
+                          frame: frame, needsKeyframe: false)
+        }
+        if outcome.fallbackToLowerCodec {
             // Silent negotiation fallback: keep the last canvas visible, reset
-            // ancestry (JPEG may restart seq) and ask the socket to restart.
-            h264Decoder.disable()
-            forceJPEG = true
+            // ancestry (the next stream restarts seq) and ask the socket to
+            // renegotiate one codec tier lower.
+            decoder(for: packet.codec).disable()
+            fallbackSent.insert(packet.codec)
+            if packet.codec == .h264 {
+                forceJPEG = true
+            }
             compositor.beginStream()
+            let preview = compositor.image(for: display)
             return Update(generation: generation, display: display, sequence: nil,
-                          image: compositor.image(for: display), needsKeyframe: false,
-                          restartWithJPEG: true)
+                          frame: preview.map { .image($0) }, needsKeyframe: false,
+                          fallbackFromCodec: packet.codec)
         }
         return Update(generation: generation, display: display, sequence: nil,
-                      image: nil, needsKeyframe: outcome.requestKeyframe)
+                      frame: nil, needsKeyframe: outcome.requestKeyframe)
     }
 
     /// Fenced, stale or repeated frame: nothing to publish to the canvas.
     private func updateWithoutFrame(display: String) -> Update {
         Update(generation: generation, display: display, sequence: nil,
-               image: nil, needsKeyframe: false)
+               frame: nil, needsKeyframe: false)
     }
 }

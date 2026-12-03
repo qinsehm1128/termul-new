@@ -181,9 +181,14 @@ pub fn decode_frame(packet: &[u8]) -> Result<Frame, CodecError> {
 // ---------------------------------------------------------------------------
 
 pub const DEFAULT_FPS_JPEG: u32 = 3;
+pub const MIN_FPS_JPEG: u32 = 3;
 pub const MAX_FPS_JPEG: u32 = 5;
 pub const DEFAULT_FPS_H264: u32 = 30;
-pub const MAX_FPS_H264: u32 = 30;
+pub const MIN_FPS_H264: u32 = 15;
+pub const MAX_FPS_H264: u32 = 60;
+pub const DEFAULT_FPS_HEVC: u32 = 30;
+pub const MIN_FPS_HEVC: u32 = 15;
+pub const MAX_FPS_HEVC: u32 = 60;
 pub const DEFAULT_BITRATE_KBPS: u32 = 4000;
 pub const MIN_BITRATE_KBPS: u32 = 500;
 pub const MAX_BITRATE_KBPS: u32 = 20_000;
@@ -196,6 +201,7 @@ pub const AVCC_NAL_LENGTH_BYTES: usize = 4;
 #[serde(rename_all = "lowercase")]
 pub enum StreamCodec {
     H264,
+    Hevc,
     #[default]
     Jpeg,
 }
@@ -204,20 +210,28 @@ impl StreamCodec {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::H264 => "h264",
+            Self::Hevc => "hevc",
             Self::Jpeg => "jpeg",
         }
+    }
+
+    /// True for codecs that use the VideoToolbox parameter-set framing.
+    pub fn is_video(self) -> bool {
+        matches!(self, Self::H264 | Self::Hevc)
     }
 }
 
 /// Absent/zero fps selects the codec default; every value is clamped per codec.
+/// Video codecs run 15..=60 fps (motion smoothness for ABR), JPEG 3..=5.
 pub fn clamp_fps(codec: StreamCodec, fps: Option<u32>) -> u32 {
-    let (default, max) = match codec {
-        StreamCodec::H264 => (DEFAULT_FPS_H264, MAX_FPS_H264),
-        StreamCodec::Jpeg => (DEFAULT_FPS_JPEG, MAX_FPS_JPEG),
+    let (default, min, max) = match codec {
+        StreamCodec::H264 => (DEFAULT_FPS_H264, MIN_FPS_H264, MAX_FPS_H264),
+        StreamCodec::Hevc => (DEFAULT_FPS_HEVC, MIN_FPS_HEVC, MAX_FPS_HEVC),
+        StreamCodec::Jpeg => (DEFAULT_FPS_JPEG, MIN_FPS_JPEG, MAX_FPS_JPEG),
     };
     fps.filter(|value| *value > 0)
         .unwrap_or(default)
-        .clamp(1, max)
+        .clamp(min, max)
 }
 
 /// Absent/zero bitrate selects the default; clamped to the protocol range.
@@ -228,14 +242,19 @@ pub fn clamp_bitrate_kbps(bitrate: Option<u32>) -> u32 {
         .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
 }
 
+/// Packet `type` discriminator for parameter-set video frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum H264FrameType {
     H264,
+    Hevc,
 }
 
-/// Wire header of an H.264 packet. `ps` is `[spsLen, ppsLen]` on keyframes and
-/// empty on delta frames; `len` is the AVCC sample length.
+/// Wire header of an H.264/HEVC packet.
+///
+/// H.264: `ps` is `[spsLen, ppsLen]` on keyframes and empty on deltas.
+/// HEVC: `ps` is `[vpsLen, spsLen, ppsLen]` on keyframes and empty on deltas.
+/// `len` is always the AVCC (4-byte NAL length) sample length.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct H264Header {
@@ -249,8 +268,9 @@ pub struct H264Header {
     pub len: u32,
 }
 
-/// One H.264 packet: raw SPS (keyframes only) + raw PPS (keyframes only) +
-/// AVCC sample. Parameter sets never carry start codes.
+/// One parameter-set video packet. H.264 keyframes carry raw SPS+PPS; HEVC
+/// keyframes carry raw VPS+SPS+PPS. Both append an AVCC sample (4-byte
+/// big-endian NAL lengths). Parameter sets never carry start codes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct H264Frame {
     pub header: H264Header,
@@ -258,20 +278,49 @@ pub struct H264Frame {
 }
 
 impl H264Frame {
-    pub fn sps(&self) -> &[u8] {
-        match self.header.ps.as_slice() {
-            [sps, _] => &self.payload[..*sps as usize],
-            _ => &[],
+    pub fn codec(&self) -> StreamCodec {
+        match self.header.r#type {
+            H264FrameType::H264 => StreamCodec::H264,
+            H264FrameType::Hevc => StreamCodec::Hevc,
         }
     }
 
+    /// Byte range of parameter set `index` (`0..ps.len()`), empty if absent.
+    fn parameter_set(&self, index: usize) -> &[u8] {
+        let lens = &self.header.ps;
+        if index >= lens.len() {
+            return &[];
+        }
+        let start: usize = lens[..index].iter().map(|len| *len as usize).sum();
+        let end = start + lens[index] as usize;
+        if end > self.payload.len() {
+            return &[];
+        }
+        &self.payload[start..end]
+    }
+
+    /// Raw VPS NAL (HEVC keyframes only; empty for H.264 and deltas).
+    pub fn vps(&self) -> &[u8] {
+        if self.header.r#type == H264FrameType::Hevc {
+            self.parameter_set(0)
+        } else {
+            &[]
+        }
+    }
+
+    /// Raw SPS NAL (keyframes only).
+    pub fn sps(&self) -> &[u8] {
+        match self.header.r#type {
+            H264FrameType::H264 => self.parameter_set(0),
+            H264FrameType::Hevc => self.parameter_set(1),
+        }
+    }
+
+    /// Raw PPS NAL (keyframes only).
     pub fn pps(&self) -> &[u8] {
-        match self.header.ps.as_slice() {
-            [sps, pps] => {
-                let start = *sps as usize;
-                &self.payload[start..start + *pps as usize]
-            }
-            _ => &[],
+        match self.header.r#type {
+            H264FrameType::H264 => self.parameter_set(1),
+            H264FrameType::Hevc => self.parameter_set(2),
         }
     }
 
@@ -308,6 +357,57 @@ fn validate_avcc(sample: &[u8]) -> Result<(), CodecError> {
     Ok(())
 }
 
+/// HEVC NAL unit type: forbidden_zero_bit(1) + nal_unit_type(6).
+fn hevc_nal_type(nal: &[u8]) -> u8 {
+    nal.first().map_or(0, |byte| (byte >> 1) & 0x3f)
+}
+
+/// Validates the parameter-set slot count and NAL types for the header's codec,
+/// returning the summed parameter-set length.
+fn validate_parameter_sets(frame: &H264Frame) -> Result<usize, CodecError> {
+    let h = &frame.header;
+    match (h.r#type, h.key, h.ps.as_slice()) {
+        (H264FrameType::H264, true, [sps, pps]) => {
+            if *sps == 0 || *pps == 0 {
+                return Err(invalid("keyframe parameter sets must be non-empty"));
+            }
+            if frame.payload[0] & 0x1f != 7 {
+                return Err(invalid("SPS NAL type mismatch"));
+            }
+            if frame.payload[*sps as usize] & 0x1f != 8 {
+                return Err(invalid("PPS NAL type mismatch"));
+            }
+            Ok(*sps as usize + *pps as usize)
+        }
+        (H264FrameType::Hevc, true, [vps, sps, pps]) => {
+            if *vps == 0 || *sps == 0 || *pps == 0 {
+                return Err(invalid("keyframe parameter sets must be non-empty"));
+            }
+            let (vps_len, sps_len) = (*vps as usize, *sps as usize);
+            let vps_nal = &frame.payload[..vps_len];
+            let sps_nal = &frame.payload[vps_len..vps_len + sps_len];
+            let pps_nal = &frame.payload[vps_len + sps_len..vps_len + sps_len + *pps as usize];
+            if hevc_nal_type(vps_nal) != 32 {
+                return Err(invalid("VPS NAL type mismatch"));
+            }
+            if hevc_nal_type(sps_nal) != 33 {
+                return Err(invalid("SPS NAL type mismatch"));
+            }
+            if hevc_nal_type(pps_nal) != 34 {
+                return Err(invalid("PPS NAL type mismatch"));
+            }
+            Ok(vps_len + sps_len + *pps as usize)
+        }
+        (_, false, []) => Ok(0),
+        (_, true, []) => Err(invalid("keyframe without parameter sets")),
+        (_, false, _) => Err(invalid("delta frame must not carry parameter sets")),
+        (H264FrameType::H264, _, _) => Err(invalid("h264 keyframe must carry exactly SPS and PPS")),
+        (H264FrameType::Hevc, _, _) => {
+            Err(invalid("hevc keyframe must carry exactly VPS, SPS and PPS"))
+        }
+    }
+}
+
 /// Geometry, parameter-set bookkeeping, exact payload length and AVCC shape.
 fn validate_h264(frame: &H264Frame) -> Result<(), CodecError> {
     let h = &frame.header;
@@ -322,42 +422,22 @@ fn validate_h264(frame: &H264Frame) -> Result<(), CodecError> {
         || h.h > MAX_DIMENSION
         || u64::from(h.w) * u64::from(h.h) > MAX_PIXELS
     {
-        return Err(invalid("h264 dimensions must be even and bounded"));
+        return Err(invalid("video dimensions must be even and bounded"));
     }
     if frame.payload.len() > MAX_PACKET_BYTES {
         return Err(invalid("packet too large"));
     }
-    let (sps_len, pps_len) = match h.ps.as_slice() {
-        [] if !h.key => (0usize, 0usize),
-        [sps, pps] if h.key => {
-            if *sps == 0 || *pps == 0 {
-                return Err(invalid("keyframe parameter sets must be non-empty"));
-            }
-            (*sps as usize, *pps as usize)
-        }
-        [] => return Err(invalid("keyframe without parameter sets")),
-        _ if !h.key => return Err(invalid("delta frame must not carry parameter sets")),
-        _ => return Err(invalid("keyframe must carry exactly SPS and PPS")),
-    };
-    let expected = sps_len
-        .checked_add(pps_len)
-        .and_then(|n| n.checked_add(h.len as usize))
+    let parameter_bytes = validate_parameter_sets(frame)?;
+    let expected = parameter_bytes
+        .checked_add(h.len as usize)
         .ok_or_else(|| invalid("packet length overflow"))?;
     if expected != frame.payload.len() {
         return Err(invalid("payload length does not match header"));
     }
     if h.len == 0 {
-        return Err(invalid("empty h264 sample"));
+        return Err(invalid("empty video sample"));
     }
-    if h.key {
-        if frame.payload[0] & 0x1f != 7 {
-            return Err(invalid("SPS NAL type mismatch"));
-        }
-        if frame.payload[sps_len] & 0x1f != 8 {
-            return Err(invalid("PPS NAL type mismatch"));
-        }
-    }
-    validate_avcc(&frame.payload[sps_len + pps_len..])
+    validate_avcc(&frame.payload[parameter_bytes..])
 }
 
 /// Serializes one validated H.264 packet: `[u32 BE header][JSON][payload]`.
@@ -423,6 +503,7 @@ pub fn packet_codec(packet: &[u8]) -> Result<Option<StreamCodec>, CodecError> {
         serde_json::from_slice(&packet[4..end]).map_err(|e| CodecError(e.to_string()))?;
     match peek.r#type.as_str() {
         "h264" => Ok(Some(StreamCodec::H264)),
+        "hevc" => Ok(Some(StreamCodec::Hevc)),
         "key" | "tiles" => Ok(Some(StreamCodec::Jpeg)),
         _ => Err(invalid("unknown frame type")),
     }
@@ -590,11 +671,7 @@ mod tests {
         let pps = [0x68u8, 0xee, 0x3c, 0x80];
         let idr = [0x65u8, 0x88, 0x84, 0x00, 0x21];
         let slice = [0x41u8, 0x9a, 0x02, 0x11];
-        let sample = if key {
-            avcc(&[&idr])
-        } else {
-            avcc(&[&slice])
-        };
+        let sample = if key { avcc(&[&idr]) } else { avcc(&[&slice]) };
         let mut payload = Vec::new();
         let mut ps = Vec::new();
         if key {
@@ -651,8 +728,7 @@ mod tests {
     fn h264_wire_header_matches_frozen_protocol() {
         let packet = encode_h264_frame(&h264_frame(true)).unwrap();
         let header_len = u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize;
-        let header: serde_json::Value =
-            serde_json::from_slice(&packet[4..4 + header_len]).unwrap();
+        let header: serde_json::Value = serde_json::from_slice(&packet[4..4 + header_len]).unwrap();
         assert_eq!(header["type"], "h264");
         assert_eq!(header["display"], "display-1");
         assert_eq!(header["seq"], 7);
@@ -700,7 +776,10 @@ mod tests {
             let mut frame = h264_frame(true);
             frame.header.w = w;
             frame.header.h = h;
-            assert!(encode_h264_frame(&frame).is_err(), "{w}x{h} must be rejected");
+            assert!(
+                encode_h264_frame(&frame).is_err(),
+                "{w}x{h} must be rejected"
+            );
         }
         let json = br#"{"type":"h264","display":"1","seq":1,"w":2,"h":2,"key":false,"ps":[],"len":5,"extra":1}"#;
         let mut packet = (json.len() as u32).to_be_bytes().to_vec();
@@ -735,7 +814,12 @@ mod tests {
         assert_eq!(clamp_fps(StreamCodec::H264, None), 30);
         assert_eq!(clamp_fps(StreamCodec::H264, Some(0)), 30);
         assert_eq!(clamp_fps(StreamCodec::H264, Some(15)), 15);
-        assert_eq!(clamp_fps(StreamCodec::H264, Some(120)), 30);
+        assert_eq!(clamp_fps(StreamCodec::H264, Some(5)), 15);
+        assert_eq!(clamp_fps(StreamCodec::H264, Some(120)), 60);
+        assert_eq!(clamp_fps(StreamCodec::Hevc, None), 30);
+        assert_eq!(clamp_fps(StreamCodec::Hevc, Some(0)), 30);
+        assert_eq!(clamp_fps(StreamCodec::Hevc, Some(9)), 15);
+        assert_eq!(clamp_fps(StreamCodec::Hevc, Some(144)), 60);
         assert_eq!(clamp_bitrate_kbps(None), 4000);
         assert_eq!(clamp_bitrate_kbps(Some(0)), 4000);
         assert_eq!(clamp_bitrate_kbps(Some(100)), 500);
@@ -746,5 +830,150 @@ mod tests {
             serde_json::to_string(&StreamCodec::H264).unwrap(),
             "\"h264\""
         );
+    }
+
+    // -- HEVC framing -------------------------------------------------------
+
+    fn hevc_nal(nal_type: u8, tail: &[u8]) -> Vec<u8> {
+        let mut nal = vec![(nal_type << 1) & 0x7e];
+        nal.extend_from_slice(tail);
+        nal
+    }
+
+    fn hevc_frame(key: bool) -> H264Frame {
+        let vps = hevc_nal(32, &[0x01, 0x02, 0x03]);
+        let sps = hevc_nal(33, &[0x04, 0x05]);
+        let pps = hevc_nal(34, &[0x06]);
+        // HEVC IDR_W_RADL = 19 (sample NAL types are not validated, only shape).
+        let idr = hevc_nal(19, &[0xaa, 0xbb]);
+        let slice = hevc_nal(1, &[0xcc]);
+        let sample = if key { avcc(&[&idr]) } else { avcc(&[&slice]) };
+        let mut payload = Vec::new();
+        let mut ps = Vec::new();
+        if key {
+            payload.extend_from_slice(&vps);
+            payload.extend_from_slice(&sps);
+            payload.extend_from_slice(&pps);
+            ps = vec![vps.len() as u32, sps.len() as u32, pps.len() as u32];
+        }
+        payload.extend_from_slice(&sample);
+        H264Frame {
+            header: H264Header {
+                r#type: H264FrameType::Hevc,
+                display: "macos:1".into(),
+                seq: 11,
+                w: 1920,
+                h: 1080,
+                key,
+                ps,
+                len: sample.len() as u32,
+            },
+            payload,
+        }
+    }
+
+    #[test]
+    fn hevc_key_and_delta_roundtrip_with_three_parameter_slots() {
+        for key in [true, false] {
+            let frame = hevc_frame(key);
+            let packet = encode_h264_frame(&frame).unwrap();
+            assert_eq!(decode_h264_frame(&packet).unwrap(), frame);
+            assert_eq!(packet_codec(&packet).unwrap(), Some(StreamCodec::Hevc));
+            let decoded = decode_h264_frame(&packet).unwrap();
+            assert_eq!(decoded.codec(), StreamCodec::Hevc);
+            assert_eq!(decoded.sample(), frame.sample());
+            if key {
+                assert_eq!(decoded.header.ps.len(), 3);
+                assert_eq!(decoded.vps()[0] >> 1 & 0x3f, 32);
+                assert_eq!(decoded.sps()[0] >> 1 & 0x3f, 33);
+                assert_eq!(decoded.pps()[0] >> 1 & 0x3f, 34);
+            } else {
+                assert!(decoded.header.ps.is_empty());
+                assert!(decoded.vps().is_empty());
+                assert!(decoded.sps().is_empty());
+                assert!(decoded.pps().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn hevc_wire_header_matches_shared_contract() {
+        let packet = encode_h264_frame(&hevc_frame(true)).unwrap();
+        let header_len = u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize;
+        let header: serde_json::Value = serde_json::from_slice(&packet[4..4 + header_len]).unwrap();
+        assert_eq!(header["type"], "hevc");
+        assert_eq!(header["display"], "macos:1");
+        assert_eq!(header["key"], true);
+        assert_eq!(header["ps"].as_array().unwrap().len(), 3);
+        assert_eq!(header["len"], 7);
+        assert_eq!(header["w"], 1920);
+        assert_eq!(header["h"], 1080);
+    }
+
+    #[test]
+    fn hevc_parameter_slot_rules_and_nal_types_are_enforced() {
+        // Exactly VPS+SPS+PPS; two slots is an H.264-shaped keyframe.
+        let mut two_slots = hevc_frame(true);
+        two_slots.header.ps = vec![4, 3];
+        assert!(encode_h264_frame(&two_slots).is_err());
+        assert!(decode_h264_frame(&hevc_packet(&two_slots)).is_err());
+        // Four slots are rejected too.
+        let mut four_slots = hevc_frame(true);
+        four_slots.header.ps = vec![4, 3, 2, 1];
+        assert!(encode_h264_frame(&four_slots).is_err());
+        // A delta frame may not carry parameter sets.
+        let mut delta = hevc_frame(false);
+        delta.header.ps = vec![4, 3, 2];
+        assert!(encode_h264_frame(&delta).is_err());
+        // A keyframe without parameter sets is not decodable.
+        let mut empty = hevc_frame(true);
+        empty.header.ps.clear();
+        assert!(encode_h264_frame(&empty).is_err());
+        // Wrong NAL types (SPS in the VPS slot) are rejected.
+        let mut wrong = hevc_frame(true);
+        wrong.payload[0] = 33 << 1;
+        assert!(encode_h264_frame(&wrong).is_err());
+        // Wrong slot lengths desynchronize the payload.
+        let mut lengths = hevc_frame(true);
+        lengths.header.ps[0] += 1;
+        assert!(encode_h264_frame(&lengths).is_err());
+    }
+
+    #[test]
+    fn hevc_odd_dimensions_and_stray_payload_are_rejected() {
+        let mut odd = hevc_frame(true);
+        odd.header.w += 1;
+        assert!(encode_h264_frame(&odd).is_err());
+        let mut trailing = hevc_frame(true);
+        trailing.payload.push(0);
+        assert!(encode_h264_frame(&trailing).is_err());
+        let mut late_delta = hevc_frame(false);
+        late_delta.header.len -= 1;
+        assert!(encode_h264_frame(&late_delta).is_err());
+    }
+
+    fn hevc_packet(frame: &H264Frame) -> Vec<u8> {
+        let header = serde_json::to_vec(&frame.header).unwrap();
+        let mut packet = (header.len() as u32).to_be_bytes().to_vec();
+        packet.extend(header);
+        packet.extend_from_slice(&frame.payload);
+        packet
+    }
+
+    #[test]
+    fn hevc_packets_never_parse_as_h264_or_jpeg() {
+        let hevc = encode_h264_frame(&hevc_frame(true)).unwrap();
+        assert_eq!(packet_codec(&hevc).unwrap(), Some(StreamCodec::Hevc));
+        // An H.264 packet still classifies as H.264 with two slots.
+        assert_eq!(
+            packet_codec(&encode_h264_frame(&h264_frame(true)).unwrap()).unwrap(),
+            Some(StreamCodec::H264)
+        );
+        // Unknown packet types fail loudly.
+        let json = br#"{"type":"av1","display":"1","seq":1,"w":2,"h":2,"key":false,"ps":[],"len":5}"#;
+        let mut packet = (json.len() as u32).to_be_bytes().to_vec();
+        packet.extend_from_slice(json);
+        packet.extend_from_slice(&avcc(&[&[0x41, 0x01, 0x02, 0x03, 0x04]]));
+        assert!(packet_codec(&packet).is_err());
     }
 }

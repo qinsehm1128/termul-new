@@ -35,10 +35,18 @@ final class DesktopSocket {
     private(set) var info: DesktopInfo?
     private(set) var displays: [DesktopDisplay] = []
     private(set) var selectedDisplay: String?
+    /// Latest rendered frame: zero-copy video sample buffer or JPEG composite.
+    private(set) var frame: DesktopRenderedFrame?
+    /// Pixel size of the displayed desktop (video or JPEG), for the viewfinder.
+    private(set) var frameSize: CGSize = .zero
+    /// JPEG composite only; nil while a video codec is streaming.
     private(set) var image: CGImage?
-    /// When `image` was decoded, so a capture can tell a live frame from a
-    /// stream that stopped hours ago. `nil` whenever `image` is `nil`.
+    /// When `frame` was decoded, so a capture can tell a live frame from a
+    /// stream that stopped hours ago. `nil` whenever `frame` is `nil`.
     private(set) var imageUpdatedAt: Date?
+    /// True when the host hides its OS cursor; the canvas then draws a visible
+    /// native-style virtual pointer instead of a subtle hint.
+    private(set) var cursorHidden = false
     /// Codec requested by the latest `start` / confirmed by `meta`.
     private(set) var activeCodec: DesktopCodec = .jpeg
     private(set) var issue: DesktopIssue?
@@ -65,6 +73,7 @@ final class DesktopSocket {
     @ObservationIgnored private var sendTask: Task<Void, Never>?
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
     @ObservationIgnored private var pointerTask: Task<Void, Never>?
+    @ObservationIgnored private var statsTask: Task<Void, Never>?
     // 60 Hz pointer delivery: coalesced latest-value moves flush every 16.7ms.
     @ObservationIgnored private var pointerCoalescer = DesktopPointerCoalescer(interval: DesktopPointerCoalescer.frameInterval)
     @ObservationIgnored private var clipboardSync = DesktopClipboardSyncState()
@@ -72,6 +81,7 @@ final class DesktopSocket {
     @ObservationIgnored private var heldButtons: Set<String> = []
     @ObservationIgnored private var authenticated = false
     @ObservationIgnored private var h264Disabled = false
+    @ObservationIgnored private var hevcDisabled = false
     @ObservationIgnored private var lastServerError: (code: String, capability: String?)?
     private var visible = false
     private var backgrounded = false
@@ -107,14 +117,29 @@ final class DesktopSocket {
     /// and only for this instance: sockets never share lifecycle state.
     var isOpen: Bool { visible }
 
-    private func publish(image: CGImage?) {
-        self.image = image
-        imageUpdatedAt = image == nil ? nil : Date()
-        if image != nil {
+    private func publish(frame: DesktopRenderedFrame?) {
+        self.frame = frame
+        image = frame?.cgImage
+        frameSize = frame?.size ?? .zero
+        imageUpdatedAt = frame == nil ? nil : Date()
+        if frame != nil {
             onFrameRendered?(activeCodec)
         } else {
             onStreamStopped?()
         }
+    }
+
+    /// One-shot bitmap of the current frame (video frames pay one CPU copy)
+    /// for the viewfinder crop and share flows.
+    func snapshotImage() -> CGImage? {
+        frame?.snapshotCGImage()
+    }
+
+    /// Requests a fresh keyframe, e.g. after the video layer failed or the app
+    /// returned from background.
+    func requestKeyframe() {
+        guard authenticated, selectedDisplay != nil else { return }
+        enqueue(["type": "keyframe"])
     }
 
     deinit { frameWorker.finish() }
@@ -126,12 +151,12 @@ final class DesktopSocket {
                 await worker.run { [weak self] update in
                     guard let self, self.frameGeneration == update.generation,
                           self.selectedDisplay == update.display, self.authenticated else { return }
-                    if update.restartWithJPEG {
-                        self.restartWithJPEG()
+                    if let codec = update.fallbackFromCodec {
+                        self.restartWithFallback(from: codec)
                     } else if update.needsKeyframe {
                         self.enqueue(["type": "keyframe"])
-                    } else if let image = update.image {
-                        self.publish(image: image)
+                    } else if let frame = update.frame {
+                        self.publish(frame: frame)
                         self.state = .streaming
                     }
                 }
@@ -147,7 +172,7 @@ final class DesktopSocket {
             await previous?.value
             let preview = await worker.configure(generation: token, display: display, newStream: newStream)
             guard let self, self.frameGeneration == token, display != nil else { return }
-            self.publish(image: preview)
+            self.publish(frame: preview.map { .image($0) })
         }
     }
 
@@ -174,7 +199,7 @@ final class DesktopSocket {
         visible = false
         disconnect()
         state = .revoked
-        publish(image: nil)
+        publish(frame: nil)
         displays = []
     }
 
@@ -196,7 +221,7 @@ final class DesktopSocket {
         // press but keep `controlActive` so the user can keep driving the host.
         releaseHeldInput()
         selectedDisplay = display
-        publish(image: nil)
+        publish(frame: nil)
         configureFrames(display: display)
         issue = nil
         if authenticated {
@@ -323,6 +348,8 @@ final class DesktopSocket {
         sendTask = nil
         heartbeatTask?.cancel()
         heartbeatTask = nil
+        statsTask?.cancel()
+        statsTask = nil
         quicReceiveTask?.cancel()
         quicReceiveTask = nil
         quicStream?.close()
@@ -342,7 +369,7 @@ final class DesktopSocket {
     private func run(epoch: Int) async {
         var attempt = 0
         while visible, !backgrounded, generation == epoch, !Task.isCancelled {
-            state = attempt == 0 && image == nil ? .connecting : .reconnecting
+            state = attempt == 0 && frame == nil ? .connecting : .reconnecting
             do {
                 try await connect(epoch: epoch)
                 guard generation == epoch else { return }
@@ -409,9 +436,14 @@ final class DesktopSocket {
         // Only a fresh info that newly advertises h264 clears the flag.
         let advertisedBefore = info?.supportedCodecs.contains(DesktopCodec.h264.rawValue) ?? false
         let advertisesNow = metadata.supportedCodecs.contains(DesktopCodec.h264.rawValue)
+        let hevcBefore = info?.supportedCodecs.contains(DesktopCodec.hevc.rawValue) ?? false
+        let hevcNow = metadata.supportedCodecs.contains(DesktopCodec.hevc.rawValue)
         info = metadata
         if h264Disabled && advertisesNow && !advertisedBefore {
             h264Disabled = false
+        }
+        if hevcDisabled && hevcNow && !hevcBefore {
+            hevcDisabled = false
         }
         displays = metadata.displays
         controlEnabled = metadata.controlEnabled
@@ -486,6 +518,7 @@ final class DesktopSocket {
         // h264Disabled stays sticky across reconnects (see connect()).
         startStream(display: activeDisplay)
         startHeartbeat(socket: socket, epoch: epoch)
+        startStats(epoch: epoch)
         issue = nil
     }
 
@@ -524,6 +557,7 @@ final class DesktopSocket {
         guard generation == epoch else { throw CancellationError() }
         authenticated = true
         startStream(display: display)
+        startStats(epoch: epoch)
         quicReceiveTask = Task { [weak self] in
             guard let self else { return }
             try await self.quicReceiveLoop(stream: stream, epoch: epoch)
@@ -598,26 +632,57 @@ final class DesktopSocket {
         return text
     }
 
-    /// Sends `start` plus the first keyframe request. H.264 fields are only
-    /// present when the host advertises the codec and this device can decode it;
-    /// otherwise the payload is byte-for-byte the legacy JPEG request.
+    /// Sends `start` plus the first keyframe request. Codec fields only appear
+    /// when the host advertises the codec and this device supports its hardware
+    /// decoder; otherwise the payload stays byte-for-byte the legacy JPEG request.
     private func startStream(display: String) {
         let codecs = info?.supportedCodecs ?? ["jpeg"]
-        let h264 = !h264Disabled && codecs.contains(DesktopCodec.h264.rawValue)
-            && DesktopH264Decoder.isHardwareDecodeSupported
-        activeCodec = h264 ? .h264 : .jpeg
-        enqueue(DesktopStartRequest.message(display: display, codecs: codecs, h264Available: h264,
+        let hevc = !hevcDisabled && !h264Disabled
+            && codecs.contains(DesktopCodec.hevc.rawValue)
+            && DesktopH264Decoder.isHardwareDecodeSupported(for: .hevc)
+        let h264 = !h264Disabled
+            && codecs.contains(DesktopCodec.h264.rawValue)
+            && DesktopH264Decoder.isHardwareDecodeSupported(for: .h264)
+        activeCodec = hevc ? .hevc : (h264 ? .h264 : .jpeg)
+        enqueue(DesktopStartRequest.message(display: display, codecs: codecs,
+                                            h264Available: h264, hevcAvailable: hevc,
                                             maxWidth: qualityPreset.maxWidth, quality: qualityPreset.quality,
                                             preset: qualityPreset))
         enqueue(["type": "keyframe"])
     }
 
-    /// Decode failed three times in a row: silently resume the same display with
-    /// the legacy JPEG stream instead of surfacing an error.
-    private func restartWithJPEG() {
+    /// A codec exhausted its three decode strikes: disable that tier and
+    /// restart the stream so `startStream` renegotiates one codec lower
+    /// (hevc -> h264 -> jpeg) without surfacing an error.
+    private func restartWithFallback(from codec: DesktopCodec) {
         guard authenticated, state != .revoked, let display = selectedDisplay else { return }
-        h264Disabled = true
+        switch codec {
+        case .hevc:
+            hevcDisabled = true
+        case .h264:
+            h264Disabled = true
+            hevcDisabled = true
+        case .jpeg:
+            return
+        }
         startStream(display: display)
+    }
+
+    /// 500 ms closed-loop ABR report: ackedSeq, lost/received counts and jitter
+    /// over the control channel. Older hosts answer INVALID_REQUEST, which the
+    /// error handler already tolerates without touching the stream.
+    private func startStats(epoch: Int) {
+        statsTask?.cancel()
+        statsTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, self.generation == epoch, self.authenticated,
+                      self.selectedDisplay != nil, self.state != .revoked else { return }
+                // No transport RTT source is wired yet; report 0.
+                let snapshot = self.frameWorker.takeStatsWindow(rttMs: 0)
+                self.enqueue(DesktopReceiveStatsBox.payload(snapshot))
+            }
+        }
     }
 
     private func startHeartbeat(socket: URLSessionWebSocketTask, epoch: Int) {
@@ -687,9 +752,14 @@ final class DesktopSocket {
                let parsed = try? JSONDecoder().decode([DesktopDisplay].self, from: bytes) { displays = parsed }
             // Old hosts omit codec; their stream is always JPEG.
             let metaCodec = DesktopCodec(wire: object["codec"] as? String)
+            cursorHidden = object["cursorHidden"] as? Bool ?? false
             if metaCodec != activeCodec {
                 activeCodec = metaCodec
-                if metaCodec == .jpeg { h264Disabled = true }
+                // The host fell back to JPEG: stop probing both video codecs.
+                if metaCodec == .jpeg {
+                    h264Disabled = true
+                    hevcDisabled = true
+                }
             }
             if let display = object["display"] as? String {
                 await frameWorker.acknowledge(display, generation: frameGeneration)

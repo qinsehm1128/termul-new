@@ -377,6 +377,20 @@ async fn info_advertises_codecs_array() {
         codecs.iter().any(|codec| codec == "h264"),
         screen::available_codecs().contains(&"h264")
     );
+    // Seams are additive: one entry per advertised display, same identities.
+    let displays = body["displays"]
+        .as_array()
+        .expect("displays must be an array");
+    let topology = body["displayTopology"]
+        .as_array()
+        .expect("displayTopology must be an array");
+    assert_eq!(topology.len(), displays.len());
+    for display in topology {
+        let id = display["id"]
+            .as_str()
+            .expect("topology entry carries an id");
+        assert!(displays.iter().any(|entry| entry["id"] == id));
+    }
 }
 
 /// RV-010: legacy start → JPEG @3fps, unusable h264 → JPEG @3fps, and an h264
@@ -431,6 +445,8 @@ async fn stream_start_negotiates_the_frozen_meta() {
     assert_eq!(meta["codec"], "jpeg");
     assert_eq!(meta["fps"], 3);
     assert_eq!(meta["display"], display);
+    // Test capture uses the `xcap`-shaped RGBA path, so the OS cursor is drawn.
+    assert_eq!(meta["cursorHidden"], false);
 
     // 2. h264 requested while the host cannot create a session: honest fallback.
     let previous = screen::force_availability_for_tests(Some(false));
@@ -448,6 +464,7 @@ async fn stream_start_negotiates_the_frozen_meta() {
     assert_eq!(meta["codec"], "jpeg", "unusable h264 must report jpeg");
     // A requested 30 fps clamps to the JPEG ceiling, not the JPEG default.
     assert_eq!(meta["fps"], 5);
+    assert_eq!(meta["cursorHidden"], false);
     screen::force_availability_for_tests(previous);
 
     // 3. h264 start round trip: meta says h264 and a decodable IDR arrives.
@@ -467,6 +484,8 @@ async fn stream_start_negotiates_the_frozen_meta() {
         let meta = next_meta(&mut socket).await;
         assert_eq!(meta["codec"], "h264");
         assert_eq!(meta["fps"], 30);
+        // Fake capture never uses ScreenCaptureKit, so no cursor suppression.
+        assert_eq!(meta["cursorHidden"], false);
         let packet = next_binary(&mut socket).await;
         let frame = screen::decode_h264_frame(&packet).expect("frozen wire framing");
         assert!(frame.header.key, "the first h264 frame must be an IDR");
@@ -834,4 +853,61 @@ fn display_rebind_flushes_queue_and_preserves_the_control_token() {
         probe.emit(),
         "the controller token must survive a display switch"
     );
+}
+
+// ---------------------------------------------------------------------------
+// P2 host upgrades: client stats telemetry
+// ---------------------------------------------------------------------------
+
+/// The shared stats contract is camelCase, complete and view-only.
+#[test]
+fn stats_message_parses_camel_case_and_never_requires_control() {
+    let msg = serde_json::from_str::<ClientMessage>(
+        r#"{"type":"stats","ackedSeq":42,"lostFrames":3,"receivedFrames":97,"jitterMs":12,"rttMs":80}"#,
+    )
+    .expect("stats message parses");
+    match &msg {
+        ClientMessage::Stats {
+            acked_seq,
+            lost_frames,
+            received_frames,
+            jitter_ms,
+            rtt_ms,
+        } => assert_eq!(
+            (*acked_seq, *lost_frames, *received_frames, *jitter_ms, *rtt_ms),
+            (42, 3, 97, 12, 80)
+        ),
+        other => panic!("expected stats, got {other:?}"),
+    }
+    // Telemetry only: `screen.view` is sufficient, `screen.control` is not.
+    assert!(!msg.input());
+    assert_eq!(gate(true, true, false, msg.input()), Ok(()));
+    assert_eq!(
+        gate(true, false, false, msg.input()),
+        Err("DESKTOP_DISABLED")
+    );
+    // snake_case, partial payloads and negative counters are rejected.
+    for bad in [
+        r#"{"type":"stats","acked_seq":1,"lost_frames":0,"received_frames":1,"jitter_ms":0,"rtt_ms":0}"#,
+        r#"{"type":"stats","ackedSeq":1}"#,
+        r#"{"type":"stats","ackedSeq":-1,"lostFrames":0,"receivedFrames":1,"jitterMs":0,"rttMs":0}"#,
+        r#"{"type":"stats","ackedSeq":1,"lostFrames":0,"receivedFrames":1,"jitterMs":0,"rttMs":0,"extra":1}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<ClientMessage>(bad).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn loss_permille_hook_is_bounded_and_readable() {
+    // The transport hook is a plain global; it must never exceed 1000 even if
+    // a hostile peer reports nonsense counters.
+    record_desktop_loss_permille(50);
+    assert_eq!(current_loss_permille(), 50);
+    record_desktop_loss_permille(5_000);
+    assert_eq!(current_loss_permille(), 1000);
+    record_desktop_loss_permille(0);
+    assert_eq!(current_loss_permille(), 0);
 }

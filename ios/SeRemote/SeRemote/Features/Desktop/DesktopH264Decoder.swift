@@ -25,14 +25,27 @@ nonisolated struct H264FailureTracker {
     }
 }
 
-/// Decodes one frozen P1 H.264 stream. Owned exclusively by DesktopFrameWorker,
-/// so no locking is needed around its session; only the VideoToolbox output box
-/// crosses into the decoder's callback queue.
+/// Decodes one video stream (H.264 or HEVC). Owned exclusively by
+/// DesktopFrameWorker, so no locking is needed around its session; only the
+/// VideoToolbox output box crosses into the decoder's callback queue.
+/// Successful decodes are published as zero-copy `CMSampleBuffer`s so the
+/// canvas can hand the pixel buffer straight to AVSampleBufferDisplayLayer.
 nonisolated final class DesktopH264Decoder {
+    /// The codec this instance was created for; sessions are never shared
+    /// across codecs because the parameter-set layout differs.
+    let codec: DesktopCodec
+
+    init(codec: DesktopCodec) {
+        self.codec = codec
+    }
+
     nonisolated struct Outcome {
-        let image: CGImage?
+        /// Zero-copy decoded frame; nil while waiting for a keyframe or while
+        /// the failure streak is still recovering.
+        let frame: DesktopRenderedFrame?
         let requestKeyframe: Bool
-        let fallbackToJPEG: Bool
+        /// Three-strike fallback reached: drop down one codec tier.
+        let fallbackToLowerCodec: Bool
     }
 
     private enum DecodeError: Error {
@@ -64,7 +77,11 @@ nonisolated final class DesktopH264Decoder {
     }
 
     static var isHardwareDecodeSupported: Bool {
-        VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)
+        isHardwareDecodeSupported(for: .h264)
+    }
+
+    static func isHardwareDecodeSupported(for codec: DesktopCodec) -> Bool {
+        VTIsHardwareDecodeSupported(codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264)
     }
 
     private var session: VTDecompressionSession?
@@ -101,7 +118,11 @@ nonisolated final class DesktopH264Decoder {
 
     func decode(_ packet: DesktopH264Packet) -> Outcome {
         if forceFallback {
-            return Outcome(image: nil, requestKeyframe: false, fallbackToJPEG: true)
+            return Outcome(frame: nil, requestKeyframe: false, fallbackToLowerCodec: true)
+        }
+        // A packet for the other codec never matches this decoder's session.
+        guard packet.codec == codec else {
+            return Outcome(frame: nil, requestKeyframe: false, fallbackToLowerCodec: false)
         }
 
         if packet.isKey {
@@ -119,7 +140,7 @@ nonisolated final class DesktopH264Decoder {
 
         guard let session, let formatDescription else { return failure() }
         do {
-            let image = try decodeSample(
+            let sampleBuffer = try decodeSample(
                 packet.sample, session: session, formatDescription: formatDescription,
                 presentationTime: CMTime(value: Int64(bitPattern: packet.seq), timescale: 30))
             lastSequence = packet.seq
@@ -127,7 +148,9 @@ nonisolated final class DesktopH264Decoder {
             // a delta that happens to decode must not clear the streak.
             failures.recordSuccess(isKey: packet.isKey)
             waitingForKeyframe = false
-            return Outcome(image: image, requestKeyframe: false, fallbackToJPEG: false)
+            let size = CGSize(width: packet.width, height: packet.height)
+            return Outcome(frame: .sampleBuffer(sampleBuffer, size: size),
+                           requestKeyframe: false, fallbackToLowerCodec: false)
         } catch {
             return failure()
         }
@@ -137,7 +160,7 @@ nonisolated final class DesktopH264Decoder {
         waitingForKeyframe = true
         let request = !keyframeRequested
         keyframeRequested = true
-        return Outcome(image: nil, requestKeyframe: request, fallbackToJPEG: false)
+        return Outcome(frame: nil, requestKeyframe: request, fallbackToLowerCodec: false)
     }
 
     private func failure() -> Outcome {
@@ -145,15 +168,15 @@ nonisolated final class DesktopH264Decoder {
         waitingForKeyframe = true
         if failures.recordFailure() {
             forceFallback = true
-            return Outcome(image: nil, requestKeyframe: false, fallbackToJPEG: true)
+            return Outcome(frame: nil, requestKeyframe: false, fallbackToLowerCodec: true)
         }
         let request = !keyframeRequested
         keyframeRequested = true
-        return Outcome(image: nil, requestKeyframe: request, fallbackToJPEG: false)
+        return Outcome(frame: nil, requestKeyframe: request, fallbackToLowerCodec: false)
     }
 
     private func rebuildIfNeeded(_ sets: [Data]) -> Bool {
-        guard sets.count == 2 else { return false }
+        guard sets.count == (codec == .hevc ? 3 : 2) else { return false }
         if session != nil, sets == parameterSets { return true }
         invalidateSession()
         do {
@@ -166,21 +189,38 @@ nonisolated final class DesktopH264Decoder {
         }
     }
 
+    /// Nests one `withUnsafeBytes` per parameter set so every base pointer is
+    /// provably alive while `body` runs (escaping the closure scope is invalid).
+    private static func withParameterSetPointers<T>(_ sets: [Data],
+                                                    _ body: (inout [UnsafePointer<UInt8>], inout [Int]) -> T) -> T {
+        var pointers: [UnsafePointer<UInt8>?] = Array(repeating: nil, count: sets.count)
+        func nest(_ index: Int) -> T {
+            if index == sets.count {
+                var resolved = pointers.compactMap { $0 }
+                var sizes = sets.map(\.count)
+                return body(&resolved, &sizes)
+            }
+            return sets[index].withUnsafeBytes { raw in
+                pointers[index] = raw.bindMemory(to: UInt8.self).baseAddress
+                return nest(index + 1)
+            }
+        }
+        return nest(0)
+    }
+
     private func makeSession(_ sets: [Data]) throws {
         var format: CMVideoFormatDescription?
-        let formatStatus: OSStatus = sets[0].withUnsafeBytes { spsRaw in
-            sets[1].withUnsafeBytes { ppsRaw in
-                guard let sps = spsRaw.bindMemory(to: UInt8.self).baseAddress,
-                      let pps = ppsRaw.bindMemory(to: UInt8.self).baseAddress else {
-                    return OSStatus(-1)
-                }
-                var pointers: [UnsafePointer<UInt8>] = [sps, pps]
-                var sizes: [Int] = [sets[0].count, sets[1].count]
-                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    allocator: kCFAllocatorDefault, parameterSetCount: 2,
+        let formatStatus: OSStatus = Self.withParameterSetPointers(sets) { pointers, sizes in
+            if codec == .hevc {
+                return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    allocator: kCFAllocatorDefault, parameterSetCount: 3,
                     parameterSetPointers: &pointers, parameterSetSizes: &sizes,
-                    nalUnitHeaderLength: 4, formatDescriptionOut: &format)
+                    nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &format)
             }
+            return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                allocator: kCFAllocatorDefault, parameterSetCount: 2,
+                parameterSetPointers: &pointers, parameterSetSizes: &sizes,
+                nalUnitHeaderLength: 4, formatDescriptionOut: &format)
         }
         guard formatStatus == noErr, let format else { throw DecodeError.formatDescription }
 
@@ -199,9 +239,13 @@ nonisolated final class DesktopH264Decoder {
         formatDescription = format
     }
 
+    /// Decodes one length-prefixed sample and returns a ready-to-display
+    /// `CMSampleBuffer` wrapping the decoded `CVPixelBuffer`. Nothing is ever
+    /// memcpy'd onto the CPU: the pixel buffer stays GPU/IOSurface-backed all
+    /// the way into AVSampleBufferDisplayLayer.
     private func decodeSample(_ sample: Data, session: VTDecompressionSession,
                               formatDescription: CMVideoFormatDescription,
-                              presentationTime: CMTime) throws -> CGImage {
+                              presentationTime: CMTime) throws -> CMSampleBuffer {
         var blockBuffer: CMBlockBuffer?
         let blockStatus = sample.withUnsafeBytes { raw -> OSStatus in
             var block: CMBlockBuffer?
@@ -238,21 +282,53 @@ nonisolated final class DesktopH264Decoder {
         let decodeStatus = VTDecompressionSessionDecodeFrame(
             session, sampleBuffer: sampleBuffer, flags: [], infoFlagsOut: &infoFlags
         ) { status, _, imageBuffer, _, _, _ in
+            // The handler's positional extras differ across SDKs; the frame's
+            // PTS is already known from the packet, so reuse it.
             box.store(status: status, buffer: imageBuffer)
         }
         guard decodeStatus == noErr else { throw DecodeError.decode }
         let (status, buffer) = box.take()
         guard status == noErr, let buffer else { throw DecodeError.decode }
-        return try Self.makeImage(from: buffer)
+        return try Self.makeDisplayableSampleBuffer(from: buffer, presentationTime: presentationTime)
     }
 
-    private static func makeImage(from pixelBuffer: CVPixelBuffer) throws -> CGImage {
+    /// Wraps the decoded pixel buffer in a fresh sample buffer marked
+    /// `DisplayImmediately`, so AVSampleBufferDisplayLayer never waits on a
+    /// timebase that only starts after the first frame.
+    private static func makeDisplayableSampleBuffer(from pixelBuffer: CVPixelBuffer,
+                                                    presentationTime: CMTime) throws -> CMSampleBuffer {
+        var format: CMVideoFormatDescription?
+        let formatStatus = CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &format)
+        guard formatStatus == noErr, let format else { throw DecodeError.conversion }
+
+        var timing = CMSampleTimingInfo(duration: .invalid,
+                                        presentationTimeStamp: presentationTime,
+                                        decodeTimeStamp: .invalid)
+        var output: CMSampleBuffer?
+        let createStatus = CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer,
+            formatDescription: format, sampleTiming: &timing, sampleBufferOut: &output)
+        guard createStatus == noErr, let output else { throw DecodeError.conversion }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(output, createIfNecessary: true) as? [Any],
+           let first = attachments.first {
+            let dictionary = unsafeBitCast(first as AnyObject, to: NSMutableDictionary.self)
+            dictionary[kCMSampleAttachmentKey_DisplayImmediately as NSString] = true
+        }
+        return output
+    }
+
+    /// One-shot snapshot path for viewfinder crops and sharing. This CPU copy
+    /// runs only when the user explicitly captures a frame; the live stream
+    /// never pays for it.
+    static func cgImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {
         guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA else {
-            throw DecodeError.conversion
+            return nil
         }
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { throw DecodeError.conversion }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
@@ -266,7 +342,7 @@ nonisolated final class DesktopH264Decoder {
                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                     | CGBitmapInfo.byteOrder32Little.rawValue),
               let destination = context.data else {
-            throw DecodeError.conversion
+            return nil
         }
         if sourceStride == destinationStride {
             memcpy(destination, base, destinationStride * height)
@@ -276,8 +352,7 @@ nonisolated final class DesktopH264Decoder {
                        base.advanced(by: row * sourceStride), destinationStride)
             }
         }
-        guard let image = context.makeImage() else { throw DecodeError.conversion }
-        return image
+        return context.makeImage()
     }
 
     private func invalidateSession() {

@@ -5,26 +5,36 @@ import Foundation
 nonisolated enum DesktopCodec: String, Sendable, Equatable {
     case jpeg
     case h264
+    case hevc
 
     init(wire: String?) {
-        self = wire == DesktopCodec.h264.rawValue ? .h264 : .jpeg
+        switch wire {
+        case DesktopCodec.hevc.rawValue: self = .hevc
+        case DesktopCodec.h264.rawValue: self = .h264
+        default: self = .jpeg
+        }
     }
 }
 
-/// `meta.codec` is optional for old hosts; missing means JPEG.
+/// `meta.codec` and `meta.cursorHidden` are optional for old hosts; missing
+/// codec means JPEG and a missing cursorHidden means the host draws its own
+/// cursor into the captured frames.
 nonisolated struct DesktopStreamMeta: Decodable, Sendable, Equatable {
     let codec: DesktopCodec
+    let cursorHidden: Bool?
 
-    private enum CodingKeys: String, CodingKey { case codec }
+    private enum CodingKeys: String, CodingKey { case codec, cursorHidden }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         codec = DesktopCodec(wire: try container.decodeIfPresent(String.self, forKey: .codec))
+        cursorHidden = try container.decodeIfPresent(Bool.self, forKey: .cursorHidden)
     }
 }
 
-/// Builds the frozen `start` request. H.264 fields only appear when the host
-/// advertises it *and* this device can decode it; old hosts deny unknown keys.
+/// Builds the frozen `start` request. Codec fields only appear when the host
+/// advertises the codec *and* this device can decode it; old hosts deny
+/// unknown keys. HEVC wins over H.264: it halves the bitrate at equal quality.
 nonisolated enum DesktopStartRequest {
     static let h264FPS = DesktopQualityPreset.balanced.fps
     static let h264Bitrate = DesktopQualityPreset.balanced.bitrateKbps
@@ -33,16 +43,25 @@ nonisolated enum DesktopStartRequest {
     static let defaultQuality = DesktopQualityPreset.balanced.quality
 
     static func message(display: String, codecs: [String], h264Available: Bool,
+                        hevcAvailable: Bool = false,
                         maxWidth: Int = defaultMaxWidth, quality: Int = defaultQuality,
                         preset: DesktopQualityPreset = .balanced) -> [String: Any] {
-        if codecs.contains(DesktopCodec.h264.rawValue), h264Available {
+        let negotiated: DesktopCodec?
+        if codecs.contains(DesktopCodec.hevc.rawValue), hevcAvailable {
+            negotiated = .hevc
+        } else if codecs.contains(DesktopCodec.h264.rawValue), h264Available {
+            negotiated = .h264
+        } else {
+            negotiated = nil
+        }
+        if let negotiated {
             return [
                 "type": "start",
                 "display": display,
                 "fps": preset.fps,
                 "maxWidth": maxWidth,
                 "quality": quality,
-                "codec": DesktopCodec.h264.rawValue,
+                "codec": negotiated.rawValue,
                 "bitrate": preset.bitrateKbps,
             ]
         }
@@ -76,7 +95,8 @@ nonisolated enum DesktopQualityPreset: String, CaseIterable, Identifiable, Senda
     var fps: Int {
         switch self {
         case .smooth: 15
-        case .balanced, .hd, .original: 30
+        case .balanced: 30
+        case .hd, .original: 60
         }
     }
 
@@ -122,8 +142,8 @@ nonisolated enum DesktopQualityPreset: String, CaseIterable, Identifiable, Senda
         switch self {
         case .smooth: String(localized: "流畅：1280 宽，15 帧")
         case .balanced: String(localized: "均衡：1920 宽，30 帧")
-        case .hd: String(localized: "高清：2560 宽，30 帧")
-        case .original: String(localized: "原画：3840 宽，30 帧")
+        case .hd: String(localized: "高清：2560 宽，60 帧")
+        case .original: String(localized: "原画：3840 宽，60 帧")
         }
     }
 

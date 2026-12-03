@@ -1,9 +1,16 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 
 struct DesktopCanvasView: UIViewRepresentable {
-    let image: CGImage?
+    /// Zero-copy video frames (`.sampleBuffer`) and JPEG composites (`.image`).
+    let frame: DesktopRenderedFrame?
     let displayID: String?
+    /// True when the host hides the OS cursor (`meta.cursorHidden`), so the
+    /// canvas must draw a visible virtual cursor instead of a subtle hint.
+    var cursorHidden = false
+    /// Monitor topology for edge-trigger traversal; empty keeps it disabled.
+    var displays: [DesktopDisplay] = []
     let mode: DesktopInteractionMode
     let acceptsInput: Bool
     var allowsNavigation = true
@@ -18,6 +25,12 @@ struct DesktopCanvasView: UIViewRepresentable {
     let onKeyboard: () -> Void
     /// Reports a local zoom change (pinch or two-finger double-tap).
     var onZoomChanged: ((CGFloat) -> Void)?
+    /// 120 ms push against a monitor edge: switch displays and seed the target
+    /// pointer at the landing coordinate (keeps the control session alive).
+    var onAutoSwitchDisplay: ((String, CGPoint) -> Void)?
+    /// The video layer failed or the app returned from background: ask the
+    /// socket for a fresh keyframe.
+    var onNeedsKeyframe: (() -> Void)?
 
     func makeUIView(context: Context) -> DesktopCanvasUIView { DesktopCanvasUIView() }
 
@@ -25,9 +38,13 @@ struct DesktopCanvasView: UIViewRepresentable {
         view.onInput = onInput
         view.onKeyboard = onKeyboard
         view.onZoomChanged = onZoomChanged
+        view.onAutoSwitchDisplay = onAutoSwitchDisplay
+        view.onNeedsKeyframe = onNeedsKeyframe
         view.configure(
-            image: image,
+            frame: frame,
             displayID: displayID,
+            cursorHidden: cursorHidden,
+            displays: displays,
             mode: mode,
             acceptsInput: acceptsInput,
             allowsNavigation: allowsNavigation,
@@ -41,15 +58,25 @@ struct DesktopCanvasView: UIViewRepresentable {
     static func dismantleUIView(_ view: DesktopCanvasUIView, coordinator: ()) { view.cancelInteraction() }
 }
 
-/// The compositor's CGImage goes straight into CALayer.contents. No UIImage
-/// serialization, JPEG re-encoding, or full-frame SwiftUI image work per update.
+/// JPEG composites go straight into CALayer.contents while H.264/HEVC
+/// CMSampleBuffers are enqueued into AVSampleBufferDisplayLayer, so video
+/// frames reach the screen with zero CPU memcpy.
 final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private let frameLayer = CALayer()
+    /// Zero-copy video surface; mirrors `frameLayer`'s frame and gravity.
+    private let displayLayer = AVSampleBufferDisplayLayer()
     private let cursorLayer = CAShapeLayer()
     private var viewports: [String: DesktopLocalViewport] = [:]
     private var pointers: [String: CGPoint] = [:]
     private var displayID: String?
     private var imageSize = CGSize.zero
+    private var cursorHidden = false
+    private var displays: [DesktopDisplay] = []
+    private var edgeTracker = DesktopEdgeSwitchTracker()
+    private var videoDisplayed = false
+    /// Identity of the last enqueued sample buffer, so unrelated SwiftUI
+    /// updates never enqueue the same frame twice.
+    private var enqueuedBufferKey: UnsafeMutableRawPointer?
     private var mode: DesktopInteractionMode = .trackpad
     private var acceptsInput = false
     private var allowsNavigation = true
@@ -66,6 +93,8 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     var onInput: ((DesktopInputMessage) -> Void)?
     var onKeyboard: (() -> Void)?
     var onZoomChanged: ((CGFloat) -> Void)?
+    var onAutoSwitchDisplay: ((String, CGPoint) -> Void)?
+    var onNeedsKeyframe: (() -> Void)?
 
     private var viewport: DesktopLocalViewport {
         get { displayID.flatMap { viewports[$0] } ?? DesktopLocalViewport(contentMode: canvasContentMode) }
@@ -83,7 +112,12 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         frameLayer.contentsGravity = .resize
         frameLayer.magnificationFilter = .linear
         frameLayer.minificationFilter = .linear
-        cursorLayer.path = UIBezierPath(ovalIn: CGRect(x: -7, y: -7, width: 14, height: 14)).cgPath
+        // The video layer sits above the JPEG layer and mirrors its geometry, so
+        // H.264/HEVC frames can be enqueued with zero CPU memcpy.
+        layer.addSublayer(displayLayer)
+        displayLayer.videoGravity = .resize
+        displayLayer.backgroundColor = UIColor.clear.cgColor
+        displayLayer.isHidden = true
         cursorLayer.fillColor = UIColor.white.withAlphaComponent(0.25).cgColor
         cursorLayer.strokeColor = UIColor.white.cgColor
         cursorLayer.lineWidth = 2
@@ -127,6 +161,11 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             recognizer.delegate = self
             addGestureRecognizer(recognizer)
         }
+        // A backgrounded app flushes its video layer and requests a keyframe on
+        // return; iOS otherwise shows the stale last frame or a failed layer.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleForegroundReturn),
+            name: UIApplication.didBecomeActiveNotification, object: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -137,8 +176,10 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     func configure(
-        image: CGImage?,
+        frame: DesktopRenderedFrame?,
         displayID: String?,
+        cursorHidden: Bool = false,
+        displays: [DesktopDisplay] = [],
         mode: DesktopInteractionMode,
         acceptsInput: Bool,
         allowsNavigation: Bool = true,
@@ -147,19 +188,29 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         dragLocked: Bool = false,
         inertialScrolling: Bool = true
     ) {
-        if self.displayID != displayID || self.mode != mode || (self.acceptsInput && !acceptsInput) {
+        let displayChanged = self.displayID != displayID
+        if displayChanged || self.mode != mode || (self.acceptsInput && !acceptsInput) {
             cancelInteraction()
         }
+        if displayChanged {
+            // A new display restarts video ancestry: drop the old layer content
+            // and the pending dwell so the switch never ping-pongs.
+            flushVideoLayer()
+            edgeTracker.resetAll()
+        }
         self.displayID = displayID
+        self.cursorHidden = cursorHidden
+        self.displays = displays
         self.mode = mode
         self.acceptsInput = acceptsInput
         self.dragLocked = dragLocked
         self.inertialScrolling = inertialScrolling
+        let frameSize = frame?.size ?? .zero
         if canvasContentMode != contentMode {
             canvasContentMode = contentMode
             var state = viewport
             state.contentMode = contentMode
-            state.constrain(in: bounds, imageSize: image.map { CGSize(width: $0.width, height: $0.height) } ?? imageSize)
+            state.constrain(in: bounds, imageSize: frameSize == .zero ? imageSize : frameSize)
             viewport = state
         }
         if self.allowsNavigation && !allowsNavigation {
@@ -173,17 +224,14 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         if let zoom, appliedZoom != zoom, displayID != nil {
             var state = viewport
             state.zoom = zoom
-            state.constrain(in: bounds, imageSize: image.map { CGSize(width: $0.width, height: $0.height) } ?? imageSize)
+            state.constrain(in: bounds, imageSize: frameSize == .zero ? imageSize : frameSize)
             viewport = state
             appliedZoom = zoom
         }
         // The socket retains the last frame on reconnect and supplies only the
         // selected display's preview (or nil) when switching displays.
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        frameLayer.contents = image
-        CATransaction.commit()
-        imageSize = image.map { CGSize(width: $0.width, height: $0.height) } ?? .zero
+        render(frame)
+        imageSize = frameSize
         accessibilityValue = acceptsInput ? String(localized: "Controlling") : String(localized: "View only")
         accessibilityCustomActions = acceptsInput ? [
             UIAccessibilityCustomAction(name: String(localized: "Left click"), target: self, selector: #selector(accessibleClick)),
@@ -192,6 +240,67 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             UIAccessibilityCustomAction(name: String(localized: "Show keyboard"), target: self, selector: #selector(accessibleKeyboard))
         ] : []
         setNeedsLayout()
+    }
+
+    /// Routes a frame to the zero-copy video layer or the JPEG-backed CALayer.
+    private func render(_ frame: DesktopRenderedFrame?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        switch frame {
+        case .sampleBuffer(let sampleBuffer, _):
+            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+                fallthroughToImage(nil)
+                break
+            }
+            if displayLayer.status == .failed {
+                // Failed layers must be rebuilt before accepting new frames.
+                displayLayer.flush()
+                onNeedsKeyframe?()
+            }
+            let key = UnsafeMutableRawPointer(Unmanaged.passUnretained(pixelBuffer).toOpaque())
+            if enqueuedBufferKey != key {
+                enqueuedBufferKey = key
+                displayLayer.enqueue(sampleBuffer)
+            }
+            frameLayer.contents = nil
+            displayLayer.isHidden = false
+            videoDisplayed = true
+        case .image(let image):
+            flushVideoLayer()
+            frameLayer.contents = image
+            videoDisplayed = false
+        case nil:
+            flushVideoLayer()
+            frameLayer.contents = nil
+            videoDisplayed = false
+        }
+        CATransaction.commit()
+    }
+
+    private func fallthroughToImage(_ image: CGImage?) {
+        flushVideoLayer()
+        frameLayer.contents = image
+        videoDisplayed = false
+    }
+
+    /// Empties the video surface when switching to JPEG tiles, a new display or
+    /// a failed layer. No-op when video was never displayed.
+    private func flushVideoLayer() {
+        if videoDisplayed || enqueuedBufferKey != nil {
+            displayLayer.flushAndRemoveImage()
+            displayLayer.isHidden = true
+        }
+        enqueuedBufferKey = nil
+        videoDisplayed = false
+    }
+
+    @objc private func handleForegroundReturn() {
+        // iOS freezes the video layer while backgrounded; a flush plus a fresh
+        // keyframe avoids a stale or failed layer on return.
+        if videoDisplayed {
+            flushVideoLayer()
+            onNeedsKeyframe?()
+        }
     }
 
     override func layoutSubviews() {
@@ -207,9 +316,50 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         frameLayer.frame = rect
+        displayLayer.frame = rect
         cursorLayer.position = CGPoint(x: rect.minX + pointer.x * rect.width, y: rect.minY + pointer.y * rect.height)
-        cursorLayer.isHidden = !acceptsInput || imageSize == .zero
+        updateCursor(in: rect)
         CATransaction.commit()
+    }
+
+    /// `cursorHidden == true`: the host does not draw a cursor, so a crisp
+    /// native-style arrow is the only pointer. `cursorHidden == false`: the
+    /// host already draws the OS cursor into the frame, so the local hint stays
+    /// a subtle hollow ring to avoid a double-cursor overlap.
+    private func updateCursor(in rect: CGRect) {
+        guard acceptsInput, imageSize != .zero else {
+            cursorLayer.isHidden = true
+            return
+        }
+        cursorLayer.isHidden = false
+        cursorLayer.shadowOpacity = cursorHidden ? 0.85 : 0
+        if cursorHidden {
+            cursorLayer.path = Self.arrowCursorPath()
+            cursorLayer.fillColor = UIColor.white.cgColor
+            cursorLayer.strokeColor = UIColor.black.withAlphaComponent(0.9).cgColor
+            cursorLayer.lineWidth = 1
+        } else {
+            let size: CGFloat = 12
+            cursorLayer.path = UIBezierPath(roundedRect: CGRect(x: -size / 2, y: -size / 2, width: size, height: size),
+                                            cornerRadius: size / 2).cgPath
+            cursorLayer.fillColor = UIColor.clear.cgColor
+            cursorLayer.strokeColor = UIColor.white.withAlphaComponent(0.55).cgColor
+            cursorLayer.lineWidth = 1.5
+        }
+    }
+
+    /// macOS-like arrow pointer with its tip at the layer origin.
+    private static func arrowCursorPath() -> CGPath {
+        let path = UIBezierPath()
+        path.move(to: CGPoint(x: 0, y: 0))
+        path.addLine(to: CGPoint(x: 0, y: 18))
+        path.addLine(to: CGPoint(x: 4.5, y: 13.5))
+        path.addLine(to: CGPoint(x: 8, y: 21))
+        path.addLine(to: CGPoint(x: 11.5, y: 19.5))
+        path.addLine(to: CGPoint(x: 8, y: 12))
+        path.addLine(to: CGPoint(x: 14, y: 12))
+        path.close()
+        return path.cgPath
     }
 
     func cancelInteraction() {
@@ -278,10 +428,44 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         if acceptsInput, mode == .trackpad {
             let rect = viewport.imageRect(in: bounds, imageSize: imageSize)
             pointer = DesktopInteractionPolicy.relativePointer(pointer, delta: CGSize(width: delta.x, height: delta.y), renderedSize: rect.size)
+            handleEdgePush(delta: CGSize(width: delta.x, height: delta.y))
             sendPointer()
         } else {
             localPan(delta)
         }
+    }
+
+    /// Continuous 120 ms push against a monitor edge switches to the adjacent
+    /// display and seeds the landing pointer there. The 600 ms cooldown inside
+    /// the tracker stops two touching monitors from ping-ponging.
+    private func handleEdgePush(delta: CGSize) {
+        guard acceptsInput, mode == .trackpad, let displayID,
+              displays.count >= 2, imageSize != .zero else {
+            edgeTracker.reset()
+            return
+        }
+        let threshold: CGFloat = 0.02
+        let edge: DesktopEdge?
+        if pointer.x <= threshold, delta.width < 0 { edge = .left }
+        else if pointer.x >= 1 - threshold, delta.width > 0 { edge = .right }
+        else if pointer.y <= threshold, delta.height < 0 { edge = .top }
+        else if pointer.y >= 1 - threshold, delta.height > 0 { edge = .bottom }
+        else { edge = nil }
+        guard let edge else {
+            // Pulling away cancels the dwell but keeps the switch cooldown.
+            edgeTracker.reset()
+            return
+        }
+        guard edgeTracker.push(edge, at: CACurrentMediaTime()) else { return }
+        let topology = DesktopDisplayTopology(displays: displays)
+        guard let target = topology.adjacentDisplay(from: displayID, u: pointer.x, v: pointer.y,
+                                                    pushingTo: edge) else { return }
+        let landing = CGPoint(x: target.u, y: target.v)
+        pointers[target.id] = landing
+        // Keep the just-started cooldown; only the dwell resets.
+        edgeTracker.reset()
+        onAutoSwitchDisplay?(target.id, landing)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     private func localPan(_ delta: CGPoint) {
@@ -384,8 +568,9 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             else {
                 let point = gesture.location(in: self)
                 let rect = viewport.imageRect(in: bounds, imageSize: imageSize)
-                pointer = DesktopInteractionPolicy.relativePointer(pointer,
-                    delta: CGSize(width: point.x - lastDragPoint.x, height: point.y - lastDragPoint.y), renderedSize: rect.size)
+                let delta = CGSize(width: point.x - lastDragPoint.x, height: point.y - lastDragPoint.y)
+                pointer = DesktopInteractionPolicy.relativePointer(pointer, delta: delta, renderedSize: rect.size)
+                handleEdgePush(delta: delta)
                 sendPointer()
             }
         case .ended:

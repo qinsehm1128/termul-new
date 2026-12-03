@@ -590,7 +590,9 @@ pub fn is_desktop_keyframe_packet(bytes: &[u8]) -> Option<u32> {
         seq: u64,
     }
     let probe: KeyProbe = serde_json::from_slice(&bytes[4..end]).ok()?;
-    let is_keyframe = probe.frame_type == "key" || (probe.frame_type == "h264" && probe.key);
+    let is_keyframe = probe.frame_type == "key"
+        || (probe.frame_type == "h264" && probe.key)
+        || (probe.frame_type == "hevc" && probe.key);
     is_keyframe.then_some(probe.seq as u32)
 }
 
@@ -1022,6 +1024,38 @@ mod tests {
         // u64 seq truncates to u32 without overflow panics.
         let big_seq = packet(r#"{"type":"key","seq":4294967297}"#, b"x");
         assert_eq!(is_desktop_keyframe_packet(&big_seq), Some(1));
+    }
+
+    #[test]
+    fn is_desktop_keyframe_packet_detects_hevc_idr_not_hevc_delta() {
+        fn packet(header_json: &str, media: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(header_json.len() as u32).to_be_bytes());
+            out.extend_from_slice(header_json.as_bytes());
+            out.extend_from_slice(media);
+            out
+        }
+
+        // HEVC IDR: type "hevc" with key true routes onto the keyframe uni-stream.
+        let hevc_key = packet(
+            r#"{"type":"hevc","display":"macos:1","seq":11,"w":1280,"h":720,"key":true,"ps":[10,5],"len":100}"#,
+            b"hvcc",
+        );
+        assert_eq!(is_desktop_keyframe_packet(&hevc_key), Some(11));
+
+        // HEVC delta (P-frame): key false must NOT match.
+        let hevc_delta = packet(
+            r#"{"type":"hevc","display":"macos:1","seq":12,"w":1280,"h":720,"key":false,"ps":[],"len":50}"#,
+            b"hvcc",
+        );
+        assert_eq!(is_desktop_keyframe_packet(&hevc_delta), None);
+
+        // HEVC with the key field absent entirely must NOT match either.
+        let hevc_no_key_field = packet(
+            r#"{"type":"hevc","display":"macos:1","seq":13,"w":1280,"h":720,"ps":[],"len":50}"#,
+            b"hvcc",
+        );
+        assert_eq!(is_desktop_keyframe_packet(&hevc_no_key_field), None);
     }
 
     #[test]

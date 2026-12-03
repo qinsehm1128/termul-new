@@ -208,18 +208,22 @@ struct DesktopFeatureView: View {
         ZStack {
             Rectangle().fill(theme.isNight ? Color.black : theme.insetFill)
             DesktopCanvasView(
-                image: socket.image,
+                frame: socket.frame,
                 displayID: socket.selectedDisplay,
+                cursorHidden: socket.cursorHidden,
+                displays: socket.displays,
                 mode: interactionMode,
                 acceptsInput: acceptsInput,
                 contentMode: contentMode,
                 dragLocked: dragLock.isLocked,
                 inertialScrolling: inertialScrollEnabled,
                 onInput: send,
-                onKeyboard: { keyboardVisible.toggle() }
+                onKeyboard: { keyboardVisible.toggle() },
+                onAutoSwitchDisplay: autoSwitchDisplay,
+                onNeedsKeyframe: { socket.requestKeyframe() }
             )
-            if socket.image == nil { emptyState }
-            if socket.image != nil && socket.state == .reconnecting {
+            if socket.frame == nil { emptyState }
+            if socket.frame != nil && socket.state == .reconnecting {
                 VStack {
                     Label("Reconnecting… Last frame", systemImage: "arrow.clockwise")
                         .font(SeNocturneType.font(12))
@@ -237,7 +241,7 @@ struct DesktopFeatureView: View {
         }
         .clipped()
         .overlay(alignment: .bottomLeading) {
-            if socket.image != nil && !acceptsInput {
+            if socket.frame != nil && !acceptsInput {
                 Text("View only")
                     .font(SeNocturneType.font(11, mono: true))
                     .padding(.horizontal, 10).padding(.vertical, 6)
@@ -620,6 +624,13 @@ struct DesktopFeatureView: View {
 
     // MARK: - Input
 
+    /// 120 ms monitor-edge push: switch displays without dropping control.
+    private func autoSwitchDisplay(_ display: String, _ landing: CGPoint) {
+        guard display != socket.selectedDisplay else { return }
+        releaseDragLock()
+        socket.selectDisplay(display)
+    }
+
     private func send(_ message: DesktopInputMessage) {
         guard acceptsInput else { return }
         socket.send(message)
@@ -711,18 +722,25 @@ private struct DesktopFullscreenOverlay: View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 DesktopCanvasView(
-                    image: socket.image,
+                    frame: socket.frame,
                     displayID: socket.selectedDisplay,
+                    cursorHidden: socket.cursorHidden,
+                    displays: socket.displays,
                     mode: interactionMode,
                     acceptsInput: acceptsInput,
                     contentMode: contentMode,
                     dragLocked: dragLock.isLocked,
                     inertialScrolling: inertialScrollEnabled,
                     onInput: onSend,
-                    onKeyboard: { keyboardVisible.toggle() }
+                    onKeyboard: { keyboardVisible.toggle() },
+                    onAutoSwitchDisplay: { display, _ in
+                        for message in dragLock.releaseForHandoff() { onSend(message) }
+                        socket.selectDisplay(display)
+                    },
+                    onNeedsKeyframe: { socket.requestKeyframe() }
                 )
                 .ignoresSafeArea()
-                if socket.image == nil {
+                if socket.frame == nil {
                     ProgressView().tint(.white).allowsHitTesting(false)
                 }
                 overlayChrome(in: size)

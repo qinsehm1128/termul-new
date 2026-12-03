@@ -11,7 +11,8 @@ use super::codec::{
     self, Frame, FrameHeader, FrameType, H264Frame, H264FrameType, H264Header, StreamCodec, Tile,
     TILE_SIZE,
 };
-use super::h264::{self, H264Encoder};
+use super::h264::{self, H264Encoder, VideoCodec};
+use super::sck;
 use super::{capture_raw, supported, ScreenError};
 use image::{codecs::jpeg::JpegEncoder, Rgb, RgbImage, RgbaImage};
 use std::{
@@ -30,6 +31,174 @@ pub const MAX_FPS: u32 = codec::MAX_FPS_JPEG;
 
 fn capture_error(message: impl ToString) -> ScreenError {
     ScreenError::CaptureFailed(message.to_string())
+}
+
+
+/// Client-side reception report used by the closed-loop ABR controller.
+///
+/// Fields are per-interval counters from the client (roughly once per 500 ms).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientStats {
+    pub acked_seq: u32,
+    pub lost_frames: u32,
+    pub received_frames: u32,
+    pub jitter_ms: u32,
+    pub rtt_ms: u32,
+}
+
+impl ClientStats {
+    /// Loss in parts-per-thousand over this reporting interval.
+    pub fn loss_permille(&self) -> u32 {
+        let lost = u64::from(self.lost_frames);
+        let total = lost + u64::from(self.received_frames);
+        if total == 0 {
+            0
+        } else {
+            ((lost * 1000) / total).min(1000) as u32
+        }
+    }
+}
+
+/// Closed-loop adaptive bitrate / frame-rate controller.
+///
+/// Tracks the user's configured ceiling separately from the effective values
+/// the encoder actually uses, so a user `reconfigure` is never silently
+/// overridden by a previous step-down:
+///
+/// * loss > 2%, RTT > 180 ms, or a host queue drop: multiply bitrate by 0.75
+///   (floor 500 kbps); at > 8% loss while already near the floor, step FPS
+///   down the 60 -> 30 -> 15 ladder.
+/// * clean link (no loss, RTT < 120 ms, jitter < 40 ms): add 10% (minimum
+///   300 kbps) per interval up to the ceiling and recover FPS one ladder step
+///   toward the target.
+#[derive(Debug, Clone)]
+pub struct AbrController {
+    target_bitrate_kbps: u32,
+    target_fps: u32,
+    min_fps: u32,
+    effective_bitrate_kbps: u32,
+    effective_fps: u32,
+    last_loss_permille: u32,
+}
+
+impl AbrController {
+    pub fn new(target_bitrate_kbps: u32, target_fps: u32, min_fps: u32) -> Self {
+        let target_bitrate_kbps = target_bitrate_kbps.clamp(
+            codec::MIN_BITRATE_KBPS,
+            codec::MAX_BITRATE_KBPS,
+        );
+        let min_fps = min_fps.max(1).min(target_fps.max(1));
+        Self {
+            target_bitrate_kbps,
+            target_fps: target_fps.max(1),
+            min_fps,
+            effective_bitrate_kbps: target_bitrate_kbps,
+            effective_fps: target_fps.max(1),
+            last_loss_permille: 0,
+        }
+    }
+
+    pub fn effective_bitrate_kbps(&self) -> u32 {
+        self.effective_bitrate_kbps
+    }
+
+    pub fn effective_fps(&self) -> u32 {
+        self.effective_fps
+    }
+
+    pub fn target_bitrate_kbps(&self) -> u32 {
+        self.target_bitrate_kbps
+    }
+
+    pub fn target_fps(&self) -> u32 {
+        self.target_fps
+    }
+
+    pub fn last_loss_permille(&self) -> u32 {
+        self.last_loss_permille
+    }
+
+    /// A user `reconfigure` changed the ceiling. Effective values are pulled
+    /// back under the new ceiling but never reset upward for free.
+    pub fn set_targets(&mut self, target_bitrate_kbps: u32, target_fps: u32) {
+        let bitrate = target_bitrate_kbps.clamp(
+            codec::MIN_BITRATE_KBPS,
+            codec::MAX_BITRATE_KBPS,
+        );
+        let fps = target_fps.max(1);
+        // A raised ceiling lets the ramp recover; a lowered one caps now.
+        self.target_bitrate_kbps = bitrate;
+        self.target_fps = fps;
+        self.min_fps = self.min_fps.min(fps);
+        self.effective_bitrate_kbps = self.effective_bitrate_kbps.min(bitrate);
+        self.effective_fps = self.effective_fps.min(fps);
+    }
+
+    fn near_bitrate_floor(&self) -> bool {
+        self.effective_bitrate_kbps
+            <= codec::MIN_BITRATE_KBPS.saturating_mul(2)
+    }
+
+    fn step_bitrate_down(&mut self) {
+        self.effective_bitrate_kbps = ((self.effective_bitrate_kbps as u64 * 3) / 4)
+            .max(u64::from(codec::MIN_BITRATE_KBPS)) as u32;
+    }
+
+    fn step_bitrate_up(&mut self) {
+        let increment = (self.effective_bitrate_kbps / 10).max(300);
+        self.effective_bitrate_kbps = self
+            .effective_bitrate_kbps
+            .saturating_add(increment)
+            .min(self.target_bitrate_kbps);
+    }
+
+    fn step_fps_down(&mut self) {
+        let next = if self.effective_fps > 30 {
+            30
+        } else {
+            self.min_fps.min(15)
+        };
+        self.effective_fps = next.max(self.min_fps).min(self.effective_fps);
+    }
+
+    fn step_fps_up(&mut self) {
+        let next = if self.effective_fps < 30 {
+            30.min(self.target_fps)
+        } else {
+            self.target_fps
+        };
+        self.effective_fps = next.max(self.effective_fps);
+    }
+
+    /// Applies one client reception report.
+    pub fn on_stats(&mut self, stats: ClientStats) {
+        let loss = stats.loss_permille();
+        self.last_loss_permille = loss;
+        let congested = loss > 20 || stats.rtt_ms > 180;
+        if congested {
+            self.step_bitrate_down();
+            if loss > 80 && self.near_bitrate_floor() {
+                self.step_fps_down();
+            }
+            return;
+        }
+        let clean = loss == 0 && stats.rtt_ms < 120 && stats.jitter_ms < 40;
+        if clean {
+            self.step_bitrate_up();
+            if self.effective_fps < self.target_fps {
+                self.step_fps_up();
+            }
+        }
+        // Mild loss / moderate RTT: hold, do not oscillate.
+    }
+
+    /// The host could not push a frame (transport or internal queue full).
+    pub fn on_queue_drop(&mut self) {
+        self.step_bitrate_down();
+        if self.near_bitrate_floor() {
+            self.step_fps_down();
+        }
+    }
 }
 
 /// Exact raw-pixel differ. JPEG is lossy, but baselines are compared in raw
@@ -234,6 +403,14 @@ struct State {
     max_width: u32,
     quality: u8,
     bitrate_kbps: u32,
+    /// Latest client reception report, consumed by the capture thread's ABR
+    /// controller. Only the newest report matters; older ones are stale.
+    pending_stats: Option<ClientStats>,
+    /// Host-side queue drops since the last ABR tick.
+    queue_drops: u32,
+    /// Latest client-reported loss in permille, surfaced to the transport so
+    /// FEC can be toggled without a second stats path.
+    loss_permille: u32,
 }
 
 struct Shared {
@@ -248,6 +425,30 @@ struct Shared {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records a client reception report for the next ABR tick.
+    fn report_stats(&self, stats: ClientStats) -> u32 {
+        let loss = stats.loss_permille();
+        let mut state = self.lock();
+        state.pending_stats = Some(stats);
+        state.loss_permille = loss;
+        loss
+    }
+
+    /// Records a host queue drop (transport backpressure) for ABR and loss.
+    fn note_queue_drop(&self) {
+        let mut state = self.lock();
+        state.queue_drops = state.queue_drops.saturating_add(1);
+        // A dropped frame the client never sees is real loss even before its
+        // next report arrives.
+        state.loss_permille = state.loss_permille.max(20);
+    }
+
+    /// Drains ABR inputs for one capture tick.
+    fn take_abr_inputs(&self) -> (Option<ClientStats>, u32) {
+        let mut state = self.lock();
+        (state.pending_stats.take(), std::mem::take(&mut state.queue_drops))
     }
 
     fn fail(&self, error: ScreenError) {
@@ -313,6 +514,35 @@ impl Drop for StreamReceiver {
     }
 }
 
+/// Where captured pixels come from.
+enum CaptureSource {
+    /// Test hook or `xcap` fallback (`RgbaImage`, CPU-resized).
+    Rgba(Box<dyn FnMut(&str, u32) -> Result<RgbaImage, ScreenError> + Send + 'static>),
+    /// Native macOS ScreenCaptureKit: hardware-scaled BGRA `CVPixelBuffer`s.
+    #[cfg(target_os = "macos")]
+    Sck(SckSource),
+}
+
+#[cfg(target_os = "macos")]
+struct SckSource {
+    capture: sck::SckCapture,
+}
+
+#[cfg(target_os = "macos")]
+impl SckSource {
+    /// Opens a stream for `display`, scaling in hardware to `max_width`.
+    fn open(display: &str, max_width: u32) -> Result<Self, ScreenError> {
+        let display_id = sck::parse_display_id(display).ok_or(ScreenError::DisplayNotFound)?;
+        let (pixel_width, pixel_height) = super::display_pixel_size(display)?;
+        let (width, height) = sck::target_size(pixel_width, pixel_height, max_width)
+            .ok_or_else(|| capture_error("invalid ScreenCaptureKit target size"))?;
+        // Configure at the maximum capture rate: ABR throttles consumption, so
+        // FPS step-downs never need to recreate the stream (and never stall it).
+        let capture = sck::SckCapture::new(display_id, width, height, codec::MAX_FPS_H264)?;
+        Ok(Self { capture })
+    }
+}
+
 /// Owns the dedicated capture thread; dropping it always signals and joins.
 /// An OS capture already in progress must return before the join can finish.
 pub struct StreamSession {
@@ -320,6 +550,9 @@ pub struct StreamSession {
     worker: Option<JoinHandle<()>>,
     /// Codec negotiated at start; reported by `meta` so clients never guess.
     codec: StreamCodec,
+    /// True only when the native ScreenCaptureKit path is capturing with
+    /// `showsCursor = false`; false for the `xcap` fallback.
+    cursor_hidden: bool,
 }
 
 impl StreamSession {
@@ -327,26 +560,43 @@ impl StreamSession {
         if !supported() {
             return Err(ScreenError::Unsupported);
         }
-        Self::start_with_capture(config, capture_raw)
+        Self::start_inner(config, None)
     }
 
     pub(crate) fn start_with_capture<F>(
-        mut config: StreamConfig,
+        config: StreamConfig,
         capture: F,
     ) -> Result<(Self, StreamReceiver), ScreenError>
     where
         F: FnMut(&str, u32) -> Result<RgbaImage, ScreenError> + Send + 'static,
     {
+        Self::start_inner(config, Some(Box::new(capture)))
+    }
+
+    fn start_inner(
+        mut config: StreamConfig,
+        test_capture: Option<
+            Box<dyn FnMut(&str, u32) -> Result<RgbaImage, ScreenError> + Send + 'static>,
+        >,
+    ) -> Result<(Self, StreamReceiver), ScreenError> {
         if config.display.trim().is_empty() || config.display.len() > 256 {
             return Err(ScreenError::DisplayNotFound);
         }
-        // H.264 is only advertised when a VideoToolbox session can be created;
-        // a request for it on Windows/Linux or a broken host falls back to JPEG.
+        // Hardware video codecs are only advertised when a VideoToolbox session
+        // can actually be created; a request on Windows/Linux or a broken host
+        // falls back to JPEG.
         let requested_codec = config.codec;
-        if requested_codec == StreamCodec::H264 && !h264::available() {
-            config.codec = StreamCodec::Jpeg;
-            log::warn!("desktop_h264_fallback requested=h264 codec=jpeg reason=unavailable");
-        }
+        config.codec = match requested_codec {
+            StreamCodec::H264 if !h264::available() => {
+                log::warn!("desktop_h264_fallback requested=h264 codec=jpeg reason=unavailable");
+                StreamCodec::Jpeg
+            }
+            StreamCodec::Hevc if !h264::available_hevc() => {
+                log::warn!("desktop_hevc_fallback requested=hevc codec=jpeg reason=unavailable");
+                StreamCodec::Jpeg
+            }
+            codec => codec,
+        };
         config.fps = codec::clamp_fps(config.codec, Some(config.fps));
         config.bitrate_kbps = codec::clamp_bitrate_kbps(Some(config.bitrate_kbps));
         config.max_width = if config.max_width == 0 {
@@ -363,6 +613,34 @@ impl StreamSession {
                 effective_codec.as_str()
             );
         }
+        // Prefer the zero-copy native path for video codecs; any start failure
+        // falls back to `xcap` and reports `cursorHidden: false`.
+        let (source, cursor_hidden) = if let Some(capture) = test_capture {
+            (CaptureSource::Rgba(capture), false)
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                if effective_codec.is_video() && sck::available() {
+                    match SckSource::open(&config.display, config.max_width) {
+                        Ok(source) => (CaptureSource::Sck(source), true),
+                        Err(error) => {
+                            log::warn!(
+                                "desktop_sck_fallback stable_code={} detail={}",
+                                error.code(),
+                                error
+                            );
+                            (CaptureSource::Rgba(Box::new(capture_raw)), false)
+                        }
+                    }
+                } else {
+                    (CaptureSource::Rgba(Box::new(capture_raw)), false)
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                (CaptureSource::Rgba(Box::new(capture_raw)), false)
+            }
+        };
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
@@ -379,6 +657,9 @@ impl StreamSession {
                 max_width: config.max_width,
                 quality: config.quality,
                 bitrate_kbps: config.bitrate_kbps,
+                pending_stats: None,
+                queue_drops: 0,
+                loss_permille: 0,
             }),
             changed: Condvar::new(),
             capacity: config.queue_capacity.clamp(1, 4),
@@ -390,7 +671,7 @@ impl StreamSession {
             .name("desktop-capture".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    capture_loop(&thread_shared, &config, capture);
+                    capture_loop(&thread_shared, &config, source);
                 }));
                 if result.is_err() {
                     thread_shared.fail(capture_error("desktop capture worker panicked"));
@@ -404,6 +685,7 @@ impl StreamSession {
                 shared: shared.clone(),
                 worker: Some(worker),
                 codec: effective_codec,
+                cursor_hidden,
             },
             StreamReceiver { shared },
         ))
@@ -412,6 +694,27 @@ impl StreamSession {
     /// Codec actually negotiated for this session (JPEG after any fallback).
     pub fn codec(&self) -> StreamCodec {
         self.codec
+    }
+
+    /// True when the native ScreenCaptureKit path hides the OS cursor.
+    pub fn cursor_hidden(&self) -> bool {
+        self.cursor_hidden
+    }
+
+    /// Feeds one client reception report to the ABR controller. Returns the
+    /// report's loss in permille for the transport's FEC hook.
+    pub fn report_stats(&self, stats: ClientStats) -> u32 {
+        self.shared.report_stats(stats)
+    }
+
+    /// Latest client-reported loss in permille (0 when unknown/clean).
+    pub fn loss_permille(&self) -> u32 {
+        self.shared.lock().loss_permille
+    }
+
+    /// Records a host-side queue drop (transport backpressure) for ABR.
+    pub fn note_host_queue_drop(&self) {
+        self.shared.note_queue_drop();
     }
 
     pub fn request_keyframe(&self) {
@@ -529,6 +832,9 @@ impl StreamSession {
             let mut state = self.shared.lock();
             state.stopped = true;
             state.queue.clear();
+            state.loss_permille = 0;
+            state.pending_stats = None;
+            state.queue_drops = 0;
             self.shared.changed.notify_all();
         }
         if let Some(worker) = self.worker.take() {
@@ -543,13 +849,59 @@ impl Drop for StreamSession {
     }
 }
 
-fn capture_loop<F>(shared: &Shared, config: &StreamConfig, mut capture: F)
-where
-    F: FnMut(&str, u32) -> Result<RgbaImage, ScreenError>,
-{
+/// A captured frame, either CPU RGBA (`xcap`/tests) or a hardware-retained
+/// ScreenCaptureKit `CVPixelBuffer`. Never converted between the two.
+enum CapturedFrame {
+    Rgba(RgbaImage),
+    #[cfg(target_os = "macos")]
+    Pixel(sck::CapturedBuffer),
+}
+
+impl CaptureSource {
+    fn acquire(
+        &mut self,
+        display: &str,
+        max_width: u32,
+    ) -> Result<Option<CapturedFrame>, ScreenError> {
+        match self {
+            Self::Rgba(capture) => Ok(Some(CapturedFrame::Rgba(capture(display, max_width)?))),
+            #[cfg(target_os = "macos")]
+            Self::Sck(source) => {
+                source.ensure(display, max_width)?;
+                // ScreenCaptureKit only emits on content changes; a short wait
+                // catches the frame for this tick without busy-spinning.
+                match source.capture.next_frame(Duration::from_millis(8)) {
+                    sck::Poll::Frame(buffer) => Ok(Some(CapturedFrame::Pixel(buffer))),
+                    sck::Poll::Timeout | sck::Poll::Reset => Ok(None),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SckSource {
+    /// Rebinds to a different display or capture width. FPS is deliberately
+    /// not part of the identity: SCK runs at the ceiling and ABR throttles.
+    fn ensure(&mut self, display: &str, max_width: u32) -> Result<(), ScreenError> {
+        let display_id = sck::parse_display_id(display).ok_or(ScreenError::DisplayNotFound)?;
+        let (pixel_width, pixel_height) = super::display_pixel_size(display)?;
+        let (width, height) = sck::target_size(pixel_width, pixel_height, max_width)
+            .ok_or_else(|| capture_error("invalid ScreenCaptureKit target size"))?;
+        if self.capture.display_id() == display_id && self.capture.dimensions() == (width, height) {
+            return Ok(());
+        }
+        self.capture = sck::SckCapture::new(display_id, width, height, codec::MAX_FPS_H264)?;
+        Ok(())
+    }
+}
+
+fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSource) {
     let mut next_capture = Instant::now();
     let mut differ = FrameDiffer::new(config.quality);
-    let mut h264_state = H264State::default();
+    let mut video_state = H264State::default();
+    let min_fps = codec::clamp_fps(config.codec, Some(0)).min(15);
+    let mut abr = AbrController::new(config.bitrate_kbps, config.fps, min_fps);
     let mut seq = 0u64;
     // Boundaries only: start/stop/errors at info, aggregate stats at debug and
     // never more than once per 30 s. A per-tick info line would be 30 lines/s.
@@ -595,32 +947,64 @@ where
                 state.bitrate_kbps,
             )
         };
+        // Closed-loop ABR: a user reconfigure moves the ceiling; client stats
+        // and host queue drops move the effective values below it.
+        abr.set_targets(bitrate_kbps, fps);
+        let (stats, drops) = shared.take_abr_inputs();
+        if let Some(stats) = stats {
+            abr.on_stats(stats);
+        }
+        for _ in 0..drops {
+            abr.on_queue_drop();
+        }
+        let effective_bitrate_kbps = abr.effective_bitrate_kbps();
+        let effective_fps = abr.effective_fps();
         // Count from capture start: even a flood of switch/keyframe requests
-        // cannot exceed the currently configured maximum capture rate.
+        // cannot exceed the currently configured capture rate.
         next_capture =
-            Instant::now() + Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+            Instant::now() + Duration::from_secs_f64(1.0 / f64::from(effective_fps.max(1)));
         let capture_started = Instant::now();
         let result: Result<bool, ScreenError> = (|| {
-            let image = capture(&display, max_width)?;
-            differ.set_quality(quality);
+            let Some(frame) = source.acquire(&display, max_width)? else {
+                // Static desktop / no new SCK sample: nothing to encode.
+                return Ok(false);
+            };
             let did_publish = match config.codec {
-                StreamCodec::H264 => capture_h264(
-                    shared,
-                    generation,
-                    &display,
-                    seq,
-                    &image,
-                    force_keyframe,
-                    &mut h264_state,
-                    bitrate_kbps,
-                    fps,
-                )?,
-                StreamCodec::Jpeg => match differ.diff(&display, seq, &image, force_keyframe)? {
-                    Some(frame) => {
-                        publish_frame(shared, generation, frame, &image, &mut differ)?;
-                        true
+                StreamCodec::H264 | StreamCodec::Hevc => {
+                    let codec = VideoCodec::from_stream(config.codec)
+                        .ok_or_else(|| capture_error("invalid video codec"))?;
+                    let input = match &frame {
+                        CapturedFrame::Rgba(image) => FrameInput::Rgba(image),
+                        #[cfg(target_os = "macos")]
+                        CapturedFrame::Pixel(buffer) => FrameInput::Pixel(buffer),
+                    };
+                    capture_video(
+                        shared,
+                        generation,
+                        &display,
+                        seq,
+                        input,
+                        force_keyframe,
+                        &mut video_state,
+                        effective_bitrate_kbps,
+                        effective_fps,
+                        codec,
+                    )?
+                }
+                StreamCodec::Jpeg => match &frame {
+                    CapturedFrame::Rgba(image) => {
+                        differ.set_quality(quality);
+                        match differ.diff(&display, seq, image, force_keyframe)? {
+                            Some(jpeg) => {
+                                publish_frame(shared, generation, jpeg, image, &mut differ)?;
+                                true
+                            }
+                            None => false,
+                        }
                     }
-                    None => false,
+                    // JPEG only ever runs over the `xcap` path.
+                    #[cfg(target_os = "macos")]
+                    CapturedFrame::Pixel(_) => false,
                 },
             };
             if did_publish {
@@ -633,8 +1017,12 @@ where
         ticks = ticks.saturating_add(1);
         if last_stats.elapsed() >= Duration::from_secs(30) {
             log::debug!(
-                "operation=desktop_capture_stats codec={} ticks={ticks} frames={published} errors={errors}",
-                config.codec.as_str()
+                "operation=desktop_capture_stats codec={} ticks={ticks} frames={published} errors={errors} \
+                 abr_bitrate_kbps={} abr_fps={} loss_permille={}",
+                config.codec.as_str(),
+                abr.effective_bitrate_kbps(),
+                abr.effective_fps(),
+                abr.last_loss_permille()
             );
             last_stats = Instant::now();
         }
@@ -723,6 +1111,8 @@ struct H264State {
     applied_bitrate_kbps: Option<u32>,
     /// Consecutive encode failures; a fresh encoder gets three attempts.
     encode_failures: u32,
+    /// Codec the live encoder was created for; a HEVC/H.264 switch recreates it.
+    configured_codec: Option<VideoCodec>,
 }
 
 /// 64-bit fingerprint of one canvas. Hashing costs one pass with no
@@ -780,6 +1170,9 @@ fn publish_h264_packet(
     let overflow = state.queue.len() >= shared.capacity;
     if overflow {
         state.queue.clear();
+        // Host-side backpressure feeds the closed-loop ABR controller.
+        state.queue_drops = state.queue_drops.saturating_add(1);
+        state.loss_permille = state.loss_permille.max(20);
         if !keyframe {
             return Ok(H264Publish::DroppedNeedsKeyframe);
         }
@@ -789,21 +1182,50 @@ fn publish_h264_packet(
     Ok(H264Publish::Sent)
 }
 
-/// One H.264 tick: skip unchanged frames, encode, then publish under the same
-/// bounded-queue and keyframe rules as the JPEG path.
+/// One frame's pixel source for the video encoder.
+enum FrameInput<'a> {
+    Rgba(&'a RgbaImage),
+    #[cfg(target_os = "macos")]
+    Pixel(&'a sck::CapturedBuffer),
+}
+
+impl FrameInput<'_> {
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Rgba(image) => image.dimensions(),
+            #[cfg(target_os = "macos")]
+            Self::Pixel(buffer) => (buffer.width(), buffer.height()),
+        }
+    }
+
+    /// Zero-copy pixel-buffer input skips the identical-canvas check (the
+    /// hardware stream already only emits on change).
+    fn rgba(&self) -> Option<&RgbaImage> {
+        match self {
+            Self::Rgba(image) => Some(image),
+            #[cfg(target_os = "macos")]
+            Self::Pixel(_) => None,
+        }
+    }
+}
+
+/// One video tick (H.264 or HEVC): skip unchanged RGBA frames, encode (zero-copy
+/// for ScreenCaptureKit buffers), then publish under the same bounded-queue and
+/// keyframe rules as the JPEG path.
 #[allow(clippy::too_many_arguments)]
-fn capture_h264(
+fn capture_video(
     shared: &Shared,
     generation: u64,
     display: &str,
     seq: u64,
-    image: &RgbaImage,
+    input: FrameInput<'_>,
     requested_keyframe: bool,
     state: &mut H264State,
     bitrate_kbps: u32,
     fps: u32,
+    codec: VideoCodec,
 ) -> Result<bool, ScreenError> {
-    let (width, height) = image.dimensions();
+    let (width, height) = input.dimensions();
     if width == 0
         || height == 0
         || width > codec::MAX_DIMENSION
@@ -816,17 +1238,19 @@ fn capture_h264(
     }
     let (even_width, even_height) = (h264::even_dimension(width), h264::even_dimension(height));
     if !h264::can_encode(even_width, even_height) {
-        return Err(capture_error("capture too small for h264"));
+        return Err(capture_error("capture too small for video"));
     }
     let mut force_keyframe = requested_keyframe || state.force_keyframe;
     // Unchanged screen: the client already holds a decodable frame. A forced
     // keyframe (including retry after an encode failure) always re-encodes.
-    let unchanged = !force_keyframe
-        && state.last_frame.is_some_and(|(w, h, fingerprint)| {
-            w == width && h == height && fingerprint == frame_fingerprint(width, height, image)
-        });
-    if unchanged {
-        return Ok(false);
+    if let Some(image) = input.rgba() {
+        let unchanged = !force_keyframe
+            && state.last_frame.is_some_and(|(w, h, fingerprint)| {
+                w == width && h == height && fingerprint == frame_fingerprint(width, height, image)
+            });
+        if unchanged {
+            return Ok(false);
+        }
     }
     if state.configured_bitrate_kbps != Some(bitrate_kbps) {
         // An explicit reconfigure target resets any prior step-down so the new
@@ -836,42 +1260,51 @@ fn capture_h264(
         state.applied_bitrate_kbps = None;
     }
     let effective_bitrate_kbps = state.bitrate_kbps.unwrap_or(bitrate_kbps);
-    // A new session starts with an IDR, which also covers display switches and
-    // resolution changes (both recreate the encoder).
-    if state.encoder.as_ref().map(H264Encoder::dimensions) != Some((even_width, even_height)) {
+    // A new session starts with an IDR, which also covers display switches,
+    // resolution changes and codec changes (all recreate the encoder).
+    let recreate = state.encoder.as_ref().map(H264Encoder::dimensions) != Some((even_width, even_height))
+        || state.configured_codec != Some(codec);
+    if recreate {
         state.encoder = None;
         force_keyframe = true;
-        match H264Encoder::new(even_width, even_height, effective_bitrate_kbps, fps) {
+        match H264Encoder::new_with_codec(codec, even_width, even_height, effective_bitrate_kbps, fps)
+        {
             Ok(encoder) => {
                 log::info!(
-                    "desktop_h264_encoder_ready width={even_width} height={even_height} \
-                     bitrate_kbps={effective_bitrate_kbps} fps={fps}"
+                    "desktop_video_encoder_ready codec={} width={even_width} height={even_height} \
+                     bitrate_kbps={effective_bitrate_kbps} fps={fps}",
+                    codec.stream_codec().as_str()
                 );
                 state.encoder = Some(encoder);
+                state.configured_codec = Some(codec);
                 // The freshly created session already carries this bitrate.
                 state.applied_bitrate_kbps = Some(effective_bitrate_kbps);
             }
             Err(error) => {
-                log::warn!("desktop_h264_encoder_failed reason={}", error.reason());
-                return Err(capture_error("h264 encoder unavailable"));
+                log::warn!("desktop_video_encoder_failed reason={}", error.reason());
+                return Err(capture_error("video encoder unavailable"));
             }
         }
     }
     // Hot bitrate change: VideoToolbox accepts a live AverageBitRate update on
-    // an existing H.264 session (and DataRateLimits is refreshed with it).
+    // an existing session (and DataRateLimits is refreshed with it).
     if state.applied_bitrate_kbps != Some(effective_bitrate_kbps) {
         if let Some(encoder) = state.encoder.as_mut() {
             match encoder.set_bitrate(effective_bitrate_kbps) {
                 Ok(()) => state.applied_bitrate_kbps = Some(effective_bitrate_kbps),
                 Err(error) => {
-                    log::warn!("desktop_h264_set_bitrate_failed reason={}", error.reason());
+                    log::warn!("desktop_video_set_bitrate_failed reason={}", error.reason());
                 }
             }
         }
     }
-    let encode_result = match state.encoder.as_mut() {
-        Some(encoder) => encoder.encode(image, force_keyframe),
-        None => return Err(capture_error("h264 encoder unavailable")),
+    let encode_result = match (state.encoder.as_mut(), &input) {
+        (Some(encoder), FrameInput::Rgba(image)) => encoder.encode(image, force_keyframe),
+        #[cfg(target_os = "macos")]
+        (Some(encoder), FrameInput::Pixel(buffer)) => {
+            encoder.encode_pixel_buffer(buffer.as_ptr(), force_keyframe)
+        }
+        (None, _) => return Err(capture_error("video encoder unavailable")),
     };
     let encoded = match encode_result {
         Ok(Some(encoded)) => {
@@ -880,24 +1313,42 @@ fn capture_h264(
         }
         Ok(None) => return Ok(false),
         Err(error) => {
-            log::warn!("desktop_h264_encode_failed reason={}", error.reason());
+            log::warn!("desktop_video_encode_failed reason={}", error.reason());
             // Retry the same canvas as a smaller IDR on the next tick.
             recover_from_encode_failure(state, bitrate_kbps)?;
             return Ok(false);
         }
     };
+    let (frame_type, ps) = match encoded.codec {
+        VideoCodec::H264 => (
+            H264FrameType::H264,
+            if encoded.keyframe {
+                vec![encoded.sps.len() as u32, encoded.pps.len() as u32]
+            } else {
+                Vec::new()
+            },
+        ),
+        VideoCodec::Hevc => (
+            H264FrameType::Hevc,
+            if encoded.keyframe {
+                vec![
+                    encoded.vps.len() as u32,
+                    encoded.sps.len() as u32,
+                    encoded.pps.len() as u32,
+                ]
+            } else {
+                Vec::new()
+            },
+        ),
+    };
     let header = H264Header {
-        r#type: H264FrameType::H264,
+        r#type: frame_type,
         display: display.to_owned(),
         seq,
         w: encoded.width,
         h: encoded.height,
         key: encoded.keyframe,
-        ps: if encoded.keyframe {
-            vec![encoded.sps.len() as u32, encoded.pps.len() as u32]
-        } else {
-            Vec::new()
-        },
+        ps,
         len: encoded.sample.len() as u32,
     };
     let packet = match codec::encode_h264_frame(&H264Frame {
@@ -907,13 +1358,15 @@ fn capture_h264(
         Ok(packet) => packet,
         Err(error) => {
             // Oversized or rejected framing: never a silent drop.
-            log::warn!("desktop_h264_packet_rejected reason={error}");
+            log::warn!("desktop_video_packet_rejected reason={error}");
             recover_from_encode_failure(state, bitrate_kbps)?;
             return Ok(false);
         }
     };
     let outcome = publish_h264_packet(shared, generation, encoded.keyframe, packet)?;
-    state.last_frame = Some((width, height, frame_fingerprint(width, height, image)));
+    if let Some(image) = input.rgba() {
+        state.last_frame = Some((width, height, frame_fingerprint(width, height, image)));
+    }
     match outcome {
         H264Publish::Sent => {
             state.force_keyframe = false;
@@ -972,6 +1425,9 @@ mod tests {
                 max_width: 1920,
                 quality: 75,
                 bitrate_kbps: codec::DEFAULT_BITRATE_KBPS,
+                pending_stats: None,
+                queue_drops: 0,
+                loss_permille: 0,
             }),
             changed: Condvar::new(),
             capacity,
@@ -988,6 +1444,7 @@ mod tests {
             shared,
             worker: None,
             codec,
+            cursor_hidden: false,
         }
     }
 
@@ -1029,7 +1486,7 @@ mod tests {
         let updated = session
             .reconfigure(Some(120), Some(320), Some(99_000), Some(101))
             .unwrap();
-        assert_eq!(updated.fps, 30);
+        assert_eq!(updated.fps, 60, "video codecs now allow up to 60 fps");
         assert_eq!(updated.max_width, 320);
         assert_eq!(updated.bitrate_kbps, 20_000);
         assert_eq!(updated.quality, 100);
@@ -1210,21 +1667,34 @@ mod tests {
         let mut state = H264State::default();
         let image = canvas();
         // A tiny canvas has no even dimensions to encode at.
-        assert!(capture_h264(
+        assert!(capture_video(
             &stream,
             0,
             "1",
             0,
-            &RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 255])),
+            FrameInput::Rgba(&RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 255]))),
             true,
             &mut state,
             4000,
-            30
+            30,
+            VideoCodec::H264,
         )
         .is_err());
         // Pretend a frame was already encoded and is identical: no packet.
         state.last_frame = Some((256, 256, frame_fingerprint(256, 256, &image)));
-        assert!(!capture_h264(&stream, 0, "1", 0, &image, false, &mut state, 4000, 30).unwrap());
+        assert!(!capture_video(
+            &stream,
+            0,
+            "1",
+            0,
+            FrameInput::Rgba(&image),
+            false,
+            &mut state,
+            4000,
+            30,
+            VideoCodec::H264,
+        )
+        .unwrap());
         assert!(stream.lock().queue.is_empty());
         let unchanged_fingerprint = frame_fingerprint(256, 256, &image);
         let mut changed = image.clone();
@@ -1325,7 +1795,19 @@ mod tests {
         let mut state = H264State::default();
         let image = canvas();
         state.last_frame = Some((256, 256, frame_fingerprint(256, 256, &image)));
-        assert!(capture_h264(&shared, 0, "1", 0, &image, true, &mut state, 4_000, 30).unwrap());
+        assert!(capture_video(
+            &shared,
+            0,
+            "1",
+            0,
+            FrameInput::Rgba(&image),
+            true,
+            &mut state,
+            4_000,
+            30,
+            VideoCodec::H264,
+        )
+        .unwrap());
         let packet = match shared.lock().queue.pop_front() {
             Some(StreamEvent::Frame(packet)) => packet,
             other => panic!("expected a published frame, got {other:?}"),
@@ -1514,5 +1996,152 @@ mod tests {
             receiver.try_recv(),
             Err(TryRecvError::Disconnected)
         ));
+    }
+
+    // -- Closed-loop ABR ----------------------------------------------------
+
+    fn loss_report(lost: u32, received: u32) -> ClientStats {
+        ClientStats {
+            lost_frames: lost,
+            received_frames: received,
+            ..ClientStats::default()
+        }
+    }
+
+    #[test]
+    fn client_stats_loss_permille_is_bounded_and_handles_idle_reports() {
+        assert_eq!(loss_report(0, 0).loss_permille(), 0);
+        assert_eq!(loss_report(0, 100).loss_permille(), 0);
+        assert_eq!(loss_report(5, 95).loss_permille(), 50);
+        assert_eq!(loss_report(10, 90).loss_permille(), 100);
+        assert_eq!(loss_report(100, 0).loss_permille(), 1000);
+        // Saturates rather than overflowing on hostile counters.
+        assert_eq!(ClientStats {
+            lost_frames: u32::MAX,
+            received_frames: u32::MAX,
+            ..ClientStats::default()
+        }
+        .loss_permille(), 500);
+    }
+
+    #[test]
+    fn abr_steps_bitrate_down_on_loss_and_rtt_with_a_floor() {
+        let mut abr = AbrController::new(4_000, 60, 15);
+        abr.on_stats(loss_report(5, 95)); // 5% loss -> step down
+        assert_eq!(abr.effective_bitrate_kbps(), 3_000);
+        abr.on_stats(ClientStats {
+            rtt_ms: 250,
+            ..ClientStats::default()
+        });
+        assert_eq!(abr.effective_bitrate_kbps(), 2_250);
+        // Repeated congestion never crosses the 500 kbps floor.
+        for _ in 0..40 {
+            abr.on_stats(loss_report(90, 10));
+        }
+        assert_eq!(abr.effective_bitrate_kbps(), codec::MIN_BITRATE_KBPS);
+        assert_eq!(abr.effective_fps(), 15, "severe loss near the floor drops FPS");
+    }
+
+    #[test]
+    fn abr_steps_fps_down_the_60_30_15_ladder_only_near_the_floor() {
+        let mut abr = AbrController::new(4_000, 60, 15);
+        // High loss while still far above the floor only reduces bitrate.
+        abr.on_stats(loss_report(90, 10));
+        assert!(abr.effective_bitrate_kbps() > codec::MIN_BITRATE_KBPS * 2);
+        assert_eq!(abr.effective_fps(), 60);
+        // Drain the bitrate; the FPS ladder engages only near the floor.
+        let mut guard = 0;
+        while abr.effective_fps() == 60 && guard < 100 {
+            abr.on_stats(loss_report(90, 10));
+            guard += 1;
+        }
+        assert!(abr.effective_bitrate_kbps() <= codec::MIN_BITRATE_KBPS.saturating_mul(2));
+        assert_eq!(abr.effective_fps(), 30);
+        abr.on_stats(loss_report(90, 10));
+        assert_eq!(abr.effective_fps(), 15);
+        abr.on_stats(loss_report(90, 10));
+        assert_eq!(abr.effective_fps(), 15, "never below the 15 fps floor");
+    }
+
+    #[test]
+    fn abr_recovers_bitrate_and_fps_on_a_clean_link() {
+        let mut abr = AbrController::new(4_000, 60, 15);
+        for _ in 0..20 {
+            abr.on_stats(loss_report(90, 10));
+        }
+        assert_eq!(abr.effective_bitrate_kbps(), codec::MIN_BITRATE_KBPS);
+        assert_eq!(abr.effective_fps(), 15);
+        // Clean reports ramp bitrate by >=300 kbps and recover FPS one step.
+        abr.on_stats(ClientStats::default());
+        assert!(abr.effective_bitrate_kbps() > codec::MIN_BITRATE_KBPS);
+        assert_eq!(abr.effective_fps(), 30);
+        abr.on_stats(ClientStats::default());
+        assert_eq!(abr.effective_fps(), 60);
+        for _ in 0..40 {
+            abr.on_stats(ClientStats::default());
+        }
+        assert_eq!(abr.effective_bitrate_kbps(), 4_000, "never above the ceiling");
+        assert_eq!(abr.effective_fps(), 60);
+    }
+
+    #[test]
+    fn abr_holds_steady_for_mild_congestion() {
+        let mut abr = AbrController::new(4_000, 60, 15);
+        abr.on_stats(ClientStats {
+            lost_frames: 1,
+            received_frames: 200, // 0.5% loss: not > 2%
+            rtt_ms: 150,
+            jitter_ms: 60,
+            ..ClientStats::default()
+        });
+        assert_eq!(abr.effective_bitrate_kbps(), 4_000);
+        assert_eq!(abr.effective_fps(), 60);
+    }
+
+    #[test]
+    fn abr_queue_drops_trigger_a_step_down() {
+        let mut abr = AbrController::new(4_000, 60, 15);
+        abr.on_queue_drop();
+        assert_eq!(abr.effective_bitrate_kbps(), 3_000);
+        let mut abr = AbrController::new(600, 30, 15);
+        abr.on_queue_drop();
+        assert_eq!(abr.effective_bitrate_kbps(), codec::MIN_BITRATE_KBPS);
+        assert_eq!(abr.effective_fps(), 15);
+    }
+
+    #[test]
+    fn abr_target_changes_are_respected_without_free_upgrades() {
+        let mut abr = AbrController::new(4_000, 60, 15);
+        abr.on_stats(loss_report(90, 10));
+        let low = abr.effective_bitrate_kbps();
+        assert!(low < 4_000);
+        // A lower ceiling caps immediately.
+        abr.set_targets(1_000, 30);
+        assert_eq!(abr.target_bitrate_kbps(), 1_000);
+        assert!(abr.effective_bitrate_kbps() <= 1_000);
+        assert!(abr.effective_fps() <= 30);
+        // A raised ceiling does not teleport the effective bitrate.
+        abr.set_targets(20_000, 60);
+        assert!(abr.effective_bitrate_kbps() <= low.max(1_000));
+    }
+
+    /// Session-level wiring: a stats report is visible to the transport and the
+    /// capture thread consumes it exactly once.
+    #[test]
+    fn session_reports_loss_and_drains_abr_inputs() {
+        let shared_state = Arc::new(shared(2));
+        let session = session_over(shared_state.clone());
+        assert_eq!(session.loss_permille(), 0);
+        let permille = session.report_stats(loss_report(5, 95));
+        assert_eq!(permille, 50);
+        assert_eq!(session.loss_permille(), 50);
+        let (stats, drops) = shared_state.take_abr_inputs();
+        assert_eq!(stats.map(|stats| stats.lost_frames), Some(5));
+        assert_eq!(drops, 0);
+        assert!(shared_state.take_abr_inputs().0.is_none());
+        session.note_host_queue_drop();
+        let (_, drops) = shared_state.take_abr_inputs();
+        assert_eq!(drops, 1);
+        assert!(session.loss_permille() >= 20);
     }
 }

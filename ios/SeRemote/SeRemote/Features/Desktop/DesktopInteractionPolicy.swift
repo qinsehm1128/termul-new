@@ -207,6 +207,174 @@ nonisolated struct DesktopFullscreenAutomationState: Equatable, Sendable {
     }
 }
 
+/// Which monitor edge the pointer is being pushed against.
+nonisolated enum DesktopEdge: String, Sendable, Equatable, CaseIterable {
+    case left, right, top, bottom
+}
+
+/// Multi-monitor adjacency in global macOS point space. Each display is
+/// `CGRect(x: originX, y: originY, width: pixelWidth / scale, height: pixelHeight / scale)`,
+/// matching the host's NSScreen frame units (points, not pixels). Pure value
+/// logic so the landing math is unit-testable without UIKit.
+nonisolated struct DesktopDisplayTopology: Equatable, Sendable {
+    private struct Entry: Equatable, Sendable {
+        let id: String
+        let rect: CGRect
+    }
+
+    private let entries: [Entry]
+
+    /// Landing inset from the target display's opposite edge (2% of its size).
+    static let landingInset: CGFloat = 0.02
+    /// The perpendicular coordinate must overlap the touching boundary within
+    /// this many points to count as adjacent.
+    static let overlapTolerance: CGFloat = 8
+
+    init(displays: [DesktopDisplay]) {
+        entries = displays.map { display in
+            let scale = display.scale > 0 ? display.scale : 1
+            let width = Double(display.pixelWidth) / scale
+            let height = Double(display.pixelHeight) / scale
+            return Entry(id: display.id,
+                         rect: CGRect(x: display.originX, y: display.originY,
+                                      width: width, height: height))
+        }
+    }
+
+    /// Only two or more displays make edge traversal meaningful.
+    var isTraversable: Bool { entries.count >= 2 }
+
+    func rect(for id: String) -> CGRect? {
+        entries.first { $0.id == id }?.rect
+    }
+
+    /// Global point for a normalized pointer inside one display.
+    func globalPoint(displayID: String, u: CGFloat, v: CGFloat) -> CGPoint? {
+        guard let rect = rect(for: displayID), rect.width > 0, rect.height > 0 else { return nil }
+        return CGPoint(x: rect.minX + u * rect.width, y: rect.minY + v * rect.height)
+    }
+
+    /// Finds the display adjacent in `edge` direction and maps the landing
+    /// coordinate to a normalized (u, v) tucked just inside its opposite edge.
+    /// Returns nil when nothing touches that boundary at the cursor's
+    /// perpendicular coordinate.
+    func adjacentDisplay(from displayID: String, u: CGFloat, v: CGFloat,
+                         pushingTo edge: DesktopEdge) -> (id: String, u: CGFloat, v: CGFloat)? {
+        guard let source = rect(for: displayID), source.width > 0, source.height > 0 else { return nil }
+        let globalX = source.minX + u * source.width
+        let globalY = source.minY + v * source.height
+        let tolerance = Self.overlapTolerance
+        let inset = Self.landingInset
+        var best: (id: String, u: CGFloat, v: CGFloat, distance: CGFloat)?
+
+        for entry in entries where entry.id != displayID {
+            let target = entry.rect
+            guard target.width > 0, target.height > 0 else { continue }
+            let adjacent: Bool
+            let perpendicularOverlap: Bool
+            switch edge {
+            case .left:
+                // Target's right edge must touch the source's left edge.
+                adjacent = abs(target.maxX - source.minX) <= tolerance
+                perpendicularOverlap = globalY >= target.minY - tolerance && globalY <= target.maxY + tolerance
+            case .right:
+                adjacent = abs(target.minX - source.maxX) <= tolerance
+                perpendicularOverlap = globalY >= target.minY - tolerance && globalY <= target.maxY + tolerance
+            case .top:
+                // Point space: "top" is the smaller y edge.
+                adjacent = abs(target.maxY - source.minY) <= tolerance
+                perpendicularOverlap = globalX >= target.minX - tolerance && globalX <= target.maxX + tolerance
+            case .bottom:
+                adjacent = abs(target.minY - source.maxY) <= tolerance
+                perpendicularOverlap = globalX >= target.minX - tolerance && globalX <= target.maxX + tolerance
+            }
+            guard adjacent, perpendicularOverlap else { continue }
+
+            let targetU: CGFloat
+            let targetV: CGFloat
+            switch edge {
+            case .left:
+                targetU = 1 - inset
+                // Keep the vertical position proportional across the shared boundary.
+                targetV = clamp01((globalY - target.minY) / target.height)
+            case .right:
+                targetU = inset
+                targetV = clamp01((globalY - target.minY) / target.height)
+            case .top:
+                targetU = clamp01((globalX - target.minX) / target.width)
+                targetV = inset
+            case .bottom:
+                targetU = clamp01((globalX - target.minX) / target.width)
+                targetV = 1 - inset
+            }
+            // Distance from the cursor to the landing point, so the closest
+            // adjacent display wins when monitors stack ambiguously.
+            let landing = CGPoint(x: target.minX + targetU * target.width,
+                                  y: target.minY + targetV * target.height)
+            let distance = hypot(landing.x - globalX, landing.y - globalY)
+            if best == nil || distance < (best?.distance ?? .greatestFiniteMagnitude) {
+                best = (entry.id, targetU, targetV, distance)
+            }
+        }
+        guard let best else { return nil }
+        return (best.id, best.u, best.v)
+    }
+
+    private func clamp01(_ value: CGFloat) -> CGFloat {
+        min(1, max(0, value.isFinite ? value : 0))
+    }
+}
+
+/// Continuous push against a monitor edge for `dwellDuration` triggers one
+/// switch; `cooldownDuration` after a switch prevents ping-pong between
+/// touching displays.
+nonisolated struct DesktopEdgeSwitchTracker: Equatable, Sendable {
+    static let dwellDuration: TimeInterval = 0.12
+    static let cooldownDuration: TimeInterval = 0.60
+
+    private var edge: DesktopEdge?
+    private var pushStart: TimeInterval?
+    private var lastSwitch: TimeInterval?
+
+    /// Advances the tracker with a continuous push against `edge`.
+    /// Returns true exactly once per completed dwell.
+    mutating func push(_ edge: DesktopEdge, at now: TimeInterval) -> Bool {
+        if let lastSwitch, now - lastSwitch < Self.cooldownDuration {
+            // Cooling down: ignore pushes but let the dwell re-arm afterwards.
+            self.edge = edge
+            pushStart = nil
+            return false
+        }
+        if self.edge != edge || pushStart == nil {
+            self.edge = edge
+            pushStart = now
+            return false
+        }
+        guard let start = pushStart, now - start >= Self.dwellDuration else { return false }
+        pushStart = nil
+        lastSwitch = now
+        return true
+    }
+
+    /// Pulling the pointer away from the boundary cancels the dwell. The
+    /// cooldown survives so a just-completed switch is never undone.
+    mutating func reset() {
+        edge = nil
+        pushStart = nil
+    }
+
+    mutating func resetAll() {
+        edge = nil
+        pushStart = nil
+        lastSwitch = nil
+    }
+
+    var isCoolingDown: TimeInterval? {
+        guard let lastSwitch else { return nil }
+        return lastSwitch + Self.cooldownDuration
+    }
+}
+
 /// Magnetic floating ball: snaps to the nearest horizontal edge when released
 /// and stays inside the vertical safe band. Pure math for unit testing.
 nonisolated enum DesktopFloatingBallLayout {

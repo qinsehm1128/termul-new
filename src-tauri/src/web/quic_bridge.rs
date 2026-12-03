@@ -27,11 +27,12 @@ use parking_lot::RwLock;
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use se_transport::{
     chunk_payload, decode_datagram, decode_relay_datagram, encode_desktop_keyframe_uni,
-    encode_relay_datagram, encode_relay_desktop_keyframe_uni, is_desktop_keyframe_packet,
-    read_channel_header, read_frame_for, write_channel_header, write_frame, ControlAuthErr,
-    ControlAuthOk, ControlAuthRequest, ControlClosePayload, DatagramKind, Frame, FrameType,
-    HttpRpcRequestMeta, HttpRpcResponseMeta, TransportDescriptor, ALPN_SE_RELAY, ALPN_SE_WIRE,
-    APP_ERR_AUTH_FAILED, APP_ERR_DEVICE_REVOKED, MAX_FRAME_SIZE,
+    encode_fec_stripe, encode_relay_datagram, encode_relay_desktop_keyframe_uni,
+    is_desktop_keyframe_packet, read_channel_header, read_frame_for, write_channel_header,
+    write_frame, ControlAuthErr, ControlAuthOk, ControlAuthRequest, ControlClosePayload,
+    DatagramKind, FecPolicy, Frame, FrameType, HttpRpcRequestMeta, HttpRpcResponseMeta,
+    TransportDescriptor, ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED, APP_ERR_DEVICE_REVOKED,
+    DATAGRAM_HEADER_LEN, FEC_STRIPE_SIZE, MAX_FRAME_SIZE,
 };
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::time::timeout;
@@ -80,6 +81,36 @@ impl AuthState {
     }
 }
 
+/// Build the unreliable datagrams for one desktop delta frame.
+///
+/// Always emits `0x10` chunk datagrams. When `fec_enabled` and the frame has
+/// `chunk_total >= 2`, also emits one `0x15` striped-XOR parity packet per
+/// stripe of up to [`FEC_STRIPE_SIZE`] chunks (2+-chunk stripes only: a
+/// 1-chunk stripe has no recoverable member). The chunk budget is trimmed by 4
+/// bytes when FEC is on so an encoded parity packet (11-byte header + a 2-byte
+/// length prefix per chunk) still fits the negotiated datagram size.
+fn desktop_frame_datagrams(seq: u32, payload: &[u8], max: usize, fec_enabled: bool) -> Vec<Bytes> {
+    let budget = if fec_enabled { max.saturating_sub(4) } else { max };
+    let Ok(chunks) = chunk_payload(DatagramKind::DesktopFrameChunk, seq, payload, budget) else {
+        return Vec::new();
+    };
+    if !fec_enabled || chunks.len() < 2 {
+        return chunks;
+    }
+    let total = chunks.len() as u16;
+    let mut out = Vec::with_capacity(chunks.len() + chunks.len().div_ceil(FEC_STRIPE_SIZE as usize));
+    let mut group_start = 0u16;
+    for stripe in chunks.chunks(FEC_STRIPE_SIZE as usize) {
+        out.extend(stripe.iter().cloned());
+        if stripe.len() >= 2 {
+            let payloads: Vec<&[u8]> = stripe.iter().map(|c| &c[DATAGRAM_HEADER_LEN..]).collect();
+            out.push(Bytes::from(encode_fec_stripe(seq, group_start, total, &payloads)));
+        }
+        group_start += stripe.len() as u16;
+    }
+    out
+}
+
 /// How desktop binary frames leave this host for a given stream's client.
 #[derive(Clone)]
 enum DatagramSink {
@@ -99,22 +130,22 @@ impl DatagramSink {
         }
     }
 
-    fn send_desktop_frame(&self, seq: u32, payload: &[u8]) {
+    fn send_desktop_frame(&self, seq: u32, payload: &[u8], fec_enabled: bool) {
         let Some(max) = self.max_size() else {
             return;
         };
-        let Ok(chunks) = chunk_payload(DatagramKind::DesktopFrameChunk, seq, payload, max) else {
-            return;
-        };
+        let datagrams = desktop_frame_datagrams(seq, payload, max, fec_enabled);
         match self {
             Self::Direct(conn) => {
-                for chunk in chunks {
-                    let _ = conn.send_datagram(chunk);
+                for datagram in datagrams {
+                    let _ = conn.send_datagram(datagram);
                 }
             }
             Self::Relay { conn, client_id } => {
-                for chunk in chunks {
-                    let _ = conn.send_datagram(encode_relay_datagram(*client_id, &chunk));
+                // `0x15` parity packets ride the same opaque relay envelope, so
+                // `se-relay` forwards them with zero extra logic.
+                for datagram in datagrams {
+                    let _ = conn.send_datagram(encode_relay_datagram(*client_id, &datagram));
                 }
             }
         }
@@ -881,6 +912,9 @@ async fn pump_ws_quic(
 
     let kind = se_transport::ChannelKind::Desktop;
     let mut datagram_seq: u32 = 0;
+    // Adaptive FEC hysteresis for this desktop session: parity only costs
+    // bandwidth while the measured path loss is above 1%.
+    let mut fec_policy = FecPolicy::new();
     // ACP and Terminal share this pump but never use desktop routing: only the
     // Desktop bridge installs `input_rx`.
     let is_desktop = input_rx.is_some();
@@ -962,7 +996,8 @@ async fn pump_ws_quic(
                             }
                             DesktopFrameRoute::Datagram => {
                                 datagram_seq = datagram_seq.wrapping_add(1);
-                                ctx.datagram_sink.send_desktop_frame(datagram_seq, &binary);
+                                let fec_enabled = fec_policy.update(super::remote_desktop::current_loss_permille());
+                                ctx.datagram_sink.send_desktop_frame(datagram_seq, &binary, fec_enabled);
                             }
                             DesktopFrameRoute::Reliable => {
                                 if write_frame(&mut send, &Frame::binary(binary.to_vec())).await.is_err() {
@@ -2066,6 +2101,84 @@ mod tests {
         // Malformed/non-desktop payloads never become keyframes.
         assert_eq!(desktop_frame_route(b"not-a-desktop-packet", true), DesktopFrameRoute::Datagram);
         assert_eq!(desktop_frame_route(b"not-a-desktop-packet", false), DesktopFrameRoute::Reliable);
+    }
+
+    fn datagram_kinds(datagrams: &[Bytes]) -> Vec<u8> {
+        datagrams.iter().map(|d| d[0]).collect()
+    }
+
+    #[test]
+    fn desktop_fec_disabled_emits_zero_overhead() {
+        // 3000 bytes at max 1200 → 3 chunks. FEC off must add no datagrams and
+        // must not trim the chunk budget.
+        let payload: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+        let datagrams = desktop_frame_datagrams(77, &payload, 1200, false);
+        assert_eq!(datagrams.len(), 3, "no parity when FEC is disabled");
+        assert!(datagram_kinds(&datagrams).iter().all(|kind| *kind == 0x10));
+        assert!(!datagram_kinds(&datagrams).contains(&0x15));
+        // Exact round trip through the plain reassembler.
+        let mut r = se_transport::DatagramReassembler::new();
+        let frames = r.push_all(datagrams.iter().map(|d| d.as_ref())).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(&frames[0].payload[..], &payload[..]);
+    }
+
+    #[test]
+    fn desktop_fec_enabled_emits_one_parity_per_multi_chunk_stripe() {
+        // 8 chunks = 2 full stripes → exactly 2 parity packets.
+        let payload: Vec<u8> = (0..8 * 1187u32).map(|i| (i % 7) as u8).collect();
+        let datagrams = desktop_frame_datagrams(9, &payload, 1200, true);
+        let kinds = datagram_kinds(&datagrams);
+        assert_eq!(kinds.iter().filter(|k| **k == 0x10).count(), 8);
+        assert_eq!(kinds.iter().filter(|k| **k == 0x15).count(), 2, "one parity per stripe");
+        // Every datagram (chunks AND parity) fits the negotiated size.
+        for datagram in &datagrams {
+            assert!(datagram.len() <= 1200, "datagram {len} exceeds max", len = datagram.len());
+        }
+        let parities: Vec<_> = datagrams.iter().filter(|d| d[0] == 0x15).collect();
+        let first = se_transport::decode_fec_packet(&parities[0]).unwrap();
+        let second = se_transport::decode_fec_packet(&parities[1]).unwrap();
+        assert_eq!((first.group_start, first.group_count, first.chunk_total), (0, 4, 8));
+        assert_eq!((second.group_start, second.group_count, second.chunk_total), (4, 4, 8));
+        assert_eq!(first.seq, 9);
+    }
+
+    #[test]
+    fn desktop_fec_single_chunk_frame_gets_no_parity() {
+        let payload = vec![0x42u8; 100];
+        let datagrams = desktop_frame_datagrams(3, &payload, 1200, true);
+        assert_eq!(datagrams.len(), 1, "one chunk has no recoverable stripe member");
+        assert_eq!(datagrams[0][0], 0x10);
+    }
+
+    #[test]
+    fn desktop_fec_parity_recovers_a_lost_chunk_end_to_end() {
+        // 3 chunks in a single stripe; lose chunk 1 — the emitted parity packet
+        // must reconstruct it byte-exactly at the receiver.
+        let payload: Vec<u8> = (0..3000u32).map(|i| ((i * 13) % 251) as u8).collect();
+        let datagrams = desktop_frame_datagrams(21, &payload, 1200, true);
+        let kinds = datagram_kinds(&datagrams);
+        assert_eq!(kinds.iter().filter(|k| **k == 0x10).count(), 3);
+        assert_eq!(kinds.iter().filter(|k| **k == 0x15).count(), 1);
+
+        let mut r = se_transport::DatagramReassembler::new();
+        let mut completed = None;
+        for datagram in &datagrams {
+            // Drop the 0x10 chunk whose chunk_index is 1.
+            let is_lost_chunk = datagram[0] == 0x10 && {
+                let d = decode_datagram(datagram).unwrap();
+                d.chunk_index == 1
+            };
+            if is_lost_chunk {
+                continue;
+            }
+            if let Some(frame) = r.push(datagram).unwrap() {
+                completed = Some(frame);
+            }
+        }
+        let frame = completed.expect("parity must recover the lost chunk and complete the frame");
+        assert_eq!(&frame.payload[..], &payload[..]);
+        assert_eq!(frame.seq, 21);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -32,9 +32,11 @@ pub mod wire;
 
 pub use datagram::{
     DATAGRAM_HEADER_LEN, DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_INFLIGHT, DEFAULT_STALE_TTL,
-    DatagramError, DatagramKind, DatagramReassembler, DatagramRef, ReassembleLimits,
-    ReassembleStats, ReassembledFrame, RELAY_ENVELOPE_HEADER_LEN, chunk_payload, decode_datagram,
-    decode_relay_datagram, encode_datagram, encode_relay_datagram,
+    DatagramError, DatagramKind, DatagramReassembler, DatagramRef, FEC_HEADER_LEN, FEC_STRIPE_SIZE,
+    FecPacket, FecPolicy, ReassembleLimits, ReassembleStats, ReassembledFrame,
+    RELAY_ENVELOPE_HEADER_LEN, chunk_payload, decode_datagram, decode_fec_packet,
+    decode_relay_datagram, encode_datagram, encode_fec_stripe, encode_relay_datagram,
+    recover_fec_chunk,
 };
 pub use quic::{
     QuicError, QuicResult, app_close_code, app_close_reason, bind_server, build_pinned_client_config,
