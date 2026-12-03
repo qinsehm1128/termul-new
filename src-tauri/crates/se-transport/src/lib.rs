@@ -49,9 +49,13 @@ pub use wire::{
     ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED, APP_ERR_DEVICE_REVOKED, APP_ERR_GOING_AWAY,
     CHANNEL_HEADER_LEN, ChannelKind, CloseCode, ControlAuthErr, ControlAuthOk, ControlAuthRequest,
     ControlClosePayload, FRAME_HEADER_LEN, Frame, FrameType, HttpRpcRequestMeta,
-    HttpRpcResponseMeta, MAX_DESKTOP_FRAME_SIZE, MAX_FRAME_SIZE, PING_PAYLOAD_LEN,
+    HttpRpcResponseMeta, KEYFRAME_UNI_HEADER_LEN, KeyframeUniHeader, MAX_DESKTOP_FRAME_BYTES,
+    MAX_DESKTOP_FRAME_SIZE, MAX_FRAME_SIZE, PING_PAYLOAD_LEN, RELAY_KEYFRAME_UNI_HEADER_LEN,
     TransportDescriptor, WireError, WireResult, channel_header_bytes, decode_channel_header,
-    encode_frame, is_valid_spki_pin, ping_nonce, read_channel_header, read_frame, read_frame_for,
+    decode_desktop_keyframe_uni_header, decode_relay_desktop_keyframe_uni_header,
+    encode_desktop_keyframe_uni, encode_frame, encode_relay_desktop_keyframe_uni,
+    is_desktop_keyframe_packet, is_valid_spki_pin, ping_nonce, read_channel_header,
+    read_desktop_keyframe_uni, read_frame, read_frame_for, read_relay_desktop_keyframe_uni,
     write_channel_header, write_frame,
 };
 

@@ -26,23 +26,24 @@ nonisolated struct DesktopStreamMeta: Decodable, Sendable, Equatable {
 /// Builds the frozen `start` request. H.264 fields only appear when the host
 /// advertises it *and* this device can decode it; old hosts deny unknown keys.
 nonisolated enum DesktopStartRequest {
-    static let h264FPS = 30
-    static let h264Bitrate = 4000
+    static let h264FPS = DesktopQualityPreset.balanced.fps
+    static let h264Bitrate = DesktopQualityPreset.balanced.bitrateKbps
     static let legacyFPS = 3
-    static let defaultMaxWidth = 1920
-    static let defaultQuality = 80
+    static let defaultMaxWidth = DesktopQualityPreset.balanced.maxWidth
+    static let defaultQuality = DesktopQualityPreset.balanced.quality
 
     static func message(display: String, codecs: [String], h264Available: Bool,
-                        maxWidth: Int = defaultMaxWidth, quality: Int = defaultQuality) -> [String: Any] {
+                        maxWidth: Int = defaultMaxWidth, quality: Int = defaultQuality,
+                        preset: DesktopQualityPreset = .balanced) -> [String: Any] {
         if codecs.contains(DesktopCodec.h264.rawValue), h264Available {
             return [
                 "type": "start",
                 "display": display,
-                "fps": h264FPS,
+                "fps": preset.fps,
                 "maxWidth": maxWidth,
                 "quality": quality,
                 "codec": DesktopCodec.h264.rawValue,
-                "bitrate": h264Bitrate,
+                "bitrate": preset.bitrateKbps,
             ]
         }
         return [
@@ -52,5 +53,126 @@ nonisolated enum DesktopStartRequest {
             "maxWidth": maxWidth,
             "quality": quality,
         ]
+    }
+}
+
+/// Four user-facing quality tiers. The host clamps each field per codec, so the
+/// JPEG path stays valid even when a preset targets H.264 bitrates.
+nonisolated enum DesktopQualityPreset: String, CaseIterable, Identifiable, Sendable {
+    case smooth
+    case balanced
+    case hd
+    case original
+
+    var id: String { rawValue }
+
+    /// Persisted via `@AppStorage("se.desktop.qualityPreset")`; unknown values fall back to `.balanced`.
+    static let storageKey = "se.desktop.qualityPreset"
+
+    static func stored(_ raw: String?) -> DesktopQualityPreset {
+        raw.flatMap(DesktopQualityPreset.init(rawValue:)) ?? .balanced
+    }
+
+    var fps: Int {
+        switch self {
+        case .smooth: 15
+        case .balanced, .hd, .original: 30
+        }
+    }
+
+    var maxWidth: Int {
+        switch self {
+        case .smooth: 1280
+        case .balanced: 1920
+        case .hd: 2560
+        case .original: 3840
+        }
+    }
+
+    var bitrateKbps: Int {
+        switch self {
+        case .smooth: 1200
+        case .balanced: 4000
+        case .hd: 8000
+        case .original: 14000
+        }
+    }
+
+    var quality: Int {
+        switch self {
+        case .smooth: 65
+        case .balanced: 80
+        case .hd: 88
+        case .original: 95
+        }
+    }
+
+    /// Short localized label for the compact picker (流畅 / 均衡 / 高清 / 原画).
+    var title: String {
+        switch self {
+        case .smooth: String(localized: "流畅")
+        case .balanced: String(localized: "均衡")
+        case .hd: String(localized: "高清")
+        case .original: String(localized: "原画")
+        }
+    }
+
+    /// Accessible description naming the resolution and frame rate tier.
+    var accessibilityLabel: String {
+        switch self {
+        case .smooth: String(localized: "流畅：1280 宽，15 帧")
+        case .balanced: String(localized: "均衡：1920 宽，30 帧")
+        case .hd: String(localized: "高清：2560 宽，30 帧")
+        case .original: String(localized: "原画：3840 宽，30 帧")
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .smooth: "speedometer"
+        case .balanced: "dial.medium"
+        case .hd: "hdmiport"
+        case .original: "sparkles.tv"
+        }
+    }
+
+    /// `reconfigure` keeps the stream and control alive; the host applies the
+    /// new encoder settings and emits a fresh keyframe on its own.
+    var reconfigureMessage: [String: Any] {
+        ["type": "reconfigure", "fps": fps, "maxWidth": maxWidth, "bitrate": bitrateKbps, "quality": quality]
+    }
+}
+
+/// Bidirectional text clipboard wire payloads shared by the socket and tests.
+nonisolated enum DesktopClipboardRequest {
+    static func set(_ text: String) -> [String: Any] { ["type": "clipboard_set", "text": text] }
+    static var get: [String: Any] { ["type": "clipboard_get"] }
+}
+
+/// Tracks the last text written to the pasteboard so a host `clipboard_sync`
+/// echoing what this device just sent never bounces back as a "synced" notice.
+nonisolated struct DesktopClipboardSyncState: Equatable, Sendable {
+    private(set) var lastSyncedText: String?
+    private(set) var lastPushedText: String?
+
+    /// Returns true when the host text is new and should land on the pasteboard.
+    mutating func acceptHostText(_ text: String) -> Bool {
+        guard !text.isEmpty, text != lastSyncedText, text != lastPushedText else { return false }
+        lastSyncedText = text
+        return true
+    }
+
+    mutating func didPush(_ text: String) {
+        guard !text.isEmpty else { return }
+        lastPushedText = text
+    }
+
+    /// A local copy changes the phone clipboard; forget it so the next host
+    /// sync of that same text is still applied after a round trip.
+    mutating func forgetLocalCopy() { lastSyncedText = nil }
+
+    mutating func reset() {
+        lastSyncedText = nil
+        lastPushedText = nil
     }
 }

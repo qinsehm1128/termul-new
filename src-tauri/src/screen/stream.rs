@@ -60,6 +60,12 @@ impl FrameDiffer {
         self.display = None;
     }
 
+    /// Applies a hot-reconfigured JPEG quality without discarding the current
+    /// baseline, so the next tick still emits only changed tiles.
+    pub fn set_quality(&mut self, quality: u8) {
+        self.quality = quality.clamp(1, 100);
+    }
+
     /// First image, display/size changes, explicit requests and all-tile
     /// changes produce one full JPEG. Identical images produce `None`.
     /// Callers dropping an output must force a keyframe before sending deltas.
@@ -190,6 +196,16 @@ impl Default for StreamConfig {
     }
 }
 
+/// Clamped settings actually in effect for a live session. `reconfigure`
+/// returns this so the transport can echo an authoritative `meta` message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSettings {
+    pub fps: u32,
+    pub max_width: u32,
+    pub quality: u8,
+    pub bitrate_kbps: u32,
+}
+
 #[derive(Debug)]
 pub enum StreamEvent {
     Frame(Vec<u8>),
@@ -212,6 +228,12 @@ struct State {
     /// Last IDR actually published; requests inside the coalesce window wait
     /// for that IDR instead of bumping the generation again.
     last_keyframe_sent: Option<Instant>,
+    /// Live, already-clamped settings. `reconfigure` mutates these in place so
+    /// the socket and its input controller are never torn down.
+    fps: u32,
+    max_width: u32,
+    quality: u8,
+    bitrate_kbps: u32,
 }
 
 struct Shared {
@@ -353,6 +375,10 @@ impl StreamSession {
                 coalesced_keyframes: 0,
                 last_keyframe_request: None,
                 last_keyframe_sent: None,
+                fps: config.fps,
+                max_width: config.max_width,
+                quality: config.quality,
+                bitrate_kbps: config.bitrate_kbps,
             }),
             changed: Condvar::new(),
             capacity: config.queue_capacity.clamp(1, 4),
@@ -396,12 +422,12 @@ impl StreamSession {
         // interval). Bumping the generation here would make every in-flight
         // capture stale and starve the canvas.
         let pending = state.force_keyframe;
-        let recently_sent = state
-            .last_keyframe_sent
-            .is_some_and(|sent| now.saturating_duration_since(sent) < self.shared.keyframe_coalesce_window);
-        let recently_requested = state
-            .last_keyframe_request
-            .is_some_and(|request| now.saturating_duration_since(request) < Duration::from_millis(250));
+        let recently_sent = state.last_keyframe_sent.is_some_and(|sent| {
+            now.saturating_duration_since(sent) < self.shared.keyframe_coalesce_window
+        });
+        let recently_requested = state.last_keyframe_request.is_some_and(|request| {
+            now.saturating_duration_since(request) < Duration::from_millis(250)
+        });
         if pending || recently_sent || recently_requested {
             state.coalesced_keyframes = state.coalesced_keyframes.wrapping_add(1);
             let coalesced = state.coalesced_keyframes;
@@ -438,6 +464,66 @@ impl StreamSession {
         Ok(())
     }
 
+    /// Clamped settings currently in effect for the live session.
+    pub fn settings(&self) -> StreamSettings {
+        let state = self.shared.lock();
+        StreamSettings {
+            fps: state.fps,
+            max_width: state.max_width,
+            quality: state.quality,
+            bitrate_kbps: state.bitrate_kbps,
+        }
+    }
+
+    /// Updates capture/encoder settings in place. No socket, queue, generation
+    /// or input controller is torn down: the capture thread reads these values
+    /// on its next tick, applies a live H.264 bitrate change through
+    /// `H264Encoder::set_bitrate`, and forces a keyframe when fps or capture
+    /// width changed so the decoder can resynchronize immediately.
+    pub fn reconfigure(
+        &self,
+        fps: Option<u32>,
+        max_width: Option<u32>,
+        bitrate: Option<u32>,
+        quality: Option<u32>,
+    ) -> Result<StreamSettings, ScreenError> {
+        let mut state = self.shared.lock();
+        if state.stopped || state.closed {
+            return Err(capture_error("stream already stopped"));
+        }
+        let next_fps = fps.map_or(state.fps, |value| codec::clamp_fps(self.codec, Some(value)));
+        let next_max_width = max_width.map_or(state.max_width, |value| {
+            if value == 0 {
+                1920
+            } else {
+                value.min(1920)
+            }
+        });
+        let next_bitrate = bitrate.map_or(state.bitrate_kbps, |value| {
+            codec::clamp_bitrate_kbps(Some(value))
+        });
+        let next_quality = quality.map_or(state.quality, |value| value.clamp(1, 100) as u8);
+        let geometry_changed = next_fps != state.fps || next_max_width != state.max_width;
+        state.fps = next_fps;
+        state.max_width = next_max_width;
+        state.bitrate_kbps = next_bitrate;
+        state.quality = next_quality;
+        if geometry_changed {
+            // Resolution/fps changes are not transparent to a decoder; publish a
+            // fresh IDR instead of letting deltas reference the old geometry.
+            state.force_keyframe = true;
+        }
+        let settings = StreamSettings {
+            fps: state.fps,
+            max_width: state.max_width,
+            quality: state.quality,
+            bitrate_kbps: state.bitrate_kbps,
+        };
+        drop(state);
+        self.shared.changed.notify_all();
+        Ok(settings)
+    }
+
     pub fn stop(&mut self) {
         {
             let mut state = self.shared.lock();
@@ -461,7 +547,6 @@ fn capture_loop<F>(shared: &Shared, config: &StreamConfig, mut capture: F)
 where
     F: FnMut(&str, u32) -> Result<RgbaImage, ScreenError>,
 {
-    let interval = Duration::from_secs_f64(1.0 / f64::from(config.fps));
     let mut next_capture = Instant::now();
     let mut differ = FrameDiffer::new(config.quality);
     let mut h264_state = H264State::default();
@@ -480,7 +565,7 @@ where
         config.max_width
     );
     loop {
-        let (display, generation, force_keyframe) = {
+        let (display, generation, force_keyframe, fps, max_width, quality, bitrate_kbps) = {
             let mut state = shared.lock();
             loop {
                 if state.stopped || !state.receiver_alive {
@@ -504,14 +589,20 @@ where
                 state.display.clone(),
                 state.generation,
                 std::mem::take(&mut state.force_keyframe),
+                state.fps,
+                state.max_width,
+                state.quality,
+                state.bitrate_kbps,
             )
         };
         // Count from capture start: even a flood of switch/keyframe requests
-        // cannot exceed the configured maximum capture rate.
-        next_capture = Instant::now() + interval;
+        // cannot exceed the currently configured maximum capture rate.
+        next_capture =
+            Instant::now() + Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
         let capture_started = Instant::now();
         let result: Result<bool, ScreenError> = (|| {
-            let image = capture(&display, config.max_width)?;
+            let image = capture(&display, max_width)?;
+            differ.set_quality(quality);
             let did_publish = match config.codec {
                 StreamCodec::H264 => capture_h264(
                     shared,
@@ -521,18 +612,16 @@ where
                     &image,
                     force_keyframe,
                     &mut h264_state,
-                    config.bitrate_kbps,
-                    config.fps,
+                    bitrate_kbps,
+                    fps,
                 )?,
-                StreamCodec::Jpeg => {
-                    match differ.diff(&display, seq, &image, force_keyframe)? {
-                        Some(frame) => {
-                            publish_frame(shared, generation, frame, &image, &mut differ)?;
-                            true
-                        }
-                        None => false,
+                StreamCodec::Jpeg => match differ.diff(&display, seq, &image, force_keyframe)? {
+                    Some(frame) => {
+                        publish_frame(shared, generation, frame, &image, &mut differ)?;
+                        true
                     }
-                }
+                    None => false,
+                },
             };
             if did_publish {
                 seq = seq
@@ -626,6 +715,12 @@ struct H264State {
     force_keyframe: bool,
     /// Effective bitrate after oversize/encode-failure step-downs.
     bitrate_kbps: Option<u32>,
+    /// Bitrate last requested by `reconfigure`; a change resets step-down state
+    /// so an explicit new target is not masked by an earlier failure.
+    configured_bitrate_kbps: Option<u32>,
+    /// Bitrate last applied to the live encoder, used to avoid redundant
+    /// `VTSessionSetProperty` calls on every tick.
+    applied_bitrate_kbps: Option<u32>,
     /// Consecutive encode failures; a fresh encoder gets three attempts.
     encode_failures: u32,
 }
@@ -650,6 +745,7 @@ fn recover_from_encode_failure(
     configured_bitrate_kbps: u32,
 ) -> Result<(), ScreenError> {
     state.encoder = None;
+    state.applied_bitrate_kbps = None;
     state.force_keyframe = true;
     state.encode_failures = state.encode_failures.saturating_add(1);
     let current = state.bitrate_kbps.unwrap_or(configured_bitrate_kbps);
@@ -727,22 +823,22 @@ fn capture_h264(
     // keyframe (including retry after an encode failure) always re-encodes.
     let unchanged = !force_keyframe
         && state.last_frame.is_some_and(|(w, h, fingerprint)| {
-            w == width
-                && h == height
-                && fingerprint == frame_fingerprint(width, height, image)
+            w == width && h == height && fingerprint == frame_fingerprint(width, height, image)
         });
     if unchanged {
         return Ok(false);
     }
+    if state.configured_bitrate_kbps != Some(bitrate_kbps) {
+        // An explicit reconfigure target resets any prior step-down so the new
+        // value is actually honored by the next live encoder update.
+        state.configured_bitrate_kbps = Some(bitrate_kbps);
+        state.bitrate_kbps = Some(bitrate_kbps);
+        state.applied_bitrate_kbps = None;
+    }
     let effective_bitrate_kbps = state.bitrate_kbps.unwrap_or(bitrate_kbps);
     // A new session starts with an IDR, which also covers display switches and
     // resolution changes (both recreate the encoder).
-    if state
-        .encoder
-        .as_ref()
-        .map(H264Encoder::dimensions)
-        != Some((even_width, even_height))
-    {
+    if state.encoder.as_ref().map(H264Encoder::dimensions) != Some((even_width, even_height)) {
         state.encoder = None;
         force_keyframe = true;
         match H264Encoder::new(even_width, even_height, effective_bitrate_kbps, fps) {
@@ -752,10 +848,24 @@ fn capture_h264(
                      bitrate_kbps={effective_bitrate_kbps} fps={fps}"
                 );
                 state.encoder = Some(encoder);
+                // The freshly created session already carries this bitrate.
+                state.applied_bitrate_kbps = Some(effective_bitrate_kbps);
             }
             Err(error) => {
                 log::warn!("desktop_h264_encoder_failed reason={}", error.reason());
                 return Err(capture_error("h264 encoder unavailable"));
+            }
+        }
+    }
+    // Hot bitrate change: VideoToolbox accepts a live AverageBitRate update on
+    // an existing H.264 session (and DataRateLimits is refreshed with it).
+    if state.applied_bitrate_kbps != Some(effective_bitrate_kbps) {
+        if let Some(encoder) = state.encoder.as_mut() {
+            match encoder.set_bitrate(effective_bitrate_kbps) {
+                Ok(()) => state.applied_bitrate_kbps = Some(effective_bitrate_kbps),
+                Err(error) => {
+                    log::warn!("desktop_h264_set_bitrate_failed reason={}", error.reason());
+                }
             }
         }
     }
@@ -858,6 +968,10 @@ mod tests {
                 coalesced_keyframes: 0,
                 last_keyframe_request: None,
                 last_keyframe_sent: None,
+                fps: 3,
+                max_width: 1920,
+                quality: 75,
+                bitrate_kbps: codec::DEFAULT_BITRATE_KBPS,
             }),
             changed: Condvar::new(),
             capacity,
@@ -866,11 +980,91 @@ mod tests {
     }
 
     fn session_over(shared: Arc<Shared>) -> StreamSession {
+        session_over_codec(shared, StreamCodec::Jpeg)
+    }
+
+    fn session_over_codec(shared: Arc<Shared>, codec: StreamCodec) -> StreamSession {
         StreamSession {
             shared,
             worker: None,
-            codec: StreamCodec::Jpeg,
+            codec,
         }
+    }
+
+    #[test]
+    fn reconfigure_clamps_settings_and_forces_an_idr_on_geometry_change() {
+        let state = Arc::new(shared(2));
+        let session = session_over(state.clone());
+        assert_eq!(
+            session.settings(),
+            StreamSettings {
+                fps: 3,
+                max_width: 1920,
+                quality: 75,
+                bitrate_kbps: codec::DEFAULT_BITRATE_KBPS,
+            }
+        );
+        let updated = session
+            .reconfigure(Some(99), Some(9_999), Some(100), Some(0))
+            .unwrap();
+        // JPEG is capped at 5 fps; width at 1920; bitrate at 500 kbps.
+        assert_eq!(updated.fps, 5);
+        assert_eq!(updated.max_width, 1920);
+        assert_eq!(updated.bitrate_kbps, 500);
+        assert_eq!(updated.quality, 1);
+        let state = state.lock();
+        assert!(!state.stopped && !state.closed, "reconfigure must stay live");
+        assert_eq!(state.fps, 5);
+        assert_eq!(state.max_width, 1920);
+        assert_eq!(state.bitrate_kbps, 500);
+        assert_eq!(state.quality, 1);
+        assert!(state.force_keyframe, "geometry changes must force an IDR");
+    }
+
+    #[test]
+    fn reconfigure_uses_the_h264_ceiling_and_keeps_the_generation() {
+        let state = Arc::new(shared(2));
+        state.lock().generation = 7;
+        let session = session_over_codec(state.clone(), StreamCodec::H264);
+        let updated = session
+            .reconfigure(Some(120), Some(320), Some(99_000), Some(101))
+            .unwrap();
+        assert_eq!(updated.fps, 30);
+        assert_eq!(updated.max_width, 320);
+        assert_eq!(updated.bitrate_kbps, 20_000);
+        assert_eq!(updated.quality, 100);
+        let state = state.lock();
+        assert_eq!(state.generation, 7, "reconfigure must not switch displays");
+        assert!(!state.stopped && !state.closed);
+        assert!(state.force_keyframe);
+    }
+
+    #[test]
+    fn reconfigure_without_changes_keeps_the_current_keyframe_policy() {
+        let state = Arc::new(shared(2));
+        let session = session_over(state.clone());
+        let updated = session.reconfigure(None, None, None, None).unwrap();
+        assert_eq!(updated, session.settings());
+        assert!(
+            !state.lock().force_keyframe,
+            "an empty reconfigure must not force an extra IDR"
+        );
+    }
+
+    #[test]
+    fn reconfigure_rejects_a_stopped_stream() {
+        let state = Arc::new(shared(2));
+        state.lock().stopped = true;
+        let session = session_over(state);
+        assert!(session.reconfigure(Some(10), None, None, None).is_err());
+    }
+
+    #[test]
+    fn stopped_stream_settings_remain_readable() {
+        // Reporting state must never panic or block after shutdown.
+        let state = Arc::new(shared(1));
+        let session = session_over(state);
+        assert_eq!(session.settings().fps, 3);
     }
 
     #[test]
@@ -1017,8 +1211,15 @@ mod tests {
         let image = canvas();
         // A tiny canvas has no even dimensions to encode at.
         assert!(capture_h264(
-            &stream, 0, "1", 0, &RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 255])), true,
-            &mut state, 4000, 30
+            &stream,
+            0,
+            "1",
+            0,
+            &RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 255])),
+            true,
+            &mut state,
+            4000,
+            30
         )
         .is_err());
         // Pretend a frame was already encoded and is identical: no packet.
@@ -1124,10 +1325,7 @@ mod tests {
         let mut state = H264State::default();
         let image = canvas();
         state.last_frame = Some((256, 256, frame_fingerprint(256, 256, &image)));
-        assert!(capture_h264(
-            &shared, 0, "1", 0, &image, true, &mut state, 4_000, 30
-        )
-        .unwrap());
+        assert!(capture_h264(&shared, 0, "1", 0, &image, true, &mut state, 4_000, 30).unwrap());
         let packet = match shared.lock().queue.pop_front() {
             Some(StreamEvent::Frame(packet)) => packet,
             other => panic!("expected a published frame, got {other:?}"),

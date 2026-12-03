@@ -133,6 +133,150 @@ pub fn list_displays() -> Result<Vec<DisplayInfo>, ScreenError> {
     }
 }
 
+/// Maximum UTF-8 payload for one clipboard sync (256 KiB). Enforced on both
+/// directions at the transport boundary.
+pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+
+/// True when `text` fits the bounded clipboard wire payload. Length is UTF-8
+/// bytes, not characters, so multi-byte text cannot bypass the cap.
+pub fn clipboard_payload_within_limit(text: &str) -> bool {
+    text.len() <= MAX_CLIPBOARD_BYTES
+}
+
+/// Stable non-cryptographic fingerprint used only to suppress clipboard echo
+/// loops. The clipboard text itself is never logged or persisted.
+pub fn clipboard_fingerprint(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Host clipboard abstraction, injectable so transports can be exercised
+/// without touching the real pasteboard.
+pub trait Clipboard: Send + Sync {
+    fn read_text(&self) -> Result<String, ScreenError>;
+    fn write_text(&self, text: &str) -> Result<(), ScreenError>;
+}
+
+/// Real host clipboard. macOS shells out to `pbpaste`/`pbcopy` because both are
+/// TCC-free, available on every supported macOS version, and cannot leave a
+/// dangling NSPasteboard owner. No other platform is supported today.
+pub struct SystemClipboard;
+
+impl Clipboard for SystemClipboard {
+    fn read_text(&self) -> Result<String, ScreenError> {
+        #[cfg(target_os = "macos")]
+        {
+            let output = std::process::Command::new("pbpaste")
+                .output()
+                .map_err(|error| ScreenError::InputFailed(format!("clipboard read: {error}")))?;
+            if !output.status.success() {
+                return Err(ScreenError::InputFailed("clipboard read failed".into()));
+            }
+            if output.stdout.len() > MAX_CLIPBOARD_BYTES {
+                return Err(ScreenError::InputFailed("clipboard text too large".into()));
+            }
+            String::from_utf8(output.stdout)
+                .map_err(|_| ScreenError::InputFailed("clipboard text is not utf-8".into()))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(ScreenError::Unsupported)
+        }
+    }
+
+    fn write_text(&self, text: &str) -> Result<(), ScreenError> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::io::Write;
+            if !clipboard_payload_within_limit(text) {
+                return Err(ScreenError::InputFailed("clipboard text too large".into()));
+            }
+            let mut child = std::process::Command::new("pbcopy")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|error| ScreenError::InputFailed(format!("clipboard write: {error}")))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(text.as_bytes()).map_err(|error| {
+                    ScreenError::InputFailed(format!("clipboard write: {error}"))
+                })?;
+            }
+            let status = child
+                .wait()
+                .map_err(|error| ScreenError::InputFailed(format!("clipboard write: {error}")))?;
+            if !status.success() {
+                return Err(ScreenError::InputFailed("clipboard write failed".into()));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = text;
+            Err(ScreenError::Unsupported)
+        }
+    }
+}
+
+/// macOS reports `CGDisplayBounds` in points, already rotated to the current
+/// orientation. `CGDisplayModeGetPixelWidth`/`Height` describe the mode's pixel
+/// dimensions, which may still be in the panel's native (unrotated) order, and
+/// the NSScreen-derived scale divides those by rotated point bounds. That
+/// combination makes a portrait (rotated) Retina monitor report ~3.5x instead
+/// of 2x and skews `pixel_width`/`pixel_height`. Orient the mode pixels to the
+/// bounds aspect ratio, then derive the scale from the oriented width.
+fn oriented_pixel_geometry(
+    bounds_width: f64,
+    bounds_height: f64,
+    mode_pixel_width: u32,
+    mode_pixel_height: u32,
+) -> Option<(u32, u32, f64)> {
+    if !bounds_width.is_finite()
+        || !bounds_height.is_finite()
+        || bounds_width <= 0.0
+        || bounds_height <= 0.0
+        || mode_pixel_width == 0
+        || mode_pixel_height == 0
+    {
+        return None;
+    }
+    let mut pixel_width = mode_pixel_width;
+    let mut pixel_height = mode_pixel_height;
+    let bounds_portrait = bounds_height > bounds_width;
+    let pixels_portrait = pixel_height > pixel_width;
+    if bounds_portrait != pixels_portrait && pixel_width != pixel_height {
+        std::mem::swap(&mut pixel_width, &mut pixel_height);
+    }
+    let scale = f64::from(pixel_width) / bounds_width;
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    Some((pixel_width, pixel_height, scale))
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGDisplayCopyDisplayMode(display: u32) -> *mut std::ffi::c_void;
+    fn CGDisplayModeGetPixelWidth(mode: *mut std::ffi::c_void) -> usize;
+    fn CGDisplayModeGetPixelHeight(mode: *mut std::ffi::c_void) -> usize;
+    fn CGDisplayModeRelease(mode: *mut std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+fn macos_mode_pixels(display_id: u32) -> Option<(u32, u32)> {
+    // `CGDisplayCopyDisplayMode` returns a +1 mode only while the display is
+    // active; a null mode means "fall back to xcap's point geometry".
+    let mode = unsafe { CGDisplayCopyDisplayMode(display_id) };
+    if mode.is_null() {
+        return None;
+    }
+    let width = unsafe { CGDisplayModeGetPixelWidth(mode) };
+    let height = unsafe { CGDisplayModeGetPixelHeight(mode) };
+    unsafe { CGDisplayModeRelease(mode) };
+    u32::try_from(width).ok().zip(u32::try_from(height).ok())
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn capture_error(error: impl std::fmt::Display) -> ScreenError {
     ScreenError::CaptureFailed(error.to_string())
@@ -141,24 +285,43 @@ fn capture_error(error: impl std::fmt::Display) -> ScreenError {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn display_info(monitor: &xcap::Monitor) -> Result<DisplayInfo, ScreenError> {
     let name = monitor.name().map_err(capture_error)?;
-    let scale = f64::from(monitor.scale_factor().map_err(capture_error)?);
-    if !scale.is_finite() || scale <= 0.0 {
-        return Err(ScreenError::CaptureFailed("invalid monitor scale".into()));
-    }
-    let width = monitor.width().map_err(capture_error)?;
-    let height = monitor.height().map_err(capture_error)?;
+    let xcap_scale = f64::from(monitor.scale_factor().map_err(capture_error)?);
+    let bounds_width = monitor.width().map_err(capture_error)?;
+    let bounds_height = monitor.height().map_err(capture_error)?;
     // xcap's macOS CGDisplayBounds uses points; GDI dimensions are pixels.
     #[cfg(target_os = "macos")]
-    let (width, height) = (
-        (f64::from(width) * scale).round() as u32,
-        (f64::from(height) * scale).round() as u32,
-    );
+    let display_id = monitor.id().map_err(capture_error)?;
     #[cfg(target_os = "macos")]
-    let id = format!("macos:{}", monitor.id().map_err(capture_error)?);
+    let id = format!("macos:{display_id}");
     // Windows Monitor::id is derived from a pointer; the device name is stable
     // across enumerations and does not truncate a 64-bit HMONITOR.
     #[cfg(target_os = "windows")]
     let id = format!("windows:{name}");
+    #[cfg(target_os = "macos")]
+    let (width, height, scale) = {
+        let fallback = || {
+            (
+                (f64::from(bounds_width) * xcap_scale).round() as u32,
+                (f64::from(bounds_height) * xcap_scale).round() as u32,
+                xcap_scale,
+            )
+        };
+        macos_mode_pixels(display_id)
+            .and_then(|(pixel_width, pixel_height)| {
+                oriented_pixel_geometry(
+                    f64::from(bounds_width),
+                    f64::from(bounds_height),
+                    pixel_width,
+                    pixel_height,
+                )
+            })
+            .unwrap_or_else(fallback)
+    };
+    #[cfg(target_os = "windows")]
+    let (width, height, scale) = (bounds_width, bounds_height, xcap_scale);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(ScreenError::CaptureFailed("invalid monitor scale".into()));
+    }
     Ok(DisplayInfo {
         id,
         name,
@@ -329,6 +492,70 @@ mod tests {
         ] {
             assert_eq!(error.code(), code);
         }
+    }
+
+    #[test]
+    fn portrait_and_landscape_scale_math_is_orientation_aware() {
+        // Landscape Retina: mode pixels already match bounds orientation.
+        assert_eq!(
+            oriented_pixel_geometry(1920.0, 1080.0, 3840, 2160),
+            Some((3840, 2160, 2.0))
+        );
+        // Portrait Retina with an unrotated (landscape) mode: swap to match
+        // the rotated point bounds, otherwise scale becomes 3.55x and the
+        // reported pixel height is skewed.
+        assert_eq!(
+            oriented_pixel_geometry(1080.0, 1920.0, 3840, 2160),
+            Some((2160, 3840, 2.0))
+        );
+        // Portrait mode that is already oriented must not be swapped.
+        assert_eq!(
+            oriented_pixel_geometry(1080.0, 1920.0, 2160, 3840),
+            Some((2160, 3840, 2.0))
+        );
+        // Non-Retina landscape.
+        assert_eq!(
+            oriented_pixel_geometry(1920.0, 1080.0, 1920, 1080),
+            Some((1920, 1080, 1.0))
+        );
+        // Square panels are never swapped and still derive a scale.
+        assert_eq!(
+            oriented_pixel_geometry(100.0, 100.0, 200, 200),
+            Some((200, 200, 2.0))
+        );
+        // Degenerate geometry never fabricates a scale.
+        assert_eq!(oriented_pixel_geometry(0.0, 1080.0, 1920, 1080), None);
+        assert_eq!(oriented_pixel_geometry(1920.0, 1080.0, 0, 1080), None);
+        assert_eq!(
+            oriented_pixel_geometry(f64::NAN, 1080.0, 1920, 1080),
+            None
+        );
+    }
+
+    #[test]
+    fn clipboard_limit_counts_utf8_bytes_not_characters() {
+        assert!(clipboard_payload_within_limit(&"a".repeat(
+            MAX_CLIPBOARD_BYTES
+        )));
+        assert!(!clipboard_payload_within_limit(&"a".repeat(
+            MAX_CLIPBOARD_BYTES + 1
+        )));
+        // "é" is two UTF-8 bytes, so this exceeds the byte cap while staying
+        // below it in character count.
+        let multibyte = "é".repeat(MAX_CLIPBOARD_BYTES / 2 + 1);
+        assert!(!clipboard_payload_within_limit(&multibyte));
+        assert_eq!(clipboard_fingerprint("same"), clipboard_fingerprint("same"));
+        assert_ne!(
+            clipboard_fingerprint("same"),
+            clipboard_fingerprint("different")
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn system_clipboard_is_explicitly_unsupported_off_macos() {
+        assert!(SystemClipboard.read_text().is_err());
+        assert!(SystemClipboard.write_text("text").is_err());
     }
 
     #[test]

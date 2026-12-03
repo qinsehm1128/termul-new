@@ -346,9 +346,15 @@ async fn connect_stream(addr: SocketAddr, token: &str) -> TestSocket {
     socket
 }
 
-fn fake_capture() -> Box<dyn FnMut(&str, u32) -> Result<image::RgbaImage, screen::ScreenError> + Send>
-{
-    Box::new(|_, _| Ok(image::RgbaImage::from_pixel(320, 240, image::Rgba([1, 2, 3, 255]))))
+fn fake_capture(
+) -> Box<dyn FnMut(&str, u32) -> Result<image::RgbaImage, screen::ScreenError> + Send> {
+    Box::new(|_, _| {
+        Ok(image::RgbaImage::from_pixel(
+            320,
+            240,
+            image::Rgba([1, 2, 3, 255]),
+        ))
+    })
 }
 
 /// `info` always advertises `jpeg`, and `h264` exactly when a session is usable.
@@ -470,4 +476,362 @@ async fn stream_start_negotiates_the_frozen_meta() {
         eprintln!("skipping h264 round trip: VideoToolbox unavailable on this host");
     }
     server.abort();
+}
+
+// ---------------------------------------------------------------------------
+// P1 host upgrades: clipboard, reconfigure and control-preserving switch
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct MockClipboard {
+    text: Arc<std::sync::Mutex<String>>,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl MockClipboard {
+    fn new(text: &str) -> Self {
+        Self {
+            text: Arc::new(std::sync::Mutex::new(text.to_owned())),
+            writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn set(&self, text: &str) {
+        *self.text.lock().unwrap() = text.to_owned();
+    }
+
+    fn text(&self) -> String {
+        self.text.lock().unwrap().clone()
+    }
+
+    fn writes(&self) -> usize {
+        self.writes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl screen::Clipboard for MockClipboard {
+    fn read_text(&self) -> Result<String, screen::ScreenError> {
+        Ok(self.text())
+    }
+
+    fn write_text(&self, text: &str) -> Result<(), screen::ScreenError> {
+        self.set(text);
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+async fn serve_stream_app(
+    authority: Arc<RemoteAccessAuthority>,
+    service: Arc<DesktopService>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let app = stream_app(authority, service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    (addr, server)
+}
+
+async fn paired_control_authority(
+    scopes: &[&str],
+) -> (Arc<RemoteAccessAuthority>, crate::web::devices::PairResponse) {
+    let authority = authority();
+    let paired = pair(&authority);
+    authority
+        .set_device_scopes(
+            &paired.device_id,
+            scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+        )
+        .unwrap();
+    (authority, paired)
+}
+
+async fn first_display() -> Option<String> {
+    screen::list_displays_async()
+        .await
+        .ok()
+        .and_then(|displays| displays.first().map(|display| display.id.clone()))
+}
+
+async fn start_stream(socket: &mut TestSocket, display: &str, max_width: u32) -> Value {
+    socket
+        .send(WsMessage::Text(
+            json!({"type":"start","display":display,"maxWidth":max_width,"quality":60})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    next_meta(socket).await
+}
+
+async fn next_clipboard_sync(socket: &mut TestSocket) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, socket.next()).await {
+            Ok(Some(Ok(WsMessage::Text(text)))) => {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["type"] == "clipboard_sync" {
+                    return value["text"].as_str().map(str::to_owned);
+                }
+            }
+            Ok(Some(Ok(_))) => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Clipboard is strictly gated by `screen.control`: a view-only device gets a
+/// non-terminal FORBIDDEN and keeps its view socket.
+#[tokio::test]
+async fn clipboard_requires_control_scope() {
+    if !screen::supported() {
+        eprintln!("skipping: desktop capture is unavailable in this test session");
+        return;
+    }
+    let (authority, paired) = paired_control_authority(&["screen.view"]).await;
+    let (_addr, server) =
+        serve_stream_app(authority, DesktopService::for_tests(true, true)).await;
+    let mut socket = connect_stream(_addr, &paired.device_token).await;
+    socket
+        .send(WsMessage::Text(
+            json!({"type":"clipboard_get"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let control_state: Value = match next_message(&mut socket).await {
+        WsMessage::Text(text) => serde_json::from_str(&text).unwrap(),
+        other => panic!("expected control_state, got {other:?}"),
+    };
+    assert_eq!(
+        control_state,
+        json!({"type":"control_state","enabled":false,"active":false})
+    );
+    let error: Value = match next_message(&mut socket).await {
+        WsMessage::Text(text) => serde_json::from_str(&text).unwrap(),
+        other => panic!("expected error, got {other:?}"),
+    };
+    assert_eq!(
+        error,
+        json!({"type":"error","code":"FORBIDDEN","capability":"screen.control"})
+    );
+    socket
+        .send(WsMessage::Ping(vec![5].into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_message(&mut socket).await,
+        WsMessage::Pong(data) if data.as_ref() == [5]
+    ));
+    server.abort();
+}
+
+/// Clipboard set/get round-trips through the injected host clipboard and the
+/// 1s poll pushes host-side changes without echoing the client's own write.
+#[tokio::test]
+async fn clipboard_round_trip_and_host_changes_push_sync() {
+    if !screen::supported() {
+        eprintln!("skipping: desktop capture is unavailable in this test session");
+        return;
+    }
+    let Some(display) = first_display().await else {
+        eprintln!("skipping: this host has no display");
+        return;
+    };
+    let (authority, paired) =
+        paired_control_authority(&["screen.view", "screen.control"]).await;
+    let (addr, server) =
+        serve_stream_app(authority, DesktopService::for_tests(true, true)).await;
+    let mock = MockClipboard::new("host-initial");
+    set_test_clipboard(Box::new(mock.clone()));
+    set_test_capture(fake_capture());
+    let mut socket = connect_stream(addr, &paired.device_token).await;
+    let meta = start_stream(&mut socket, &display, 320).await;
+    assert_eq!(meta["codec"], "jpeg");
+
+    socket
+        .send(WsMessage::Text(
+            json!({"type":"clipboard_get"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_clipboard_sync(&mut socket).await.as_deref(),
+        Some("host-initial")
+    );
+
+    socket
+        .send(WsMessage::Text(
+            json!({"type":"clipboard_set","text":"from-client"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while mock.writes() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(mock.text(), "from-client");
+    assert_eq!(mock.writes(), 1);
+
+    // Another app changes the host clipboard; the next poll must push it, and
+    // it must be the host value, not an echo of the client's write.
+    mock.set("from-host");
+    assert_eq!(
+        next_clipboard_sync(&mut socket).await.as_deref(),
+        Some("from-host")
+    );
+    server.abort();
+}
+
+/// A payload above 256 KiB is rejected before it reaches the host clipboard.
+#[tokio::test]
+async fn clipboard_oversized_payload_is_rejected() {
+    if !screen::supported() {
+        eprintln!("skipping: desktop capture is unavailable in this test session");
+        return;
+    }
+    let (authority, paired) =
+        paired_control_authority(&["screen.view", "screen.control"]).await;
+    let (addr, server) =
+        serve_stream_app(authority, DesktopService::for_tests(true, true)).await;
+    let mock = MockClipboard::new("untouched");
+    set_test_clipboard(Box::new(mock.clone()));
+    let mut socket = connect_stream(addr, &paired.device_token).await;
+    let oversized = "a".repeat(screen::MAX_CLIPBOARD_BYTES + 1);
+    socket
+        .send(WsMessage::Text(
+            json!({"type":"clipboard_set","text":oversized})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let error: Value = match next_message(&mut socket).await {
+        WsMessage::Text(text) => serde_json::from_str(&text).unwrap(),
+        other => panic!("expected error, got {other:?}"),
+    };
+    assert_eq!(error["code"], "INVALID_REQUEST");
+    assert_eq!(mock.writes(), 0, "oversized text must never reach the host");
+    socket
+        .send(WsMessage::Ping(vec![6].into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_message(&mut socket).await,
+        WsMessage::Pong(data) if data.as_ref() == [6]
+    ));
+    server.abort();
+}
+
+/// Reconfigure applies clamped settings in place and replies with a full meta
+/// while the same stream keeps delivering frames.
+#[tokio::test]
+async fn reconfigure_updates_meta_and_keeps_the_stream_live() {
+    if !screen::supported() {
+        eprintln!("skipping: desktop capture is unavailable in this test session");
+        return;
+    }
+    let Some(display) = first_display().await else {
+        eprintln!("skipping: this host has no display");
+        return;
+    };
+    let (authority, paired) = paired_control_authority(&["screen.view"]).await;
+    let (addr, server) =
+        serve_stream_app(authority, DesktopService::for_tests(true, false)).await;
+    set_test_capture(fake_capture());
+    let mut socket = connect_stream(addr, &paired.device_token).await;
+    start_stream(&mut socket, &display, 320).await;
+
+    socket
+        .send(WsMessage::Text(
+            json!({"type":"reconfigure","fps":4,"maxWidth":640,"bitrate":9000,"quality":50})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let meta = next_meta(&mut socket).await;
+    assert_eq!(meta["display"], display);
+    assert_eq!(meta["fps"], 4);
+    assert_eq!(meta["maxWidth"], 640);
+    assert_eq!(meta["bitrate"], 9000);
+    assert_eq!(meta["codec"], "jpeg");
+
+    // The socket and capture worker are still alive after the hot update.
+    socket
+        .send(WsMessage::Text(
+            json!({"type":"keyframe"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let packet = next_binary(&mut socket).await;
+    assert!(
+        screen::decode_frame(&packet).is_ok(),
+        "the stream must keep publishing valid frames"
+    );
+    server.abort();
+}
+
+/// `switch_display` no longer drops control; the meta carries the same
+/// authoritative settings fields as reconfigure.
+#[tokio::test]
+async fn switch_display_preserves_control_and_sends_extended_meta() {
+    if !screen::supported() {
+        eprintln!("skipping: desktop capture is unavailable in this test session");
+        return;
+    }
+    let Some(display) = first_display().await else {
+        eprintln!("skipping: this host has no display");
+        return;
+    };
+    let (authority, paired) =
+        paired_control_authority(&["screen.view", "screen.control"]).await;
+    let (addr, server) =
+        serve_stream_app(authority, DesktopService::for_tests(true, true)).await;
+    set_test_capture(fake_capture());
+    let mut socket = connect_stream(addr, &paired.device_token).await;
+    start_stream(&mut socket, &display, 320).await;
+
+    socket
+        .send(WsMessage::Text(
+            json!({"type":"switch_display","display":display})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let meta = next_meta(&mut socket).await;
+    assert_eq!(meta["display"], display);
+    assert_eq!(meta["fps"], 3);
+    assert_eq!(meta["maxWidth"], 320);
+    assert_eq!(meta["bitrate"], 4000);
+    assert_eq!(meta["codec"], "jpeg");
+    server.abort();
+}
+
+/// The display-switch rebind flushes old-display work but keeps the controller
+/// token valid, so an active control session survives the switch.
+#[test]
+fn display_rebind_flushes_queue_and_preserves_the_control_token() {
+    let (controller, probe) = InputController::for_tests(None);
+    let mut input = Some(controller);
+    rebind_controller(&mut input, "next-display");
+    assert!(input.is_some(), "control must not be dropped on a switch");
+    assert_eq!(probe.queued(), 0, "old-display work is discarded");
+    assert!(
+        probe.emit(),
+        "the controller token must survive a display switch"
+    );
 }

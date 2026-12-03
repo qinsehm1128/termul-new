@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import Observation
+import UIKit
 
 enum DesktopConnectionState: Equatable {
     case idle, connecting, streaming, reconnecting, paused, revoked
@@ -28,6 +29,8 @@ nonisolated struct DesktopDisplayFence {
 @MainActor
 @Observable
 final class DesktopSocket {
+    /// Pointer moves flush at 60 Hz; tests assert this stays at most 17ms.
+    nonisolated static let pointerFlushMilliseconds = 16
     private(set) var state: DesktopConnectionState = .idle
     private(set) var info: DesktopInfo?
     private(set) var displays: [DesktopDisplay] = []
@@ -41,6 +44,10 @@ final class DesktopSocket {
     private(set) var issue: DesktopIssue?
     private(set) var controlEnabled = false
     private(set) var controlActive = false
+    /// Quality tier applied to `start` and `reconfigure`; persisted by the view.
+    private(set) var qualityPreset: DesktopQualityPreset = .balanced
+    /// Transient clipboard notice, e.g. "已同步剪贴板"; cleared by the view after a beat.
+    private(set) var clipboardNotice: String?
     /// Fired each time a decoded frame is published to the canvas (for live FPS telemetry).
     var onFrameRendered: (@MainActor (DesktopCodec) -> Void)?
     /// Fired when streaming stops/closes so telemetry resets FPS cleanly.
@@ -58,7 +65,9 @@ final class DesktopSocket {
     @ObservationIgnored private var sendTask: Task<Void, Never>?
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
     @ObservationIgnored private var pointerTask: Task<Void, Never>?
-    @ObservationIgnored private var pointerCoalescer = DesktopPointerCoalescer()
+    // 60 Hz pointer delivery: coalesced latest-value moves flush every 16.7ms.
+    @ObservationIgnored private var pointerCoalescer = DesktopPointerCoalescer(interval: DesktopPointerCoalescer.frameInterval)
+    @ObservationIgnored private var clipboardSync = DesktopClipboardSyncState()
     @ObservationIgnored private var heldKeys: [String: DesktopModifiers] = [:]
     @ObservationIgnored private var heldButtons: Set<String> = []
     @ObservationIgnored private var authenticated = false
@@ -179,9 +188,13 @@ final class DesktopSocket {
         }
     }
 
+    /// Switching monitors keeps an active control session: the host carries the
+    /// controller across `switch_display`, so the device must not drop it.
     func selectDisplay(_ display: String) {
         guard displays.contains(where: { $0.id == display }), display != selectedDisplay else { return }
-        setControlActive(false)
+        // A held pointer or key belongs to the previous display; release the
+        // press but keep `controlActive` so the user can keep driving the host.
+        releaseHeldInput()
         selectedDisplay = display
         publish(image: nil)
         configureFrames(display: display)
@@ -193,20 +206,62 @@ final class DesktopSocket {
         }
     }
 
+    /// Applies a quality tier without tearing down the stream or dropping control.
+    /// A not-yet-authenticated socket only remembers the preset for the next `start`.
+    func reconfigure(preset: DesktopQualityPreset) {
+        qualityPreset = preset
+        guard authenticated, state != .revoked, selectedDisplay != nil else { return }
+        enqueue(preset.reconfigureMessage)
+        enqueue(["type": "keyframe"])
+    }
+
+    func clearClipboardNotice() { clipboardNotice = nil }
+
+    /// Phone -> host: writes the text into the host clipboard.
+    func sendClipboard(_ text: String) {
+        guard controlActive, controlEnabled, state == .streaming else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        clipboardSync.didPush(trimmed)
+        enqueue(DesktopClipboardRequest.set(trimmed))
+        clipboardNotice = String(localized: "已发送剪贴板")
+    }
+
+    /// Host -> phone: asks the host to reply with `clipboard_sync`.
+    func requestClipboard() {
+        guard controlActive, controlEnabled, state == .streaming else { return }
+        enqueue(DesktopClipboardRequest.get)
+    }
+
+    /// Host `clipboard_sync` payload. Deduplicated against the last synced or
+    /// pushed text; returns true when the pasteboard should change.
+    func applyHostClipboard(_ text: String) -> Bool {
+        guard clipboardSync.acceptHostText(text) else { return false }
+        UIPasteboard.general.string = text
+        clipboardNotice = String(localized: "已同步剪贴板")
+        return true
+    }
+
     func setControlActive(_ enabled: Bool) {
         guard enabled != controlActive else { return }
         if !enabled {
             pointerCoalescer.reset()
             pointerTask?.cancel()
             pointerTask = nil
-            for button in heldButtons { enqueue(DesktopInputMessage.button(button: button, down: false).json) }
-            for (code, modifiers) in heldKeys {
-                enqueue(DesktopInputMessage.key(code: code, down: false, modifiers: modifiers).json)
-            }
-            heldButtons.removeAll()
-            heldKeys.removeAll()
+            releaseHeldInput()
         }
         controlActive = enabled && controlEnabled && state == .streaming
+    }
+
+    /// Sends `left up` / key up for everything this socket holds, used when
+    /// control ends or the display changes under an active controller.
+    private func releaseHeldInput() {
+        for button in heldButtons { enqueue(DesktopInputMessage.button(button: button, down: false).json) }
+        for (code, modifiers) in heldKeys {
+            enqueue(DesktopInputMessage.key(code: code, down: false, modifiers: modifiers).json)
+        }
+        heldButtons.removeAll()
+        heldKeys.removeAll()
     }
 
     func send(_ message: DesktopInputMessage) {
@@ -215,8 +270,10 @@ final class DesktopSocket {
         case .pointer:
             pointerCoalescer.offer(message)
             guard pointerTask == nil else { return }
+            // 60 Hz pointer flush on the ordered control stream: coalesced
+            // latest-value moves keep clicks and drags strictly after their pointer.
             pointerTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(34))
+                try? await Task.sleep(for: .milliseconds(16))
                 guard !Task.isCancelled, let self else { return }
                 self.flushPointer()
                 self.pointerTask = nil
@@ -256,6 +313,8 @@ final class DesktopSocket {
         configureFrames(display: nil, newStream: true)
         controlActive = false
         pointerCoalescer.reset()
+        clipboardSync.reset()
+        clipboardNotice = nil
         heldKeys.removeAll()
         heldButtons.removeAll()
         pointerTask?.cancel()
@@ -547,7 +606,9 @@ final class DesktopSocket {
         let h264 = !h264Disabled && codecs.contains(DesktopCodec.h264.rawValue)
             && DesktopH264Decoder.isHardwareDecodeSupported
         activeCodec = h264 ? .h264 : .jpeg
-        enqueue(DesktopStartRequest.message(display: display, codecs: codecs, h264Available: h264))
+        enqueue(DesktopStartRequest.message(display: display, codecs: codecs, h264Available: h264,
+                                            maxWidth: qualityPreset.maxWidth, quality: qualityPreset.quality,
+                                            preset: qualityPreset))
         enqueue(["type": "keyframe"])
     }
 
@@ -636,6 +697,12 @@ final class DesktopSocket {
         case "control_state":
             controlEnabled = object["enabled"] as? Bool ?? false
             if !controlEnabled { setControlActive(false) }
+        case "clipboard_sync":
+            // Host -> phone text. The pasteboard write is deduplicated so an
+            // echo of what this device just pushed never overwrites a newer copy.
+            if controlActive, let text = object["text"] as? String {
+                _ = applyHostClipboard(text)
+            }
         case "error":
             let code = object["code"] as? String ?? "CAPTURE_FAILED"
             let capability = object["capability"] as? String
@@ -644,6 +711,10 @@ final class DesktopSocket {
             if let failure = HostError.accessFailure(code: code, capability: capability), let http {
                 failure.publishAccessFailure(origin: http.origin)
             }
+            // Older hosts reject `reconfigure` / `clipboard_*` as INVALID_REQUEST.
+            // That only means the optional feature is unavailable; the stream
+            // and control session must survive it.
+            if code == "INVALID_REQUEST", capability != "screen.control" { return }
             issue = DesktopIssue(code: code, capability: capability)
             setControlActive(false)
             if !["CONTROL_DISABLED", "INPUT_PERMISSION_REQUIRED"].contains(code), capability != "screen.control" {

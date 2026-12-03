@@ -12,6 +12,21 @@ nonisolated struct DesktopModifiers: Equatable, Sendable {
     }
 }
 
+nonisolated enum DesktopMouseButton: String, CaseIterable, Sendable {
+    case left, right, middle
+
+    /// Wire token accepted by `src-tauri/src/screen/input.rs::MouseButton` (lowercase).
+    var wire: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .left: "computermouse"
+        case .right: "computermouse.fill"
+        case .middle: "smallcircle.filled.circle"
+        }
+    }
+}
+
 nonisolated enum DesktopInputMessage: Equatable, Sendable {
     case pointer(display: String, u: Double, v: Double)
     case button(button: String, down: Bool)
@@ -40,6 +55,71 @@ nonisolated enum DesktopInputMessage: Equatable, Sendable {
     private static func scrollInteger(_ value: Double) -> Int {
         guard value.isFinite else { return 0 }
         return Int(min(Double(Int32.max), max(Double(Int32.min), value.rounded())))
+    }
+}
+
+/// Holds the left mouse button down until toggled off so a one-finger drag
+/// moves windows or selects text on a phone without a long-press gesture.
+/// Pure state: the caller sends the returned messages in order.
+nonisolated struct DesktopDragLockState: Equatable, Sendable {
+    private(set) var isLocked = false
+
+    /// Enable -> `left down`; disable -> `left up`. Returns nothing when the
+    /// requested state is already current so repeated taps never double-send.
+    mutating func setLocked(_ locked: Bool) -> [DesktopInputMessage] {
+        guard locked != isLocked else { return [] }
+        isLocked = locked
+        return [.button(button: DesktopMouseButton.left.wire, down: locked)]
+    }
+
+    mutating func toggle() -> [DesktopInputMessage] { setLocked(!isLocked) }
+
+    /// Control hand-off, display switch or suspend: always release the button.
+    mutating func releaseForHandoff() -> [DesktopInputMessage] {
+        guard isLocked else { return [] }
+        isLocked = false
+        return [.button(button: DesktopMouseButton.left.wire, down: false)]
+    }
+}
+
+/// Frame-rate independent momentum for two-finger scroll. Callers feed the
+/// gesture's end velocity and step the model on a display link; each step
+/// yields the scroll delta to send (already sign-flipped by the caller).
+nonisolated struct DesktopScrollMomentum: Equatable, Sendable {
+    /// Below this many points per second the scroll has visually stopped.
+    static let stopVelocity: CGFloat = 40
+    /// Fraction of velocity retained per second (0.985 ≈ a long, soft glide).
+    static let defaultDecay: CGFloat = 0.985
+    static let maxFrameInterval: TimeInterval = 1.0 / 30
+
+    private(set) var velocity: CGSize = .zero
+    let decay: CGFloat
+
+    init(decay: CGFloat = DesktopScrollMomentum.defaultDecay) {
+        self.decay = decay.isFinite ? min(0.999, max(0.5, decay)) : Self.defaultDecay
+    }
+
+    var isMoving: Bool {
+        hypot(velocity.width, velocity.height) >= Self.stopVelocity
+    }
+
+    mutating func start(velocity: CGSize) {
+        guard velocity.width.isFinite, velocity.height.isFinite else { return }
+        self.velocity = velocity
+    }
+
+    mutating func cancel() { velocity = .zero }
+
+    /// Advances the glide by `dt` and returns the delta accumulated this frame.
+    /// Clamps `dt` so a stalled main thread never produces a giant jump.
+    mutating func step(dt: TimeInterval) -> CGSize {
+        guard isMoving else { return .zero }
+        let interval = dt.isFinite ? min(Self.maxFrameInterval, max(0, dt)) : 0
+        let delta = CGSize(width: velocity.width * interval, height: velocity.height * interval)
+        let factor = pow(decay, CGFloat(max(0, interval) * 60))
+        velocity = CGSize(width: velocity.width * factor, height: velocity.height * factor)
+        if !isMoving { velocity = .zero }
+        return delta
     }
 }
 
@@ -111,12 +191,16 @@ nonisolated enum DesktopGesture: Sendable {
 nonisolated struct DesktopGestureMapper: Sendable {
     var display: String
     var mode: DesktopInputMode
+    /// When true the left button is already held by Drag Lock, so a drag only
+    /// moves the pointer and must never emit a second `left down` / `left up`.
+    var dragLocked = false
     private(set) var pointer: CGPoint
     private(set) var dragging = false
 
-    init(display: String, mode: DesktopInputMode, pointer: CGPoint = CGPoint(x: 0.5, y: 0.5)) {
+    init(display: String, mode: DesktopInputMode, pointer: CGPoint = CGPoint(x: 0.5, y: 0.5), dragLocked: Bool = false) {
         self.display = display
         self.mode = mode
+        self.dragLocked = dragLocked
         self.pointer = CGPoint(x: pointer.x.isFinite ? min(1, max(0, pointer.x)) : 0.5,
                                y: pointer.y.isFinite ? min(1, max(0, pointer.y)) : 0.5)
     }
@@ -126,9 +210,12 @@ nonisolated struct DesktopGestureMapper: Sendable {
         case let .tap(location, count, fingers):
             guard (1...3).contains(count), (1...2).contains(fingers),
                   move(to: location, delta: .zero, in: viewport) else { return [] }
+            // A tap while Drag Lock holds the button would double-press; just move.
+            if dragLocked { return [pointerMessage] }
             return [pointerMessage, .click(display: display, button: fingers == 2 ? "right" : "left", count: count)]
         case let .longPress(location):
             guard move(to: location, delta: .zero, in: viewport) else { return [] }
+            if dragLocked { return [pointerMessage] }
             return [pointerMessage, .click(display: display, button: "right", count: 1)]
         case let .move(location, delta):
             guard move(to: location, delta: delta, in: viewport) else { return [] }
@@ -136,7 +223,8 @@ nonisolated struct DesktopGestureMapper: Sendable {
         case let .dragBegan(location):
             guard !dragging, move(to: location, delta: .zero, in: viewport) else { return [] }
             dragging = true
-            return [pointerMessage, .button(button: "left", down: true)]
+            // Drag Lock already holds left down; track the gesture without a new press.
+            return dragLocked ? [pointerMessage] : [pointerMessage, .button(button: "left", down: true)]
         case let .dragChanged(location, delta):
             guard dragging, move(to: location, delta: delta, in: viewport, clamped: true) else { return [] }
             return [pointerMessage]
@@ -150,10 +238,11 @@ nonisolated struct DesktopGestureMapper: Sendable {
     }
 
     /// Call before switching displays/modes or suspending so a held mouse cannot stick.
+    /// Drag Lock is owned by the caller, so its held button is never released here.
     mutating func cancelDrag() -> [DesktopInputMessage] {
         guard dragging else { return [] }
         dragging = false
-        return [.button(button: "left", down: false)]
+        return dragLocked ? [] : [.button(button: "left", down: false)]
     }
 
     private var pointerMessage: DesktopInputMessage {
@@ -181,15 +270,22 @@ nonisolated struct DesktopGestureMapper: Sendable {
 /// Deterministic latest-value coalescing. Pass monotonic clock seconds and schedule
 /// flush at the next interval; no timer, Task, actor or socket is owned here.
 nonisolated struct DesktopPointerCoalescer: Sendable {
+    /// 60 Hz flush interval (16.7ms) used by the live desktop stream.
+    /// Tests assert `<= 0.017s`.
+    static let frameInterval: TimeInterval = 1.0 / 60
+    /// The timestamped API's default stays 30 Hz for callers which schedule
+    /// their own flush; `DesktopSocket` opts into `frameInterval` instead.
+    static let defaultInterval: TimeInterval = 1.0 / 30
+
     let interval: TimeInterval
     private var lastSent: TimeInterval?
     private var pending: DesktopInputMessage?
 
-    init(interval: TimeInterval = 1.0 / 30) {
-        self.interval = interval.isFinite && interval > 0 ? interval : 1.0 / 30
+    init(interval: TimeInterval = DesktopPointerCoalescer.defaultInterval) {
+        self.interval = interval.isFinite && interval > 0 ? interval : Self.defaultInterval
     }
 
-    /// Clock-free storage for a caller which already owns its 33ms scheduler.
+    /// Clock-free storage for a caller which already owns its 60Hz scheduler.
     /// Use this pair OR the timestamped API, rather than mixing timing policies.
     mutating func offer(_ message: DesktopInputMessage) {
         guard case .pointer = message else { return }

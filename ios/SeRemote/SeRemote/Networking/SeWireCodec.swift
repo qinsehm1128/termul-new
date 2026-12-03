@@ -30,6 +30,10 @@ nonisolated enum SeWire {
         case acp = 0x03
         case terminal = 0x04
         case desktop = 0x05
+        /// Desktop IDR keyframe on a dedicated server-initiated unidirectional
+        /// stream. Its wire header is `[0x06][seq: u32 BE][len: u32 BE]` and it
+        /// never carries the 3-byte multiplexed channel header.
+        case desktopKeyframeUni = 0x06
     }
 
     nonisolated enum FrameType: UInt8, CaseIterable, Sendable {
@@ -71,6 +75,51 @@ nonisolated enum SeWire {
         guard bytes[1] == version else { throw CodecError.unsupportedVersion(bytes[1]) }
         guard let kind = ChannelKind(rawValue: bytes[2]) else { throw CodecError.unknownChannelKind(bytes[2]) }
         return kind
+    }
+
+    // MARK: - Desktop keyframe uni-stream
+
+    /// Direct keyframe uni-stream header length: kind, u32 seq, u32 len.
+    static let keyframeUniHeaderLength = 9
+    /// Hard ceiling on one keyframe payload (mirrors the host's 32 MiB limit).
+    static let maxDesktopKeyframeBytes = 32 * 1024 * 1024
+
+    /// Decoded `[0x06][seq: u32 BE][len: u32 BE]` header.
+    nonisolated struct DesktopKeyframeHeader: Equatable, Sendable {
+        let sequence: UInt32
+        let payloadLength: Int
+    }
+
+    nonisolated enum KeyframeStreamError: Error, Equatable, Sendable {
+        case truncated
+        case badChannelKind(UInt8)
+        case oversize(Int)
+        case incomplete(expected: Int, received: Int)
+    }
+
+    /// Decode the direct keyframe uni-stream header from the head of `data`.
+    ///
+    /// The length cap is enforced before the caller allocates the payload.
+    static func decodeDesktopKeyframeHeader(_ data: Data) throws -> DesktopKeyframeHeader {
+        guard data.count >= keyframeUniHeaderLength else { throw KeyframeStreamError.truncated }
+        let bytes = [UInt8](data.prefix(keyframeUniHeaderLength))
+        guard bytes[0] == ChannelKind.desktopKeyframeUni.rawValue else {
+            throw KeyframeStreamError.badChannelKind(bytes[0])
+        }
+        let sequence = UInt32(bytes[1]) << 24
+            | UInt32(bytes[2]) << 16
+            | UInt32(bytes[3]) << 8
+            | UInt32(bytes[4])
+        let length = Int(
+            UInt32(bytes[5]) << 24
+                | UInt32(bytes[6]) << 16
+                | UInt32(bytes[7]) << 8
+                | UInt32(bytes[8])
+        )
+        guard length <= maxDesktopKeyframeBytes else {
+            throw KeyframeStreamError.oversize(length)
+        }
+        return DesktopKeyframeHeader(sequence: sequence, payloadLength: length)
     }
 
     // MARK: - Frame

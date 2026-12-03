@@ -59,12 +59,22 @@ pub enum ChannelKind {
     Terminal = 0x04,
     /// Remote Desktop control and keyframes; opened on demand.
     Desktop = 0x05,
+    /// Desktop keyframe (IDR) on a dedicated unidirectional stream.
+    ///
+    /// Unlike the multiplexed bidirectional channels, this kind does not ride
+    /// on a bidi stream and never carries the 3-byte channel header; its wire
+    /// layout is the self-describing uni-stream header
+    /// `[0x06][seq: u32 BE][len: u32 BE][payload]`.
+    DesktopKeyframeUni = 0x06,
     /// `se-relay` host registration (ALPN `se-relay/1`).
     RelayRegister = 0x10,
     /// `se-relay` client stream (ALPN `se-relay/1`).
     RelayClientStream = 0x11,
     /// `se-relay` TCP fallback stream (ALPN `se-relay/1`).
     RelayTcpStream = 0x12,
+    /// `se-relay` host → client desktop keyframe uni-stream envelope:
+    /// `[0x13][client_id: u64 BE][seq: u32 BE][len: u32 BE][payload]`.
+    RelayDesktopKeyframeUni = 0x13,
 }
 
 impl ChannelKind {
@@ -81,9 +91,11 @@ impl ChannelKind {
             0x03 => Self::Acp,
             0x04 => Self::Terminal,
             0x05 => Self::Desktop,
+            0x06 => Self::DesktopKeyframeUni,
             0x10 => Self::RelayRegister,
             0x11 => Self::RelayClientStream,
             0x12 => Self::RelayTcpStream,
+            0x13 => Self::RelayDesktopKeyframeUni,
             _ => return None,
         })
     }
@@ -404,6 +416,185 @@ pub fn ping_nonce(frame: &Frame) -> WireResult<[u8; PING_PAYLOAD_LEN]> {
 }
 
 // ---------------------------------------------------------------------------
+// Desktop keyframe (IDR) dedicated unidirectional streams
+// ---------------------------------------------------------------------------
+//
+// Weak-network remote-desktop black screens come from large IDR keyframes
+// queuing behind earlier frames on the ordered Desktop bidi stream. Sending
+// each IDR on its own cancellable unidirectional stream sidesteps the queue:
+// a newer IDR cancels the in-flight older one (best-effort reset / abort),
+// and explicit QUIC stream priorities keep control + input above video.
+//
+// Wire layouts (self-describing; no 3-byte channel header):
+//
+// ```text
+// direct: [0x06][seq: u32 BE][len: u32 BE][payload]
+// relay:  [0x13][client_id: u64 BE][seq: u32 BE][len: u32 BE][payload]
+// ```
+//
+// `payload` is the verbatim binary desktop frame packet
+// (`[u32 BE jsonLen][JSON header][media bytes]`).
+
+/// Maximum accepted desktop frame payload on keyframe uni-streams (32 MiB).
+pub const MAX_DESKTOP_FRAME_BYTES: u32 = 32 * 1024 * 1024;
+
+/// Length of the direct keyframe uni-stream header (`kind + seq + len`).
+pub const KEYFRAME_UNI_HEADER_LEN: usize = 9;
+/// Length of the relay keyframe uni-stream header (`kind + client_id + seq + len`).
+pub const RELAY_KEYFRAME_UNI_HEADER_LEN: usize = 17;
+
+/// A decoded keyframe uni-stream header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyframeUniHeader {
+    /// Frame sequence number (truncated `u32` of the JSON header's `seq`).
+    pub seq: u32,
+    /// Payload length in bytes; never above [`MAX_DESKTOP_FRAME_BYTES`].
+    pub len: u32,
+}
+
+/// Encode the direct keyframe uni-stream header: `[0x06][seq][len]` followed
+/// by `payload`. Enforces the 32 MiB payload ceiling.
+pub fn encode_desktop_keyframe_uni(seq: u32, payload: &[u8]) -> WireResult<Bytes> {
+    if payload.len() > MAX_DESKTOP_FRAME_BYTES as usize {
+        return Err(WireError::FrameTooLarge {
+            len: payload.len().min(u32::MAX as usize) as u32,
+            max_len: MAX_DESKTOP_FRAME_BYTES as usize,
+        });
+    }
+    let mut out = BytesMut::with_capacity(KEYFRAME_UNI_HEADER_LEN + payload.len());
+    out.put_u8(ChannelKind::DesktopKeyframeUni.code());
+    out.put_u32(seq);
+    out.put_u32(payload.len() as u32);
+    out.extend_from_slice(payload);
+    Ok(out.freeze())
+}
+
+/// Encode the relay keyframe uni-stream header: `[0x13][client_id][seq][len]`
+/// followed by `payload`. Enforces the 32 MiB payload ceiling.
+pub fn encode_relay_desktop_keyframe_uni(client_id: u64, seq: u32, payload: &[u8]) -> WireResult<Bytes> {
+    if payload.len() > MAX_DESKTOP_FRAME_BYTES as usize {
+        return Err(WireError::FrameTooLarge {
+            len: payload.len().min(u32::MAX as usize) as u32,
+            max_len: MAX_DESKTOP_FRAME_BYTES as usize,
+        });
+    }
+    let mut out = BytesMut::with_capacity(RELAY_KEYFRAME_UNI_HEADER_LEN + payload.len());
+    out.put_u8(ChannelKind::RelayDesktopKeyframeUni.code());
+    out.put_u64(client_id);
+    out.put_u32(seq);
+    out.put_u32(payload.len() as u32);
+    out.extend_from_slice(payload);
+    Ok(out.freeze())
+}
+
+fn bad_keyframe_header() -> WireError {
+    io::Error::new(io::ErrorKind::InvalidData, "malformed keyframe uni-stream header").into()
+}
+
+fn decode_len(bytes: &[u8]) -> WireResult<u32> {
+    let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if len > MAX_DESKTOP_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge {
+            len,
+            max_len: MAX_DESKTOP_FRAME_BYTES as usize,
+        });
+    }
+    Ok(len)
+}
+
+/// Decode a direct keyframe uni-stream header without I/O. `bytes` must
+/// contain at least the 9-byte header; the payload may still be missing.
+pub fn decode_desktop_keyframe_uni_header(bytes: &[u8]) -> WireResult<KeyframeUniHeader> {
+    if bytes.len() < KEYFRAME_UNI_HEADER_LEN {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "keyframe uni header shorter than 9 bytes").into());
+    }
+    if bytes[0] != ChannelKind::DesktopKeyframeUni.code() {
+        return Err(bad_keyframe_header());
+    }
+    let seq = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    let len = decode_len(&bytes[5..9])?;
+    Ok(KeyframeUniHeader { seq, len })
+}
+
+/// Decode a relay keyframe uni-stream header without I/O. Returns the
+/// `client_id` alongside the direct header fields.
+pub fn decode_relay_desktop_keyframe_uni_header(bytes: &[u8]) -> WireResult<(u64, KeyframeUniHeader)> {
+    if bytes.len() < RELAY_KEYFRAME_UNI_HEADER_LEN {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "relay keyframe uni header shorter than 17 bytes").into());
+    }
+    if bytes[0] != ChannelKind::RelayDesktopKeyframeUni.code() {
+        return Err(bad_keyframe_header());
+    }
+    let client_id = u64::from_be_bytes(bytes[1..9].try_into().map_err(|_| bad_keyframe_header())?);
+    let seq = u32::from_be_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
+    let len = decode_len(&bytes[13..17])?;
+    Ok((client_id, KeyframeUniHeader { seq, len }))
+}
+
+/// Read one direct keyframe uni-stream fully: header plus exactly `len`
+/// payload bytes. The length cap is enforced before any allocation.
+pub async fn read_desktop_keyframe_uni<R>(reader: &mut R) -> WireResult<(KeyframeUniHeader, Bytes)>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut header = [0u8; KEYFRAME_UNI_HEADER_LEN];
+    reader.read_exact(&mut header).await?;
+    let header = decode_desktop_keyframe_uni_header(&header)?;
+    let mut payload = vec![0u8; header.len as usize];
+    reader.read_exact(&mut payload).await?;
+    Ok((header, Bytes::from(payload)))
+}
+
+/// Read one relay keyframe uni-stream fully: header plus exactly `len`
+/// payload bytes. The length cap is enforced before any allocation.
+pub async fn read_relay_desktop_keyframe_uni<R>(reader: &mut R) -> WireResult<(u64, KeyframeUniHeader, Bytes)>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut header = [0u8; RELAY_KEYFRAME_UNI_HEADER_LEN];
+    reader.read_exact(&mut header).await?;
+    let (client_id, header) = decode_relay_desktop_keyframe_uni_header(&header)?;
+    let mut payload = vec![0u8; header.len as usize];
+    reader.read_exact(&mut payload).await?;
+    Ok((client_id, header, Bytes::from(payload)))
+}
+
+/// Inspect one binary desktop frame packet and, when it is an IDR keyframe,
+/// return its sequence number truncated to `u32`.
+///
+/// Binary desktop packets are `[u32 BE jsonLen][JSON header][media bytes]` for
+/// both codecs:
+///
+/// * JPEG keyframe: `{"type":"key", ..., "seq": N}`
+/// * H.264 keyframe: `{"type":"h264", ..., "key": true, "seq": N}`
+///
+/// Anything malformed, truncated, oversized or not a keyframe yields `None`.
+/// The function allocates nothing beyond serde's small header parse and never
+/// panics on hostile input.
+pub fn is_desktop_keyframe_packet(bytes: &[u8]) -> Option<u32> {
+    const MAX_HEADER_BYTES: usize = 256 * 1024;
+    if bytes.len() < 4 {
+        return None;
+    }
+    let header_len = u32::from_be_bytes(bytes[..4].try_into().ok()?) as usize;
+    if header_len == 0 || header_len > MAX_HEADER_BYTES {
+        return None;
+    }
+    let end = 4usize.checked_add(header_len).filter(|end| *end <= bytes.len())?;
+    #[derive(serde::Deserialize)]
+    struct KeyProbe {
+        #[serde(default, rename = "type")]
+        frame_type: String,
+        #[serde(default)]
+        key: bool,
+        seq: u64,
+    }
+    let probe: KeyProbe = serde_json::from_slice(&bytes[4..end]).ok()?;
+    let is_keyframe = probe.frame_type == "key" || (probe.frame_type == "h264" && probe.key);
+    is_keyframe.then_some(probe.seq as u32)
+}
+
+// ---------------------------------------------------------------------------
 // Typed control messages
 // ---------------------------------------------------------------------------
 
@@ -666,16 +857,171 @@ mod tests {
             ChannelKind::Acp,
             ChannelKind::Terminal,
             ChannelKind::Desktop,
+            ChannelKind::DesktopKeyframeUni,
             ChannelKind::RelayRegister,
             ChannelKind::RelayClientStream,
             ChannelKind::RelayTcpStream,
+            ChannelKind::RelayDesktopKeyframeUni,
         ] {
             assert_eq!(ChannelKind::from_code(kind.code()), Some(kind));
             assert_eq!(channel_header_bytes(kind), [0x53, 0x01, kind.code()]);
         }
         assert_eq!(ChannelKind::from_code(0x00), None);
-        assert_eq!(ChannelKind::from_code(0x06), None);
-        assert!(ChannelKind::try_from(0x06u8).is_err());
+        assert_eq!(ChannelKind::from_code(0x07), None);
+        assert!(ChannelKind::try_from(0x07u8).is_err());
+    }
+
+    #[test]
+    fn keyframe_uni_direct_header_round_trip() {
+        let payload = b"fake-jpeg-payload";
+        let encoded = encode_desktop_keyframe_uni(7, payload).unwrap();
+        assert_eq!(encoded[0], 0x06);
+        assert_eq!(&encoded[1..5], &7u32.to_be_bytes());
+        assert_eq!(&encoded[5..9], &(payload.len() as u32).to_be_bytes());
+        assert_eq!(&encoded[9..], payload);
+
+        let header = decode_desktop_keyframe_uni_header(&encoded).unwrap();
+        assert_eq!(header, KeyframeUniHeader { seq: 7, len: payload.len() as u32 });
+
+        // Truncated input must error, never panic.
+        assert!(decode_desktop_keyframe_uni_header(&encoded[..4]).is_err());
+        assert!(decode_desktop_keyframe_uni_header(&[]).is_err());
+        let mut wrong_kind = encoded.to_vec();
+        wrong_kind[0] = 0x13;
+        assert!(decode_desktop_keyframe_uni_header(&wrong_kind).is_err());
+
+        // Lengths above 32 MiB are rejected before allocation.
+        let mut huge = encoded.to_vec();
+        huge[5..9].copy_from_slice(&(MAX_DESKTOP_FRAME_BYTES + 1).to_be_bytes());
+        assert!(matches!(
+            decode_desktop_keyframe_uni_header(&huge),
+            Err(WireError::FrameTooLarge { .. })
+        ));
+
+        // Encode rejects oversize payloads.
+        let too_big = vec![0u8; MAX_DESKTOP_FRAME_BYTES as usize + 1];
+        assert!(matches!(
+            encode_desktop_keyframe_uni(1, &too_big),
+            Err(WireError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn keyframe_uni_relay_header_round_trip() {
+        let payload = b"h264-avcc-sample";
+        let encoded = encode_relay_desktop_keyframe_uni(0xDEAD_BEEF, 42, payload).unwrap();
+        assert_eq!(encoded[0], 0x13);
+        assert_eq!(&encoded[1..9], &0xDEAD_BEEFu64.to_be_bytes());
+        assert_eq!(&encoded[9..13], &42u32.to_be_bytes());
+        assert_eq!(&encoded[13..17], &(payload.len() as u32).to_be_bytes());
+        assert_eq!(&encoded[17..], payload);
+
+        let (client_id, header) = decode_relay_desktop_keyframe_uni_header(&encoded).unwrap();
+        assert_eq!(client_id, 0xDEAD_BEEF);
+        assert_eq!(header, KeyframeUniHeader { seq: 42, len: payload.len() as u32 });
+
+        assert!(decode_relay_desktop_keyframe_uni_header(&encoded[..9]).is_err());
+        let mut wrong_kind = encoded.to_vec();
+        wrong_kind[0] = 0x06;
+        assert!(decode_relay_desktop_keyframe_uni_header(&wrong_kind).is_err());
+
+        let mut huge = encoded.to_vec();
+        huge[13..17].copy_from_slice(&(MAX_DESKTOP_FRAME_BYTES + 5).to_be_bytes());
+        assert!(matches!(
+            decode_relay_desktop_keyframe_uni_header(&huge),
+            Err(WireError::FrameTooLarge { .. })
+        ));
+
+        let too_big = vec![0u8; MAX_DESKTOP_FRAME_BYTES as usize + 1];
+        assert!(matches!(
+            encode_relay_desktop_keyframe_uni(1, 1, &too_big),
+            Err(WireError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn keyframe_uni_async_read_round_trip() {
+        use tokio::io::duplex;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (mut tx, mut rx) = duplex(4096);
+            let payload = vec![0xABu8; 1000];
+            tx.write_all(&encode_desktop_keyframe_uni(9, &payload).unwrap()).await.unwrap();
+            tx.flush().await.unwrap();
+            let (header, got) = read_desktop_keyframe_uni(&mut rx).await.unwrap();
+            assert_eq!(header.seq, 9);
+            assert_eq!(header.len, 1000);
+            assert_eq!(&got[..], &payload[..]);
+
+            let (mut tx, mut rx) = duplex(4096);
+            tx.write_all(&encode_relay_desktop_keyframe_uni(55, 9, &payload).unwrap()).await.unwrap();
+            tx.flush().await.unwrap();
+            let (client_id, header, got) = read_relay_desktop_keyframe_uni(&mut rx).await.unwrap();
+            assert_eq!(client_id, 55);
+            assert_eq!(header.seq, 9);
+            assert_eq!(&got[..], &payload[..]);
+
+            // An empty payload is legal: len 0 reads back zero bytes.
+            let (mut tx, mut rx) = duplex(64);
+            tx.write_all(&encode_desktop_keyframe_uni(1, &[]).unwrap()).await.unwrap();
+            tx.flush().await.unwrap();
+            let (_, got) = read_desktop_keyframe_uni(&mut rx).await.unwrap();
+            assert!(got.is_empty());
+        });
+    }
+
+    #[test]
+    fn is_desktop_keyframe_packet_detects_jpeg_and_h264_keyframes() {
+        fn packet(header_json: &str, media: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(header_json.len() as u32).to_be_bytes());
+            out.extend_from_slice(header_json.as_bytes());
+            out.extend_from_slice(media);
+            out
+        }
+
+        // JPEG keyframe: type "key".
+        let jpeg_key = packet(
+            r#"{"type":"key","display":"macos:1","seq":99,"w":1920,"h":1080,"tiles":[{"x":0,"y":0,"w":1920,"h":1080,"len":4}]}"#,
+            b"jpeg",
+        );
+        assert_eq!(is_desktop_keyframe_packet(&jpeg_key), Some(99));
+
+        // JPEG delta tiles: type "tiles" is NOT a keyframe.
+        let jpeg_tiles = packet(
+            r#"{"type":"tiles","display":"macos:1","seq":100,"w":1920,"h":1080,"tiles":[{"x":0,"y":0,"w":128,"h":128,"len":4}]}"#,
+            b"jpeg",
+        );
+        assert_eq!(is_desktop_keyframe_packet(&jpeg_tiles), None);
+
+        // H.264 IDR: type "h264" with key true.
+        let h264_key = packet(
+            r#"{"type":"h264","display":"macos:1","seq":7,"w":1280,"h":720,"key":true,"ps":[10,5],"len":100}"#,
+            b"avcc",
+        );
+        assert_eq!(is_desktop_keyframe_packet(&h264_key), Some(7));
+
+        // H.264 P-frame: key false.
+        let h264_delta = packet(
+            r#"{"type":"h264","display":"macos:1","seq":8,"w":1280,"h":720,"key":false,"ps":[],"len":50}"#,
+            b"avcc",
+        );
+        assert_eq!(is_desktop_keyframe_packet(&h264_delta), None);
+
+        // Malformed inputs never panic and never yield a sequence.
+        assert_eq!(is_desktop_keyframe_packet(&[]), None);
+        assert_eq!(is_desktop_keyframe_packet(&[0, 0, 0]), None);
+        assert_eq!(is_desktop_keyframe_packet(&[0, 0, 0, 0]), None);
+        assert_eq!(is_desktop_keyframe_packet(&[0, 0, 0, 5]), None); // truncated header
+        assert_eq!(is_desktop_keyframe_packet(&[0xFF, 0xFF, 0xFF, 0xFF]), None); // huge header
+        let mut bad_json = Vec::new();
+        bad_json.extend_from_slice(&5u32.to_be_bytes());
+        bad_json.extend_from_slice(b"xxxxx");
+        assert_eq!(is_desktop_keyframe_packet(&bad_json), None);
+
+        // u64 seq truncates to u32 without overflow panics.
+        let big_seq = packet(r#"{"type":"key","seq":4294967297}"#, b"x");
+        assert_eq!(is_desktop_keyframe_packet(&big_seq), Some(1));
     }
 
     #[test]

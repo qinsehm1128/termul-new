@@ -205,6 +205,17 @@ nonisolated enum DesktopVirtualKeyboardCatalog {
         DesktopVirtualKey(id: "quick.cmdTab", label: "⌘Tab", accessibilityLabel: "Command Tab", action: .combo(code: "Tab", modifiers: DesktopModifiers(meta: true))),
     ]
 
+    /// 中/英: macOS's "Select the previous input source" shortcut (⌃Space).
+    static let inputSourceSwitch = DesktopVirtualKey(
+        id: "quick.inputSource",
+        label: "中/英",
+        accessibilityLabel: "切换输入法",
+        action: .combo(code: "Space", modifiers: DesktopModifiers(control: true))
+    )
+
+    /// Single-row floating shortcut bar: the frozen combo set plus the IME switch.
+    static var shortcutBarKeys: [DesktopVirtualKey] { quickShortcuts + [inputSourceSwitch] }
+
     static func mainRows(isWide: Bool) -> [[DesktopVirtualKey]] {
         let numberRow: [DesktopVirtualKey] = [
             charKey("1", shifted: "!"), charKey("2", shifted: "@"), charKey("3", shifted: "#"),
@@ -328,7 +339,7 @@ nonisolated enum DesktopVirtualKeyboardCatalog {
 
     /// All distinct keys across quick shortcuts, main rows (wide), and Fn rows for contract tests.
     static var allKeys: [DesktopVirtualKey] {
-        quickShortcuts + mainRows(isWide: true).flatMap { $0 } + functionRows().flatMap { $0 }
+        shortcutBarKeys + mainRows(isWide: true).flatMap { $0 } + functionRows().flatMap { $0 }
     }
 
     /// Synthesizes balanced wire events for a key tap and consumes one-shot sticky modifiers.

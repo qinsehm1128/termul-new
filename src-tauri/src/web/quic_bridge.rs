@@ -26,11 +26,12 @@ use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use se_transport::{
-    chunk_payload, decode_datagram, decode_relay_datagram, encode_relay_datagram, read_channel_header,
-    read_frame_for, write_channel_header, write_frame, ControlAuthErr, ControlAuthOk, ControlAuthRequest,
-    ControlClosePayload, DatagramKind, Frame, FrameType, HttpRpcRequestMeta, HttpRpcResponseMeta,
-    TransportDescriptor, ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED, APP_ERR_DEVICE_REVOKED,
-    MAX_FRAME_SIZE,
+    chunk_payload, decode_datagram, decode_relay_datagram, encode_desktop_keyframe_uni,
+    encode_relay_datagram, encode_relay_desktop_keyframe_uni, is_desktop_keyframe_packet,
+    read_channel_header, read_frame_for, write_channel_header, write_frame, ControlAuthErr,
+    ControlAuthOk, ControlAuthRequest, ControlClosePayload, DatagramKind, Frame, FrameType,
+    HttpRpcRequestMeta, HttpRpcResponseMeta, TransportDescriptor, ALPN_SE_RELAY, ALPN_SE_WIRE,
+    APP_ERR_AUTH_FAILED, APP_ERR_DEVICE_REVOKED, MAX_FRAME_SIZE,
 };
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::time::timeout;
@@ -117,6 +118,90 @@ impl DatagramSink {
                 }
             }
         }
+    }
+
+    /// The QUIC connection this sink writes to (direct client or relay tunnel).
+    fn connection(&self) -> &Connection {
+        match self {
+            Self::Direct(conn) => conn,
+            Self::Relay { conn, .. } => conn,
+        }
+    }
+
+    /// Encode this peer's keyframe uni-stream framing.
+    fn encode_keyframe(&self, seq: u32, payload: &[u8]) -> se_transport::WireResult<Bytes> {
+        match self {
+            Self::Direct(_) => encode_desktop_keyframe_uni(seq, payload),
+            Self::Relay { client_id, .. } => {
+                encode_relay_desktop_keyframe_uni(*client_id, seq, payload)
+            }
+        }
+    }
+
+    /// Send one IDR on a dedicated priority-0 unidirectional stream.
+    ///
+    /// Returns `false` when the stream could not be opened or written, so the
+    /// caller can fall back to the reliable Desktop bidi stream. Aborting the
+    /// caller's task mid-write drops the stream, which finishes it; the peer
+    /// then sees a short payload and discards the incomplete frame.
+    async fn send_desktop_keyframe_uni(&self, seq: u32, payload: &[u8]) -> bool {
+        let conn = self.connection();
+        let mut send = match conn.open_uni().await {
+            Ok(send) => send,
+            Err(error) => {
+                debug!(%error, seq, "desktop keyframe uni-stream open failed");
+                return false;
+            }
+        };
+        // Video IDR is the lowest-priority traffic: control + input use 10.
+        let _ = send.set_priority(0);
+        let body = match self.encode_keyframe(seq, payload) {
+            Ok(body) => body,
+            Err(error) => {
+                debug!(%error, seq, "desktop keyframe uni-stream encode failed");
+                let _ = send.reset(VarInt::from_u32(0));
+                return false;
+            }
+        };
+        match send.write_all(&body).await {
+            Ok(()) => {
+                let _ = send.finish();
+                true
+            }
+            Err(error) => {
+                debug!(%error, seq, "desktop keyframe uni-stream write failed");
+                let _ = send.reset(VarInt::from_u32(0));
+                false
+            }
+        }
+    }
+}
+
+/// How a binary desktop frame leaves the host toward one client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopFrameRoute {
+    /// IDR keyframe: dedicated uni-stream (falls back to the bidi stream).
+    KeyframeUni(u32),
+    /// Delta frame/tile: unreliable 0x10 datagram when negotiated.
+    Datagram,
+    /// Delta frame/tile without datagrams (or a non-desktop frame): reliable
+    /// Desktop bidi stream.
+    Reliable,
+}
+
+/// Decide the transport for one binary desktop frame.
+///
+/// Keyframes always prefer the dedicated uni-stream (it removes the
+/// head-of-line queue that causes weak-network black screens); delta frames
+/// stay on unreliable datagrams when the path negotiated them, otherwise on
+/// the reliable stream.
+fn desktop_frame_route(payload: &[u8], datagrams_available: bool) -> DesktopFrameRoute {
+    if let Some(seq) = is_desktop_keyframe_packet(payload) {
+        DesktopFrameRoute::KeyframeUni(seq)
+    } else if datagrams_available {
+        DesktopFrameRoute::Datagram
+    } else {
+        DesktopFrameRoute::Reliable
     }
 }
 
@@ -772,6 +857,10 @@ async fn handle_desktop_bridge(
     recv: RecvStream,
     ctx: Arc<StreamCtx>,
 ) -> Result<(), String> {
+    // Control + input travel on this bidi stream. Give it the highest priority
+    // so pointer/keyboard input always preempts video on a weak network; IDR
+    // keyframes use dedicated priority-0 uni-streams.
+    let _ = send.set_priority(10);
     let (tx, rx) = mpsc::channel::<Bytes>(256);
     ctx.install_desktop_input(tx);
     let result = handle_ws_bridge(send, recv, Arc::clone(&ctx), "/remote/desktop/stream", &[], Some(rx)).await;
@@ -792,6 +881,16 @@ async fn pump_ws_quic(
 
     let kind = se_transport::ChannelKind::Desktop;
     let mut datagram_seq: u32 = 0;
+    // ACP and Terminal share this pump but never use desktop routing: only the
+    // Desktop bridge installs `input_rx`.
+    let is_desktop = input_rx.is_some();
+    // A keyframe uni-stream send may fail asynchronously (open/flow-control).
+    // The spawned task reports the payload back here so the pump can fall back
+    // to the reliable Desktop bidi stream without blocking input processing.
+    let (fallback_tx, mut fallback_rx) = mpsc::channel::<Bytes>(8);
+    // Only the newest IDR may be in flight: a newer keyframe aborts the older
+    // uni-stream task so a slow frame can never delay its replacement.
+    let mut keyframe_task: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         tokio::select! {
             frame = read_frame_for(&mut recv, kind) => {
@@ -834,14 +933,42 @@ async fn pump_ws_quic(
                         }
                     }
                     Message::Binary(binary) => {
-                        // Desktop binary frames prefer unreliable datagrams when
-                        // the path negotiated them; the stream stays ordered
-                        // for control + keyframes either way.
-                        if input_rx.is_some() && ctx.datagram_sink.max_size().is_some() {
-                            datagram_seq = datagram_seq.wrapping_add(1);
-                            ctx.datagram_sink.send_desktop_frame(datagram_seq, &binary);
-                        } else if write_frame(&mut send, &Frame::binary(binary.to_vec())).await.is_err() {
-                            break;
+                        // Desktop binary frames: IDR keyframes take a dedicated
+                        // priority-0 uni-stream (no head-of-line queue); delta
+                        // frames prefer unreliable 0x10 datagrams when the path
+                        // negotiated them, else the reliable Desktop stream.
+                        // ACP/Terminal binary frames always stay on the
+                        // reliable channel.
+                        let route = if is_desktop {
+                            desktop_frame_route(&binary, ctx.datagram_sink.max_size().is_some())
+                        } else {
+                            DesktopFrameRoute::Reliable
+                        };
+                        match route {
+                            DesktopFrameRoute::KeyframeUni(seq) => {
+                                if let Some(previous) = keyframe_task.take() {
+                                    previous.abort();
+                                }
+                                let sink = ctx.datagram_sink.clone();
+                                let fallback = fallback_tx.clone();
+                                let payload = Bytes::from(binary.to_vec());
+                                keyframe_task = Some(tokio::spawn(async move {
+                                    if !sink.send_desktop_keyframe_uni(seq, &payload).await {
+                                        // Uni-streams unavailable: fall back to
+                                        // the reliable Desktop bidi stream.
+                                        let _ = fallback.send(payload).await;
+                                    }
+                                }));
+                            }
+                            DesktopFrameRoute::Datagram => {
+                                datagram_seq = datagram_seq.wrapping_add(1);
+                                ctx.datagram_sink.send_desktop_frame(datagram_seq, &binary);
+                            }
+                            DesktopFrameRoute::Reliable => {
+                                if write_frame(&mut send, &Frame::binary(binary.to_vec())).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                     Message::Ping(payload) => {
@@ -850,6 +977,14 @@ async fn pump_ws_quic(
                     Message::Pong(_) => {}
                     Message::Close(_) => break,
                     _ => {}
+                }
+            }
+            fallback = fallback_rx.recv() => {
+                // Only reached when a keyframe uni-stream could not be used.
+                if let Some(payload) = fallback {
+                    if write_frame(&mut send, &Frame::binary(payload.to_vec())).await.is_err() {
+                        break;
+                    }
                 }
             }
             input = async {
@@ -869,6 +1004,9 @@ async fn pump_ws_quic(
                 }
             }
         }
+    }
+    if let Some(task) = keyframe_task.take() {
+        task.abort();
     }
     Ok(())
 }
@@ -1354,9 +1492,16 @@ mod tests {
         authority: Arc<RemoteAccessAuthority>,
         app: Router,
     ) -> (QuicHostHandle, watch::Sender<bool>, tempfile::TempDir) {
+        start_test_host_at(authority, app, SocketAddr::from((Ipv4Addr::LOCALHOST, 1))).await
+    }
+
+    async fn start_test_host_at(
+        authority: Arc<RemoteAccessAuthority>,
+        app: Router,
+        http: SocketAddr,
+    ) -> (QuicHostHandle, watch::Sender<bool>, tempfile::TempDir) {
         let dir = test_identity_dir();
         let bind: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
-        let http: SocketAddr = (Ipv4Addr::LOCALHOST, 1).into();
         let (shutdown_tx, shutdown) = shutdown_pair();
         let handle = start_quic_server(
             bind,
@@ -1878,5 +2023,188 @@ mod tests {
             matches!(msg, Message::Binary(ref bytes) if bytes.as_ref() == [0xff, 0xfe, 0xfd]),
             "Non-UTF-8 datagram stays Message::Binary for downstream rejection"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Desktop IDR keyframe routing
+    // -----------------------------------------------------------------------
+
+    /// Build one binary desktop packet `[u32 BE jsonLen][JSON][media]`.
+    fn desktop_packet(header_json: &str, media: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(header_json.len() as u32).to_be_bytes());
+        out.extend_from_slice(header_json.as_bytes());
+        out.extend_from_slice(media);
+        out
+    }
+
+    #[test]
+    fn desktop_frame_routing_prefers_uni_for_idr_and_datagrams_for_deltas() {
+        // JPEG IDR → dedicated uni-stream regardless of datagram support.
+        let jpeg_key = desktop_packet(r#"{"type":"key","seq":5}"#, b"k");
+        assert_eq!(
+            desktop_frame_route(&jpeg_key, true),
+            DesktopFrameRoute::KeyframeUni(5)
+        );
+        assert_eq!(
+            desktop_frame_route(&jpeg_key, false),
+            DesktopFrameRoute::KeyframeUni(5)
+        );
+
+        // H.264 IDR → uni-stream.
+        let h264_key = desktop_packet(r#"{"type":"h264","key":true,"seq":6}"#, b"k");
+        assert_eq!(
+            desktop_frame_route(&h264_key, true),
+            DesktopFrameRoute::KeyframeUni(6)
+        );
+
+        // Delta frames → 0x10 datagram when negotiated, else reliable stream.
+        let delta = desktop_packet(r#"{"type":"h264","key":false,"seq":7}"#, b"d");
+        assert_eq!(desktop_frame_route(&delta, true), DesktopFrameRoute::Datagram);
+        assert_eq!(desktop_frame_route(&delta, false), DesktopFrameRoute::Reliable);
+
+        // Malformed/non-desktop payloads never become keyframes.
+        assert_eq!(desktop_frame_route(b"not-a-desktop-packet", true), DesktopFrameRoute::Datagram);
+        assert_eq!(desktop_frame_route(b"not-a-desktop-packet", false), DesktopFrameRoute::Reliable);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keyframe_uni_send_reports_fallback_on_closed_connection() {
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        let (handle, _shutdown, _dir) = start_test_host(authority, Router::new()).await;
+        let (endpoint, conn) = connect_client(&handle).await;
+
+        // A closed connection cannot open a uni-stream; the sink must signal
+        // the pump so it falls back to the reliable Desktop bidi stream.
+        conn.close(VarInt::from_u32(0), b"closed for fallback test");
+        let sink = DatagramSink::Direct(conn);
+        assert!(
+            !sink.send_desktop_keyframe_uni(1, b"idr-payload").await,
+            "closed connection must request the reliable-stream fallback"
+        );
+        drop(endpoint);
+    }
+
+    /// Minimal `/remote/desktop/stream` WebSocket server: forwards test frames
+    /// pushed on the returned channel to the connected bridge socket.
+    async fn start_desktop_ws_server() -> (
+        SocketAddr,
+        mpsc::Sender<Vec<u8>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+        use axum::response::{IntoResponse, Response};
+
+        async fn display_ws(
+            ws: WebSocketUpgrade,
+            Extension(outbound): Extension<Arc<tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>>>,
+        ) -> Response {
+            ws.on_upgrade(move |mut socket: WebSocket| async move {
+                loop {
+                    tokio::select! {
+                        frame = async { outbound.lock().await.recv().await } => {
+                            match frame {
+                                Some(frame) => {
+                                    if socket.send(WsMessage::Binary(frame.into())).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                None => return,
+                            }
+                        }
+                        inbound = socket.recv() => {
+                            match inbound {
+                                Some(Ok(_)) => {}
+                                _ => return,
+                            }
+                        }
+                    }
+                }
+            })
+            .into_response()
+        }
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
+        let app = Router::new()
+            .route("/remote/desktop/stream", get(display_ws))
+            .layer(Extension(Arc::new(tokio::sync::Mutex::new(rx))));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("ws listener");
+        let addr = listener.local_addr().expect("ws addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, tx, server)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn desktop_idr_routes_to_uni_stream_and_delta_to_datagram() {
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        let (_device_id, token) = pair_device(&authority).await;
+        let (ws_addr, ws_tx, ws_server) = start_desktop_ws_server().await;
+
+        let placeholder = QuicHostHandle::for_test(9, &"a".repeat(64));
+        let app = test_app(authority.clone(), placeholder);
+        let (handle, _shutdown, _dir) = start_test_host_at(authority.clone(), app, ws_addr).await;
+        let (client_endpoint, conn) = connect_client(&handle).await;
+        authenticate(&conn, &token).await;
+
+        // Open the Desktop bidi channel; the bridge dials the local WS server.
+        let (mut desktop_send, _desktop_recv) = conn.open_bi().await.expect("desktop stream");
+        write_channel_header(&mut desktop_send, se_transport::ChannelKind::Desktop)
+            .await
+            .unwrap();
+
+        // 1. IDR keyframe → dedicated uni-stream carrying [0x06][seq][len][packet].
+        let key_frame = desktop_packet(
+            r#"{"type":"key","display":"d","seq":41,"w":16,"h":16,"tiles":[{"x":0,"y":0,"w":16,"h":16,"len":9}]}"#,
+            b"IDR-MEDIA",
+        );
+        ws_tx.send(key_frame.clone()).await.expect("queue keyframe");
+
+        let mut uni = timeout(Duration::from_secs(10), conn.accept_uni())
+            .await
+            .expect("keyframe uni-stream within timeout")
+            .expect("accept uni ok");
+        let (header, payload) = timeout(
+            Duration::from_secs(10),
+            se_transport::read_desktop_keyframe_uni(&mut uni),
+        )
+        .await
+        .expect("keyframe read within timeout")
+        .expect("valid keyframe uni framing");
+        assert_eq!(header.seq, 41);
+        assert_eq!(&payload[..], &key_frame[..], "IDR payload delivered verbatim");
+        let mut eof = [0u8; 1];
+        assert_eq!(
+            uni.read(&mut eof).await.expect("read eof"),
+            None,
+            "uni-stream finishes cleanly after the keyframe"
+        );
+
+        // 2. Delta frame → unreliable 0x10 datagram, never a uni-stream.
+        let delta = desktop_packet(
+            r#"{"type":"h264","display":"d","seq":42,"w":16,"h":16,"key":false,"ps":[],"len":5}"#,
+            b"delta",
+        );
+        ws_tx.send(delta.clone()).await.expect("queue delta frame");
+        let datagram = timeout(Duration::from_secs(10), conn.read_datagram())
+            .await
+            .expect("delta datagram within timeout")
+            .expect("read datagram ok");
+        let decoded = decode_datagram(&datagram).expect("valid 0x10 datagram");
+        assert_eq!(decoded.kind, DatagramKind::DesktopFrameChunk);
+        assert_eq!(decoded.chunk_index, 0);
+        assert_eq!(decoded.chunk_total, 1);
+        assert_eq!(decoded.payload, &delta[..], "delta payload rides the datagram");
+
+        assert!(
+            timeout(Duration::from_millis(500), conn.accept_uni()).await.is_err(),
+            "a delta frame must not open a keyframe uni-stream"
+        );
+
+        client_endpoint.close(VarInt::from_u32(0), b"done");
+        ws_server.abort();
     }
 }

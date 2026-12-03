@@ -433,6 +433,76 @@ async fn tcp_fallback_is_503_offline_and_proxied_online() {
 }
 
 // ----------------------------------------------------------------------------
+// 6. Desktop IDR keyframe uni-stream forwarding (0x13 → 0x06)
+// ----------------------------------------------------------------------------
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_keyframe_uni_stream_is_forwarded_to_client() {
+    let fixture = start_relay("s3cret").await;
+
+    let (host_endpoint, host_conn) = connect_host(&fixture.relay).await;
+    let reply = register(&host_conn, "s3cret").await;
+    assert_eq!(reply["type"], "register_ok");
+
+    let (_client_endpoint, client_conn) = connect_client(&fixture.relay).await;
+
+    // The host learns its relay-assigned client id from the relay envelope on
+    // the pointer datagram, exactly as the production reverse connector does.
+    let pointer = encode_datagram(DatagramKind::DesktopPointer, 0, b"pointer");
+    let max = client_conn.max_datagram_size().expect("datagrams negotiated");
+    assert!(pointer.len() <= max);
+    client_conn
+        .send_datagram(pointer)
+        .expect("client sends pointer datagram");
+
+    let host_conn_for_task = host_conn.clone();
+    let host = tokio::spawn(async move {
+        let datagram = timeout(STEP, host_conn_for_task.read_datagram())
+            .await
+            .expect("host receives datagram")
+            .expect("read datagram ok");
+        let (client_id, _inner) =
+            se_transport::decode_relay_datagram(datagram.as_ref()).expect("relay envelope");
+
+        let payload = b"idr-keyframe-payload".to_vec();
+        let mut send = host_conn_for_task
+            .open_uni()
+            .await
+            .expect("host opens keyframe uni-stream");
+        let body = se_transport::encode_relay_desktop_keyframe_uni(client_id, 7, &payload)
+            .expect("encode relay keyframe envelope");
+        send.write_all(&body)
+            .await
+            .expect("write keyframe uni-stream");
+        send.finish().expect("finish keyframe uni-stream");
+        payload
+    });
+
+    let mut recv = timeout(STEP, client_conn.accept_uni())
+        .await
+        .expect("client accepts server uni-stream within timeout")
+        .expect("accept uni ok");
+    let (header, payload) = timeout(STEP, se_transport::read_desktop_keyframe_uni(&mut recv))
+        .await
+        .expect("keyframe read within timeout")
+        .expect("valid 0x06 header + payload");
+    assert_eq!(header.seq, 7, "sequence number preserved end to end");
+    assert_eq!(&payload[..], b"idr-keyframe-payload");
+
+    // The server finishes the uni-stream after the payload: the client sees EOF.
+    let mut extra = [0u8; 1];
+    let read = timeout(STEP, recv.read(&mut extra))
+        .await
+        .expect("EOF within timeout")
+        .expect("read ok");
+    assert_eq!(read, None, "uni-stream must finish cleanly after the keyframe");
+
+    let expected = timeout(STEP, host).await.expect("host task done").unwrap();
+    assert_eq!(expected, b"idr-keyframe-payload");
+
+    drop(host_endpoint);
+}
+
+// ----------------------------------------------------------------------------
 // --print-spki helper (unit-level, no network)
 // ----------------------------------------------------------------------------
 #[tokio::test]

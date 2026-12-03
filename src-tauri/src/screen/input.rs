@@ -275,6 +275,14 @@ impl Queue {
         self.wake.notify_all();
     }
 
+    /// Drops queued requests while keeping the worker and controller token
+    /// alive. Used when the live display changes: old-display input must not
+    /// execute against the new stream, but control consent stays active.
+    fn flush(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.requests.clear();
+    }
+
     fn push(&self, request: Request) -> Result<(), ScreenError> {
         let mut pending = self
             .pending
@@ -318,7 +326,9 @@ impl Queue {
 
 pub struct InputController {
     queue: Arc<Queue>,
-    snapshot: Arc<Vec<DisplayInfo>>,
+    /// Shared with the native worker so a topology refresh is visible to both
+    /// request admission and the last pre-emit validation.
+    snapshot: Arc<Mutex<Vec<DisplayInfo>>>,
     generation: u64,
     worker: Option<JoinHandle<()>>,
     token: Arc<ControllerToken>,
@@ -334,7 +344,7 @@ impl InputController {
     ) -> Result<Self, ScreenError> {
         access()?;
         let token = Arc::new(ControllerToken::new(authorized));
-        let snapshot = Arc::new(list_displays()?);
+        let snapshot = Arc::new(Mutex::new(list_displays()?));
         let queue = Arc::new(Queue::default());
         let generation = {
             let mut gate = global().lock().map_err(|_| failed("input gate poisoned"))?;
@@ -393,7 +403,7 @@ impl InputController {
         let start = request.start;
         let result = (|| {
             access()?;
-            validate_display(&self.snapshot, &list_displays()?, display)?;
+            resolve_display(&self.snapshot, display)?;
             let gate = global().lock().map_err(|_| failed("input gate poisoned"))?;
             gate.check(self.generation)?;
             self.token.emit(|| self.queue.push(request))?
@@ -405,12 +415,8 @@ impl InputController {
     }
 
     pub fn pointer_move(&self, display: &str, u: f64, v: f64) -> Result<(), ScreenError> {
-        let info = self
-            .snapshot
-            .iter()
-            .find(|d| d.id == display)
-            .ok_or(ScreenError::DisplayNotFound)?;
-        coordinates(info, u, v)?;
+        let info = resolve_display(&self.snapshot, display)?;
+        coordinates(&info, u, v)?;
         self.enqueue(display, Action::Pointer(u, v))
     }
 
@@ -468,6 +474,26 @@ impl InputController {
         self.queue.stop();
         self.token.invalidate();
     }
+
+    /// Drops queued input without revoking control. The live display switch
+    /// uses this so old-display work cannot leak onto the new stream while the
+    /// controller token and generation stay valid.
+    pub fn flush_pending(&self) {
+        self.queue.flush();
+    }
+
+    /// Re-enumerates displays and replaces the cached snapshot. Existing
+    /// queued requests keep their generation and token; the worker revalidates
+    /// their display id against the refreshed topology.
+    pub fn refresh_displays(&self) -> Result<(), ScreenError> {
+        let current = list_displays()?;
+        let mut snapshot = self
+            .snapshot
+            .lock()
+            .map_err(|_| failed("display snapshot poisoned"))?;
+        *snapshot = current;
+        Ok(())
+    }
 }
 
 impl Drop for InputController {
@@ -511,7 +537,7 @@ impl InputController {
             .unwrap();
         let controller = Self {
             queue: queue.clone(),
-            snapshot: Arc::new(vec![]),
+            snapshot: Arc::new(Mutex::new(vec![])),
             generation: 0,
             worker: None,
             token: token.clone(),
@@ -531,24 +557,68 @@ fn same_display(a: &DisplayInfo, b: &DisplayInfo) -> bool {
         && a.is_primary == b.is_primary
 }
 
-fn validate_display<'a>(
-    snapshot: &'a [DisplayInfo],
-    current: &[DisplayInfo],
-    id: &str,
-) -> Result<&'a DisplayInfo, ScreenError> {
-    let selected = snapshot
-        .iter()
-        .find(|d| d.id == id)
-        .ok_or(ScreenError::DisplayNotFound)?;
-    // Reject any changed topology, including origins shifted by another monitor.
-    if snapshot.len() != current.len()
-        || snapshot
+fn same_topology(left: &[DisplayInfo], right: &[DisplayInfo]) -> bool {
+    left.len() == right.len()
+        && left
             .iter()
-            .any(|a| !current.iter().any(|b| same_display(a, b)))
-    {
-        return Err(ScreenError::DisplayNotFound);
+            .all(|a| right.iter().any(|b| same_display(a, b)))
+}
+
+/// Resolve `id` against the cached snapshot. A topology change (monitor
+/// plugged/unplugged/rearranged) refreshes the cache from `current` and keeps
+/// going when the target itself still exists; only a vanished target fails.
+fn select_display(
+    cached: &mut Vec<DisplayInfo>,
+    current: Vec<DisplayInfo>,
+    id: &str,
+) -> Result<(DisplayInfo, bool), ScreenError> {
+    if same_topology(cached, &current) {
+        return cached
+            .iter()
+            .find(|display| display.id == id)
+            .cloned()
+            .map(|display| (display, false))
+            .ok_or(ScreenError::DisplayNotFound);
     }
-    Ok(selected)
+    let found = current
+        .iter()
+        .find(|display| display.id == id)
+        .cloned()
+        .ok_or(ScreenError::DisplayNotFound)?;
+    *cached = current;
+    Ok((found, true))
+}
+
+fn resolve_display(
+    snapshot: &Mutex<Vec<DisplayInfo>>,
+    id: &str,
+) -> Result<DisplayInfo, ScreenError> {
+    let current = list_displays()?;
+    let mut cached = snapshot
+        .lock()
+        .map_err(|_| failed("display snapshot poisoned"))?;
+    let (display, refreshed) = select_display(&mut cached, current, id)?;
+    if refreshed {
+        log::info!(
+            "operation=desktop_display_topology_refreshed display={} displays={}",
+            id,
+            cached.len()
+        );
+    }
+    Ok(display)
+}
+
+fn cached_display(
+    snapshot: &Mutex<Vec<DisplayInfo>>,
+    id: &str,
+) -> Result<DisplayInfo, ScreenError> {
+    snapshot
+        .lock()
+        .map_err(|_| failed("display snapshot poisoned"))?
+        .iter()
+        .find(|display| display.id == id)
+        .cloned()
+        .ok_or(ScreenError::DisplayNotFound)
 }
 
 /// Native macOS points; origin is already global points, never divide it again.
@@ -663,7 +733,7 @@ mod native {
     // of using native click batching. The budget is shared by ALL controllers.
     fn emit(
         queue: &Queue,
-        snapshot: &[DisplayInfo],
+        snapshot: &Mutex<Vec<DisplayInfo>>,
         generation: u64,
         request: &Request,
         cost: usize,
@@ -681,7 +751,7 @@ mod native {
                 return Err(failed("input worker stopped"));
             }
             access()?;
-            validate_display(snapshot, &list_displays()?, &request.display)?;
+            resolve_display(snapshot, &request.display)?;
             let delay = gate.limiter.delay(Instant::now(), cost);
             if delay.is_zero() {
                 let result = match request.token.emit(call) {
@@ -716,7 +786,7 @@ mod native {
     fn execute(
         enigo: &mut Enigo,
         queue: &Queue,
-        snapshot: &[DisplayInfo],
+        snapshot: &Mutex<Vec<DisplayInfo>>,
         generation: u64,
         request: &Request,
     ) -> Result<(), ScreenError> {
@@ -725,16 +795,13 @@ mod native {
         };
         match &request.action {
             Action::Pointer(u, v) => {
-                let display = snapshot
-                    .iter()
-                    .find(|d| d.id == request.display)
-                    .ok_or(ScreenError::DisplayNotFound)?;
+                let display = cached_display(snapshot, &request.display)?;
                 #[cfg(target_os = "macos")]
-                let (x, y) = coordinates(display, *u, *v)?;
+                let (x, y) = coordinates(&display, *u, *v)?;
                 // Windows xcap origins and SendInput coordinates are physical
                 // pixels. Do not apply macOS's point conversion on this path.
                 #[cfg(target_os = "windows")]
-                let (x, y) = map_coordinates(display, *u, *v, 1.0)?;
+                let (x, y) = map_coordinates(&display, *u, *v, 1.0)?;
                 send(1, &mut |e| e.move_mouse(x, y, Coordinate::Abs))
             }
             Action::Button(value, down) => {
@@ -792,7 +859,7 @@ mod native {
 
     pub(super) fn run(
         queue: Arc<Queue>,
-        snapshot: Arc<Vec<DisplayInfo>>,
+        snapshot: Arc<Mutex<Vec<DisplayInfo>>>,
         generation: u64,
         ready: std::sync::mpsc::SyncSender<Result<(), ScreenError>>,
     ) {
@@ -875,21 +942,72 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_stale_topology_is_rejected() {
-        let old = vec![display()];
-        assert!(validate_display(&old, &old, "unknown").is_err());
-        assert!(validate_display(&old, &[], "retina").is_err());
-        let mut changed = display();
-        changed.origin_x = -1440;
-        assert!(validate_display(&old, &[changed], "retina").is_err());
-        assert!(validate_display(&old, &old, "retina").is_ok());
+    fn topology_change_refreshes_cache_and_keeps_the_requested_display() {
+        let retina = display();
+        let mut cached = vec![retina.clone()];
+        let (found, refreshed) =
+            select_display(&mut cached, vec![retina.clone()], "retina").unwrap();
+        assert_eq!(found, retina);
+        assert!(!refreshed, "an unchanged topology must not re-enumerate");
+
+        // A monitor was plugged in: the target survives and the cache refreshes.
+        let mut second = display();
+        second.id = "second".into();
+        second.name = "Second".into();
+        second.is_primary = false;
+        second.origin_x = 2880;
+        let (found, refreshed) =
+            select_display(&mut cached, vec![retina.clone(), second.clone()], "retina").unwrap();
+        assert_eq!(found, retina);
+        assert!(refreshed);
+        assert_eq!(cached.len(), 2);
+
+        // Monitors were rearranged: the target keeps working with its new origin.
+        let mut moved = retina.clone();
+        moved.origin_x = -2880;
+        let (found, refreshed) =
+            select_display(&mut cached, vec![moved.clone(), second.clone()], "retina").unwrap();
+        assert_eq!(found, moved);
+        assert!(refreshed);
+        assert_eq!(cached[0].origin_x, -2880);
+    }
+
+    #[test]
+    fn only_a_vanished_target_or_unknown_id_is_display_not_found() {
+        let retina = display();
+        let mut cached = vec![retina.clone()];
+        let mut second = display();
+        second.id = "second".into();
+        second.name = "Second".into();
+        second.is_primary = false;
+        second.origin_x = 2880;
+        assert_eq!(
+            select_display(&mut cached, vec![second], "retina").unwrap_err(),
+            ScreenError::DisplayNotFound
+        );
+        assert_eq!(
+            select_display(&mut cached, vec![retina], "missing").unwrap_err(),
+            ScreenError::DisplayNotFound
+        );
+    }
+
+    #[test]
+    fn flush_pending_discards_queue_but_keeps_the_controller_token() {
+        let (controller, probe) = InputController::for_tests(None);
+        assert_eq!(probe.queued(), 1);
+        controller.flush_pending();
+        assert_eq!(probe.queued(), 0);
+        assert!(
+            probe.emit(),
+            "flushing a display switch must not revoke control"
+        );
     }
 
     #[test]
     fn clicks_validate_count_and_budget_each_native_transition() {
         let controller = InputController {
             queue: Arc::new(Queue::default()),
-            snapshot: Arc::new(vec![display()]),
+            snapshot: Arc::new(Mutex::new(vec![display()])),
             generation: 0,
             worker: None,
             token: Arc::new(ControllerToken::new(None)),

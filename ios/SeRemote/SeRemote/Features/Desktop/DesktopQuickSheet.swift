@@ -160,10 +160,14 @@ struct DesktopQuickSheet: View {
     @State private var opened = false
     @State private var keyboardVisible = false
     @AppStorage("se.desktop.keyboardMode") private var keyboardModeRaw = DesktopKeyboardMode.computer.rawValue
+    @AppStorage(DesktopQualityPreset.storageKey) private var qualityPresetRaw = DesktopQualityPreset.balanced.rawValue
+    @AppStorage("se.desktop.canvasFill") private var canvasFill = false
 
     private var keyboardMode: DesktopKeyboardMode {
         DesktopKeyboardMode(rawValue: keyboardModeRaw) ?? .computer
     }
+
+    private var qualityPreset: DesktopQualityPreset { DesktopQualityPreset.stored(qualityPresetRaw) }
 
     private var canControl: Bool {
         socket.state == .streaming
@@ -218,6 +222,11 @@ struct DesktopQuickSheet: View {
         return "\(Int(imageSize.width)) × \(Int(imageSize.height))"
     }
 
+    /// Fit uses the sheet's FIT/1:1 toggle; Fill crops to cover the canvas.
+    private var contentMode: DesktopCanvasContentMode {
+        canvasFill && !viewfinder ? .fill : .fit
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             topBar
@@ -232,6 +241,7 @@ struct DesktopQuickSheet: View {
                         acceptsInput: acceptsDesktopInput,
                         allowsNavigation: !viewfinder,
                         zoom: zoom(in: bounds),
+                        contentMode: contentMode,
                         onInput: { socket.send($0) },
                         onKeyboard: { toggleKeyboard() }
                     )
@@ -311,6 +321,16 @@ struct DesktopQuickSheet: View {
             seedSelectionIfNeeded()
         }
         .onChange(of: imageSize) { _, _ in seedSelectionIfNeeded() }
+        .onChange(of: qualityPresetRaw) { _, raw in
+            socket.reconfigure(preset: DesktopQualityPreset.stored(raw))
+        }
+        .onChange(of: socket.clipboardNotice) { _, notice in
+            guard notice != nil else { return }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.6))
+                socket.clearClipboardNotice()
+            }
+        }
         .onChange(of: canControl) { _, allowed in
             if allowed, !viewfinder, !socket.controlActive {
                 socket.setControlActive(true)
@@ -357,6 +377,59 @@ struct DesktopQuickSheet: View {
                 .font(SeNocturneType.font(9, mono: true))
                 .foregroundStyle(palette.inkTertiary)
             Spacer(minLength: 6)
+            if !viewfinder {
+                Menu {
+                    Picker("Quality", selection: $qualityPresetRaw) {
+                        ForEach(DesktopQualityPreset.allCases) { preset in
+                            Label(preset.title, systemImage: preset.systemImage).tag(preset.rawValue)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: qualityPreset.systemImage)
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(qualityPreset.title)
+                            .font(SeNocturneType.font(11, weight: .semibold))
+                    }
+                    .foregroundStyle(palette.ink)
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 30)
+                    .background(palette.cardAlt, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .frame(minWidth: SeSpace.hitTarget, minHeight: SeSpace.hitTarget)
+                .accessibilityLabel(Text("Quality"))
+                .accessibilityValue(Text(qualityPreset.accessibilityLabel))
+                .accessibilityIdentifier("desktopQuickSheet.quality")
+
+                Menu {
+                    Button {
+                        socket.sendClipboard(UIPasteboard.general.string ?? "")
+                    } label: {
+                        Label("同步剪贴板", systemImage: "arrow.up.doc.on.clipboard")
+                    }
+                    Button {
+                        socket.requestClipboard()
+                    } label: {
+                        Label("拉取电脑剪贴板", systemImage: "arrow.down.doc.on.clipboard")
+                    }
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 30)
+                        .background(palette.cardAlt, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .frame(minWidth: SeSpace.hitTarget, minHeight: SeSpace.hitTarget)
+                .disabled(!canControl && !socket.controlActive)
+                .opacity((!canControl && !socket.controlActive) ? 0.45 : 1)
+                .accessibilityLabel(Text("Clipboard sync"))
+                .accessibilityIdentifier("desktopQuickSheet.clipboard")
+            }
             Button {
                 setViewfinder(true)
             } label: {
@@ -420,10 +493,19 @@ struct DesktopQuickSheet: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 8) {
-            R2FitChip(label: String(localized: "FIT"), isActive: fit) { fit = true }
-            R2FitChip(label: "1:1", isActive: !fit) { fit = false }
-            if !viewfinder {
+        VStack(spacing: 6) {
+            if acceptsDesktopInput, !viewfinder {
+                DesktopShortcutBar(onInput: { socket.send($0) })
+                    .padding(.horizontal, 2)
+            }
+            HStack(spacing: 8) {
+                R2FitChip(label: String(localized: "FIT"), isActive: fit) { fit = true }
+                R2FitChip(label: "1:1", isActive: !fit) { fit = false }
+                if !viewfinder {
+                    R2FitChip(label: contentMode.title, isActive: canvasFill) { canvasFill.toggle() }
+                        .accessibilityLabel(Text(contentMode.toggled.accessibilityLabel))
+                }
+                if !viewfinder {
                 Button {
                     toggleKeyboard()
                 } label: {
@@ -468,6 +550,7 @@ struct DesktopQuickSheet: View {
                  : pixelLabel)
                 .font(SeNocturneType.font(9, mono: true))
                 .foregroundStyle(palette.inkTertiary)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)

@@ -30,9 +30,10 @@ use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, info, warn};
 
 use se_transport::{
-    channel_header_bytes, decode_relay_datagram, encode_relay_datagram, load_or_generate_identity,
-    read_channel_header, read_frame_for, write_frame, CertIdentity, ChannelKind, Frame, FrameType,
-    ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED, APP_ERR_GOING_AWAY,
+    channel_header_bytes, decode_relay_datagram, encode_desktop_keyframe_uni, encode_relay_datagram,
+    load_or_generate_identity, read_channel_header, read_frame_for, read_relay_desktop_keyframe_uni,
+    write_frame, CertIdentity, ChannelKind, Frame, FrameType, ALPN_SE_RELAY, ALPN_SE_WIRE,
+    APP_ERR_AUTH_FAILED, APP_ERR_GOING_AWAY,
 };
 
 use crate::config::{ConfigError, RelayConfig};
@@ -74,6 +75,12 @@ struct HostConnection {
     host_id: String,
 }
 
+/// Tracked forwarding task for one in-flight IDR keyframe uni-stream.
+struct KeyframeTask {
+    seq: u32,
+    abort: tokio::task::AbortHandle,
+}
+
 /// Shared, lock-protected relay state.
 struct RelayState {
     relay_secret: String,
@@ -83,6 +90,9 @@ struct RelayState {
     host_generation: Mutex<u64>,
     clients: RwLock<HashMap<u64, Connection>>,
     next_client_id: Mutex<u64>,
+    /// Latest in-flight IDR forwarding task per client. A newer IDR aborts the
+    /// older task so a slow keyframe can never delay the newest one.
+    keyframe_tasks: Mutex<HashMap<u64, KeyframeTask>>,
 }
 
 impl RelayState {
@@ -136,6 +146,66 @@ impl RelayState {
     async fn client(&self, client_id: u64) -> Option<Connection> {
         self.clients.read().await.get(&client_id).cloned()
     }
+
+    /// Begin forwarding a newer IDR for `client_id`.
+    ///
+    /// Aborts the in-flight keyframe task when `seq` is newer and returns
+    /// `true`; an out-of-order older keyframe returns `false` and must be
+    /// dropped by the caller without touching the wire.
+    async fn begin_keyframe(&self, client_id: u64, seq: u32) -> bool {
+        let previous = {
+            let mut guard = self.keyframe_tasks.lock().await;
+            match guard.get(&client_id) {
+                Some(existing) if !seq_is_newer(seq, existing.seq) => return false,
+                Some(_) => guard.remove(&client_id),
+                None => None,
+            }
+        };
+        if let Some(previous) = previous {
+            previous.abort.abort();
+            debug!(
+                client_id,
+                seq,
+                previous_seq = previous.seq,
+                "relay: newer IDR superseded in-flight keyframe stream"
+            );
+        }
+        true
+    }
+
+    /// Record the forwarding task for `seq`, aborting it when a newer task
+    /// won the race between spawning and registration.
+    async fn install_keyframe(&self, client_id: u64, seq: u32, abort: tokio::task::AbortHandle) {
+        let mut guard = self.keyframe_tasks.lock().await;
+        match guard.get(&client_id) {
+            Some(existing) if seq_is_newer(existing.seq, seq) => abort.abort(),
+            _ => {
+                guard.insert(client_id, KeyframeTask { seq, abort });
+            }
+        }
+    }
+
+    /// Remove the task entry after it finishes, but only when it is still the
+    /// recorded one (a newer IDR may already have replaced it).
+    async fn finish_keyframe(&self, client_id: u64, seq: u32) {
+        let mut guard = self.keyframe_tasks.lock().await;
+        if guard.get(&client_id).is_some_and(|task| task.seq == seq) {
+            guard.remove(&client_id);
+        }
+    }
+
+    /// Drop and abort every keyframe task for `client_id` (client gone).
+    async fn clear_keyframes(&self, client_id: u64) {
+        let previous = self.keyframe_tasks.lock().await.remove(&client_id);
+        if let Some(previous) = previous {
+            previous.abort.abort();
+        }
+    }
+}
+
+/// Serial-number comparison for wrapping `u32` sequence numbers.
+fn seq_is_newer(candidate: u32, current: u32) -> bool {
+    candidate != current && candidate.wrapping_sub(current) < u32::MAX / 2
 }
 
 /// A running relay: the bound address, the pinned SPKI, and the tasks to stop.
@@ -226,6 +296,7 @@ pub async fn start(config: RelayConfig) -> Result<RunningRelay, RelayError> {
         host_generation: Mutex::new(0),
         clients: RwLock::new(HashMap::new()),
         next_client_id: Mutex::new(1),
+        keyframe_tasks: Mutex::new(HashMap::new()),
     });
 
     let tasks = vec![
@@ -418,14 +489,100 @@ async fn handle_host(state: Arc<RelayState>, conn: Connection) {
 
     let pings = tokio::spawn(host_ping_loop(tx, rx, kind));
     let datagrams = tokio::spawn(host_datagram_loop(state.clone(), conn.clone()));
+    let keyframes = tokio::spawn(host_keyframe_uni_loop(state.clone(), conn.clone()));
 
     let closed = conn.closed().await;
     info!(%closed, "relay: host connection closed");
 
     pings.abort();
     datagrams.abort();
+    keyframes.abort();
     state.clear_host_if_generation(generation).await;
     info!(host_id = %request.host_id, "relay: host disconnected");
+}
+
+/// Accept host-initiated unidirectional streams carrying IDR keyframes and
+/// forward each one to the addressed client on a fresh client uni-stream.
+///
+/// Wire: host sends `[0x13][client_id][seq][len][payload]`; the relay opens
+/// `client_conn.open_uni()` with priority 0 (video IDR is the lowest priority)
+/// and writes the direct framing `[0x06][seq][len][payload]` before finishing
+/// cleanly. A newer IDR for the same client aborts the previous in-flight
+/// forwarding task, so a slow keyframe never delays its replacement.
+async fn host_keyframe_uni_loop(state: Arc<RelayState>, conn: Connection) {
+    loop {
+        let recv = match conn.accept_uni().await {
+            Ok(recv) => recv,
+            Err(_) => return,
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut recv = recv;
+            match read_relay_desktop_keyframe_uni(&mut recv).await {
+                Ok((client_id, header, payload)) => {
+                    let Some(client) = state.client(client_id).await else {
+                        debug!(client_id, "relay: keyframe for unknown/closed client");
+                        return;
+                    };
+                    if !state.begin_keyframe(client_id, header.seq).await {
+                        debug!(
+                            client_id,
+                            seq = header.seq,
+                            "relay: dropping out-of-order older IDR"
+                        );
+                        return;
+                    }
+                    let seq = header.seq;
+                    let state_for_task = state.clone();
+                    let task = tokio::spawn(async move {
+                        forward_keyframe_to_client(client, seq, payload).await;
+                        state_for_task.finish_keyframe(client_id, seq).await;
+                    });
+                    let abort = task.abort_handle();
+                    // A tiny keyframe may already be done; do not leave a
+                    // finished handle behind in the registry.
+                    if !abort.is_finished() {
+                        state.install_keyframe(client_id, seq, abort).await;
+                    }
+                }
+                Err(error) => debug!(%error, "relay: invalid host keyframe uni-stream"),
+            }
+        });
+    }
+}
+
+/// Forward one IDR payload to a client on a dedicated priority-0 uni-stream.
+///
+/// The stream is intentionally not awaited by the caller: a new IDR may abort
+/// this task. Dropping a partially written `SendStream` finishes it, so the
+/// client observes a short payload and discards the incomplete frame, which is
+/// exactly the stale-cancellation semantics we need.
+async fn forward_keyframe_to_client(client: Connection, seq: u32, payload: Bytes) {
+    let mut send = match client.open_uni().await {
+        Ok(send) => send,
+        Err(error) => {
+            debug!(%error, seq, "relay: could not open client keyframe uni-stream");
+            return;
+        }
+    };
+    // Video IDR is the lowest-priority traffic: control/input streams use 10.
+    let _ = send.set_priority(0);
+    let body = match encode_desktop_keyframe_uni(seq, &payload) {
+        Ok(body) => body,
+        Err(error) => {
+            debug!(%error, seq, "relay: could not encode keyframe uni-stream");
+            let _ = send.reset(VarInt::from_u32(0));
+            return;
+        }
+    };
+    if let Err(error) = send.write_all(&body).await {
+        debug!(%error, seq, "relay: keyframe uni-stream write failed");
+        let _ = send.reset(VarInt::from_u32(0));
+        return;
+    }
+    if let Err(error) = send.finish() {
+        debug!(%error, seq, "relay: keyframe uni-stream finish failed");
+    }
 }
 
 /// Answer `Ping` frames on the host's register stream with `Pong`.
@@ -497,6 +654,7 @@ async fn handle_client(state: Arc<RelayState>, conn: Connection) {
     }
 
     datagrams.abort();
+    state.clear_keyframes(client_id).await;
     state.remove_client(client_id).await;
     debug!(client_id, "relay: client connection closed");
 }
@@ -539,6 +697,11 @@ async fn forward_client_stream(
             return;
         }
     };
+    // Interactive client→host traffic (control, pointer/key input) must never
+    // queue behind a large desktop video keyframe: the relay→host half of the
+    // relayed client stream is the highest-priority stream on this connection,
+    // while IDR keyframe uni-streams stay at priority 0.
+    let _ = host_tx.set_priority(10);
 
     let mut header = [0u8; 11];
     header[..3].copy_from_slice(&channel_header_bytes(ChannelKind::RelayClientStream));
@@ -692,4 +855,99 @@ where
     };
     let (to_host, to_client) = tokio::join!(client_to_host, host_to_client);
     debug!(?to_host, ?to_client, "relay: stream finished");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::timeout;
+
+    fn test_state() -> RelayState {
+        RelayState {
+            relay_secret: "secret".to_string(),
+            spki_sha256: "0".repeat(64),
+            quic_port: 0,
+            host: RwLock::new(None),
+            host_generation: Mutex::new(0),
+            clients: RwLock::new(HashMap::new()),
+            next_client_id: Mutex::new(1),
+            keyframe_tasks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[test]
+    fn seq_comparison_handles_wraparound() {
+        assert!(seq_is_newer(2, 1));
+        assert!(!seq_is_newer(1, 2));
+        assert!(!seq_is_newer(5, 5));
+        // Wraparound: 0 is newer than u32::MAX.
+        assert!(seq_is_newer(0, u32::MAX));
+        assert!(!seq_is_newer(u32::MAX, 0));
+    }
+
+    #[tokio::test]
+    async fn stale_keyframe_task_is_aborted_and_older_seq_rejected() {
+        let state = test_state();
+
+        // Client 1: start forwarding IDR #10.
+        assert!(state.begin_keyframe(1, 10).await, "first IDR is accepted");
+        let first = tokio::spawn(std::future::pending::<()>());
+        state.install_keyframe(1, 10, first.abort_handle()).await;
+
+        // An out-of-order older IDR must never supersede the in-flight one.
+        assert!(!state.begin_keyframe(1, 9).await, "older IDR rejected");
+        assert!(!first.is_finished(), "older IDR must not abort the current task");
+
+        // A newer IDR aborts the previous task before spawning its own stream.
+        assert!(state.begin_keyframe(1, 11).await, "newer IDR accepted");
+        let second = tokio::spawn(std::future::pending::<()>());
+        state.install_keyframe(1, 11, second.abort_handle()).await;
+
+        let aborted = timeout(Duration::from_secs(2), async {
+            while !first.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(aborted.is_ok(), "superseded keyframe task must be aborted");
+        assert!(!second.is_finished(), "the newest task keeps running");
+
+        // A racing install of an out-of-order task aborts that task, not the newest.
+        let stale = tokio::spawn(std::future::pending::<()>());
+        state.install_keyframe(1, 10, stale.abort_handle()).await;
+        let stale_aborted = timeout(Duration::from_secs(2), async {
+            while !stale.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(stale_aborted.is_ok(), "out-of-order racing task is aborted");
+        assert!(!second.is_finished(), "newest task survives a stale install");
+
+        // Completion cleanup only removes the matching sequence.
+        state.finish_keyframe(1, 10).await;
+        assert!(state.keyframe_tasks.lock().await.contains_key(&1));
+        state.finish_keyframe(1, 11).await;
+        assert!(!state.keyframe_tasks.lock().await.contains_key(&1));
+
+        second.abort();
+    }
+
+    #[tokio::test]
+    async fn clear_keyframes_aborts_every_task_for_the_client() {
+        let state = test_state();
+        assert!(state.begin_keyframe(7, 1).await);
+        let task = tokio::spawn(std::future::pending::<()>());
+        state.install_keyframe(7, 1, task.abort_handle()).await;
+
+        state.clear_keyframes(7).await;
+        assert!(!state.keyframe_tasks.lock().await.contains_key(&7));
+        let aborted = timeout(Duration::from_secs(2), async {
+            while !task.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(aborted.is_ok(), "client teardown aborts its keyframe task");
+    }
 }

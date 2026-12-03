@@ -96,6 +96,10 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     private var lastInboundAt: ContinuousClock.Instant?
     private var datagramSequence: UInt32 = 0
     private var reassembler = SeWireDatagramReassembler()
+    /// Newest completed IDR keyframe sequence received on a `0x06`
+    /// unidirectional stream. Older/duplicate IDRs are dropped so a stale
+    /// keyframe can never overwrite the newest picture.
+    private var latestKeyframeSequence: UInt32?
     private var pendingPings: [UInt64: PendingPingSlot] = [:]
     private var nextPingNonce: UInt64 = 0
     private var controlHandlers: [UUID: @Sendable (ControlEvent) -> Void] = [:]
@@ -224,6 +228,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         let pings = Array(pendingPings.values)
         pendingPings.removeAll()
         reassembler.reset()
+        latestKeyframeSequence = nil
         if state != .revoked { state = newState }
         DispatchQueue.global().async {
             reader?.cancel()
@@ -251,6 +256,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             readyWaiters.removeAll()
             pendingPings.removeAll()
             reassembler.reset()
+            latestKeyframeSequence = nil
             state = newState
             return captured
         }
@@ -299,11 +305,15 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         let quic = NWProtocolQUIC.Options(alpn: [SeWire.alpn])
         // `isDatagram` turns a stream into the single QUIC datagram flow; keep
         // it false on the multiplex group so extracted streams are normal
-        // bidirectional QUIC streams, while `maxDatagramFrameSize` negotiates
-        // RFC 9221 datagram support for the dedicated datagram channel.
+        // bidirectional QUIC streams. `maxDatagramFrameSize` must only be set
+        // when the host actually advertises datagrams: setting it while
+        // datagrams are disabled makes the QUIC parameter negotiation fail on
+        // some Network.framework versions (the black-screen reconnect loop).
         quic.direction = .bidirectional
         quic.isDatagram = false
-        quic.maxDatagramFrameSize = configuration.maxDatagramFrameSize
+        if descriptor.datagrams {
+            quic.maxDatagramFrameSize = configuration.maxDatagramFrameSize
+        }
         quic.idleTimeout = configuration.idleTimeoutMilliseconds
         quic.initialMaxStreamsBidirectional = configuration.initialMaxStreamsBidirectional
         quic.initialMaxStreamsUnidirectional = configuration.initialMaxStreamsUnidirectional
@@ -367,6 +377,14 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
 
     private func handleInboundStream(_ connection: NWConnection) {
         connection.start(queue: queue)
+        // `NWConnectionGroup.newConnectionHandler` delivers every peer-initiated
+        // stream, including server-initiated unidirectional ones. Direction is
+        // encoded in the QUIC stream id (RFC 9000 §2.1: bit 0x2 = uni), so the
+        // uni keyframe path is split off before the control-header read.
+        if Self.isUnidirectionalStream(connection) {
+            handleInboundKeyframeStream(connection)
+            return
+        }
         Task { [weak self] in
             guard let self else { return }
             var registeredCore: SeQuicStreamCore?
@@ -394,6 +412,133 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
                 connection.cancel()
             }
         }
+    }
+
+    /// Whether a peer-initiated QUIC stream is unidirectional.
+    ///
+    /// Network.framework has a single `newConnectionHandler` for incoming
+    /// streams, so direction must be read from the protocol. The QUIC stream id
+    /// encodes it (RFC 9000 §2.1: bit 0x2 set = unidirectional); the negotiated
+    /// transport direction is the fallback when metadata is unavailable.
+    private static func isUnidirectionalStream(_ connection: NWConnection) -> Bool {
+        if let metadata = connection.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata {
+            return metadata.streamIdentifier & 0x2 != 0
+        }
+        if let options = connection.parameters.defaultProtocolStack.transportProtocol as? NWProtocolQUIC.Options {
+            return options.direction == .unidirectional
+        }
+        return false
+    }
+
+    /// Read one server-initiated `0x06` IDR keyframe stream and deliver the
+    /// completed payload to `observeDatagramFrames` subscribers — the exact
+    /// callback `DesktopSocket` already uses for datagram-reassembled frames,
+    /// so no desktop-side interface change is needed.
+    private func handleInboundKeyframeStream(_ connection: NWConnection) {
+        let token = currentGeneration()
+        Task { [weak self] in
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            defer { connection.cancel() }
+            do {
+                let keyframe = try await Self.readDesktopKeyframeStream(connection, timeout: .seconds(10))
+                guard self.currentGeneration() == token else { return }
+                self.deliverKeyframe(sequence: keyframe.sequence, payload: keyframe.payload)
+            } catch {
+                // A newer IDR aborts the older stream; the partial payload is
+                // discarded and the next keyframe carries the fresh picture.
+                HostLog.session.debug("se-wire IDR uni-stream ended early: \(String(describing: error), privacy: .public)")
+            }
+        }
+    }
+
+    /// Read `[0x06][seq: u32 BE][len: u32 BE][payload]` to completion.
+    ///
+    /// The 32 MiB length cap is enforced by `SeWire.decodeDesktopKeyframeHeader`
+    /// before any payload buffer is reserved.
+    nonisolated static func readDesktopKeyframeStream(
+        _ connection: NWConnection,
+        timeout: Duration
+    ) async throws -> (sequence: UInt32, payload: Data) {
+        try await withThrowingTaskGroup(of: (UInt32, Data).self) { group in
+            group.addTask {
+                var headerBytes = Data()
+                while headerBytes.count < SeWire.keyframeUniHeaderLength {
+                    guard let chunk = try await receiveChunk(
+                        connection,
+                        maximumLength: SeWire.keyframeUniHeaderLength - headerBytes.count
+                    ) else {
+                        throw TransportError.streamClosed
+                    }
+                    headerBytes.append(chunk)
+                }
+                let header = try SeWire.decodeDesktopKeyframeHeader(headerBytes)
+                var payload = Data()
+                payload.reserveCapacity(header.payloadLength)
+                payload.append(headerBytes.dropFirst(SeWire.keyframeUniHeaderLength))
+                while payload.count < header.payloadLength {
+                    guard let chunk = try await receiveChunk(
+                        connection,
+                        maximumLength: header.payloadLength - payload.count
+                    ) else {
+                        throw SeWire.KeyframeStreamError.incomplete(
+                            expected: header.payloadLength,
+                            received: payload.count
+                        )
+                    }
+                    payload.append(chunk)
+                }
+                return (header.sequence, payload)
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                throw TransportError.timeout("desktop keyframe")
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else {
+                throw TransportError.streamClosed
+            }
+            return first
+        }
+    }
+
+    /// Await one `receive` chunk of at most `maximumLength` bytes.
+    private nonisolated static func receiveChunk(
+        _ connection: NWConnection,
+        maximumLength: Int
+    ) async throws -> Data? {
+        try await withCheckedThrowingContinuation { continuation in
+            connection.receive(
+                minimumIncompleteLength: 1,
+                maximumLength: max(1, maximumLength)
+            ) { content, _, isComplete, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let content, !content.isEmpty {
+                    continuation.resume(returning: content)
+                } else if isComplete {
+                    continuation.resume(returning: nil)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    /// Deliver a completed IDR unless a newer one already completed.
+    private func deliverKeyframe(sequence: UInt32, payload: Data) {
+        let handlers: [@Sendable (Data) -> Void] = lock.withLock {
+            if let latest = latestKeyframeSequence,
+               !SeWireDatagramReassembler.isNewer(sequence, than: latest) {
+                return []
+            }
+            latestKeyframeSequence = sequence
+            lastInboundAt = .now
+            return Array(datagramHandlers.values)
+        }
+        for handler in handlers { handler(payload) }
     }
 
     private func register(_ core: SeQuicStreamCore) {

@@ -29,8 +29,7 @@ pub struct EncodedH264 {
 impl EncodedH264 {
     /// Packet payload for [`super::codec::H264Frame`]: SPS + PPS + sample.
     pub fn payload(&self) -> Vec<u8> {
-        let mut payload =
-            Vec::with_capacity(self.sps.len() + self.pps.len() + self.sample.len());
+        let mut payload = Vec::with_capacity(self.sps.len() + self.pps.len() + self.sample.len());
         payload.extend_from_slice(&self.sps);
         payload.extend_from_slice(&self.pps);
         payload.extend_from_slice(&self.sample);
@@ -133,6 +132,13 @@ pub fn can_encode(width: u32, height: u32) -> bool {
     even_dimension(width) > 0 && even_dimension(height) > 0
 }
 
+/// `DataRateLimits` steady-state byte budget: kbps -> bytes/second (÷8) with
+/// 25% headroom. The second array element is a one-second window.
+fn data_rate_limit_bytes(bitrate_kbps: u32) -> f64 {
+    let bytes_per_second = f64::from(bitrate_kbps.max(1)) * 125.0;
+    bytes_per_second * 1.25
+}
+
 pub struct H264Encoder {
     #[cfg(target_os = "macos")]
     inner: macos::Encoder,
@@ -142,12 +148,7 @@ pub struct H264Encoder {
 
 impl H264Encoder {
     /// Creates a session at the given capture size (cropped to even dimensions).
-    pub fn new(
-        width: u32,
-        height: u32,
-        bitrate_kbps: u32,
-        fps: u32,
-    ) -> Result<Self, H264Error> {
+    pub fn new(width: u32, height: u32, bitrate_kbps: u32, fps: u32) -> Result<Self, H264Error> {
         let width = even_dimension(width);
         let height = even_dimension(height);
         if width == 0 || height == 0 {
@@ -174,6 +175,20 @@ impl H264Encoder {
         (self.width, self.height)
     }
 
+    /// Updates the live session bitrate in kbps without recreating the socket
+    /// or the encoder. Returns `Unavailable` when no VideoToolbox session exists.
+    pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), H264Error> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.set_bitrate(bitrate_kbps)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = bitrate_kbps;
+            Err(H264Error::Unavailable)
+        }
+    }
+
     /// Encodes one frame. `force_keyframe` requests an IDR. Returns `None` when
     /// VideoToolbox dropped the frame (for example while it reconfigures).
     pub fn encode(
@@ -187,7 +202,8 @@ impl H264Encoder {
         }
         #[cfg(target_os = "macos")]
         {
-            self.inner.encode(image, self.width, self.height, force_keyframe)
+            self.inner
+                .encode(image, self.width, self.height, force_keyframe)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -250,7 +266,7 @@ mod macos {
     use super::{EncodedH264, H264Error};
     use image::RgbaImage;
     use objc2_core_foundation::{
-        CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, Type,
+        CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, Type,
     };
     use objc2_core_media::{
         kCMSampleAttachmentKey_NotSync, CMBlockBuffer, CMFormatDescription, CMSampleBuffer,
@@ -316,10 +332,16 @@ mod macos {
         static kVTCompressionPropertyKey_AllowFrameReordering: *const CFString;
         static kVTCompressionPropertyKey_ProfileLevel: *const CFString;
         static kVTCompressionPropertyKey_AverageBitRate: *const CFString;
+        /// CFArray of [bytes per second, seconds]; a hard rate ceiling for the
+        /// low-latency encoder. Present since macOS 10.8.
+        static kVTCompressionPropertyKey_DataRateLimits: *const CFString;
         static kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: *const CFString;
         static kVTCompressionPropertyKey_ExpectedFrameRate: *const CFString;
         /// Encoder-specification key (not a session property): hardware first.
         static kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: *const CFString;
+        /// Encoder-specification hint: drop the normal VBV/rate-control delay.
+        /// Absent on very old macOS, so it is only added when non-null.
+        static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: *const CFString;
         static kVTProfileLevel_H264_High_AutoLevel: *const CFString;
         static kVTProfileLevel_H264_Main_AutoLevel: *const CFString;
         static kVTEncodeFrameOptionKey_ForceKeyFrame: *const CFString;
@@ -336,9 +358,7 @@ mod macos {
             output_callback_ref_con: *mut c_void,
             compression_session_out: *mut VTCompressionSessionRef,
         ) -> OSStatus;
-        fn VTCompressionSessionPrepareToEncodeFrames(
-            session: VTCompressionSessionRef,
-        ) -> OSStatus;
+        fn VTCompressionSessionPrepareToEncodeFrames(session: VTCompressionSessionRef) -> OSStatus;
         fn VTSessionSetProperty(
             session: VTCompressionSessionRef,
             key: CFTypeRef,
@@ -402,6 +422,16 @@ mod macos {
         queue.push(sample_buffer);
     }
 
+    /// `[bytes_per_second * 1.25, 1.0]` as a CFArray of CFNumber, matching
+    /// Apple's documented `kVTCompressionPropertyKey_DataRateLimits` shape.
+    fn data_rate_limits(bitrate_kbps: u32) -> CFRetained<CFArray<CFNumber>> {
+        let limit = CFNumber::new_f64(super::data_rate_limit_bytes(bitrate_kbps));
+        let window = CFNumber::new_f64(1.0);
+        let limit_ref: &CFNumber = &limit;
+        let window_ref: &CFNumber = &window;
+        CFArray::from_objects(&[limit_ref, window_ref])
+    }
+
     pub(super) struct Encoder {
         session: VTCompressionSessionRef,
         ctx: Box<CallbackCtx>,
@@ -422,12 +452,18 @@ mod macos {
             });
             // Prefer hardware, but never require it: a NULL/empty specification
             // would also let VT pick the software encoder.
-            let spec_key: &CFString =
+            let hardware_key: &CFString =
                 unsafe { &*kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder };
-            let specification =
-                CFDictionary::from_slices(&[spec_key], &[CFBoolean::new(true)]);
-            let specification_ref =
-                CFRetained::as_ptr(&specification).as_ptr() as CFTypeRef;
+            let low_latency_key =
+                unsafe { kVTVideoEncoderSpecification_EnableLowLatencyRateControl };
+            let mut keys: Vec<&CFString> = vec![hardware_key];
+            let mut values: Vec<&CFBoolean> = vec![CFBoolean::new(true)];
+            if !low_latency_key.is_null() {
+                // Best-effort hint: older macOS/encoders may not know the key.
+                keys.push(unsafe { &*low_latency_key });
+                values.push(CFBoolean::new(true));
+            }
+            let specification = CFDictionary::from_slices(keys.as_slice(), values.as_slice());
             let mut session: VTCompressionSessionRef = ptr::null_mut();
             let status = unsafe {
                 VTCompressionSessionCreate(
@@ -435,7 +471,7 @@ mod macos {
                     width as i32,
                     height as i32,
                     K_CM_VIDEO_CODEC_TYPE_H264,
-                    specification_ref,
+                    CFRetained::as_ptr(&specification).as_ptr() as CFTypeRef,
                     ptr::null(),
                     ptr::null(),
                     Some(output_callback),
@@ -443,7 +479,28 @@ mod macos {
                     &mut session,
                 )
             };
-            drop(specification);
+            let status = if status != 0 && keys.len() > 1 {
+                // Some encoders on older macOS reject the low-latency hint.
+                // Retry with hardware acceleration only so streaming still works.
+                log::warn!("desktop_h264_low_latency_spec_unsupported status={status}");
+                let fallback = CFDictionary::from_slices(&keys[..1], &values[..1]);
+                unsafe {
+                    VTCompressionSessionCreate(
+                        ptr::null(),
+                        width as i32,
+                        height as i32,
+                        K_CM_VIDEO_CODEC_TYPE_H264,
+                        CFRetained::as_ptr(&fallback).as_ptr() as CFTypeRef,
+                        ptr::null(),
+                        ptr::null(),
+                        Some(output_callback),
+                        (&mut *ctx) as *mut CallbackCtx as *mut c_void,
+                        &mut session,
+                    )
+                }
+            } else {
+                status
+            };
             if status != 0 || session.is_null() {
                 return Err(H264Error::Rejected(format!(
                     "VTCompressionSessionCreate(status={status})"
@@ -493,15 +550,23 @@ mod macos {
                 CFRetained::as_ptr(&bitrate).as_ptr() as CFTypeRef,
                 "AverageBitRate",
             );
+            // Hard rate ceiling used by the low-latency rate controller. Best
+            // effort: older encoders may report an error but AverageBitRate
+            // still bounds the stream.
+            let limits = data_rate_limits(bitrate_kbps);
+            set(
+                unsafe { kVTCompressionPropertyKey_DataRateLimits },
+                CFRetained::as_ptr(&limits).as_ptr() as CFTypeRef,
+                "DataRateLimits",
+            );
             let fps = CFNumber::new_i32(self.fps.max(1) as i32);
             set(
                 unsafe { kVTCompressionPropertyKey_ExpectedFrameRate },
                 CFRetained::as_ptr(&fps).as_ptr() as CFTypeRef,
                 "ExpectedFrameRate",
             );
-            let interval = CFNumber::new_i32(
-                super::super::codec::H264_KEYFRAME_INTERVAL_SECONDS as i32,
-            );
+            let interval =
+                CFNumber::new_i32(super::super::codec::H264_KEYFRAME_INTERVAL_SECONDS as i32);
             set(
                 unsafe { kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration },
                 CFRetained::as_ptr(&interval).as_ptr() as CFTypeRef,
@@ -535,10 +600,9 @@ mod macos {
             }
             // Rate control and profile hints are best-effort. RealTime and
             // frame reordering are mandatory for a low-latency stream.
-            if let Some(fatal) = failures
-                .iter()
-                .find(|entry| entry.starts_with("RealTime") || entry.starts_with("AllowFrameReordering"))
-            {
+            if let Some(fatal) = failures.iter().find(|entry| {
+                entry.starts_with("RealTime") || entry.starts_with("AllowFrameReordering")
+            }) {
                 return Err(H264Error::Rejected(fatal.clone()));
             }
             if !failures.is_empty() {
@@ -556,6 +620,40 @@ mod macos {
             Ok(())
         }
 
+        /// Applies a new target bitrate to an already-created session. Older
+        /// encoders that reject live changes return `Rejected` so the stream
+        /// logs the boundary and keeps the previous rate.
+        pub(super) fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), H264Error> {
+            if self.session.is_null() {
+                return Err(H264Error::Rejected("session_closed".into()));
+            }
+            let bitrate = CFNumber::new_i32((bitrate_kbps.max(1) * 1000) as i32);
+            let status = unsafe {
+                VTSessionSetProperty(
+                    self.session,
+                    kVTCompressionPropertyKey_AverageBitRate as CFTypeRef,
+                    CFRetained::as_ptr(&bitrate).as_ptr() as CFTypeRef,
+                )
+            };
+            if status != 0 {
+                return Err(H264Error::Rejected(format!("set_bitrate(status={status})")));
+            }
+            // Refresh the hard ceiling alongside AverageBitRate. The bitrate
+            // already applied if this fails, so it is a best-effort refinement.
+            let limits = data_rate_limits(bitrate_kbps);
+            let status = unsafe {
+                VTSessionSetProperty(
+                    self.session,
+                    kVTCompressionPropertyKey_DataRateLimits as CFTypeRef,
+                    CFRetained::as_ptr(&limits).as_ptr() as CFTypeRef,
+                )
+            };
+            if status != 0 {
+                log::warn!("desktop_h264_data_rate_limits_failed status={status}");
+            }
+            Ok(())
+        }
+
         pub(super) fn encode(
             &mut self,
             image: &RgbaImage,
@@ -564,10 +662,7 @@ mod macos {
             force_keyframe: bool,
         ) -> Result<Option<EncodedH264>, H264Error> {
             let pixel_buffer = copy_to_pixel_buffer(image, width, height)?;
-            let pts = CMTime::seconds(
-                self.frame_index * 1_000 / i64::from(self.fps.max(1)),
-                1_000,
-            );
+            let pts = CMTime::seconds(self.frame_index * 1_000 / i64::from(self.fps.max(1)), 1_000);
             let duration = CMTime::seconds(1_000 / i64::from(self.fps.max(1)), 1_000);
             self.frame_index = self.frame_index.wrapping_add(1);
 
@@ -576,11 +671,9 @@ mod macos {
             } else {
                 None
             };
-            let frame_properties_ref = frame_properties
-                .as_ref()
-                .map_or(ptr::null(), |dict| {
-                    CFRetained::as_ptr(dict).as_ptr() as CFTypeRef
-                });
+            let frame_properties_ref = frame_properties.as_ref().map_or(ptr::null(), |dict| {
+                CFRetained::as_ptr(dict).as_ptr() as CFTypeRef
+            });
             let mut info_flags = 0u32;
             let status = unsafe {
                 VTCompressionSessionEncodeFrame(
@@ -699,7 +792,9 @@ mod macos {
         }
         let buffer = PixelBuffer(raw);
         let pixel_buffer: &CVPixelBuffer = unsafe { &*raw };
-        let lock = unsafe { objc2_core_video::CVPixelBufferLockBaseAddress(pixel_buffer, CVPixelBufferLockFlags(0)) };
+        let lock = unsafe {
+            objc2_core_video::CVPixelBufferLockBaseAddress(pixel_buffer, CVPixelBufferLockFlags(0))
+        };
         if lock != 0 {
             return Err(H264Error::Rejected(format!(
                 "CVPixelBufferLockBaseAddress(status={lock})"
@@ -723,7 +818,12 @@ mod macos {
                 height as usize,
             )
         };
-        let unlock = unsafe { objc2_core_video::CVPixelBufferUnlockBaseAddress(pixel_buffer, CVPixelBufferLockFlags(0)) };
+        let unlock = unsafe {
+            objc2_core_video::CVPixelBufferUnlockBaseAddress(
+                pixel_buffer,
+                CVPixelBufferLockFlags(0),
+            )
+        };
         if unlock != 0 && copy_result.is_ok() {
             return Err(H264Error::Rejected(format!(
                 "CVPixelBufferUnlockBaseAddress(status={unlock})"
@@ -878,8 +978,7 @@ mod macos {
 
     /// Cheap session lifecycle check used by `available()` and tests.
     pub(super) fn probe() -> Result<(), String> {
-        let encoder =
-            Encoder::new(320, 240, 1_000, 30).map_err(|error| error.reason())?;
+        let encoder = Encoder::new(320, 240, 1_000, 30).map_err(|error| error.reason())?;
         drop(encoder);
         Ok(())
     }
@@ -984,9 +1083,8 @@ mod tests {
             let mut offset = 0usize;
             while offset < encoded.sample.len() {
                 assert!(encoded.sample.len() - offset >= 4, "truncated NAL length");
-                let len = u32::from_be_bytes(
-                    encoded.sample[offset..offset + 4].try_into().unwrap(),
-                ) as usize;
+                let len = u32::from_be_bytes(encoded.sample[offset..offset + 4].try_into().unwrap())
+                    as usize;
                 assert!(len > 0, "empty NAL");
                 offset += 4 + len;
                 assert!(offset <= encoded.sample.len(), "NAL length overflow");
@@ -1084,5 +1182,37 @@ mod tests {
             .unwrap();
         assert!(forced.keyframe, "forced keyframe must be an IDR");
         assert!(!forced.sps.is_empty() && !forced.pps.is_empty());
+    }
+
+    /// A live session must accept a new bitrate and keep encoding afterwards.
+    #[test]
+    fn live_encoder_accepts_a_new_bitrate() {
+        let _guard = lock_test_encoder();
+        if !available() {
+            eprintln!("skipping: VideoToolbox unavailable on this host");
+            return;
+        }
+        let mut encoder = H264Encoder::new(640, 360, 4_000, 30).expect("create encoder");
+        encoder.set_bitrate(2_000).expect("live bitrate update");
+        let encoded = encoder
+            .encode(&synthetic(640, 360, 1), true)
+            .unwrap()
+            .unwrap();
+        assert!(encoded.keyframe);
+        assert!(!encoded.sample.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pure_tests {
+    use super::*;
+
+    #[test]
+    fn data_rate_limit_applies_25_percent_headroom() {
+        // 4000 kbps = 500_000 B/s; * 1.25 = 625_000 B/s.
+        assert!((data_rate_limit_bytes(4_000) - 625_000.0).abs() < f64::EPSILON);
+        assert!((data_rate_limit_bytes(1) - 156.25).abs() < f64::EPSILON);
+        // Zero is treated as the minimum 1 kbps, never a zero-byte budget.
+        assert!((data_rate_limit_bytes(0) - 156.25).abs() < f64::EPSILON);
     }
 }

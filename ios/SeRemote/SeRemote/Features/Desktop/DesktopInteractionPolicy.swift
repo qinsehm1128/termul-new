@@ -4,14 +4,18 @@ import CoreGraphics
 /// Local-only viewport. The host's pixel size / Retina scale / desktop origin do
 /// not enter normalized input coordinates: the selected display ID is the space.
 struct DesktopLocalViewport: Equatable {
+    var contentMode: DesktopCanvasContentMode = .fit
     var zoom: CGFloat = 1
     var pan: CGSize = .zero
+
+    /// Double-tapping with two fingers toggles between these zoom levels.
+    static let quickZoomToggle: CGFloat = 2.2
 
     func imageRect(in bounds: CGRect, imageSize: CGSize) -> CGRect {
         guard bounds.width > 0, bounds.height > 0,
               imageSize.width > 0, imageSize.height > 0 else { return .zero }
-        let fit = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
-        let size = CGSize(width: imageSize.width * fit * zoom, height: imageSize.height * fit * zoom)
+        let scale = contentMode.scale(for: bounds.size, imageSize: imageSize) * zoom
+        let size = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
         return CGRect(x: bounds.midX - size.width / 2 + pan.width,
                       y: bounds.midY - size.height / 2 + pan.height,
                       width: size.width, height: size.height)
@@ -57,6 +61,62 @@ struct DesktopLocalViewport: Equatable {
         pan.height = anchor.y - bounds.midY - (anchor.y - before.midY) * ratio
         constrain(in: bounds, imageSize: imageSize)
     }
+
+    /// Two-finger double-tap: toggles between 1x and `quickZoomToggle`, anchored at the tap.
+    @discardableResult
+    mutating func toggleQuickZoom(around anchor: CGPoint, in bounds: CGRect, imageSize: CGSize) -> CGFloat {
+        let target: CGFloat = zoom > 1.01 ? 1 : Self.quickZoomToggle
+        magnify(by: target / max(0.0001, zoom), around: anchor, in: bounds, imageSize: imageSize)
+        // `x * (y / x)` is not exactly `y` in floating point; land on the exact level.
+        if abs(zoom - target) < 0.001 { zoom = target }
+        return zoom
+    }
+}
+
+/// Fit (letterbox) vs Fill (crop to fill, 裁剪铺满) for the desktop canvas.
+nonisolated enum DesktopCanvasContentMode: String, CaseIterable, Identifiable, Sendable {
+    case fit
+    case fill
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .fit: String(localized: "适配")
+        case .fill: String(localized: "铺满")
+        }
+    }
+
+    var accessibilityLabel: String {
+        switch self {
+        case .fit: String(localized: "适应屏幕，保持完整画面")
+        case .fill: String(localized: "铺满屏幕，裁剪边缘")
+        }
+    }
+
+    /// Scale factor applied to the image so it fits inside or covers the bounds.
+    func scale(for bounds: CGSize, imageSize: CGSize) -> CGFloat {
+        guard bounds.width > 0, bounds.height > 0,
+              imageSize.width > 0, imageSize.height > 0 else { return 1 }
+        let horizontal = bounds.width / imageSize.width
+        let vertical = bounds.height / imageSize.height
+        switch self {
+        case .fit: return min(horizontal, vertical)
+        case .fill: return max(horizontal, vertical)
+        }
+    }
+
+    /// The fraction of the image that remains visible (0...1). Fill crops the
+    /// overflowing axis; Fit always shows everything.
+    func visibleFraction(for bounds: CGSize, imageSize: CGSize) -> CGSize {
+        guard bounds.width > 0, bounds.height > 0,
+              imageSize.width > 0, imageSize.height > 0 else { return .zero }
+        let factor = scale(for: bounds, imageSize: imageSize)
+        return CGSize(width: min(1, bounds.width / (imageSize.width * factor)),
+                      height: min(1, bounds.height / (imageSize.height * factor)))
+    }
+
+    var toggled: DesktopCanvasContentMode { self == .fit ? .fill : .fit }
 }
 
 enum DesktopKeyboardPolicy {
@@ -123,5 +183,53 @@ enum DesktopInteractionPolicy {
         guard renderedSize.width > 0, renderedSize.height > 0 else { return pointer }
         return CGPoint(x: min(1, max(0, pointer.x + delta.width / renderedSize.width)),
                        y: min(1, max(0, pointer.y + delta.height / renderedSize.height)))
+    }
+}
+
+/// Landscape auto-fullscreen policy. The user's explicit "Exit Fullscreen" in
+/// the current orientation parks the automation until they leave landscape.
+nonisolated struct DesktopFullscreenAutomationState: Equatable, Sendable {
+    private(set) var optedOutForLandscape = false
+
+    /// Returns true when fullscreen should be entered.
+    mutating func evaluate(isLandscape: Bool, isFullscreen: Bool, userExitedFullscreen: Bool) -> Bool {
+        if !isLandscape {
+            // Rotating back to portrait clears the opt-out for the next landscape visit.
+            optedOutForLandscape = false
+            return false
+        }
+        if isFullscreen { return false }
+        if userExitedFullscreen {
+            optedOutForLandscape = true
+            return false
+        }
+        return !optedOutForLandscape
+    }
+}
+
+/// Magnetic floating ball: snaps to the nearest horizontal edge when released
+/// and stays inside the vertical safe band. Pure math for unit testing.
+nonisolated enum DesktopFloatingBallLayout {
+    static let diameter: CGFloat = 44
+    static let edgeInset: CGFloat = 6
+    static let expandedEdgeInset: CGFloat = 10
+
+    /// Snaps the center to the left or right edge and clamps it vertically.
+    static func snappedCenter(for proposed: CGPoint, in size: CGSize, inset: CGFloat = edgeInset) -> CGPoint {
+        guard size.width > 0, size.height > 0 else { return proposed }
+        let radius = diameter / 2
+        let leftX = inset + radius
+        let rightX = max(leftX, size.width - inset - radius)
+        let x = proposed.x.isFinite ? (proposed.x - leftX < rightX - proposed.x ? leftX : rightX) : rightX
+        let minY = radius + inset
+        let maxY = max(minY, size.height - radius - inset)
+        let y = proposed.y.isFinite ? min(maxY, max(minY, proposed.y)) : size.height / 2
+        return CGPoint(x: x, y: y)
+    }
+
+    /// Which edge a snapped center sits on; ties resolve to trailing.
+    static func isTrailing(_ center: CGPoint, in size: CGSize) -> Bool {
+        guard size.width > 0 else { return true }
+        return center.x >= size.width / 2
     }
 }

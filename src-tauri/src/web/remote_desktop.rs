@@ -19,7 +19,7 @@ use axum::{
     Json,
 };
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
@@ -55,6 +55,30 @@ thread_local! {
 #[cfg(test)]
 fn set_test_capture(capture: TestCapture) {
     TEST_CAPTURE.with(|slot| *slot.borrow_mut() = Some(capture));
+}
+
+/// Test-only clipboard override, mirroring the capture hook. The run loop is
+/// driven by the current-thread test runtime, so a thread-local is enough.
+#[cfg(test)]
+type TestClipboard = Box<dyn screen::Clipboard>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLIPBOARD: std::cell::RefCell<Option<TestClipboard>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_test_clipboard(clipboard: TestClipboard) {
+    TEST_CLIPBOARD.with(|slot| *slot.borrow_mut() = Some(clipboard));
+}
+
+fn clipboard_backend() -> Arc<dyn screen::Clipboard> {
+    #[cfg(test)]
+    if let Some(clipboard) = TEST_CLIPBOARD.with(|slot| slot.borrow_mut().take()) {
+        return Arc::from(clipboard);
+    }
+    Arc::new(screen::SystemClipboard)
 }
 
 /// Starts a capture session, honoring the test-only fake capture if installed.
@@ -320,7 +344,7 @@ pub async fn stream(
         |Extension(r)| r,
     );
     let service = service.map_or_else(DesktopService::global, |Extension(s)| s);
-    ws.max_message_size(64 * 1024)
+    ws.max_message_size(screen::MAX_CLIPBOARD_BYTES + 16 * 1024)
         .on_upgrade(move |socket| async move {
             let ticket = match &principal {
                 Some(p) => registry.admit_device(UpgradedConnectionKind::Desktop, p.device_id()),
@@ -405,6 +429,24 @@ enum ClientMessage {
     Text {
         text: String,
     },
+    ClipboardSet {
+        text: String,
+    },
+    ClipboardGet,
+    Reconfigure {
+        fps: Option<u32>,
+        #[serde(rename = "maxWidth")]
+        max_width: Option<u32>,
+        bitrate: Option<u32>,
+        quality: Option<u32>,
+    },
+}
+
+/// Server-initiated text messages that are not tied to a request id.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ServerMessage {
+    ClipboardSync { text: String },
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -421,6 +463,8 @@ impl ClientMessage {
                 | Self::Scroll { .. }
                 | Self::Key { .. }
                 | Self::Text { .. }
+                | Self::ClipboardSet { .. }
+                | Self::ClipboardGet
         )
     }
 }
@@ -429,8 +473,6 @@ struct LiveStream {
     session: StreamSession,
     receiver: StreamReceiver,
     display: String,
-    fps: u32,
-    codec: StreamCodec,
 }
 impl Drop for LiveStream {
     fn drop(&mut self) {
@@ -548,6 +590,31 @@ fn recheck_controller(
     true
 }
 
+/// Rebinds the live input controller to a different display without revoking
+/// control: queued input for the previous display is discarded and the cached
+/// topology is refreshed, while the controller token/generation stay valid.
+fn rebind_controller(input: &mut Option<InputController>, display: &str) {
+    let Some(controller) = input.as_ref() else {
+        return;
+    };
+    controller.flush_pending();
+    if let Err(error) = controller.refresh_displays() {
+        log::debug!(
+            "operation=desktop_display_rebind_failed display={display} stable_code={}",
+            error.code()
+        );
+    }
+}
+
+fn send_clipboard_sync(tx: &mpsc::Sender<Message>, text: &str) -> bool {
+    match serde_json::to_value(ServerMessage::ClipboardSync {
+        text: text.to_owned(),
+    }) {
+        Ok(value) => send_json(tx, value),
+        Err(_) => false,
+    }
+}
+
 async fn run(
     socket: WebSocket,
     authority: Arc<RemoteAccessAuthority>,
@@ -622,6 +689,12 @@ async fn run_with_input(
     pump.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
     heartbeat.tick().await;
+    let clipboard = clipboard_backend();
+    let mut clipboard_active = false;
+    let mut last_clipboard: Option<u64> = None;
+    let mut clipboard_tick = tokio::time::interval(Duration::from_secs(1));
+    clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    clipboard_tick.tick().await;
     let auth_deadline = tokio::time::sleep(Duration::from_secs(10));
     tokio::pin!(auth_deadline);
     let mut close = DesktopClose::normal();
@@ -648,7 +721,12 @@ async fn run_with_input(
                     if !recheck_controller(&tx,&authority,p,&mut input,&mut control_active,&service,id) { break; }
                     let enabled = service.control_enabled();
                     if last_control && !enabled { close=DesktopClose::failure(AccessFailure::new("CONTROL_DISABLED","screen.control")); break; }
-                    if !enabled { input = None; control_active = false; }
+                    if !enabled {
+                        input = None;
+                        control_active = false;
+                        clipboard_active = false;
+                        last_clipboard = None;
+                    }
                     if enabled != last_control {
                         last_control = enabled;
                         if !send_json(&tx,json!({"type":"control_state","enabled":enabled,"active":input.is_some()})) {break}
@@ -661,6 +739,50 @@ async fn run_with_input(
                         Ok(StreamEvent::Error(e)) => { send_error(&tx,e.code()); stop_stream(&mut stream,&service,id,&principal,"CAPTURE_FAILED"); }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => { stop_stream(&mut stream,&service,id,&principal,"OK"); }
                         Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+            }
+            _ = clipboard_tick.tick() => {
+                if !clipboard_active { continue; }
+                let Some(p) = &principal else {
+                    clipboard_active = false;
+                    continue;
+                };
+                if !service.control_enabled()
+                    || authority.require_scope(p, "screen.control").is_err()
+                {
+                    clipboard_active = false;
+                    last_clipboard = None;
+                    continue;
+                }
+                match clipboard.read_text() {
+                    Ok(text) if screen::clipboard_payload_within_limit(&text) => {
+                        let fingerprint = screen::clipboard_fingerprint(&text);
+                        if last_clipboard != Some(fingerprint) {
+                            last_clipboard = Some(fingerprint);
+                            log::debug!(
+                                "desktop_clipboard_sync device_id={} bytes={}",
+                                p.device_id(),
+                                text.len()
+                            );
+                            if !send_clipboard_sync(&tx, &text) { break; }
+                        }
+                    }
+                    Ok(_) => {
+                        // Oversized host clipboard: never forward it.
+                        log::debug!(
+                            "desktop_clipboard_skipped device_id={} stable_code=TOO_LARGE",
+                            p.device_id()
+                        );
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "desktop_clipboard_read_failed device_id={} stable_code={}",
+                            p.device_id(),
+                            error.code()
+                        );
+                        // Stop polling until the client explicitly re-enables.
+                        clipboard_active = false;
                     }
                 }
             }
@@ -710,6 +832,8 @@ async fn run_with_input(
                             Ok(displays) if !displays.iter().any(|d|d.id==display) => Err("DISPLAY_NOT_FOUND"),
                             Ok(displays) => {
                                 drop_controller(&mut input,&mut control_active,&service,id);
+                                clipboard_active=false;
+                                last_clipboard=None;
                                 stop_stream(&mut stream,&service,id,&principal,"OK");
                                 match start_session(StreamConfig {
                                     display:display.clone(),
@@ -737,7 +861,7 @@ async fn run_with_input(
                                                 p.device_id(),requested_codec.as_str(),codec.as_str()
                                             );
                                         }
-                                        stream=Some(LiveStream{session,receiver,display:display.clone(),fps,codec});
+                                        stream=Some(LiveStream{session,receiver,display:display.clone()});
                                         if !send_json(&tx,json!({"type":"meta","displays":displays,"display":display,"fps":fps,"codec":codec.as_str()})) {break}
                                         if !send_json(&tx,json!({"type":"control_state","enabled":service.control_enabled(),"active":false})) {break}
                                         Ok(())
@@ -753,16 +877,97 @@ async fn run_with_input(
                                 match live.session.switch_display(display.clone()) {
                                     Err(e) => Err(e.code()),
                                     Ok(()) => {
-                                        drop_controller(&mut input,&mut control_active,&service,id);
+                                        // Preserve active control: flush input queued
+                                        // for the old display and rebind the cached
+                                        // topology instead of dropping the controller.
+                                        rebind_controller(&mut input,&display);
                                         live.display=display.clone();
                                         service.set_viewer_display(id,display.clone());
-                                        if !send_json(&tx,json!({"type":"control_state","enabled":service.control_enabled() && authority.require_scope(p,"screen.control").is_ok(),"active":false})){break}
-                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":display,"fps":live.fps,"codec":live.codec.as_str()})){break}
+                                        let settings=live.session.settings();
+                                        if !send_json(&tx,json!({"type":"control_state","enabled":service.control_enabled() && authority.require_scope(p,"screen.control").is_ok(),"active":control_active && input.is_some()})){break}
+                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":display,"fps":settings.fps,"codec":live.session.codec().as_str(),"bitrate":settings.bitrate_kbps,"maxWidth":settings.max_width})){break}
                                         Ok(())
                                     }
                                 }
                             }
                             _=>Err("DISPLAY_NOT_FOUND"),
+                        }
+                    }
+                    ClientMessage::Reconfigure{fps,max_width,bitrate,quality} => {
+                        match &stream {
+                            None => Err("INVALID_REQUEST"),
+                            Some(live) => match live.session.reconfigure(fps,max_width,bitrate,quality) {
+                                Err(e) => Err(e.code()),
+                                Ok(settings) => match screen::list_displays_async().await {
+                                    Err(e) => Err(e.code()),
+                                    Ok(displays) => {
+                                        log::info!(
+                                            "desktop_stream_reconfigure device_id={} display={} stable_code=OK fps={} max_width={} bitrate_kbps={} quality={}",
+                                            p.device_id(),live.display,settings.fps,settings.max_width,settings.bitrate_kbps,settings.quality
+                                        );
+                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":live.display,"fps":settings.fps,"codec":live.session.codec().as_str(),"bitrate":settings.bitrate_kbps,"maxWidth":settings.max_width})){break}
+                                        Ok(())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ClientMessage::ClipboardSet{text} => {
+                        if !screen::clipboard_payload_within_limit(&text) {
+                            log::warn!(
+                                "desktop_clipboard_set device_id={} bytes={} stable_code=TOO_LARGE",
+                                p.device_id(),text.len()
+                            );
+                            Err("INVALID_REQUEST")
+                        } else {
+                            match clipboard.write_text(&text) {
+                                Ok(()) => {
+                                    clipboard_active=true;
+                                    // Suppress the echo the next poll would see.
+                                    last_clipboard=Some(screen::clipboard_fingerprint(&text));
+                                    log::info!(
+                                        "desktop_clipboard_set device_id={} bytes={} stable_code=OK",
+                                        p.device_id(),text.len()
+                                    );
+                                    Ok(())
+                                }
+                                Err(error) => {
+                                    log::warn!(
+                                        "desktop_clipboard_set device_id={} bytes={} stable_code={}",
+                                        p.device_id(),text.len(),error.code()
+                                    );
+                                    Err(error.code())
+                                }
+                            }
+                        }
+                    }
+                    ClientMessage::ClipboardGet => {
+                        clipboard_active=true;
+                        match clipboard.read_text() {
+                            Ok(text) if screen::clipboard_payload_within_limit(&text) => {
+                                last_clipboard=Some(screen::clipboard_fingerprint(&text));
+                                log::info!(
+                                    "desktop_clipboard_get device_id={} bytes={} stable_code=OK",
+                                    p.device_id(),text.len()
+                                );
+                                if !send_clipboard_sync(&tx,&text) {break}
+                                Ok(())
+                            }
+                            Ok(_) => {
+                                log::warn!(
+                                    "desktop_clipboard_get device_id={} stable_code=TOO_LARGE",
+                                    p.device_id()
+                                );
+                                Err("INVALID_REQUEST")
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    "desktop_clipboard_get device_id={} stable_code={}",
+                                    p.device_id(),error.code()
+                                );
+                                clipboard_active=false;
+                                Err(error.code())
+                            }
                         }
                     }
                     ClientMessage::Keyframe => { if let Some(live)=&stream {live.session.request_keyframe();Ok(())} else {Err("INVALID_REQUEST")} }
@@ -771,6 +976,7 @@ async fn run_with_input(
                         let result=inject(msg,&stream,&mut input,&authority,p);
                         if result.is_ok() && !control_active {
                             control_active=true;
+                            clipboard_active=true;
                             service.controller_active(id);
                             if !send_json(&tx,json!({"type":"control_state","enabled":true,"active":true})){break}
                         }
@@ -906,6 +1112,10 @@ mod tests {
             r#"{"type":"scroll","display":"1","dx":0,"dy":20}"#,
             r#"{"type":"key","code":"KeyA","down":true,"modifiers":{"shift":true}}"#,
             r#"{"type":"text","text":"hello"}"#,
+            r#"{"type":"clipboard_set","text":"hello"}"#,
+            r#"{"type":"clipboard_get"}"#,
+            r#"{"type":"reconfigure","fps":30,"maxWidth":1920,"bitrate":4000,"quality":80}"#,
+            r#"{"type":"reconfigure"}"#,
             r#"{"id":"1","type":"authenticate","payload":{"token":"secret"}}"#,
         ] {
             assert!(
@@ -913,6 +1123,20 @@ mod tests {
                 "{text}"
             );
         }
+        // `maxWidth` is camelCase on the wire; snake_case is rejected.
+        assert!(serde_json::from_str::<ClientMessage>(
+            r#"{"type":"reconfigure","max_width":1920}"#
+        )
+        .is_err());
+        // Reconfigure fields are optional but typed.
+        assert!(serde_json::from_str::<ClientMessage>(
+            r#"{"type":"reconfigure","fps":-1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ClientMessage>(
+            r#"{"type":"clipboard_set","text":42}"#
+        )
+        .is_err());
         assert!(serde_json::from_str::<ClientMessage>(
             r#"{"type":"start","display":"1","token":"bad"}"#
         )
