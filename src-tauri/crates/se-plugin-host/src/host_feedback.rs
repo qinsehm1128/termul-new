@@ -303,6 +303,8 @@ impl FeedbackHost {
             message: request.message,
             actions: request.actions,
             ttl_ms: request.ttl_ms,
+            os_notify: request.os_notify,
+            target: request.target,
         };
         if let Some(i) = existing {
             candidate.notifications[i] = record;
@@ -778,6 +780,38 @@ mod tests {
         assert_eq!(record.plugin_name, m.name);
         assert_eq!(record.generation, GEN);
         assert!(host.snapshot(2100).notifications.is_empty());
+    }
+
+    #[test]
+    fn notification_upsert_preserves_os_notify_and_target() {
+        let mut host = FeedbackHost::new(BOOT.into());
+        let m = manifest("sample.feedback");
+        host.begin(&m.id, GEN).unwrap();
+        host.activate(&m.id, GEN).unwrap();
+        let mut payload = notification("n1");
+        payload["osNotify"] = json!(true);
+        payload["target"] = json!({"viewId":"qin-board","sessionId":"s1","eventKind":"turn_done"});
+        host.apply(
+            &m,
+            GEN,
+            None,
+            "se.host.feedback",
+            "notification.upsert",
+            &payload,
+            100,
+        )
+        .unwrap();
+        let record = host
+            .snapshot(100)
+            .notifications
+            .into_iter()
+            .find(|n| n.id == "n1")
+            .unwrap();
+        assert!(record.os_notify);
+        let target = record.target.unwrap();
+        assert_eq!(target.view_id.as_deref(), Some("qin-board"));
+        assert_eq!(target.session_id.as_deref(), Some("s1"));
+        assert_eq!(target.event_kind, Some(NotificationEventKind::TurnDone));
     }
 
     #[test]

@@ -8,6 +8,8 @@ import { X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
+import { logFrontendError } from '@/lib/log-api'
+import { sendDesktopNotification } from '@/lib/tauri-notification-api'
 import { cn } from '@/lib/utils'
 import { usePluginsStore } from '@/stores/plugins-store'
 import { usePluginHostUiStore } from './host-ui-store'
@@ -211,16 +213,24 @@ export function PluginFeedback(): null {
   const plugins = usePluginsStore((state) => state.plugins)
   const bootId = usePluginsStore((state) => state.bootId)
   const shown = useRef(new Set<string>())
+  /**
+   * Last OS-notified revision per `${pluginId}:${generation}:${id}`. Resyncs,
+   * re-renders and unchanged upserts must never duplicate an OS notification.
+   */
+  const osNotifications = useRef(new Map<string, number>())
 
   useEffect(() => {
     const next = new Set<string>()
-    const records: Feedback[] =
-      connected && snapshot?.bootId === bootId
-        ? [
-            ...snapshot.notifications.map((record): Feedback => ({ kind: 'notification', record })),
-            ...snapshot.progress.map((record): Feedback => ({ kind: 'progress', record }))
-          ]
-        : []
+    const liveOsKeys = new Set<string>()
+    const currentSnapshot = connected && snapshot?.bootId === bootId ? snapshot : null
+    const records: Feedback[] = currentSnapshot
+      ? [
+          ...currentSnapshot.notifications.map(
+            (record): Feedback => ({ kind: 'notification', record })
+          ),
+          ...currentSnapshot.progress.map((record): Feedback => ({ kind: 'progress', record }))
+        ]
+      : []
     for (const feedback of records) {
       if (
         !plugins.some(
@@ -243,9 +253,31 @@ export function PluginFeedback(): null {
             : Math.max(0, feedback.record.expiresAt - Date.now()),
         dismissible: false
       })
+      if (feedback.kind !== 'notification' || feedback.record.osNotify !== true) continue
+      const { pluginId, generation, id: recordId, revision, target } = feedback.record
+      const key = `${pluginId}:${generation}:${recordId}`
+      liveOsKeys.add(key)
+      if (osNotifications.current.get(key) === revision) continue
+      osNotifications.current.set(key, revision)
+      void sendDesktopNotification(
+        feedback.record.title,
+        feedback.record.message ?? feedback.record.pluginName
+      )
+      // Boundary metadata only: never log the notification title or message body.
+      void logFrontendError({
+        level: 'warn',
+        source: 'plugin-os-notify',
+        message: `pluginId=${pluginId} id=${recordId} revision=${revision} eventKind=${target?.eventKind ?? 'none'}`
+      })
     }
     for (const id of shown.current) if (!next.has(id)) toast.dismiss(id)
     shown.current = next
+    // Drop dispatch memory when the host reboots or the record disappears so a
+    // later re-announcement (new boot or new record) can notify again.
+    if (!currentSnapshot) osNotifications.current.clear()
+    else
+      for (const key of osNotifications.current.keys())
+        if (!liveOsKeys.has(key)) osNotifications.current.delete(key)
   }, [snapshot, connected, plugins, bootId])
 
   useEffect(

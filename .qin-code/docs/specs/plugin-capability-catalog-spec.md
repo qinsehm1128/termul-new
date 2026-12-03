@@ -29,13 +29,13 @@ artifact: {"work_id":null,"created_by_session":"session_lizard_1794024668506_6ff
 
 ### 统计
 
-本表按 `src-tauri/src/lib.rs` 的 `generate_handler!` 逐条核对（2026-11-07 宿主 MCP、SSH 命令黑名单及独立记忆入口退役同步后用脚本比对）：后端共 360 个命令，全部已分类。合并为同一 op 的命令按各自原有分类计入，重复登记的只计一次。
+本表按 `src-tauri/src/lib.rs` 的 `generate_handler!` 逐条核对（2026-12-03 同步插件悬浮窗 `se.window` 4 条命令后用脚本比对）：后端共 364 个命令，全部已分类。合并为同一 op 的命令按各自原有分类计入，重复登记的只计一次。
 
 | 来源 | 总数 | OPEN | OPEN-REDACTED | SECRET-EXCLUDED | INTERNAL |
 |---|---|---|---|---|---|
-| 后端 Tauri 命令 | 360 | 322 | 12 | 9 | 17 |
+| 后端 Tauri 命令 | 364 | 326 | 12 | 9 | 17 |
 | 前端独有能力（无 Rust 命令） | 39 | 39 | 0 | 0 | 0 |
-| **合计** | **399** | **361** | **12** | **9** | **17** |
+| **合计** | **403** | **365** | **12** | **9** | **17** |
 
 各部分的范围：
 - A：Agent、会话、对话、记忆、Skills、定时任务、AI 渠道、MCP、远程访问、插件；
@@ -47,7 +47,7 @@ artifact: {"work_id":null,"created_by_session":"session_lizard_1794024668506_6ff
 ### 事件订阅
 
 插件通过统一订阅入口接收事件：
-- A：30 个，包括 `acp:*`、对话生命周期、记忆索引进度、Skills 进度、插件状态、OAuth 完成；
+- A：31 个，包括 `acp:*`、对话生命周期、记忆索引进度、Skills 进度、插件状态、`plugin:focus-main`、OAuth 完成；
 - B：20 个，包括终端输出/退出/cwd/git 状态、搜索流、文件监听、SSH 与 SFTP 进度、clone 进度；
 - C：前端事件 6 类，即 `project.changed`、`project.active.changed`、`settings.changed`、`theme.changed`、`shortcuts.changed`、`layout.changed`。
 
@@ -104,6 +104,10 @@ Conventions: `confirm=none` (read or harmless), `grant` (install-time grant is e
 | se.plugins.getHostUi | plugin_get_host_ui `plugin_commands.rs:178`; GET /plugins/host-ui (`web/plugins_api.rs`) | R | pluginSelf | none | OPEN | in parsed get request; out `HostUiSnapshot` |
 | se.plugins.dismissHostUi | plugin_dismiss_host_ui `plugin_commands.rs:209`; POST /plugins/host-ui/dismiss (`web/plugins_api.rs`) | W | pluginSelf | none | OPEN | in parsed dismiss request; out `HostUiDismissResult` |
 | se.plugins.executeContribution | plugin_execute_contribution `plugin_commands.rs:215`; POST /plugins/contribution (`web/plugins_api.rs`) | W | pluginSelf | grant | OPEN | in execute-contribution request (menu/command contribution); out `CommandReply` |
+| se.plugins.windowOpenFloating | plugin_window_open_floating `plugin_commands.rs` | W | pluginSelf | grant | OPEN | in `{pluginId, viewId, generation, id?, entry?, width?, height?, transparent?, alwaysOnTop?, clickThrough?}`; out `{opened, label, id, width, height}`; desktop-only (non-Tauri returns `PLUGIN_NOT_SUPPORTED`); single host-wide floating window (`plugin-floating`), auto-closed on plugin disable/reload/uninstall |
+| se.plugins.windowCloseFloating | plugin_window_close_floating `plugin_commands.rs` | W | pluginSelf | none | OPEN | in `{pluginId, id?}`; out `{closed}`; desktop-only; closes the active floating plugin window when owned by `pluginId` or invoked by `main` |
+| se.plugins.windowFocusMain | plugin_window_focus_main `plugin_commands.rs` | W | pluginSelf | none | OPEN | in `{pluginId, viewId?, sessionId?}`; out `{focused}`; desktop-only; unminimizes/focuses `main` window and emits `plugin:focus-main` with ids only (no secrets) |
+| se.plugins.windowSetIgnoreCursorEvents | plugin_window_set_ignore_cursor_events `plugin_commands.rs` | W | pluginSelf | none | OPEN | in `{pluginId, ignore}`; out `{ignored}`; desktop-only; toggles mouse click-through on the plugin-owned floating window |
 
 ---
 

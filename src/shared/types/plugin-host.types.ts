@@ -186,6 +186,15 @@ export interface NotificationAction {
   commandId: string
   args: unknown
 }
+export type NotificationEventKind = 'p0' | 'turn_done' | 'bg_task' | 'digest'
+export interface NotificationTarget {
+  /** The plugin view that should be focused when the user opens the notification. */
+  viewId?: string
+  /** Optional agent session the notification belongs to. */
+  sessionId?: string
+  /** Coarse classification used by host-side notification routing. */
+  eventKind?: NotificationEventKind
+}
 export interface NotificationUpsertRequest {
   id: string
   severity: 'info' | 'success' | 'warning' | 'error'
@@ -193,6 +202,10 @@ export interface NotificationUpsertRequest {
   message?: string
   actions?: NotificationAction[]
   ttlMs?: number
+  /** Mirror this record to the OS notification center in addition to the in-app toast. */
+  osNotify?: boolean
+  /** Host-routing hints for `osNotify` deliveries and click navigation. */
+  target?: NotificationTarget
 }
 export interface NotificationCloseRequest {
   id: string
@@ -803,9 +816,24 @@ export function parseStorageCompletion(v: unknown): StorageCompletion {
     result: result(o.result, completionValue)
   }
 }
+export function parseNotificationTarget(v: unknown): NotificationTarget {
+  bounded(v)
+  const o = object(v, [], ['viewId', 'sessionId', 'eventKind'])
+  return {
+    ...(own(o, 'viewId') ? { viewId: id(o.viewId) } : {}),
+    ...(own(o, 'sessionId') ? { sessionId: id(o.sessionId) } : {}),
+    ...(own(o, 'eventKind')
+      ? { eventKind: choice(o.eventKind, ['p0', 'turn_done', 'bg_task', 'digest'] as const) }
+      : {})
+  }
+}
 export function parseNotificationUpsertRequest(v: unknown): NotificationUpsertRequest {
   bounded(v)
-  const o = object(v, ['id', 'severity', 'title'], ['message', 'actions', 'ttlMs'])
+  const o = object(
+    v,
+    ['id', 'severity', 'title'],
+    ['message', 'actions', 'ttlMs', 'osNotify', 'target']
+  )
   return {
     id: local(o.id),
     severity: choice(o.severity, ['info', 'success', 'warning', 'error']),
@@ -824,7 +852,9 @@ export function parseNotificationUpsertRequest(v: unknown): NotificationUpsertRe
           })
         }
       : { actions: [] }),
-    ttlMs: own(o, 'ttlMs') ? integer(o.ttlMs, 2000, 30000) : 8000
+    ttlMs: own(o, 'ttlMs') ? integer(o.ttlMs, 2000, 30000) : 8000,
+    ...(own(o, 'osNotify') ? { osNotify: boolean(o.osNotify) } : {}),
+    ...(own(o, 'target') ? { target: parseNotificationTarget(o.target) } : {})
   }
 }
 export function parseNotificationCloseRequest(v: unknown): NotificationCloseRequest {
@@ -931,7 +961,11 @@ function without(o: Record<string, unknown>, keys: string[]): Record<string, unk
 }
 export function parseHostNotificationRecord(v: unknown): HostNotificationRecord {
   bounded(v)
-  const o = object(v, [...META_KEYS, 'id', 'severity', 'title'], ['message', 'actions', 'ttlMs'])
+  const o = object(
+    v,
+    [...META_KEYS, 'id', 'severity', 'title'],
+    ['message', 'actions', 'ttlMs', 'osNotify', 'target']
+  )
   return {
     ...metadata(o),
     ...parseNotificationUpsertRequest(without(o, META_KEYS))
@@ -1029,7 +1063,7 @@ export function parseHostServiceRequest(v: unknown): HostServiceRequest {
     'se.host.process:restart': parseHostProcessRequest,
     'se.host.process:logs': parseHostProcessLogsRequest
   }
-  const parse = parsers[service + ':' + method]
+  const parse = parsers[`${service}:${method}`]
   if (!parse) bad()
   return {
     schemaVersion: 1,

@@ -22,6 +22,12 @@ interface ShimApi {
   feedback: { notify(params: object): Promise<unknown>; progress(params: object): Promise<unknown> }
   ui: { onMessage(fn: (value: unknown) => void): () => void }
   theme: { current: unknown; onChange(fn: (value: unknown) => void): () => void }
+  window?: {
+    openFloating(params?: object): Promise<unknown>
+    closeFloating(params?: object): Promise<unknown>
+    focusMain(params?: object): Promise<unknown>
+    setIgnoreCursorEvents(ignore: unknown): Promise<unknown>
+  }
 }
 let dom: JSDOM
 let api: ShimApi
@@ -258,5 +264,35 @@ describe('classic se-plugin-ui shim in jsdom with fake parent', () => {
   it('reports platform web outside the iOS plugin host', () => {
     expect(api.host).toEqual({ embedded: false, platform: 'web' })
     expect(dom.window.document.documentElement.dataset.seEmbedded).toBeUndefined()
+  })
+
+  it('exposes a frozen se.window only when the desktop host flags the capability', async () => {
+    expect(api.window).toBeUndefined()
+    dom.window.close()
+    dom = boot({ desktopWindow: '1' })
+    api = (dom.window as unknown as { se: ShimApi }).se
+    welcome()
+    await api.ready
+    const windowApi = api.window as NonNullable<ShimApi['window']>
+    expect(Object.isFrozen(windowApi)).toBe(true)
+    const calls: [string, () => Promise<unknown>][] = [
+      [
+        'window.openFloating',
+        () => windowApi.openFloating(realm({ entry: 'index.html?view=pet' }))
+      ],
+      ['window.closeFloating', () => windowApi.closeFloating(realm({ id: 'pet' }))],
+      ['window.focusMain', () => windowApi.focusMain(realm({}))],
+      ['window.setIgnoreCursorEvents', () => windowApi.setIgnoreCursorEvents(1)]
+    ]
+    for (const [method, call] of calls) {
+      const result = call()
+      await Promise.resolve()
+      const request = last()
+      expect(request.method).toBe(method)
+      if (method === 'window.setIgnoreCursorEvents')
+        expect(request.params).toEqual({ ignore: true })
+      receive({ type: 'response', requestId: request.requestId, ok: true, result: null })
+      await expect(result).resolves.toBeNull()
+    }
   })
 })

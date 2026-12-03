@@ -28,7 +28,11 @@ export const WEB_SHIM_API_METHODS = [
   'se.theme.onChange',
   'se.onMessage',
   'se.onInvalidate',
-  'se.onResyncRequired'
+  'se.onResyncRequired',
+  'se.window.openFloating',
+  'se.window.closeFloating',
+  'se.window.focusMain',
+  'se.window.setIgnoreCursorEvents'
 ] as const
 export const PLUGIN_WEB_JSON_MAX_BYTES = 256 * 1024
 export const PLUGIN_WEB_PAYLOAD_MAX_BYTES = 256 * 1024
@@ -82,7 +86,11 @@ export const WEB_METHODS = [
   'feedback.notification.upsert',
   'feedback.notification.close',
   'feedback.progress.upsert',
-  'theme.get'
+  'theme.get',
+  'window.openFloating',
+  'window.closeFloating',
+  'window.focusMain',
+  'window.setIgnoreCursorEvents'
 ] as const
 export type WebMethod = (typeof WEB_METHODS)[number]
 export type JsonValue =

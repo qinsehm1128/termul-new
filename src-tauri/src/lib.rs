@@ -3264,6 +3264,7 @@ pub fn run() {
 
     let builder = tauri::Builder::default()
         .manage(Arc::new(plugin_ui_protocol::PluginUiSessions::default()))
+        .manage(plugin_commands::PluginFloatingWindowState::default())
         // Seeded from the launcher arguments collected in `main`, so files
         // opened from Finder/Explorer before the webview exists survive the
         // boot and are drained by `take_pending_external_files`.
@@ -4240,6 +4241,10 @@ pub fn run() {
             plugin_commands::plugin_get_host_ui,
             plugin_commands::plugin_dismiss_host_ui,
             plugin_commands::plugin_execute_contribution,
+            plugin_commands::plugin_window_open_floating,
+            plugin_commands::plugin_window_close_floating,
+            plugin_commands::plugin_window_focus_main,
+            plugin_commands::plugin_window_set_ignore_cursor_events,
             // Restart-required Conversation migration maintenance
             commands::conversation_migration_control,
             // Terminal commands
@@ -4596,6 +4601,14 @@ pub fn run() {
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
+        // A destroyed main window ends the session; never leave a floating pet
+        // window orphaned on the desktop.
+        if let RunEvent::WindowEvent { label, event, .. } = &event {
+            if label == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                plugin_commands::close_floating_on_main_destroyed(app_handle);
+            }
+        }
+
         // macOS/iOS hand "Open With" documents to the running app as Apple
         // Events, which surface here and never as argv. Windows/Linux deliver
         // the same files through argv (cold start) or the single-instance

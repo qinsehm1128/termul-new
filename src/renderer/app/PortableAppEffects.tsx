@@ -42,9 +42,23 @@ import { useAppliedUiZoomSync } from '@/hooks/use-ui-zoom'
 import { useUpdateCheck } from '@/hooks/use-updater'
 import { useVisibilityState } from '@/hooks/use-visibility-state'
 import { useTerminalAutoSave } from '@/hooks/useTerminalAutoSave'
+import { listenPluginFocusMain } from '@/lib/plugin-window-api'
+import { isEmbeddedPluginHost } from '@/lib/remote-access-credential'
 import { initNotificationPermissions } from '@/lib/tauri-notification-api'
 import { usePluginsStore } from '@/stores/plugins-store'
 import { useProjectStore } from '@/stores/project-store'
+
+/** Minimal effects for the native iOS Plugins tab WebView: avoids spurious
+ *  workspace / ACP / terminal background requests and 401s while keeping
+ *  theme, language, and plugin store subscriptions alive. */
+function EmbeddedPluginAppEffects(): React.JSX.Element {
+  useAppSettingsLoader()
+  useAppliedLanguageSync()
+  useAppliedColorThemeSync()
+  useEffect(() => usePluginsStore.getState().subscribe(), [])
+  useEffect(() => usePluginHostUiStore.getState().subscribe(), [])
+  return <PluginFeedback />
+}
 
 /** Portable application effects, mounted in this fixed order by every renderer root. */
 function ProjectTerminalRestoreEffect({ projectId }: { projectId: string }): null {
@@ -54,6 +68,13 @@ function ProjectTerminalRestoreEffect({ projectId }: { projectId: string }): nul
 
 /** Portable application effects, mounted in this fixed order by every renderer root. */
 export function PortableAppEffects(): React.JSX.Element | null {
+  if (isEmbeddedPluginHost()) {
+    return <EmbeddedPluginAppEffects />
+  }
+  return <FullPortableAppEffects />
+}
+
+function FullPortableAppEffects(): React.JSX.Element | null {
   const activeGroupId = useProjectStore((state) => state.activeGroupId)
   const groupTerminalProjectIds = useProjectStore(
     useShallow((state) => {
@@ -117,6 +138,14 @@ export function PortableAppEffects(): React.JSX.Element | null {
   }, [])
 
   useEffect(() => usePluginHostUiStore.getState().subscribe(), [])
+
+  // A click on a floating plugin surface asks the main window to open that view.
+  useEffect(() => {
+    return listenPluginFocusMain(({ pluginId, viewId }) => {
+      if (!pluginId || !viewId) return
+      window.location.hash = `#/plugins/${encodeURIComponent(pluginId)}/views/${encodeURIComponent(viewId)}`
+    })
+  }, [])
 
   useEffect(() => {
     void initNotificationPermissions()

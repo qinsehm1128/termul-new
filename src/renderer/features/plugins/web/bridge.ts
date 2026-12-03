@@ -5,8 +5,15 @@ import {
   PLUGIN_WEB_LIMITS,
   parseWebBridgeEnvelope,
   type WebBridgeEnvelope,
-  type WebEventName
+  type WebEventName,
+  type WebMethod
 } from '@shared/types/plugin-web.types'
+import {
+  closePluginFloatingWindow,
+  focusPluginMainWindow,
+  openPluginFloatingWindow,
+  setPluginWindowIgnoreCursorEvents
+} from '@/lib/plugin-window-api'
 import type { PluginWebSession, TauriPluginApi } from '../plugin-api'
 import { collectTheme, observeTheme } from './theme'
 
@@ -94,6 +101,71 @@ export function createWebBridge({
   }
   const errorReply = (requestId: string, code: string, message: string): void => {
     send({ ...base, type: 'response', requestId, ok: false, error: { code, message } })
+  }
+  const windowPresent = (method: WebMethod): boolean => method.startsWith('window.')
+  const windowRecord = (value: JsonValue): Record<string, JsonValue> =>
+    value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  const windowString = (value: JsonValue | undefined, max: number): string | undefined =>
+    typeof value === 'string' && value.length > 0 && value.length <= max ? value : undefined
+  const windowNumber = (value: JsonValue | undefined): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) ? value : undefined
+  const windowFlag = (value: JsonValue | undefined): boolean | undefined =>
+    typeof value === 'boolean' ? value : undefined
+  /**
+   * Window commands are host-local: plugin-supplied `pluginId`/`generation`
+   * are ignored so a view can only act on behalf of its own session.
+   */
+  const handleWindowRequest = (
+    method: WebMethod,
+    params: JsonValue
+  ): ReturnType<typeof openPluginFloatingWindow> => {
+    const input = windowRecord(params)
+    switch (method) {
+      case 'window.openFloating': {
+        const id = windowString(input.id, 256)
+        const entry = windowString(input.entry, 512)
+        const width = windowNumber(input.width)
+        const height = windowNumber(input.height)
+        const transparent = windowFlag(input.transparent)
+        const alwaysOnTop = windowFlag(input.alwaysOnTop)
+        const clickThrough = windowFlag(input.clickThrough)
+        return openPluginFloatingWindow({
+          pluginId: session.pluginId,
+          viewId: session.viewId,
+          generation: session.generation,
+          ...(id ? { id } : {}),
+          ...(entry ? { entry } : {}),
+          ...(width === undefined ? {} : { width }),
+          ...(height === undefined ? {} : { height }),
+          ...(transparent === undefined ? {} : { transparent }),
+          ...(alwaysOnTop === undefined ? {} : { alwaysOnTop }),
+          ...(clickThrough === undefined ? {} : { clickThrough })
+        })
+      }
+      case 'window.closeFloating': {
+        const id = windowString(input.id, 256)
+        return closePluginFloatingWindow({ pluginId: session.pluginId, ...(id ? { id } : {}) })
+      }
+      case 'window.focusMain': {
+        const sessionId = windowString(input.sessionId, 256)
+        return focusPluginMainWindow({
+          pluginId: session.pluginId,
+          viewId: session.viewId,
+          ...(sessionId ? { sessionId } : {})
+        })
+      }
+      case 'window.setIgnoreCursorEvents':
+        return setPluginWindowIgnoreCursorEvents({
+          pluginId: session.pluginId,
+          ignore: input.ignore === true
+        })
+      default:
+        return Promise.resolve({
+          success: false as const,
+          code: 'PLUGIN_UI_NOT_ALLOWED',
+          error: 'Unsupported window method'
+        })
+    }
   }
   const invalidate = (code: string): void => {
     if (!active) return
@@ -232,6 +304,30 @@ export function createWebBridge({
       errorReply(requestId, 'PLUGIN_UI_TIMEOUT', 'Request timed out')
     }, PLUGIN_WEB_LIMITS.requestTimeoutMs)
     pending.set(requestId, timeout)
+    if (windowPresent(method)) {
+      void handleWindowRequest(method, params)
+        .then((result) => {
+          if (!active || !pending.has(requestId)) return
+          clearTimeout(timeout)
+          pending.delete(requestId)
+          if (result.success)
+            send({
+              ...base,
+              type: 'response',
+              requestId,
+              ok: true,
+              result: (result.data ?? null) as JsonValue
+            })
+          else errorReply(requestId, result.code, result.error)
+        })
+        .catch(() => {
+          if (!active || !pending.has(requestId)) return
+          clearTimeout(timeout)
+          pending.delete(requestId)
+          errorReply(requestId, 'PLUGIN_UI_UNAVAILABLE', 'Window request failed')
+        })
+      return
+    }
     void api
       .requestWeb({ sessionId: session.sessionId, requestId, method, params })
       .then((result) => {

@@ -14,6 +14,7 @@ import { TooltipProvider } from '@/components/ui/tooltip'
 import { WhatsNewModal } from '@/components/WhatsNewModal'
 import { ConversationHostStatus } from '@/features/agent-session/conversation/ConversationHostStatus'
 import { ConversationRecoveryPanel } from '@/features/agent-session/conversation/ConversationRecoveryPanel'
+import { isPluginFloatingRoute, PluginFloatingHost } from '@/features/plugins/PluginFloatingHost'
 import { usePreventDevToolsShortcuts } from '@/hooks/use-prevent-devtools-shortcuts'
 import { useWhatsNew } from '@/hooks/use-whats-new'
 import { useWindowState } from '@/hooks/use-window-state'
@@ -23,7 +24,21 @@ import { getCurrentWindow } from '@/lib/tauri-window'
 const queryClient = new QueryClient()
 const router = createPortableRouter()
 
-export default function TauriApp(): React.JSX.Element {
+/**
+ * Floating plugin window root: transparent, chromeless and deliberately free of
+ * the workspace layout, toasts and window-state persistence of the main window.
+ */
+function PluginFloatingRoot(): React.JSX.Element {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <ErrorBoundary>
+        <PluginFloatingHost />
+      </ErrorBoundary>
+    </QueryClientProvider>
+  )
+}
+
+function MainRoot(): React.JSX.Element {
   usePreventDevToolsShortcuts()
   const isWindowStateReady = useWindowState()
   const whatsNew = useWhatsNew()
@@ -74,4 +89,8 @@ export default function TauriApp(): React.JSX.Element {
       </TooltipProvider>
     </QueryClientProvider>
   )
+}
+
+export default function TauriApp(): React.JSX.Element {
+  return isPluginFloatingRoute() ? <PluginFloatingRoot /> : <MainRoot />
 }

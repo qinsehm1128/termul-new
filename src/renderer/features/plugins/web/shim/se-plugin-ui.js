@@ -3,6 +3,10 @@
   if (window.se) return
   const fragment = new URLSearchParams(window.location.hash.slice(1))
   const isEmbedded = fragment.get('embedded') === '1'
+  // Only the desktop host implements the native floating-window commands.
+  // Web, remote and iOS omit `window.se.window`, letting plugins fall back to
+  // their docked in-page surface instead of calling a throwing stub.
+  const hasDesktopWindow = fragment.get('desktopWindow') === '1'
   // The iOS plugin tab marks the frame so qin-board / tidy-cat can drop chrome
   // the native screen already owns. It is a layout hint, never a secret.
   if (isEmbedded) document.documentElement.dataset.seEmbedded = '1'
@@ -157,11 +161,27 @@
     if (
       disposed ||
       event.source !== parentWindow ||
-      (parentOrigin && event.origin !== parentOrigin) ||
-      typeof event.data !== 'string' ||
-      bytes(event.data) > MAX_BYTES
+      (parentOrigin && event.origin !== parentOrigin)
     )
       return
+    if (event.data && typeof event.data === 'object' && event.data.type === 'se:select-all') {
+      const el = document.activeElement
+      if (
+        el &&
+        (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') &&
+        typeof el.select === 'function'
+      ) {
+        el.select()
+      } else {
+        try {
+          document.execCommand('selectAll')
+        } catch {
+          /* Ignore unsupported selectAll in restricted contexts. */
+        }
+      }
+      return
+    }
+    if (typeof event.data !== 'string' || bytes(event.data) > MAX_BYTES) return
     let data
     try {
       data = JSON.parse(event.data)
@@ -290,7 +310,18 @@
       get current() {
         return currentTheme
       }
-    })
+    }),
+    ...(hasDesktopWindow
+      ? {
+          window: Object.freeze({
+            openFloating: (params = {}) => request('window.openFloating', params),
+            closeFloating: (params = {}) => request('window.closeFloating', params),
+            focusMain: (params = {}) => request('window.focusMain', params),
+            setIgnoreCursorEvents: (ignore) =>
+              request('window.setIgnoreCursorEvents', { ignore: Boolean(ignore) })
+          })
+        }
+      : {})
   })
   window.addEventListener('message', receive)
   window.addEventListener('pagehide', teardown, { once: true })

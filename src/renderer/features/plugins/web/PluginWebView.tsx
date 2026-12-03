@@ -2,6 +2,7 @@ import { type ReactNode, useContext, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { isEmbeddedPluginHost } from '@/lib/remote-access-credential'
+import { isTauriContext } from '@/lib/tauri-runtime'
 import { cn } from '@/lib/utils'
 import { type PluginWebSession, pluginApi } from '../plugin-api'
 import { PluginWebViewActiveContext } from './active-context'
@@ -23,6 +24,32 @@ interface Props {
   /** False while this view is kept alive but not the foreground screen. */
   active?: boolean
   backControl?: ReactNode
+  /** Entry path relative to the view's `ui/` directory, e.g. `index.html?view=pet`. */
+  entryOverride?: string
+  /** Transparent, chromeless surface for the native floating pet window. */
+  floatingMode?: boolean
+}
+
+/**
+ * Resolve an optional entry override against the session's `ui/` directory,
+ * preserving a `?query` while refusing to escape the session origin or subtree.
+ */
+function resolveSessionUrl(sessionUrl: string, entryOverride?: string): URL {
+  const base = new URL(sessionUrl, window.location.origin)
+  if (!entryOverride) return base
+  const directory = new URL(base.href)
+  directory.search = ''
+  directory.hash = ''
+  directory.pathname = directory.pathname.slice(0, directory.pathname.lastIndexOf('/') + 1)
+  const resolved = new URL(entryOverride, directory)
+  if (
+    resolved.protocol !== base.protocol ||
+    resolved.host !== base.host ||
+    !resolved.pathname.startsWith(directory.pathname)
+  )
+    return base
+  resolved.hash = ''
+  return resolved
 }
 
 export function PluginWebView({
@@ -33,7 +60,9 @@ export function PluginWebView({
   available,
   crashed = false,
   active,
-  backControl
+  backControl,
+  entryOverride,
+  floatingMode = false
 }: Props): React.JSX.Element {
   const { t } = useTranslation('plugins')
   // The keep-alive layer wraps its warm iframes in this provider; an explicit
@@ -241,7 +270,7 @@ export function PluginWebView({
 
   // Absolute capability URLs ignore the base; the browser transport returns a
   // same-origin relative path (/plugin-ui/…) that must resolve against this origin.
-  const url = session ? new URL(session.url, window.location.origin) : null
+  const url = session ? resolveSessionUrl(session.url, entryOverride) : null
   // The native iOS plugin screen owns the title, back/home and refresh chrome;
   // an embedded view renders only its surface plus a compact in-place retry.
   const embedded = isEmbeddedPluginHost()
@@ -254,9 +283,50 @@ export function PluginWebView({
     })
     // Read by the shim from the fragment to expose `window.se.host` to plugins.
     if (embedded) fragment.set('embedded', '1')
+    // Only the desktop host can spawn a native floating window; the shim hides
+    // `window.se.window` everywhere else so plugins fall back to their in-page UI.
+    if (isTauriContext()) fragment.set('desktopWindow', '1')
     url.hash = fragment.toString()
   }
   const failed = state === 'error' || state === 'revoked' || state === 'crashed'
+  const handleLoad = (): void => {
+    if (!loaded.current) {
+      loaded.current = true
+      // If the iframe loaded before React's passive `[session]` effect attached
+      // the bridge, attach it immediately so `ready` is never missed.
+      if (!bridgeRef.current) attachBridge.current()
+      // The bundle finished downloading, so the shim only has to say `ready`:
+      // tighten the deadline from 30 s to 15 s.
+      bridgeRef.current?.notifyIframeLoaded()
+      return
+    }
+    // iOS WebKit restores or reloads the same document after suspension.
+    // Re-handshake the existing session instead of revoking the view; a
+    // third-party document cannot complete the handshake without the session
+    // nonce, so the capability stays safe without a dead end.
+    attachBridge.current()
+    bridgeRef.current?.notifyIframeLoaded()
+  }
+  // The floating window is a transparent, chromeless surface: render only the
+  // plugin iframe (or nothing while its capability is being negotiated).
+  if (floatingMode)
+    return (
+      <div className="h-full w-full bg-transparent">
+        {session && url ? (
+          <iframe
+            ref={iframe}
+            title={title}
+            src={url.href}
+            sandbox={PLUGIN_WEB_SANDBOX}
+            referrerPolicy="no-referrer"
+            allowTransparency
+            className="h-full w-full border-0 bg-transparent"
+            onLoad={handleLoad}
+            onError={() => revoke.current()}
+          />
+        ) : null}
+      </div>
+    )
   return (
     <section
       className="flex h-full min-h-0 flex-1 flex-col overflow-hidden text-foreground"
@@ -264,7 +334,7 @@ export function PluginWebView({
       aria-busy={state === 'loading'}
     >
       {embedded ? null : (
-        <header className="flex shrink-0 items-center gap-2 border-b px-3 py-2 sm:gap-3 sm:px-4">
+        <header className="flex shrink-0 select-none items-center gap-2 border-b px-3 py-2 sm:gap-3 sm:px-4">
           {backControl}
           <h2 className="min-w-0 flex-1 truncate text-sm font-medium">{title}</h2>
           <span className="hidden text-xs text-muted-foreground sm:inline" title={t('web.trust')}>
@@ -317,24 +387,7 @@ export function PluginWebView({
           sandbox={PLUGIN_WEB_SANDBOX}
           referrerPolicy="no-referrer"
           className="min-h-0 w-full flex-1 border-0"
-          onLoad={() => {
-            if (!loaded.current) {
-              loaded.current = true
-              // If the iframe loaded before React's passive `[session]` effect
-              // attached the bridge, attach it immediately so `ready` is never missed.
-              if (!bridgeRef.current) attachBridge.current()
-              // The bundle finished downloading, so the shim only has to say
-              // `ready`: tighten the deadline from 30 s to 15 s.
-              bridgeRef.current?.notifyIframeLoaded()
-              return
-            }
-            // iOS WebKit restores or reloads the same document after suspension.
-            // Re-handshake the existing session instead of revoking the view; a
-            // third-party document cannot complete the handshake without the
-            // session nonce, so the capability stays safe without a dead end.
-            attachBridge.current()
-            bridgeRef.current?.notifyIframeLoaded()
-          }}
+          onLoad={handleLoad}
           onError={() => revoke.current()}
         />
       ) : null}

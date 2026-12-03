@@ -183,6 +183,12 @@ dto!(NotificationAction {
     #[serde(deserialize_with = "required_value")]
     args: Value
 });
+wire_enum!(NotificationEventKind { P0 => "p0", TurnDone => "turn_done", BgTask => "bg_task", Digest => "digest" });
+dto!(NotificationTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_option")] view_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_option")] session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_option")] event_kind: Option<NotificationEventKind>
+});
 fn default_ttl() -> u32 {
     8000
 }
@@ -192,7 +198,9 @@ fn default_visible() -> bool {
 dto!(NotificationUpsertRequest {
     id: String, severity: NotificationSeverity, title: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_option")] message: Option<String>,
-    #[serde(default)] actions: Vec<NotificationAction>, #[serde(default = "default_ttl")] ttl_ms: u32
+    #[serde(default)] actions: Vec<NotificationAction>, #[serde(default = "default_ttl")] ttl_ms: u32,
+    #[serde(default)] os_notify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_option")] target: Option<NotificationTarget>
 });
 dto!(NotificationCloseRequest { id: String });
 dto!(ProgressUpsertRequest {
@@ -221,7 +229,9 @@ dto!(HostNotificationRecord {
     created_at: u64, updated_at: u64, #[serde(deserialize_with = "nullable_option")] expires_at: Option<u64>,
     id: String, severity: NotificationSeverity, title: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_option")] message: Option<String>,
-    #[serde(default)] actions: Vec<NotificationAction>, #[serde(default = "default_ttl")] ttl_ms: u32
+    #[serde(default)] actions: Vec<NotificationAction>, #[serde(default = "default_ttl")] ttl_ms: u32,
+    #[serde(default)] os_notify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_option")] target: Option<NotificationTarget>
 });
 dto!(HostProgressRecord {
     plugin_id: String, plugin_name: String, generation: String, revision: u64,
@@ -475,6 +485,23 @@ pub fn validate_storage_completion_input(v: &StorageCompletionInput) -> Result<(
     }
     json_size(v, PLUGIN_INVALID_REQUEST)
 }
+fn notification_target(target: &NotificationTarget) -> Result<(), PluginError> {
+    if let Some(view_id) = &target.view_id {
+        check(
+            (1..=64).contains(&view_id.len())
+                && view_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        )?;
+    }
+    if let Some(session_id) = &target.session_id {
+        check(
+            (1..=128).contains(&session_id.chars().count())
+                && !session_id.chars().any(|c| c.is_control()),
+        )?;
+    }
+    Ok(())
+}
 pub fn validate_notification_upsert_request(
     v: &NotificationUpsertRequest,
 ) -> Result<(), PluginError> {
@@ -488,6 +515,9 @@ pub fn validate_notification_upsert_request(
         text(&action.label, 1, 64, PLUGIN_INVALID_REQUEST)?;
         local(&action.command_id)?;
         bounded(&action.args, MAX_HOST_ACTION_ARGS_BYTES)?;
+    }
+    if let Some(target) = &v.target {
+        notification_target(target)?;
     }
     Ok(())
 }
@@ -565,6 +595,8 @@ pub fn validate_host_ui_snapshot(v: &HostUiSnapshot) -> Result<(), PluginError> 
             message: n.message.clone(),
             actions: n.actions.clone(),
             ttl_ms: n.ttl_ms,
+            os_notify: n.os_notify,
+            target: n.target.clone(),
         })?;
         check(ids.insert((&n.plugin_id, &n.generation, 0, &n.id)))?;
         counts.entry((&n.plugin_id, &n.generation)).or_default()[0] += 1;
@@ -1072,5 +1104,44 @@ mod tests {
             cancel_command_id: None,
         };
         assert!(validate_progress_upsert_request(&progress).is_err());
+    }
+
+    #[test]
+    fn notification_os_notify_defaults_and_target_validation() {
+        let legacy = parse_notification_upsert_request(
+            br#"{"id":"n1","severity":"info","title":"Title"}"#,
+        )
+        .unwrap();
+        assert!(!legacy.os_notify);
+        assert!(legacy.target.is_none());
+
+        let extended = parse_notification_upsert_request(
+            br#"{"id":"n1","severity":"warning","title":"Title","osNotify":true,"target":{"viewId":"qin-board","sessionId":"s1","eventKind":"p0"}}"#,
+        )
+        .unwrap();
+        assert!(extended.os_notify);
+        let target = extended.target.as_ref().unwrap();
+        assert_eq!(target.view_id.as_deref(), Some("qin-board"));
+        assert_eq!(target.session_id.as_deref(), Some("s1"));
+        assert_eq!(target.event_kind, Some(NotificationEventKind::P0));
+
+        let roundtrip = serde_json::to_value(&extended).unwrap();
+        assert_eq!(roundtrip["osNotify"], true);
+        assert_eq!(roundtrip["target"]["eventKind"], "p0");
+        let parsed: NotificationUpsertRequest = serde_json::from_value(roundtrip).unwrap();
+        assert_eq!(parsed, extended);
+
+        for invalid in [
+            r#"{"id":"n1","severity":"info","title":"Title","target":{"viewId":"bad view"}}"#,
+            r#"{"id":"n1","severity":"info","title":"Title","target":{"sessionId":"line\nbreak"}}"#,
+            r#"{"id":"n1","severity":"info","title":"Title","target":{"eventKind":"urgent"}}"#,
+            r#"{"id":"n1","severity":"info","title":"Title","target":{"unknown":true}}"#,
+            r#"{"id":"n1","severity":"info","title":"Title","osNotify":true,"extra":1}"#,
+        ] {
+            assert!(
+                parse_notification_upsert_request(invalid.as_bytes()).is_err(),
+                "{invalid}"
+            );
+        }
     }
 }

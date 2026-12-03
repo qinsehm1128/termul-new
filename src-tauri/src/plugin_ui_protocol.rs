@@ -207,9 +207,8 @@ fn parse_route(request: &Request<Vec<u8>>) -> Option<Route> {
         (Some("se-plugin"), "localhost") | (Some("http"), "se-plugin.localhost") => {}
         _ => return None,
     }
-    if uri.query().is_some() {
-        return None;
-    }
+    // `uri.path()` already excludes the query: a plugin view may address the
+    // same package asset with router state (`ui/index.html?view=pet`).
     parse_segments(uri.path().strip_prefix('/')?)
 }
 
@@ -717,7 +716,6 @@ mod tests {
             "dist/%00",
             "dist//x",
             "dist/%zz",
-            "ui/dist/index.html?q=x",
         ] {
             assert_eq!(
                 respond_with(request("GET", path), &sessions, rejected)
@@ -832,6 +830,27 @@ mod tests {
         .await;
         assert_eq!(shim.status(), StatusCode::OK);
         assert_eq!(shim.body(), SHIM.as_bytes());
+    }
+
+    /// A plugin view may select its route with a query suffix; the query is
+    /// stripped when matching the package path so the entry still serves.
+    #[tokio::test]
+    async fn plugin_protocol_entry_query_is_stripped_for_matching() {
+        let mut relative = reply();
+        relative.entry = "index.html".into();
+        let sessions = PluginUiSessions::default();
+        sessions.insert(&relative).unwrap();
+        let get = respond_with(
+            request("GET", "ui/index.html?view=pet"),
+            &sessions,
+            |req| async move {
+                assert_eq!(req.path, "ui/index.html");
+                asset(req).await
+            },
+        )
+        .await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert!(String::from_utf8_lossy(get.body()).contains(SHIM_PATH));
     }
 
     #[test]

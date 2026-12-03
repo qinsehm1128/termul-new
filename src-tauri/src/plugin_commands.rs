@@ -7,6 +7,9 @@ use crate::core::plugin::{
 use crate::core::PluginServiceHandle;
 use se_plugin_protocol::*;
 use serde::{de::DeserializeOwned, Serialize};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 async fn call<T: DeserializeOwned, P: Serialize>(
     service: &PluginServiceHandle,
@@ -49,19 +52,69 @@ macro_rules! command {
     };
 }
 command!(plugin_install, METHOD_INSTALL, InstallRequest, PluginInfo);
-command!(
-    plugin_set_enabled,
-    METHOD_SET_ENABLED,
-    SetEnabledRequest,
-    PluginInfo
-);
-command!(plugin_reload, METHOD_RELOAD, ReloadRequest, PluginInfo);
-command!(
-    plugin_uninstall,
-    METHOD_UNINSTALL,
-    UninstallRequest,
-    UninstallResult
-);
+fn teardown_floating_owner(app: &tauri::AppHandle, plugin_id: &str) {
+    if let Some(state) = app.try_state::<PluginFloatingWindowState>() {
+        if close_floating(app, state.inner(), Some(plugin_id)) {
+            log::info!(
+                target: "se_manager::core",
+                "operation=plugin_floating_window_teardown plugin_id={plugin_id} result=CLOSED"
+            );
+        }
+    }
+}
+
+#[tauri::command(async)]
+pub fn plugin_set_enabled(
+    app: tauri::AppHandle,
+    service: tauri::State<'_, PluginServiceHandle>,
+    payload: SetEnabledRequest,
+) -> impl std::future::Future<Output = IpcResult<PluginInfo>> + Send + 'static {
+    let service = service.inner().clone();
+    let plugin_id = payload.id.clone();
+    let enabled = payload.enabled;
+    async move {
+        let result = call(&service, METHOD_SET_ENABLED, payload).await;
+        // Disabling the owner must never leave its floating window behind.
+        if result.success && !enabled {
+            teardown_floating_owner(&app, &plugin_id);
+        }
+        result
+    }
+}
+
+#[tauri::command(async)]
+pub fn plugin_reload(
+    app: tauri::AppHandle,
+    service: tauri::State<'_, PluginServiceHandle>,
+    payload: ReloadRequest,
+) -> impl std::future::Future<Output = IpcResult<PluginInfo>> + Send + 'static {
+    let service = service.inner().clone();
+    let plugin_id = payload.id.clone();
+    async move {
+        let result = call(&service, METHOD_RELOAD, payload).await;
+        if result.success {
+            teardown_floating_owner(&app, &plugin_id);
+        }
+        result
+    }
+}
+
+#[tauri::command(async)]
+pub fn plugin_uninstall(
+    app: tauri::AppHandle,
+    service: tauri::State<'_, PluginServiceHandle>,
+    payload: UninstallRequest,
+) -> impl std::future::Future<Output = IpcResult<UninstallResult>> + Send + 'static {
+    let service = service.inner().clone();
+    let plugin_id = payload.id.clone();
+    async move {
+        let result = call(&service, METHOD_UNINSTALL, payload).await;
+        if result.success {
+            teardown_floating_owner(&app, &plugin_id);
+        }
+        result
+    }
+}
 command!(
     plugin_get_view,
     METHOD_GET_VIEW,
@@ -219,6 +272,546 @@ host_command!(
     CommandReply
 );
 
+// ── Single floating plugin window ───────────────────────────────────────────
+// At most one transparent, always-on-top plugin window exists host-wide. The
+// label is fixed so every command can find it; ownership is tracked separately.
+
+pub const FLOATING_LABEL: &str = "plugin-floating";
+const FLOATING_DEFAULT_ID: &str = "floating";
+const FLOATING_DEFAULT_ENTRY: &str = "index.html";
+const FLOATING_DEFAULT_WIDTH: f64 = 240.0;
+const FLOATING_DEFAULT_HEIGHT: f64 = 220.0;
+const FLOATING_MIN_SIZE: f64 = 80.0;
+const FLOATING_MAX_SIZE: f64 = 640.0;
+const FLOATING_MAX_ENTRY_BYTES: usize = 256;
+const FLOATING_ID_MAX: usize = 64;
+const FLOATING_MARGIN: f64 = 24.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FloatingWindowOwner {
+    pub plugin_id: String,
+    pub view_id: String,
+    pub generation: String,
+    pub id: String,
+}
+
+#[derive(Default)]
+pub struct PluginFloatingWindowState(Mutex<Option<FloatingWindowOwner>>);
+
+impl PluginFloatingWindowState {
+    pub fn owner(&self) -> Option<FloatingWindowOwner> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+    pub fn is_active(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+    }
+    fn owns(&self, plugin_id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .is_some_and(|owner| owner.plugin_id == plugin_id)
+    }
+    fn set(&self, owner: FloatingWindowOwner) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = Some(owner);
+    }
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
+fn floating_invalid() -> PluginError {
+    PluginError::new(PLUGIN_INVALID_REQUEST, "Invalid plugin window request")
+}
+
+fn is_safe_floating_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= FLOATING_ID_MAX
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Rejects traversal, absolute/foreign paths and control characters while
+/// keeping an optional `?query` suffix for the plugin router.
+fn validate_floating_entry(entry: &str) -> Result<(), PluginError> {
+    let path = entry.split('?').next().unwrap_or_default();
+    let valid = !entry.is_empty()
+        && entry.len() <= FLOATING_MAX_ENTRY_BYTES
+        && !path.is_empty()
+        && !path.starts_with('/')
+        && !entry.contains("..")
+        && !entry.contains('\\')
+        && !entry.contains("://")
+        && !entry.chars().any(|c| c.is_control());
+    if valid {
+        Ok(())
+    } else {
+        Err(floating_invalid())
+    }
+}
+
+fn clamp_floating_size(value: Option<f64>, default: f64) -> f64 {
+    match value {
+        Some(value) if value.is_finite() => value.clamp(FLOATING_MIN_SIZE, FLOATING_MAX_SIZE),
+        _ => default,
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for &byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn floating_route_url(request: &FloatingWindowOpen) -> String {
+    format!(
+        "tauri-index.html#/plugin-floating?pluginId={}&viewId={}&generation={}&entry={}",
+        percent_encode(&request.plugin_id),
+        percent_encode(&request.view_id),
+        percent_encode(&request.generation),
+        percent_encode(&request.entry),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FloatingWindowOpen {
+    pub plugin_id: String,
+    pub view_id: String,
+    pub generation: String,
+    pub id: String,
+    pub entry: String,
+    pub width: f64,
+    pub height: f64,
+    pub transparent: bool,
+    pub always_on_top: bool,
+    pub click_through: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FloatingWindowOpenRequest {
+    plugin_id: String,
+    view_id: String,
+    generation: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    entry: Option<String>,
+    #[serde(default)]
+    width: Option<f64>,
+    #[serde(default)]
+    height: Option<f64>,
+    #[serde(default)]
+    transparent: bool,
+    #[serde(default)]
+    always_on_top: bool,
+    #[serde(default)]
+    click_through: bool,
+}
+
+fn parse_floating_open(payload: serde_json::Value) -> Result<FloatingWindowOpen, PluginError> {
+    let invalid = floating_invalid;
+    let request: FloatingWindowOpenRequest =
+        serde_json::from_value(payload).map_err(|_| invalid())?;
+    if !is_plugin_id(&request.plugin_id) || !is_uuid(&request.generation) {
+        return Err(invalid());
+    }
+    if !is_safe_floating_id(&request.view_id) {
+        return Err(invalid());
+    }
+    let id = request
+        .id
+        .unwrap_or_else(|| FLOATING_DEFAULT_ID.to_string());
+    if !is_safe_floating_id(&id) {
+        return Err(invalid());
+    }
+    let entry = request
+        .entry
+        .unwrap_or_else(|| FLOATING_DEFAULT_ENTRY.to_string());
+    validate_floating_entry(&entry)?;
+    Ok(FloatingWindowOpen {
+        plugin_id: request.plugin_id,
+        view_id: request.view_id,
+        generation: request.generation,
+        id,
+        entry,
+        width: clamp_floating_size(request.width, FLOATING_DEFAULT_WIDTH),
+        height: clamp_floating_size(request.height, FLOATING_DEFAULT_HEIGHT),
+        transparent: request.transparent,
+        always_on_top: request.always_on_top,
+        click_through: request.click_through,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatingOpenReply {
+    pub opened: bool,
+    pub label: String,
+    pub id: String,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatingCloseReply {
+    pub closed: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatingFocusReply {
+    pub focused: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatingIgnoreCursorReply {
+    pub ignored: bool,
+}
+
+fn plugin_window_trusted(
+    label: &str,
+    floating: &PluginFloatingWindowState,
+) -> Result<(), PluginError> {
+    if label == "main" || (label == FLOATING_LABEL && floating.is_active()) {
+        Ok(())
+    } else {
+        log::warn!(
+            target: "se_manager::core",
+            "operation=plugin_window rejected=untrusted_window"
+        );
+        Err(PluginError::new(
+            PLUGIN_INVALID_REQUEST,
+            "Plugin window requires the main window",
+        ))
+    }
+}
+
+fn verify_floating_caller(
+    window: &tauri::WebviewWindow,
+    floating: &PluginFloatingWindowState,
+    plugin_id: &str,
+) -> Result<(), PluginError> {
+    let label = window.label();
+    if label == "main" || (label == FLOATING_LABEL && floating.owns(plugin_id)) {
+        Ok(())
+    } else {
+        log::warn!(
+            target: "se_manager::core",
+            "operation=plugin_floating_window rejected=untrusted_window"
+        );
+        Err(PluginError::new(
+            PLUGIN_INVALID_REQUEST,
+            "Plugin window requires the main window",
+        ))
+    }
+}
+
+/// Closes the tracked floating window (optionally only when `owner` owns it) and
+/// always clears the single-owner state.
+fn close_floating(
+    app: &tauri::AppHandle,
+    state: &PluginFloatingWindowState,
+    owner: Option<&str>,
+) -> bool {
+    if let Some(plugin_id) = owner {
+        if !state.owns(plugin_id) {
+            return false;
+        }
+    }
+    let existed = if let Some(window) = app.get_webview_window(FLOATING_LABEL) {
+        let _ = window.destroy();
+        true
+    } else {
+        false
+    };
+    state.clear();
+    existed
+}
+
+pub fn close_floating_on_main_destroyed(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<PluginFloatingWindowState>() {
+        if close_floating(app, state.inner(), None) {
+            log::info!(
+                target: "se_manager::core",
+                "operation=plugin_floating_window_teardown reason=main_destroyed result=CLOSED"
+            );
+        }
+    }
+}
+
+fn finish_floating_open(
+    floating: &PluginFloatingWindowState,
+    request: FloatingWindowOpen,
+) -> IpcResult<FloatingOpenReply> {
+    floating.set(FloatingWindowOwner {
+        plugin_id: request.plugin_id.clone(),
+        view_id: request.view_id.clone(),
+        generation: request.generation.clone(),
+        id: request.id.clone(),
+    });
+    log::info!(
+        target: "se_manager::core",
+        "operation=plugin_window_open_floating plugin_id={} view_id={} id={} width={} height={} transparent={} always_on_top={} click_through={}",
+        request.plugin_id,
+        request.view_id,
+        request.id,
+        request.width,
+        request.height,
+        request.transparent,
+        request.always_on_top,
+        request.click_through
+    );
+    IpcResult::success(FloatingOpenReply {
+        opened: true,
+        label: FLOATING_LABEL.to_string(),
+        id: request.id,
+        width: request.width,
+        height: request.height,
+    })
+}
+
+#[tauri::command]
+pub fn plugin_window_open_floating(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    floating: tauri::State<'_, PluginFloatingWindowState>,
+    payload: serde_json::Value,
+) -> IpcResult<FloatingOpenReply> {
+    let request = match parse_floating_open(payload) {
+        Ok(request) => request,
+        Err(error) => return IpcResult::error(error.message, error.code),
+    };
+    if let Err(error) = verify_floating_caller(&window, floating.inner(), &request.plugin_id) {
+        return IpcResult::error(error.message, error.code);
+    }
+    // At most one floating window: replace any previous owner first.
+    close_floating(&app, floating.inner(), None);
+    let route = floating_route_url(&request);
+    let mut builder = WebviewWindowBuilder::new(
+        &app,
+        FLOATING_LABEL,
+        WebviewUrl::App(PathBuf::from(route.clone())),
+    )
+    .transparent(request.transparent)
+    .decorations(false)
+    .shadow(false)
+    .always_on_top(request.always_on_top)
+    .skip_taskbar(true)
+    .resizable(false)
+    .inner_size(request.width, request.height);
+    if let Ok(Some(monitor)) = app.primary_monitor() {
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        if scale > 0.0 {
+            let x = area.position.x as f64 / scale + area.size.width as f64 / scale
+                - request.width
+                - FLOATING_MARGIN;
+            let y = area.position.y as f64 / scale + area.size.height as f64 / scale
+                - request.height
+                - FLOATING_MARGIN;
+            builder = builder.position(x.max(0.0), y.max(0.0));
+        }
+    }
+    match builder.build() {
+        Ok(window) => {
+            if let Err(error) = window.set_ignore_cursor_events(request.click_through) {
+                log::warn!(
+                    target: "se_manager::core",
+                    "operation=plugin_floating_window_ignore_cursor result=FAILED error={error}"
+                );
+            }
+            finish_floating_open(floating.inner(), request)
+        }
+        // The previous window can still be tearing down; reuse it instead of failing.
+        Err(tauri::Error::WebviewLabelAlreadyExists(_)) => {
+            let Some(existing) = app.get_webview_window(FLOATING_LABEL) else {
+                return IpcResult::error(
+                    "Plugin window is already open",
+                    PLUGIN_INVALID_REQUEST,
+                );
+            };
+            let target = existing.url().ok().and_then(|base| base.join(&route).ok());
+            let Some(target) = target else {
+                return IpcResult::error("Unable to open plugin window", PLUGIN_INVALID_REQUEST);
+            };
+            if let Err(error) = existing.navigate(target) {
+                return IpcResult::error(
+                    format!("Unable to open plugin window: {error}"),
+                    PLUGIN_INVALID_REQUEST,
+                );
+            }
+            let _ = existing.set_always_on_top(request.always_on_top);
+            let _ = existing.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                request.width,
+                request.height,
+            )));
+            let _ = existing.set_ignore_cursor_events(request.click_through);
+            finish_floating_open(floating.inner(), request)
+        }
+        Err(error) => IpcResult::error(
+            format!("Unable to open plugin window: {error}"),
+            PLUGIN_INVALID_REQUEST,
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FloatingWindowCloseRequest {
+    plugin_id: String,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+#[tauri::command]
+pub fn plugin_window_close_floating(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    floating: tauri::State<'_, PluginFloatingWindowState>,
+    payload: serde_json::Value,
+) -> IpcResult<FloatingCloseReply> {
+    let request: FloatingWindowCloseRequest = match serde_json::from_value(payload) {
+        Ok(request) => request,
+        Err(_) => return IpcResult::error("Invalid plugin window request", PLUGIN_INVALID_REQUEST),
+    };
+    if !is_plugin_id(&request.plugin_id)
+        || request
+            .id
+            .as_deref()
+            .is_some_and(|id| !is_safe_floating_id(id))
+    {
+        return IpcResult::error("Invalid plugin window request", PLUGIN_INVALID_REQUEST);
+    }
+    let from_main = window.label() == "main";
+    if !from_main && !floating.owns(&request.plugin_id) {
+        log::warn!(
+            target: "se_manager::core",
+            "operation=plugin_window_close_floating rejected=untrusted_window"
+        );
+        return IpcResult::error("Plugin window requires the main window", PLUGIN_INVALID_REQUEST);
+    }
+    let closed = close_floating(
+        &app,
+        floating.inner(),
+        if from_main {
+            None
+        } else {
+            Some(&request.plugin_id)
+        },
+    );
+    IpcResult::success(FloatingCloseReply { closed })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FloatingWindowFocusMainRequest {
+    plugin_id: String,
+    #[serde(default)]
+    view_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[tauri::command]
+pub fn plugin_window_focus_main(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    floating: tauri::State<'_, PluginFloatingWindowState>,
+    payload: serde_json::Value,
+) -> IpcResult<FloatingFocusReply> {
+    let request: FloatingWindowFocusMainRequest = match serde_json::from_value(payload) {
+        Ok(request) => request,
+        Err(_) => return IpcResult::error("Invalid plugin window request", PLUGIN_INVALID_REQUEST),
+    };
+    if !is_plugin_id(&request.plugin_id)
+        || request
+            .view_id
+            .as_deref()
+            .is_some_and(|view| !is_safe_floating_id(view))
+        || request.session_id.as_deref().is_some_and(|session| {
+            !(1..=128).contains(&session.chars().count())
+                || session.chars().any(|c| c.is_control())
+        })
+    {
+        return IpcResult::error("Invalid plugin window request", PLUGIN_INVALID_REQUEST);
+    }
+    if let Err(error) = verify_floating_caller(&window, floating.inner(), &request.plugin_id) {
+        return IpcResult::error(error.message, error.code);
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.unminimize();
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+    let _ = app.emit(
+        "plugin:focus-main",
+        serde_json::json!({
+            "pluginId": request.plugin_id,
+            "viewId": request.view_id,
+            "sessionId": request.session_id,
+        }),
+    );
+    log::info!(target: "se_manager::core", "operation=plugin_window_focus_main result=FOCUSED");
+    IpcResult::success(FloatingFocusReply { focused: true })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FloatingWindowCursorRequest {
+    plugin_id: String,
+    ignore: bool,
+}
+
+#[tauri::command]
+pub fn plugin_window_set_ignore_cursor_events(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    floating: tauri::State<'_, PluginFloatingWindowState>,
+    payload: serde_json::Value,
+) -> IpcResult<FloatingIgnoreCursorReply> {
+    let request: FloatingWindowCursorRequest = match serde_json::from_value(payload) {
+        Ok(request) => request,
+        Err(_) => return IpcResult::error("Invalid plugin window request", PLUGIN_INVALID_REQUEST),
+    };
+    if !is_plugin_id(&request.plugin_id) {
+        return IpcResult::error("Invalid plugin window request", PLUGIN_INVALID_REQUEST);
+    }
+    if let Err(error) = verify_floating_caller(&window, floating.inner(), &request.plugin_id) {
+        return IpcResult::error(error.message, error.code);
+    }
+    if !floating.owns(&request.plugin_id) {
+        return IpcResult::error("Plugin window is not owned by this plugin", PLUGIN_INVALID_REQUEST);
+    }
+    let Some(target) = app.get_webview_window(FLOATING_LABEL) else {
+        return IpcResult::error("Plugin window is not open", PLUGIN_INVALID_REQUEST);
+    };
+    match target.set_ignore_cursor_events(request.ignore) {
+        Ok(()) => IpcResult::success(FloatingIgnoreCursorReply {
+            ignored: request.ignore,
+        }),
+        Err(error) => IpcResult::error(
+            format!("Unable to update cursor events: {error}"),
+            PLUGIN_INVALID_REQUEST,
+        ),
+    }
+}
+
 /// GUI addition to the frozen Core reply: W4 uses `url` on every platform.
 #[derive(Serialize)]
 pub struct PluginWebOpenReply {
@@ -232,15 +825,17 @@ pub fn plugin_web_open(
     window: tauri::WebviewWindow,
     service: tauri::State<'_, PluginServiceHandle>,
     sessions: tauri::State<'_, std::sync::Arc<crate::plugin_ui_protocol::PluginUiSessions>>,
+    floating: tauri::State<'_, PluginFloatingWindowState>,
     payload: serde_json::Value,
 ) -> impl std::future::Future<Output = IpcResult<PluginWebOpenReply>> + Send + 'static {
     let service = service.inner().clone();
     let sessions = sessions.inner().clone();
     let label = window.label().to_owned();
+    let trusted = plugin_window_trusted(&label, floating.inner());
     async move {
         host_result(
             async {
-                require_main_window(&label)?;
+                trusted?;
                 let session = service
                     .web_open(host_payload(payload, parse_web_open_request)?)
                     .await?;
@@ -258,15 +853,17 @@ pub fn plugin_web_close(
     window: tauri::WebviewWindow,
     service: tauri::State<'_, PluginServiceHandle>,
     sessions: tauri::State<'_, std::sync::Arc<crate::plugin_ui_protocol::PluginUiSessions>>,
+    floating: tauri::State<'_, PluginFloatingWindowState>,
     payload: serde_json::Value,
 ) -> impl std::future::Future<Output = IpcResult<WebCloseReply>> + Send + 'static {
     let service = service.inner().clone();
     let sessions = sessions.inner().clone();
     let label = window.label().to_owned();
+    let trusted = plugin_window_trusted(&label, floating.inner());
     async move {
         host_result(
             async {
-                require_main_window(&label)?;
+                trusted?;
                 let request = host_payload(payload, parse_web_close_request)?;
                 sessions.remove(&request.session_id);
                 service.web_close(request).await
@@ -299,19 +896,44 @@ macro_rules! web_command {
         }
     };
 }
-web_command!(
+// Web adapters additionally accept the tracked floating window so a plugin's
+// desktop window can broker its own asset/HTTP reads.
+macro_rules! floating_web_command {
+    ($name:ident, $parser:path, $operation:ident, $reply:ty) => {
+        #[tauri::command(async)]
+        pub fn $name(
+            window: tauri::WebviewWindow,
+            service: tauri::State<'_, PluginServiceHandle>,
+            floating: tauri::State<'_, PluginFloatingWindowState>,
+            payload: serde_json::Value,
+        ) -> impl std::future::Future<Output = IpcResult<$reply>> + Send + 'static {
+            let service = service.inner().clone();
+            let label = window.label().to_owned();
+            let trusted = plugin_window_trusted(&label, floating.inner());
+            async move {
+                host_result(
+                    async {
+                        trusted?;
+                        service.$operation(host_payload(payload, $parser)?).await
+                    }
+                    .await,
+                )
+            }
+        }
+    };
+}
+floating_web_command!(
     plugin_web_read,
     parse_web_read_request,
     web_read,
     WebReadReply
 );
-web_command!(
+floating_web_command!(
     plugin_web_request,
     parse_web_request,
     web_request,
     serde_json::Value
 );
-
 web_command!(
     plugin_process_list,
     parse_process_list_request,
@@ -372,5 +994,68 @@ mod tests {
         let result: IpcResult<PluginSnapshot> = call(&service, METHOD_LIST, ListRequest {}).await;
         assert!(!result.success);
         assert_eq!(result.code.as_deref(), Some(PLUGIN_CORE_UNAVAILABLE));
+    }
+
+    fn floating_base() -> serde_json::Value {
+        serde_json::json!({
+            "pluginId": "qin.board",
+            "viewId": "qin-board",
+            "generation": "22222222-2222-4222-8222-222222222222",
+        })
+    }
+
+    #[test]
+    fn floating_open_request_defaults_clamps_and_routes() {
+        let request = parse_floating_open(floating_base()).unwrap();
+        assert_eq!(request.id, "floating");
+        assert_eq!(request.entry, "index.html");
+        assert_eq!((request.width, request.height), (240.0, 220.0));
+        assert!(!request.transparent && !request.always_on_top && !request.click_through);
+
+        let mut payload = floating_base();
+        payload["id"] = serde_json::json!("commander-pet");
+        payload["entry"] = serde_json::json!("index.html?view=pet");
+        payload["width"] = serde_json::json!(10.0);
+        payload["height"] = serde_json::json!(9_999.0);
+        payload["transparent"] = serde_json::json!(true);
+        payload["alwaysOnTop"] = serde_json::json!(true);
+        payload["clickThrough"] = serde_json::json!(true);
+        let clamped = parse_floating_open(payload).unwrap();
+        assert_eq!(clamped.id, "commander-pet");
+        assert_eq!(clamped.entry, "index.html?view=pet");
+        assert_eq!((clamped.width, clamped.height), (80.0, 640.0));
+        assert!(clamped.transparent && clamped.always_on_top && clamped.click_through);
+
+        let route = floating_route_url(&clamped);
+        assert!(route.starts_with(
+            "tauri-index.html#/plugin-floating?pluginId=qin.board&viewId=qin-board&generation="
+        ));
+        assert!(route.ends_with("&entry=index.html%3Fview%3Dpet"), "{route}");
+    }
+
+    #[test]
+    fn floating_open_request_rejects_unsafe_values() {
+        for entry in [
+            "../secret",
+            "/index.html",
+            "ui\\index.html",
+            "http://evil",
+            "index.html\n",
+        ] {
+            let mut payload = floating_base();
+            payload["entry"] = serde_json::json!(entry);
+            assert!(parse_floating_open(payload).is_err(), "{entry}");
+        }
+        for (key, value) in [
+            ("id", serde_json::json!("bad/id")),
+            ("viewId", serde_json::json!("")),
+            ("generation", serde_json::json!("not-a-uuid")),
+            ("pluginId", serde_json::json!("Qin.Board")),
+            ("extra", serde_json::json!(true)),
+        ] {
+            let mut payload = floating_base();
+            payload[key] = value;
+            assert!(parse_floating_open(payload).is_err(), "{key}");
+        }
     }
 }

@@ -14,6 +14,7 @@ import { TooltipProvider } from '@/components/ui/tooltip'
 import { WhatsNewModal } from '@/components/WhatsNewModal'
 import { ConversationHostStatus } from '@/features/agent-session/conversation/ConversationHostStatus'
 import { ConversationRecoveryPanel } from '@/features/agent-session/conversation/ConversationRecoveryPanel'
+import { isPluginFloatingRoute, PluginFloatingHost } from '@/features/plugins/PluginFloatingHost'
 import { useWhatsNew } from '@/hooks/use-whats-new'
 import { InAppConfirmHost } from '@/lib/in-app-confirm'
 import { isWindows } from '@/lib/platform'
@@ -52,7 +53,21 @@ function usePreventAltMenu(): void {
 const queryClient = new QueryClient()
 const router = createPortableRouter()
 
-const App = () => {
+/**
+ * Floating plugin window root: transparent, chromeless and free of the
+ * workspace layout, toasts and directory picker of the main window.
+ */
+function PluginFloatingRoot(): React.JSX.Element {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <ErrorBoundary>
+        <PluginFloatingHost />
+      </ErrorBoundary>
+    </QueryClientProvider>
+  )
+}
+
+function MainRoot(): React.JSX.Element {
   usePreventAltMenu()
   const whatsNew = useWhatsNew()
 
@@ -86,5 +101,7 @@ const App = () => {
     </QueryClientProvider>
   )
 }
+
+const App = () => (isPluginFloatingRoute() ? <PluginFloatingRoot /> : <MainRoot />)
 
 export default App

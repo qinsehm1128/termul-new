@@ -17,6 +17,8 @@ vi.mock('../plugin-api', () => ({ pluginApi: api }))
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
 const embedded = vi.hoisted(() => ({ current: false }))
 vi.mock('@/lib/remote-access-credential', () => ({ isEmbeddedPluginHost: () => embedded.current }))
+const tauri = vi.hoisted(() => ({ current: false }))
+vi.mock('@/lib/tauri-runtime', () => ({ isTauriContext: () => tauri.current }))
 let connectionChanged: (event: PluginConnectionChanged) => void
 let changed: (event: PluginEvent) => void
 const props = {
@@ -29,6 +31,7 @@ const props = {
 beforeEach(() => {
   vi.clearAllMocks()
   embedded.current = false
+  tauri.current = false
   api.openWebSession.mockImplementation(async (request: { generation: string }) => ({
     success: true,
     data: { ...webSession, generation: request.generation }
@@ -391,5 +394,39 @@ describe('PluginWebView lifecycle and isolation', () => {
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('web.error'))
     fireEvent.click(screen.getByRole('button', { name: 'web.reload' }))
     await waitFor(() => expect(api.openWebSession).toHaveBeenCalledTimes(2))
+  })
+
+  it('resolves an entry override against ui/ while keeping its query and capability fragment', async () => {
+    render(<PluginWebView {...props} entryOverride="index.html?view=pet" />)
+    await waitFor(() => expect(frame()).toBeInTheDocument())
+    const src = new URL(frame().src)
+    expect(src.pathname).toBe(new URL(webSession.url).pathname)
+    expect(src.search).toBe('?view=pet')
+    const fragment = new URLSearchParams(src.hash.slice(1))
+    expect(fragment.get('sessionId')).toBe(webSession.sessionId)
+    expect(fragment.get('nonce')).toBe(webSession.nonce)
+  })
+
+  it('advertises the desktop floating-window capability only in the Tauri host', async () => {
+    tauri.current = true
+    const first = render(<PluginWebView {...props} />)
+    await waitFor(() => expect(frame()).toBeInTheDocument())
+    expect(new URLSearchParams(new URL(frame().src).hash.slice(1)).get('desktopWindow')).toBe('1')
+    first.unmount()
+    tauri.current = false
+    render(<PluginWebView {...props} />)
+    await waitFor(() => expect(frame()).toBeInTheDocument())
+    expect(new URLSearchParams(new URL(frame().src).hash.slice(1)).has('desktopWindow')).toBe(false)
+  })
+
+  it('renders only a transparent iframe in floating mode', async () => {
+    render(<PluginWebView {...props} floatingMode />)
+    await waitFor(() => expect(frame()).toBeInTheDocument())
+    expect(screen.queryByRole('heading')).not.toBeInTheDocument()
+    expect(screen.queryByText('web.trust')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'web.reload' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(frame().className).toContain('bg-transparent')
+    expect(frame().parentElement?.className).toContain('bg-transparent')
   })
 })

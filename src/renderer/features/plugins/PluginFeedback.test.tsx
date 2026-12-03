@@ -24,8 +24,12 @@ const state = vi.hoisted(() => ({
     plugins: [{ id: 'org.test', state: 'active', desiredEnabled: true, generation: 'g1' }]
   },
   custom: vi.fn(),
-  dismissToast: vi.fn()
+  dismissToast: vi.fn(),
+  notify: vi.fn().mockResolvedValue(undefined),
+  log: vi.fn().mockResolvedValue(undefined)
 }))
+vi.mock('@/lib/tauri-notification-api', () => ({ sendDesktopNotification: state.notify }))
+vi.mock('@/lib/log-api', () => ({ logFrontendError: state.log }))
 vi.mock('./host-ui-store', () => ({
   usePluginHostUiStore: Object.assign(
     (select: (value: typeof state.host) => unknown) => select(state.host),
@@ -313,5 +317,84 @@ describe('PluginFeedback', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open build' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('errors.generic')
     expect(screen.queryByText('sensitive internals')).not.toBeInTheDocument()
+  })
+})
+
+describe('PluginFeedback OS notification bridge', () => {
+  it('notifies the OS once per revision and never duplicates an unchanged resync', () => {
+    state.host.snapshot = snapshot([notification({ osNotify: true })])
+    const mounted = render(<PluginFeedback />)
+    expect(state.notify).toHaveBeenCalledExactlyOnceWith(
+      'Build ready',
+      '<img src=x onerror=alert(1)>'
+    )
+
+    // A resync publishes a fresh snapshot object with the same revision.
+    state.host.snapshot = snapshot([notification({ osNotify: true })])
+    mounted.rerender(<PluginFeedback />)
+    expect(state.notify).toHaveBeenCalledOnce()
+
+    // A newer revision is a new event and must notify again.
+    state.host.snapshot = snapshot([notification({ osNotify: true, revision: 2 })])
+    mounted.rerender(<PluginFeedback />)
+    expect(state.notify).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not notify the OS when osNotify is false or omitted', () => {
+    state.host.snapshot = snapshot([
+      notification({ id: 'omitted' }),
+      notification({ id: 'disabled', osNotify: false })
+    ])
+    render(<PluginFeedback />)
+    expect(state.notify).not.toHaveBeenCalled()
+  })
+
+  it('falls back to the plugin name and logs routing metadata without the body', () => {
+    state.host.snapshot = snapshot([
+      notification({
+        osNotify: true,
+        message: undefined,
+        target: { viewId: 'pet', eventKind: 'turn_done' }
+      })
+    ])
+    render(<PluginFeedback />)
+    expect(state.notify).toHaveBeenCalledWith('Build ready', 'Test Plugin')
+    expect(state.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        level: 'warn',
+        source: 'plugin-os-notify',
+        message: expect.stringContaining(
+          'pluginId=org.test id=notice revision=1 eventKind=turn_done'
+        )
+      })
+    )
+    const logged = JSON.stringify(state.log.mock.calls)
+    expect(logged).not.toContain('Build ready')
+    expect(logged).not.toContain('onerror')
+  })
+
+  it('re-notifies after the record disappears and is re-announced', () => {
+    state.host.snapshot = snapshot([notification({ osNotify: true })])
+    const mounted = render(<PluginFeedback />)
+    expect(state.notify).toHaveBeenCalledOnce()
+
+    state.host.snapshot = snapshot([])
+    mounted.rerender(<PluginFeedback />)
+    expect(state.notify).toHaveBeenCalledOnce()
+
+    state.host.snapshot = snapshot([notification({ osNotify: true })])
+    mounted.rerender(<PluginFeedback />)
+    expect(state.notify).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not notify stale records from an older boot or an inactive plugin', () => {
+    state.host.snapshot = { ...snapshot([notification({ osNotify: true })]), bootId: 'old-boot' }
+    const mounted = render(<PluginFeedback />)
+    expect(state.notify).not.toHaveBeenCalled()
+
+    state.host.snapshot = snapshot([notification({ osNotify: true })])
+    state.plugins.plugins = [{ ...state.plugins.plugins[0], state: 'failed' }]
+    mounted.rerender(<PluginFeedback />)
+    expect(state.notify).not.toHaveBeenCalled()
   })
 })
