@@ -11,6 +11,7 @@ import {
   Info,
   Radio,
   ShieldAlert,
+  Sparkles,
   Undo2,
   X,
   Zap
@@ -48,7 +49,9 @@ function CopyButton({ text }: { text: string }) {
 function FoldDataCard({ item }: { item: Extract<ChatItem, { kind: 'data' }> }) {
   const [open, setOpen] = useState(item.open)
   const Icon =
-    item.subtype === 'workspace'
+    item.subtype === 'proactive'
+      ? Sparkles
+      : item.subtype === 'workspace'
       ? Radio
       : item.subtype === 'teammate'
         ? Bot

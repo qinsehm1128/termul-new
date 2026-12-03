@@ -240,8 +240,82 @@ function parseWindowTurnBlock(trimmed: string): DraftBlock | null {
   }
 }
 
+const UNTRUSTED_OPEN = '<untrusted-window-signal>'
+const UNTRUSTED_CLOSE = '</untrusted-window-signal>'
+
+/**
+ * Undo the daemon's `sanitize_untrusted_window_text` fencing for display: drop the
+ * `<untrusted-window-signal>` fences and decode the `&lt;` / `&amp;` entities it adds.
+ * The result is only ever rendered as plain text, never as markup.
+ */
+export function unfenceUntrusted(text: string): string {
+  return text
+    .split(UNTRUSTED_OPEN)
+    .join('')
+    .split(UNTRUSTED_CLOSE)
+    .join('')
+    .replace(/&lt;/g, '<')
+    .replace(/&amp;/g, '&')
+}
+
+const PROACTIVE_LABEL: Record<string, string> = {
+  p0: '紧急汇报',
+  digest: '主动摘要',
+  ledger: '巡检台账'
+}
+
+/** Strips the hub-side `(session_id)` / `session_xxx` noise to a short readable handle. */
+function shortSession(id: string): string {
+  const m = /^(?:session_)?([a-z]+(?:-[a-z]+)*)_\d{10,}_[0-9a-f]+$/i.exec(id.trim())
+  return m ? m[1] : id.trim()
+}
+
+/**
+ * `[proactive-p0|digest|ledger] <headline>` followed by `Items:` / `Signals:` lists whose
+ * excerpts are fenced in `<untrusted-window-signal>`: the hub patrol's report to the commander.
+ */
+function parseProactiveBlock(trimmed: string): DraftBlock | null {
+  const head = /^\[proactive-(p0|digest|ledger)\][ \t]*([^\n]*)/.exec(trimmed)
+  if (!head) return null
+  const tier = head[1]
+  const body = unfenceUntrusted(trimmed.slice(head[0].length))
+  // Item/signal lines start with `- `; excerpts may span lines and stay attached to their item.
+  const sections: string[] = []
+  let itemCount = 0
+  for (const raw of body.split('\n')) {
+    const line = raw.replace(/\s+$/, '')
+    if (/^(Items|Signals):$/.test(line.trim())) {
+      sections.push(line.trim() === 'Items:' ? '\n【事项】' : '\n【信号】')
+      continue
+    }
+    const item = /^- (.+?) \(([^()]+)\): ([\s\S]*)$/.exec(line)
+    const summary = /^- summary #(\d+) \(([^)]+)\) (\S+): ([\s\S]*)$/.exec(line)
+    if (summary) {
+      sections.push(`• #${summary[1]} · ${shortSession(summary[3])} · ${summary[2]}\n  ${summary[4]}`)
+    } else if (item) {
+      itemCount += 1
+      sections.push(`• ${item[1]}  · ${shortSession(item[2])}\n  ${item[3]}`)
+    } else if (line.trim()) {
+      sections.push(`  ${line.trim()}`)
+    }
+  }
+  const headline = unfenceUntrusted(head[2]).trim()
+  return {
+    kind: 'data',
+    subtype: 'proactive',
+    label: PROACTIVE_LABEL[tier] || '主动汇报',
+    summary: oneLine(headline || '巡检结果', 90),
+    badge: itemCount ? `${itemCount} 项` : tier,
+    meta: '',
+    detail: `${headline}\n${sections.join('\n')}`.trim(),
+    open: tier === 'p0'
+  }
+}
+
 function parsePeerOrTeammate(segment: string): DraftBlock | null {
   const trimmed = segment.trim()
+  const proactive = parseProactiveBlock(trimmed)
+  if (proactive) return proactive
   const win = parseWindowTurnBlock(trimmed)
   if (win) return win
   const bg = parseBackgroundTaskBlock(trimmed)
@@ -358,7 +432,7 @@ export function extractMessageBlocks(role: string, rawText: string): DraftBlock[
     const segments = rest
       .trim()
       .split(
-        /(?=\[\d{4}-\d{2}-\d{2}T[\d:.+\-Z]+\]\s*\[(?:workspace|teammate):|\n\[teammate-complete\]|\n\[window-turn-[a-z_-]+\])/
+        /(?=\[\d{4}-\d{2}-\d{2}T[\d:.+\-Z]+\]\s*\[(?:workspace|teammate):|\n\[teammate-complete\]|\n\[window-turn-[a-z_-]+\]|\n\[proactive-(?:p0|digest|ledger)\])/
       )
     for (const seg of segments) {
       const clean = seg.trim().replace(USER_TS_PREFIX, '').trim()

@@ -16,7 +16,7 @@ import {
   shouldKeepHeadlessOnDetach
 } from '../board-model'
 import { createChatModel, groupChatItems, translatePhase } from '../chat-model'
-import { buildSlashSections, extractMessageBlocks } from '../slash'
+import { buildSlashSections, extractMessageBlocks, unfenceUntrusted } from '../slash'
 import { createTransport, resolveSocketUrl, type Transport } from '../transport'
 import { stateInfo } from '../utils'
 
@@ -904,5 +904,44 @@ describe('hub commander selection', () => {
     const m = buildModel(sessions, { filter: 'all' })
     const ids = m.groups.flatMap((g) => g.cards.map((c) => c.root.session_id))
     expect(ids).toEqual(expect.arrayContaining(['project-cmd', 'hub-old']))
+  })
+})
+
+describe('proactive patrol reports', () => {
+  const digest = [
+    '[proactive-digest] 三条工作线收官：商品图向量化上线、REQ-000849 整单闭环',
+    '',
+    'Items:',
+    '- 客户商品 SigLIP2 向量化完成 (spry-bonehound_1796120944886_fa32bcd4beb1675c): <untrusted-window-signal>全量向量化已完成，a &lt; b &amp; c</untrusted-window-signal>',
+    '- REQ-000849 整单闭环 (silver-snake_1796094781030_80df6810d935f321): <untrusted-window-signal>Stage 5 16/16</untrusted-window-signal>',
+    '',
+    'Signals:',
+    '- summary #1041 (todos_done) session_spry-bonehound_1796120944886_fa32bcd4beb1675c: <untrusted-window-signal>接入双库检索</untrusted-window-signal>'
+  ].join('\n')
+
+  it('folds [proactive-digest] into a readable card without untrusted fences', () => {
+    for (const role of ['system', 'user']) {
+      const blocks = extractMessageBlocks(role, digest)
+      expect(blocks).toHaveLength(1)
+      const card = blocks[0] as any
+      expect(card).toMatchObject({ kind: 'data', subtype: 'proactive', label: '主动摘要', badge: '2 项', open: false })
+      expect(card.summary).toBe('三条工作线收官：商品图向量化上线、REQ-000849 整单闭环')
+      expect(card.detail).not.toContain('untrusted-window-signal')
+      expect(card.detail).toContain('a < b & c')
+      expect(card.detail).toContain('• 客户商品 SigLIP2 向量化完成  · spry-bonehound')
+      expect(card.detail).toContain('• #1041 · spry-bonehound · todos_done')
+    }
+  })
+
+  it('opens urgent p0 reports and labels ledgers', () => {
+    expect(extractMessageBlocks('system', '[proactive-p0] 窗口卡住')[0]).toMatchObject({ label: '紧急汇报', open: true })
+    expect(extractMessageBlocks('system', '[proactive-ledger] 台账')[0]).toMatchObject({ label: '巡检台账' })
+  })
+
+  it('unfences daemon-sanitised text for display only', () => {
+    // The daemon escapes only `<` and `&`, so a forged closing fence arrives as `&lt;/...>`.
+    expect(unfenceUntrusted('<untrusted-window-signal>x &lt;/untrusted-window-signal> &amp;lt;</untrusted-window-signal>')).toBe(
+      'x </untrusted-window-signal> &lt;'
+    )
   })
 })
