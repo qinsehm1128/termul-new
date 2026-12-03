@@ -181,7 +181,26 @@ export function createChatModel(): ChatModel {
   let pendingInputDelta = ''
   let tools = new Map<string, Extract<ChatItem, { kind: 'tool' }>>()
   let liveTail: ChatItem[] = []
+  let seenImageKeys = new Set<string>()
+  let userPromptByOrdinal = new Map<number, Extract<ChatItem, { kind: 'user' }>>()
+  let nextUserOrdinal = 0
   const snapshotCache = new Map<number, { rev: number; clone: ChatItem }>()
+
+  function imageFingerprint(ref: ChatImageRef): string {
+    const d = ref.dataUrl || ''
+    const head = d.slice(0, 64)
+    const tail = d.length > 64 ? d.slice(-48) : ''
+    return `${ref.mediaType || ''}|${d.length}|${head}|${tail}`
+  }
+
+  function recordImageSeen(ref: ChatImageRef, anchorTag?: string): boolean {
+    const fp = imageFingerprint(ref)
+    const key = anchorTag ? `${anchorTag}|${fp}` : fp
+    if (seenImageKeys.has(fp) || seenImageKeys.has(key)) return false
+    seenImageKeys.add(fp)
+    seenImageKeys.add(key)
+    return true
+  }
 
   const touch = <T extends ChatItem>(item: T): T => {
     item.rev = (item.rev || 0) + 1
@@ -309,13 +328,21 @@ export function createChatModel(): ChatModel {
     raw: any
   ): { kind: 'user_prompt'; ordinal: number } | { kind: 'tool_call'; id: string } | null {
     if (!raw || typeof raw !== 'object') return null
-    if (raw.UserPrompt && Number.isInteger(raw.UserPrompt.ordinal)) {
+    // Primary qin-code wire shape: `#[serde(tag = "kind", rename_all = "snake_case")]`
+    if (raw.kind === 'user_prompt' && Number.isInteger(raw.ordinal) && raw.ordinal >= 0) {
+      return { kind: 'user_prompt', ordinal: raw.ordinal }
+    }
+    if (raw.kind === 'tool_call' && typeof raw.id === 'string' && raw.id) {
+      return { kind: 'tool_call', id: raw.id }
+    }
+    // Legacy/alternate shapes kept for compatibility
+    if (raw.UserPrompt && Number.isInteger(raw.UserPrompt.ordinal) && raw.UserPrompt.ordinal >= 0) {
       return { kind: 'user_prompt', ordinal: raw.UserPrompt.ordinal }
     }
-    if (raw.user_prompt && Number.isInteger(raw.user_prompt.ordinal)) {
+    if (raw.user_prompt && Number.isInteger(raw.user_prompt.ordinal) && raw.user_prompt.ordinal >= 0) {
       return { kind: 'user_prompt', ordinal: raw.user_prompt.ordinal }
     }
-    if (raw.type === 'user_prompt' && Number.isInteger(raw.ordinal)) {
+    if (raw.type === 'user_prompt' && Number.isInteger(raw.ordinal) && raw.ordinal >= 0) {
       return { kind: 'user_prompt', ordinal: raw.ordinal }
     }
     if (raw.ToolCall && typeof raw.ToolCall.id === 'string' && raw.ToolCall.id) {
@@ -328,6 +355,36 @@ export function createChatModel(): ChatModel {
       return { kind: 'tool_call', id: raw.id }
     }
     return null
+  }
+
+  function attachToolImage(toolCallId: string, ref: ChatImageRef, live: boolean): boolean {
+    const toolIdx = s.items.findIndex((it) => it.kind === 'tool' && it.callId === toolCallId)
+    if (toolIdx === -1) return false
+    let insertAt = toolIdx + 1
+    while (
+      insertAt < s.items.length &&
+      (s.items[insertAt].kind === 'tool' || s.items[insertAt].kind === 'reasoning')
+    ) {
+      insertAt += 1
+    }
+    const next = s.items[insertAt]
+    if (next && next.kind === 'assistant') {
+      next.images = [...(next.images || []), ref]
+      touch(next)
+    } else {
+      const imgItem = {
+        id: ++seq,
+        rev: 1,
+        kind: 'assistant',
+        text: '',
+        streaming: false,
+        images: [ref]
+      } as ChatItem
+      s.items.splice(insertAt, 0, imgItem)
+      if (live) liveTail.push(imgItem)
+      s.rev += 1
+    }
+    return true
   }
 
   function loadHistory(messages: any[], opts?: { keepLive?: boolean; images?: any[] }) {
@@ -348,7 +405,9 @@ export function createChatModel(): ChatModel {
     curReason = null
     lastLiveTool = null
     historyMsgCount = 0
-    const userPromptItems: Array<Extract<ChatItem, { kind: 'user' }>> = []
+    seenImageKeys = new Set()
+    userPromptByOrdinal = new Map()
+    nextUserOrdinal = 0
 
     list.forEach((m, idx) => {
       if (!m || typeof m !== 'object') return
@@ -371,9 +430,13 @@ export function createChatModel(): ChatModel {
         return
       }
       const msgHistoryIdx = m.role === 'user' || m.role === 'assistant' ? ++historyMsgCount : null
+      // Match qin-code `session/render.rs`: every rendered `role === "user"` message
+      // advances `user_prompt_ordinal` (even if qin-board folds injected notices into data cards).
+      const thisUserOrdinal = m.role === 'user' ? nextUserOrdinal++ : null
       const msgImages = Array.isArray(m.images)
         ? (m.images.map(normalizeImageRef).filter(Boolean) as ChatImageRef[])
         : []
+      msgImages.forEach((img) => recordImageSeen(img))
       const blocks = extractMessageBlocks(m.role, text)
       let attachedMsgImages = false
       let recordedUserPrompt = false
@@ -389,8 +452,8 @@ export function createChatModel(): ChatModel {
           attachedMsgImages = true
         }
         const added = add(blk, false)
-        if (!recordedUserPrompt && m.role === 'user' && added.kind === 'user') {
-          userPromptItems.push(added)
+        if (!recordedUserPrompt && thisUserOrdinal != null && added.kind === 'user') {
+          userPromptByOrdinal.set(thisUserOrdinal, added)
           recordedUserPrompt = true
         }
       })
@@ -401,7 +464,9 @@ export function createChatModel(): ChatModel {
             : { kind: 'assistant', text: '', timestamp: msgTs, streaming: false, historyIndex: msgHistoryIdx, images: msgImages },
           false
         )
-        if (!recordedUserPrompt && added.kind === 'user') userPromptItems.push(added)
+        if (!recordedUserPrompt && thisUserOrdinal != null && added.kind === 'user') {
+          userPromptByOrdinal.set(thisUserOrdinal, added)
+        }
       }
       if (m.role === 'assistant') {
         const calls = Array.isArray(m.tool_calls) ? m.tool_calls : []
@@ -419,63 +484,32 @@ export function createChatModel(): ChatModel {
       }
     })
 
-    // Attach daemon-provided RenderedImages to their anchored user prompt / tool call / tail.
+    // Attach daemon-provided RenderedImages strictly to their exact anchor in the visible
+    // transcript. Never dump unanchored or compacted-away historical images onto the latest
+    // assistant reply, which would repeat old screenshots above every new text-only reply.
     const histImages = Array.isArray(opts?.images) ? opts.images : []
-    const unanchored: ChatImageRef[] = []
     histImages.forEach((rawImg) => {
       const ref = normalizeImageRef(rawImg)
       if (!ref) return
       const anchor = parseImageAnchor(rawImg?.anchor)
-      if (anchor?.kind === 'user_prompt') {
-        const target = userPromptItems[anchor.ordinal]
+      if (!anchor) {
+        // Record fingerprint so a later live `side_pane_images` snapshot cannot re-inject it.
+        recordImageSeen(ref)
+        return
+      }
+      if (anchor.kind === 'user_prompt') {
+        const target = userPromptByOrdinal.get(anchor.ordinal)
+        if (!recordImageSeen(ref, `u:${anchor.ordinal}`)) return
         if (target) {
           target.images = [...(target.images || []), ref]
-          return
         }
-      } else if (anchor?.kind === 'tool_call') {
-        const toolIdx = s.items.findIndex((it) => it.kind === 'tool' && it.callId === anchor.id)
-        if (toolIdx !== -1) {
-          let insertAt = toolIdx + 1
-          while (
-            insertAt < s.items.length &&
-            (s.items[insertAt].kind === 'tool' || s.items[insertAt].kind === 'reasoning')
-          ) {
-            insertAt += 1
-          }
-          const next = s.items[insertAt]
-          if (next && next.kind === 'assistant') {
-            next.images = [...(next.images || []), ref]
-          } else {
-            const imgItem = {
-              id: ++seq,
-              rev: 1,
-              kind: 'assistant',
-              text: '',
-              streaming: false,
-              images: [ref]
-            } as ChatItem
-            s.items.splice(insertAt, 0, imgItem)
-          }
-          return
-        }
+        return
       }
-      unanchored.push(ref)
+      if (anchor.kind === 'tool_call') {
+        if (!recordImageSeen(ref, `t:${anchor.id}`)) return
+        attachToolImage(anchor.id, ref, false)
+      }
     })
-    if (unanchored.length) {
-      let lastAssistant: Extract<ChatItem, { kind: 'assistant' }> | null = null
-      for (let i = s.items.length - 1; i >= 0; i -= 1) {
-        const it = s.items[i]
-        if (it.kind === 'assistant') {
-          lastAssistant = it
-          break
-        }
-      }
-      if (lastAssistant) {
-        lastAssistant.images = [...(lastAssistant.images || []), ...unanchored]
-      } else {
-        add({ kind: 'assistant', text: '', streaming: false, images: unanchored }, false)
-      }
-    }
 
     liveTail = []
     keep.forEach((item) => {
@@ -495,6 +529,9 @@ export function createChatModel(): ChatModel {
     s.items = []
     tools = new Map()
     liveTail = []
+    seenImageKeys = new Set()
+    userPromptByOrdinal = new Map()
+    nextUserOrdinal = 0
     historyMsgCount = 0
     s.bgTasks = []
     s.bgTask = null
@@ -525,7 +562,9 @@ export function createChatModel(): ChatModel {
         ...(opts?.files?.length ? { files: opts.files } : {})
       },
       true
-    )
+    ) as Extract<ChatItem, { kind: 'user' }>
+    userPromptByOrdinal.set(nextUserOrdinal++, item)
+    opts?.images?.forEach((img) => recordImageSeen(img))
     return item.id
   }
 
@@ -707,18 +746,34 @@ export function createChatModel(): ChatModel {
       }
       case 'side_pane_images': {
         const imgs = Array.isArray(ev.images) ? ev.images : []
-        const refs = imgs.map(normalizeImageRef).filter(Boolean) as ChatImageRef[]
-        if (!refs.length) return false
-        if (!curText) {
-          curText = add(
-            { kind: 'assistant', text: '', streaming: false, historyIndex: ++historyMsgCount, images: refs },
-            true
-          ) as any
-        } else {
-          curText.images = [...(curText.images || []), ...refs]
-          touch(curText)
+        let changed = false
+        for (const rawImg of imgs) {
+          const ref = normalizeImageRef(rawImg)
+          if (!ref) continue
+          const anchor = parseImageAnchor(rawImg?.anchor)
+          if (anchor?.kind === 'user_prompt') {
+            if (!recordImageSeen(ref, `u:${anchor.ordinal}`)) continue
+            const target = userPromptByOrdinal.get(anchor.ordinal)
+            if (target) {
+              target.images = [...(target.images || []), ref]
+              touch(target)
+              changed = true
+            }
+            continue
+          }
+          if (anchor?.kind === 'tool_call') {
+            if (!recordImageSeen(ref, `t:${anchor.id}`)) continue
+            // Only attach inline if this tool call exists in the current transcript.
+            if (attachToolImage(anchor.id, ref, true)) {
+              changed = true
+            }
+            continue
+          }
+          // Unanchored `side_pane_images` items may be historical snapshots: deduplicate
+          // strictly and never pollute an unrelated streaming text reply.
+          recordImageSeen(ref)
         }
-        return true
+        return changed
       }
       case 'message_end': {
         endText()

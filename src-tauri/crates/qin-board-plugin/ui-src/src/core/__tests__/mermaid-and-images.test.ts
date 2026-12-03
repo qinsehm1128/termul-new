@@ -158,17 +158,18 @@ describe('markdown image source classification', () => {
   })
 })
 
-describe('history image anchoring in chat-model', () => {
-  it('attaches UserPrompt, ToolCall and unanchored RenderedImages to their exact messages', () => {
+describe('history image anchoring & anti-pollution in chat-model', () => {
+  it('attaches kind=user_prompt and kind=tool_call RenderedImages accurately and drops unanchored/compacted ones', () => {
     const model = createChatModel()
     model.loadHistory(
       [
+        { role: 'user', content: '[window-turn-complete] ape [session:s1] · outcome=completed · turn=1\nTask: done' },
         { role: 'user', content: '看下这张截图' },
         { role: 'assistant', content: '我来检查工具输出', tool_calls: ['call_shot'] },
         { role: 'tool', content: 'ok', tool_data: { id: 'call_shot', name: 'screenshot', input: '{}' } },
         { role: 'assistant', content: '处理完成了' },
-        { role: 'user', content: '第二轮问题' },
-        { role: 'assistant', content: '这是最终结果' }
+        { role: 'user', content: '第二轮纯文字问题' },
+        { role: 'assistant', content: '这是最新纯文字回复' }
       ],
       {
         images: [
@@ -176,18 +177,25 @@ describe('history image anchoring in chat-model', () => {
             media_type: 'image/png',
             data: 'AAAA',
             label: 'user-shot.png',
-            anchor: { UserPrompt: { ordinal: 0 } }
+            // ordinal 0 was the folded system-injected user message, so '看下这张截图' is ordinal 1
+            anchor: { kind: 'user_prompt', ordinal: 1 }
           },
           {
             media_type: 'image/jpeg',
             data: 'BBBB',
             label: 'tool-shot.jpg',
-            anchor: { ToolCall: { id: 'call_shot' } }
+            anchor: { kind: 'tool_call', id: 'call_shot' }
           },
           {
             media_type: 'image/webp',
-            data: 'CCCC',
-            label: 'tail.webp',
+            data: 'COMPACTED_OLD_1',
+            label: 'old-compacted.webp',
+            anchor: { kind: 'tool_call', id: 'call_compacted_away' }
+          },
+          {
+            media_type: 'image/webp',
+            data: 'UNANCHORED_OLD_2',
+            label: 'unanchored.webp',
             anchor: null
           }
         ]
@@ -205,10 +213,85 @@ describe('history image anchoring in chat-model', () => {
       { name: 'tool-shot.jpg', mediaType: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,BBBB' }
     ])
 
-    const lastAssistant = items.find((it) => it.kind === 'assistant' && it.text === '这是最终结果')
-    expect(lastAssistant?.kind === 'assistant' && lastAssistant.images).toEqual([
-      { name: 'tail.webp', mediaType: 'image/webp', dataUrl: 'data:image/webp;base64,CCCC' }
-    ])
+    // Latest pure-text assistant reply MUST NOT receive compacted or unanchored historical images
+    const lastAssistant = items.find((it) => it.kind === 'assistant' && it.text === '这是最新纯文字回复')
+    expect(lastAssistant?.kind === 'assistant' && lastAssistant.images).toBeUndefined()
+  })
+
+  it('prevents full side_pane_images snapshots from polluting a streaming text-only reply while attaching new live tool images', () => {
+    const model = createChatModel()
+    model.loadHistory(
+      [
+        { role: 'user', content: '历史截图' },
+        { role: 'assistant', content: '看到了' }
+      ],
+      {
+        images: [
+          {
+            media_type: 'image/png',
+            data: 'HIST_IMG',
+            label: 'old.png',
+            anchor: { kind: 'user_prompt', ordinal: 0 }
+          }
+        ]
+      }
+    )
+
+    // New text-only turn starts streaming
+    model.addUser('纯文字提问')
+    model.apply({ ev: 'text_delta', text: '这是新的纯文字回复' })
+
+    // Server sends a side_pane_images snapshot containing historical/unanchored images
+    const changed = model.apply({
+      ev: 'side_pane_images',
+      images: [
+        { media_type: 'image/png', data: 'HIST_IMG', label: 'old.png', anchor: { kind: 'user_prompt', ordinal: 0 } },
+        { media_type: 'image/png', data: 'ORPHAN_IMG', label: 'orphan.png', anchor: null },
+        { media_type: 'image/png', data: 'MISSING_TOOL_IMG', label: 'old-tool.png', anchor: { kind: 'tool_call', id: 'gone' } }
+      ]
+    })
+    expect(changed).toBe(false)
+
+    const streamingAssistant = model.snapshot().items.find(
+      (it) => it.kind === 'assistant' && it.text === '这是新的纯文字回复'
+    )
+    expect(streamingAssistant?.kind === 'assistant' && streamingAssistant.images).toBeUndefined()
+
+    // Live tool in the current turn produces a brand-new image -> attaches right after that tool and deduplicates
+    model.apply({ ev: 'tool_start', call_id: 'live_shot_1', name: 'read' })
+    model.apply({ ev: 'tool_done', call_id: 'live_shot_1', name: 'read', output: 'ok' })
+    expect(
+      model.apply({
+        ev: 'side_pane_images',
+        images: [
+          {
+            media_type: 'image/png',
+            data: 'LIVE_NEW_IMG',
+            label: 'fresh.png',
+            anchor: { kind: 'tool_call', id: 'live_shot_1' }
+          }
+        ]
+      })
+    ).toBe(true)
+    // Duplicate delivery of the exact same live image is ignored
+    expect(
+      model.apply({
+        ev: 'side_pane_images',
+        images: [
+          {
+            media_type: 'image/png',
+            data: 'LIVE_NEW_IMG',
+            label: 'fresh.png',
+            anchor: { kind: 'tool_call', id: 'live_shot_1' }
+          }
+        ]
+      })
+    ).toBe(false)
+
+    const liveImgs = model
+      .snapshot()
+      .items.filter((it) => it.kind === 'assistant' && it.images?.some((img) => img.name === 'fresh.png'))
+    expect(liveImgs).toHaveLength(1)
   })
 
   it('inserts an inline assistant image item when ToolCall is not followed by assistant text', () => {
@@ -225,7 +308,7 @@ describe('history image anchoring in chat-model', () => {
             media_type: 'image/png',
             data: 'DDDD',
             label: 'capture.png',
-            anchor: { tool_call: { id: 'c1' } }
+            anchor: { kind: 'tool_call', id: 'c1' }
           }
         ]
       }
