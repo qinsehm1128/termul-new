@@ -407,7 +407,8 @@ struct DesktopVirtualKeyboardView: View {
 
     var body: some View {
         VStack(spacing: rowSpacing) {
-            topActionStrip
+            uuModeHeaderBar
+            quickComboStrip
             VStack(spacing: rowSpacing) {
                 let rows = showFunctionLayer
                     ? DesktopVirtualKeyboardCatalog.functionRows()
@@ -419,7 +420,6 @@ struct DesktopVirtualKeyboardView: View {
             .padding(.horizontal, 4)
             .padding(.bottom, 6)
         }
-        .padding(.top, 5)
         .background(theme.barSurface)
         .overlay(alignment: .top) {
             Rectangle()
@@ -438,29 +438,72 @@ struct DesktopVirtualKeyboardView: View {
         .accessibilityIdentifier("desktop.virtualKeyboard")
     }
 
-    private var topActionStrip: some View {
-        HStack(spacing: 6) {
+    /// UU Remote-style mode switch header shared visually with the system IME bar:
+    /// `[ 输入法 ]     [ 电脑键盘 ]     [ ✕ ]`
+    private var uuModeHeaderBar: some View {
+        HStack(spacing: 0) {
+            Spacer(minLength: 16)
+
             Button {
                 keyboardState.resetAll()
                 triggerSelectionHaptic()
                 onSwitchToPhoneKeyboard()
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: DesktopKeyboardMode.phone.iconName)
-                        .font(.system(size: 12, weight: .semibold))
-                    Text("手机")
-                        .font(SeNocturneType.font(12, weight: .semibold))
+                VStack(spacing: 4) {
+                    Text("输入法")
+                        .font(SeNocturneType.font(15, weight: .medium))
+                        .foregroundStyle(palette.inkSecondary)
+                    Capsule()
+                        .fill(Color.clear)
+                        .frame(width: 44, height: 2.5)
                 }
-                .foregroundStyle(palette.accent)
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(palette.accentSubtle, in: Capsule())
-                .overlay(Capsule().strokeBorder(palette.accent.opacity(0.4), lineWidth: 0.75))
+                .frame(minWidth: 72, minHeight: 40)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text("Switch to phone keyboard"))
             .accessibilityIdentifier("desktop.virtualKeyboard.switchToPhone")
 
+            Spacer(minLength: 16)
+
+            VStack(spacing: 4) {
+                Text("电脑键盘")
+                    .font(SeNocturneType.font(15, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                Capsule()
+                    .fill(palette.accent)
+                    .frame(width: 56, height: 2.5)
+            }
+            .frame(minWidth: 80, minHeight: 40)
+            .accessibilityAddTraits([.isHeader, .isSelected])
+
+            Spacer(minLength: 8)
+
+            Button {
+                keyboardState.resetAll()
+                onHide()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(palette.ink.opacity(0.85))
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Hide keyboard"))
+            .accessibilityIdentifier("desktop.virtualKeyboard.hide")
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 44)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(palette.inkSecondary.opacity(0.14))
+                .frame(height: 0.5)
+        }
+    }
+
+    private var quickComboStrip: some View {
+        HStack(spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
                     ForEach(DesktopVirtualKeyboardCatalog.quickShortcuts) { shortcut in
@@ -493,7 +536,7 @@ struct DesktopVirtualKeyboardView: View {
                     .font(SeNocturneType.font(12, weight: .semibold, mono: true))
                     .foregroundStyle(showFunctionLayer ? Color.white : palette.ink)
                     .padding(.horizontal, 9)
-                    .frame(height: 30)
+                    .frame(height: 28)
                     .background(
                         showFunctionLayer ? palette.accent : keySurfaceColor,
                         in: RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -506,20 +549,6 @@ struct DesktopVirtualKeyboardView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(Text(showFunctionLayer ? "Main keyboard" : "Function keys"))
             .accessibilityIdentifier("desktop.virtualKeyboard.fnToggle")
-
-            Button {
-                keyboardState.resetAll()
-                onHide()
-            } label: {
-                Image(systemName: "keyboard.chevron.compact.down")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(palette.inkSecondary)
-                    .frame(width: 32, height: 30)
-                    .background(keySurfaceColor, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(Text("Hide keyboard"))
-            .accessibilityIdentifier("desktop.virtualKeyboard.hide")
         }
         .padding(.horizontal, 6)
     }

@@ -170,15 +170,26 @@ struct TerminalScreen: UIViewRepresentable {
         }
         if blurToken != context.coordinator.lastBlurToken {
             context.coordinator.lastBlurToken = blurToken
-            _ = uiView.resignFirstResponder()
+            DispatchQueue.main.async { [weak uiView] in
+                guard let uiView, uiView.isFirstResponder else { return }
+                _ = uiView.resignFirstResponder()
+            }
         }
         if focusToken != context.coordinator.lastFocusToken {
             context.coordinator.lastFocusToken = focusToken
-            _ = uiView.becomeFirstResponder()
+            DispatchQueue.main.async { [weak uiView] in
+                guard let uiView, uiView.window != nil, uiView.allowsInput else { return }
+                if !uiView.isFirstResponder {
+                    _ = uiView.becomeFirstResponder()
+                }
+            }
         }
         if scrollToken != context.coordinator.lastScrollToken {
             context.coordinator.lastScrollToken = scrollToken
-            uiView.performScrollCommand(scrollCommand)
+            let command = scrollCommand
+            DispatchQueue.main.async { [weak uiView] in
+                uiView?.performScrollCommand(command)
+            }
         }
     }
 
@@ -221,9 +232,12 @@ struct TerminalScreen: UIViewRepresentable {
         nonisolated static let gappedReplayReset = "\u{1b}c"
         /// Strong ownership: UIKit holds the accessory view weakly enough that
         /// a dropped hosting controller would blank the strip mid-typing.
+        private var accessoryContainer: UIInputView?
         private var accessoryHost: UIHostingController<AnyView>?
         /// Height the hosted row needs; grows while the IME preview is shown.
         var accessoryHeight: CGFloat = 50
+        private var pendingAccessoryContent: AnyView?
+        private var accessoryUpdateScheduled = false
 
         init(
             onSend: @escaping (String) -> Void,
@@ -252,6 +266,9 @@ struct TerminalScreen: UIViewRepresentable {
             pendingFeedNeedsReset = false
             didApplyReplay = false
             accessoryHost = nil
+            accessoryContainer = nil
+            pendingAccessoryContent = nil
+            accessoryUpdateScheduled = false
         }
 
         /// Host output for this canvas. Everything before the canvas owns a
@@ -334,32 +351,58 @@ struct TerminalScreen: UIViewRepresentable {
         /// program's repaint after the takeover resize owns the screen again.
         private static let takeoverScreenHygiene = "\u{1b}[?6l\u{1b}[r\u{1b}[0m\u{1b}[2J\u{1b}[H"
 
-        /// Mount or refresh the terminal's keyboard accessory row. A hosting
-        /// controller is created once and retained; updates only swap its
-        /// `rootView`, so the strip survives key taps and focus changes.
+        /// Mount or refresh the terminal's keyboard accessory row inside a
+        /// proper `UIInputView`. Deferring `rootView` updates keeps SwiftUI from
+        /// mutating a nested `UIHostingController` during the parent's `updateUIView`.
         func installAccessory(_ content: AnyView?, on view: PhoneTerminalView) {
             guard let content else {
-                if accessoryHost != nil {
+                if accessoryHost != nil || accessoryContainer != nil {
                     accessoryHost = nil
+                    accessoryContainer = nil
+                    pendingAccessoryContent = nil
                     view.inputAccessoryView = nil
                 }
                 return
             }
-            let height = max(1, accessoryHeight)
-            if let host = accessoryHost {
-                host.rootView = content
-                if abs(host.view.frame.height - height) > 0.5 {
-                    host.view.frame.size.height = height
-                    host.view.invalidateIntrinsicContentSize()
+            let height = max(44, accessoryHeight)
+            if accessoryHost != nil {
+                pendingAccessoryContent = content
+                guard !accessoryUpdateScheduled else { return }
+                accessoryUpdateScheduled = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.accessoryUpdateScheduled = false
+                    guard let latest = self.pendingAccessoryContent,
+                          let host = self.accessoryHost,
+                          let container = self.accessoryContainer else { return }
+                    self.pendingAccessoryContent = nil
+                    host.rootView = latest
+                    let targetHeight = max(44, self.accessoryHeight)
+                    if abs(container.frame.height - targetHeight) > 0.5 {
+                        container.frame.size.height = targetHeight
+                        container.invalidateIntrinsicContentSize()
+                    }
                 }
                 return
             }
+            let container = UIInputView(
+                frame: CGRect(x: 0, y: 0, width: max(view.bounds.width, 320), height: height),
+                inputViewStyle: .keyboard
+            )
+            container.autoresizingMask = [.flexibleWidth]
             let host = UIHostingController(rootView: content)
             host.view.backgroundColor = .clear
-            host.view.frame = CGRect(x: 0, y: 0, width: max(view.bounds.width, 1), height: height)
-            host.view.autoresizingMask = [.flexibleWidth]
+            host.view.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(host.view)
+            NSLayoutConstraint.activate([
+                host.view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                host.view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                host.view.topAnchor.constraint(equalTo: container.topAnchor),
+                host.view.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+            ])
+            accessoryContainer = container
             accessoryHost = host
-            view.inputAccessoryView = host.view
+            view.inputAccessoryView = container
         }
 
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
@@ -371,7 +414,9 @@ struct TerminalScreen: UIViewRepresentable {
                 // now be interpreted at the grid the user actually sees.
                 flushFeedIfFitted(view)
             }
-            onResize(newCols, newRows)
+            DispatchQueue.main.async { [weak self] in
+                self?.onResize(newCols, newRows)
+            }
         }
 
         func setTerminalTitle(source: TerminalView, title: String) {}
@@ -387,7 +432,9 @@ struct TerminalScreen: UIViewRepresentable {
             let scrolledBack = source.isScrolledBackInHistory
             guard scrolledBack != lastScrolledBack else { return }
             lastScrolledBack = scrolledBack
-            onScrolledBackChange?(scrolledBack)
+            DispatchQueue.main.async { [weak self] in
+                self?.onScrolledBackChange?(scrolledBack)
+            }
         }
 
         func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {

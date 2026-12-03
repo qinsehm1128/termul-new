@@ -13,14 +13,22 @@ struct DesktopKeyboardBridge: UIViewRepresentable {
 
     func makeUIView(context: Context) -> DesktopKeyboardTextView {
         let view = DesktopKeyboardTextView()
-        view.onVisibility = { value in if visible != value { visible = value } }
+        view.onVisibility = { value in
+            DispatchQueue.main.async {
+                if visible != value { visible = value }
+            }
+        }
         view.onSwitchToComputerKeyboard = onSwitchToComputerKeyboard
         return view
     }
 
     func updateUIView(_ view: DesktopKeyboardTextView, context: Context) {
         view.onInput = onInput
-        view.onVisibility = { value in if visible != value { visible = value } }
+        view.onVisibility = { value in
+            DispatchQueue.main.async {
+                if visible != value { visible = value }
+            }
+        }
         view.onSwitchToComputerKeyboard = onSwitchToComputerKeyboard
         view.inputEnabled = enabled
         view.wantsKeyboard = visible
@@ -35,13 +43,22 @@ struct DesktopKeyboardBridge: UIViewRepresentable {
             }
         } else {
             view.releaseModifiers()
-            if view.isFirstResponder { view.resignFirstResponder() }
+            if view.isFirstResponder {
+                DispatchQueue.main.async { [weak view] in
+                    guard let view, !(view.inputEnabled && view.wantsKeyboard), view.isFirstResponder else { return }
+                    view.resignFirstResponder()
+                }
+            }
         }
     }
 
     static func dismantleUIView(_ view: DesktopKeyboardTextView, coordinator: ()) {
         view.releaseModifiers()
-        view.resignFirstResponder()
+        if view.isFirstResponder {
+            DispatchQueue.main.async { [weak view] in
+                view?.resignFirstResponder()
+            }
+        }
     }
 }
 
@@ -53,19 +70,22 @@ final class DesktopKeyboardTextView: UITextView, UITextViewDelegate {
     var wantsKeyboard = false
     private var sticky = DesktopModifiers()
     private var consumedHardwarePresses = Set<UIPress>()
-    private var accessoryButtons: [UIButton] = []
+    private var imeTabButton: UIButton?
+    private var imeUnderline: UIView?
+    private var computerTabButton: UIButton?
+    private var closeButton: UIButton?
+    private var topDivider: UIView?
 
     func applyTheme(background: UIColor, foreground: UIColor, accent: UIColor, night: Bool) {
         inputAccessoryView?.backgroundColor = background
         overrideUserInterfaceStyle = night ? .dark : .light
         keyboardAppearance = night ? .dark : .light
-        for button in accessoryButtons {
-            button.tintColor = accent
-            button.configuration?.baseForegroundColor = foreground
-            button.configuration?.baseBackgroundColor = accent.withAlphaComponent(0.16)
-        }
+        imeTabButton?.setTitleColor(accent, for: .normal)
+        imeUnderline?.backgroundColor = accent
+        computerTabButton?.setTitleColor(foreground, for: .normal)
+        closeButton?.tintColor = foreground.withAlphaComponent(0.85)
+        topDivider?.backgroundColor = foreground.withAlphaComponent(0.14)
     }
-    private var modifierButtons: [String: UIButton] = [:]
     private let sentinel = "\u{200B}"
 
     init() {
@@ -123,123 +143,96 @@ final class DesktopKeyboardTextView: UITextView, UITextViewDelegate {
     }
 
     func releaseModifiers() {
-        // Sticky keys are event flags, not held remote keydowns, so cannot leave
-        // the host with a stuck modifier after reconnect/background/dismissal.
         sticky = DesktopModifiers()
-        for button in modifierButtons.values {
-            button.isSelected = false
-            button.accessibilityValue = String(localized: "Off")
-        }
     }
 
+    /// Clean UU Remote-style 44pt mode bar directly above the system IME:
+    /// `[ 输入法 ]     [ 电脑键盘 ]     [ ✕ ]`
     private func makeAccessory() -> UIView {
-        let container = UIInputView(frame: CGRect(x: 0, y: 0, width: 320, height: 100), inputViewStyle: .keyboard)
-        let rows = UIStackView()
-        rows.axis = .vertical
-        rows.spacing = 2
-        rows.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(rows)
-        NSLayoutConstraint.activate([
-            rows.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 4),
-            rows.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
-            rows.topAnchor.constraint(equalTo: container.topAnchor, constant: 4),
-            rows.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -4)
-        ])
-        let main = accessoryRow()
-        rows.addArrangedSubview(main.scroll)
-        let switchButton = accessoryButton(
-            title: String(localized: "电脑"),
-            label: String(localized: "Switch to computer keyboard")
-        )
-        switchButton.configuration?.image = UIImage(systemName: "laptopcomputer")
-        switchButton.configuration?.imagePadding = 4
-        switchButton.accessibilityIdentifier = "desktop.phoneKeyboard.switchToComputer"
-        switchButton.addAction(UIAction { [weak self] _ in
+        let container = UIInputView(frame: CGRect(x: 0, y: 0, width: 320, height: 44), inputViewStyle: .keyboard)
+        container.autoresizingMask = [.flexibleWidth]
+
+        let divider = UIView()
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(divider)
+        topDivider = divider
+
+        let imeStack = UIStackView()
+        imeStack.axis = .vertical
+        imeStack.alignment = .center
+        imeStack.spacing = 4
+        imeStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let imeBtn = UIButton(type: .system)
+        imeBtn.setTitle(String(localized: "输入法"), for: .normal)
+        imeBtn.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        imeBtn.isUserInteractionEnabled = false
+        imeBtn.accessibilityTraits = [.header, .selected]
+        imeTabButton = imeBtn
+
+        let underline = UIView()
+        underline.layer.cornerRadius = 1.25
+        underline.translatesAutoresizingMaskIntoConstraints = false
+        imeUnderline = underline
+
+        imeStack.addArrangedSubview(imeBtn)
+        imeStack.addArrangedSubview(underline)
+
+        let pcBtn = UIButton(type: .system)
+        pcBtn.setTitle(String(localized: "电脑键盘"), for: .normal)
+        pcBtn.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
+        pcBtn.translatesAutoresizingMaskIntoConstraints = false
+        pcBtn.accessibilityLabel = String(localized: "Switch to computer keyboard")
+        pcBtn.accessibilityIdentifier = "desktop.phoneKeyboard.switchToComputer"
+        pcBtn.addAction(UIAction { [weak self] _ in
             guard let self, self.inputEnabled else { return }
             self.releaseModifiers()
             UISelectionFeedbackGenerator().selectionChanged()
             self.onSwitchToComputerKeyboard?()
         }, for: .touchUpInside)
-        main.stack.addArrangedSubview(switchButton)
-        for (title, key, label) in [
-            ("⇧", "shift", String(localized: "Shift modifier")),
-            ("Ctrl", "control", String(localized: "Control modifier")),
-            ("⌥", "alt", String(localized: "Option modifier")),
-            ("⌘", "meta", String(localized: "Command modifier"))
-        ] {
-            let button = accessoryButton(title: title, label: label)
-            button.accessibilityValue = String(localized: "Off")
-            button.addAction(UIAction { [weak self, weak button] _ in
-                guard let self, self.inputEnabled, let button else { return }
-                switch key {
-                case "shift": self.sticky.shift.toggle()
-                case "control": self.sticky.control.toggle()
-                case "alt": self.sticky.alt.toggle()
-                default: self.sticky.meta.toggle()
-                }
-                button.isSelected.toggle()
-                button.accessibilityValue = button.isSelected ? String(localized: "On") : String(localized: "Off")
-            }, for: .touchUpInside)
-            modifierButtons[key] = button
-            main.stack.addArrangedSubview(button)
-        }
-        for (title, code, label) in [
-            ("Esc", "Escape", String(localized: "Escape key")),
-            ("Tab", "Tab", String(localized: "Tab key")),
-            ("↵", "Enter", String(localized: "Enter key")),
-            ("↓", "hide", String(localized: "Hide keyboard"))
-        ] {
-            let button = accessoryButton(title: title, label: label)
-            button.addAction(UIAction { [weak self] _ in
-                if code == "hide" { self?.resignFirstResponder() }
-                else { self?.sendKey(code) }
-            }, for: .touchUpInside)
-            main.stack.addArrangedSubview(button)
-        }
-        let extra = accessoryRow()
-        rows.addArrangedSubview(extra.scroll)
-        let arrows = [("←", "ArrowLeft", String(localized: "Left arrow key")),
-                      ("↑", "ArrowUp", String(localized: "Up arrow key")),
-                      ("↓", "ArrowDown", String(localized: "Down arrow key")),
-                      ("→", "ArrowRight", String(localized: "Right arrow key"))]
-        for (title, code, label) in arrows + (1...12).map({ ("F\($0)", "F\($0)", "F\($0)") }) {
-            let button = accessoryButton(title: title, label: label)
-            button.addAction(UIAction { [weak self] _ in self?.sendKey(code) }, for: .touchUpInside)
-            extra.stack.addArrangedSubview(button)
-        }
-        return container
-    }
+        computerTabButton = pcBtn
 
-    private func accessoryRow() -> (scroll: UIScrollView, stack: UIStackView) {
-        let scroll = UIScrollView()
-        scroll.showsHorizontalScrollIndicator = false
-        let stack = UIStackView()
-        stack.spacing = 4
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(stack)
+        let closeBtn = UIButton(type: .system)
+        let symbolConfig = UIImage.SymbolConfiguration(pointSize: 19, weight: .medium)
+        closeBtn.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: symbolConfig), for: .normal)
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+        closeBtn.accessibilityLabel = String(localized: "Hide keyboard")
+        closeBtn.accessibilityIdentifier = "desktop.phoneKeyboard.hide"
+        closeBtn.addAction(UIAction { [weak self] _ in
+            self?.resignFirstResponder()
+        }, for: .touchUpInside)
+        closeButton = closeBtn
+
+        let tabs = UIStackView(arrangedSubviews: [imeStack, pcBtn])
+        tabs.axis = .horizontal
+        tabs.alignment = .center
+        tabs.distribution = .fillEqually
+        tabs.spacing = 12
+        tabs.translatesAutoresizingMaskIntoConstraints = false
+
+        container.addSubview(tabs)
+        container.addSubview(closeBtn)
+
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
-            stack.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
-            scroll.heightAnchor.constraint(equalToConstant: 44)
-        ])
-        return (scroll, stack)
-    }
+            divider.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            divider.topAnchor.constraint(equalTo: container.topAnchor),
+            divider.heightAnchor.constraint(equalToConstant: 0.5),
 
-    private func accessoryButton(title: String, label: String) -> UIButton {
-        let button = UIButton(type: .system)
-        var config = UIButton.Configuration.tinted()
-        config.title = title
-        config.cornerStyle = .small
-        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
-        button.configuration = config
-        button.accessibilityLabel = label
-        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 44).isActive = true
-        accessoryButtons.append(button)
-        return button
+            underline.widthAnchor.constraint(equalToConstant: 44),
+            underline.heightAnchor.constraint(equalToConstant: 2.5),
+
+            closeBtn.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
+            closeBtn.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            closeBtn.widthAnchor.constraint(equalToConstant: 40),
+            closeBtn.heightAnchor.constraint(equalToConstant: 40),
+
+            tabs.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 48),
+            tabs.trailingAnchor.constraint(equalTo: closeBtn.leadingAnchor, constant: -4),
+            tabs.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            tabs.heightAnchor.constraint(equalToConstant: 40)
+        ])
+        return container
     }
 
     override var keyCommands: [UIKeyCommand]? {
