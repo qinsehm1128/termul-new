@@ -22,6 +22,7 @@ fn grant(ids: Option<&[&str]>, paths: bool) -> WorkspaceGrant {
         include_paths: paths,
         allow_project_write: false,
         allow_terminal_open: false,
+        allow_terminal_command: false,
         allowed_roots: Vec::new(),
     }
 }
@@ -329,6 +330,7 @@ impl WorkspaceHostActions for MockActions {
             title: request.title,
             target_route: "/".to_string(),
             focused_window: request.focus_window,
+            command_dispatched: request.initial_command.is_some(),
             host_mode: "test".to_string(),
         })
     }
@@ -381,6 +383,7 @@ fn legacy_grants_and_policy_files_default_new_fields_closed() {
     .unwrap();
     assert!(!g.allow_project_write);
     assert!(!g.allow_terminal_open);
+    assert!(!g.allow_terminal_command);
     assert!(g.allowed_roots.is_empty());
 
     let dir = tempfile::tempdir().unwrap();
@@ -401,6 +404,7 @@ fn legacy_grants_and_policy_files_default_new_fields_closed() {
     assert!(snapshot.workspace.enabled);
     assert!(!snapshot.workspace.allow_project_write);
     assert!(!snapshot.workspace.allow_terminal_open);
+    assert!(!snapshot.workspace.allow_terminal_command);
     assert!(snapshot.workspace.allowed_roots.is_empty());
 }
 
@@ -681,7 +685,7 @@ async fn project_remove_respects_scope_and_never_touches_disk() {
 }
 
 #[tokio::test]
-async fn terminal_open_enforces_grants_rejects_commands_and_forwards_focus() {
+async fn terminal_open_enforces_grants_validates_initial_command_and_forwards_focus() {
     let (_, catalog) = fixture();
     let actions = MockActions::default();
     let dir = tempfile::tempdir().unwrap();
@@ -689,18 +693,74 @@ async fn terminal_open_enforces_grants_rejects_commands_and_forwards_focus() {
     let raw = path.to_str().unwrap();
 
     let open_grant = terminal_grant(None, Vec::new());
-    for args in [
-        json!({"cwd": raw, "command": "rm -rf /"}),
-        json!({"cwd": raw, "initialCommand": "rm -rf /"}),
+    // Unknown field (`command`) still fails schema/unknown-key validation.
+    assert_eq!(
+        call_mut(
+            &catalog,
+            "terminal_open",
+            json!({"cwd": raw, "command": "echo hi"}),
+            &open_grant,
+            &actions
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "INVALID_ARGUMENTS"
+    );
+    // `initialCommand` requires the independent `allow_terminal_command` grant.
+    let denied = call_mut(
+        &catalog,
+        "terminal_open",
+        json!({"cwd": raw, "initialCommand": "qin-code --resume secret-session-id"}),
+        &open_grant,
+        &actions,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied.code, "FORBIDDEN");
+    assert!(!denied.message.contains("secret-session-id"));
+
+    let cmd_grant = WorkspaceGrant {
+        allow_terminal_command: true,
+        ..open_grant.clone()
+    };
+    // Invalid initialCommand values (empty, whitespace, multiline, NUL, >4096B, non-string) fail closed.
+    let oversized = "a".repeat(4097);
+    for bad in [
+        json!({"cwd": raw, "initialCommand": ""}),
+        json!({"cwd": raw, "initialCommand": "   \t  "}),
+        json!({"cwd": raw, "initialCommand": "echo ok\nrm -rf /"}),
+        json!({"cwd": raw, "initialCommand": "echo ok\rwhoami"}),
+        json!({"cwd": raw, "initialCommand": "echo\0ok"}),
+        json!({"cwd": raw, "initialCommand": oversized}),
+        json!({"cwd": raw, "initialCommand": 123}),
     ] {
-        assert_eq!(
-            call_mut(&catalog, "terminal_open", args, &open_grant, &actions)
-                .await
-                .unwrap_err()
-                .code,
-            "INVALID_ARGUMENTS"
-        );
+        let err = call_mut(&catalog, "terminal_open", bad, &cmd_grant, &actions)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_ARGUMENTS");
+        assert!(!err.message.contains("rm -rf"));
     }
+
+    // Even with allow_terminal_command=true, allow_terminal_open=false still blocks.
+    assert_eq!(
+        call_mut(
+            &catalog,
+            "terminal_open",
+            json!({"cwd": raw, "initialCommand": "qin-code --resume s1"}),
+            &WorkspaceGrant {
+                allow_terminal_open: false,
+                allow_terminal_command: true,
+                ..grant(None, false)
+            },
+            &actions
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "FORBIDDEN"
+    );
+
     assert_eq!(
         call_mut(&catalog, "terminal_open", json!({}), &open_grant, &actions)
             .await
@@ -725,6 +785,7 @@ async fn terminal_open_enforces_grants_rejects_commands_and_forwards_focus() {
         "FORBIDDEN"
     );
 
+    // Backward-compatible empty shell open (no initialCommand) succeeds with open_grant only.
     let value = call_mut(
         &catalog,
         "terminal_open",
@@ -736,12 +797,42 @@ async fn terminal_open_enforces_grants_rejects_commands_and_forwards_focus() {
     .unwrap();
     assert_eq!(value["terminalId"], "t-1");
     assert_eq!(value["focusedWindow"], true);
+    assert_eq!(value["commandDispatched"], false);
     assert_eq!(value["hostMode"], "test");
+
+    // Authorized initialCommand dispatches and returns commandDispatched=true.
+    let with_cmd = call_mut(
+        &catalog,
+        "terminal_open",
+        json!({
+            "cwd": raw,
+            "title": "Resume",
+            "focusWindow": true,
+            "initialCommand": "qin-code --resume ses_abc"
+        }),
+        &cmd_grant,
+        &actions,
+    )
+    .await
+    .unwrap();
+    assert_eq!(with_cmd["terminalId"], "t-1");
+    assert_eq!(with_cmd["focusedWindow"], true);
+    assert_eq!(with_cmd["commandDispatched"], true);
+    assert_eq!(with_cmd["hostMode"], "test");
+
     let calls = actions.terminals.lock().unwrap();
-    assert_eq!(calls.len(), 1);
+    assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].cwd, raw);
     assert_eq!(calls[0].title.as_deref(), Some("Shell"));
     assert!(calls[0].focus_window);
+    assert_eq!(calls[0].initial_command, None);
+    assert_eq!(calls[1].cwd, raw);
+    assert_eq!(calls[1].title.as_deref(), Some("Resume"));
+    assert!(calls[1].focus_window);
+    assert_eq!(
+        calls[1].initial_command.as_deref(),
+        Some("qin-code --resume ses_abc")
+    );
 }
 
 #[tokio::test]

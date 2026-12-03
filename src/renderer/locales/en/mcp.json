@@ -371,6 +371,8 @@
     "allowProjectWrite": "Allow importing and removing projects",
     "allowProjectWriteHint": "Only changes the Se project list; local files are never deleted.",
     "allowTerminalOpen": "Allow opening terminal tabs & focusing window",
+    "allowTerminalCommand": "Allow running an initial command when opening a terminal",
+    "allowTerminalCommandHint": "Allows MCP clients to execute a single-line startup command inside newly opened terminals.",
     "allowedRoots": "Allowed root directories (optional, one absolute path per line)",
     "allowedRootsPlaceholder": "Empty = any directory",
     "executeWarning": "Granting a connection selects every operation. Checked means allowed: no extra root or job switch is needed. Use read-only or uncheck high-risk operations to narrow it; changes apply after saving.",

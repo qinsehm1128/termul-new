@@ -371,6 +371,8 @@
     "allowProjectWrite": "允许导入与移除项目（仅修改 Se 列表，不删本地文件）",
     "allowProjectWriteHint": "仅影响 Se 的项目列表，不会删除任何本地文件。",
     "allowTerminalOpen": "允许按目录打开终端标签页并唤起窗口",
+    "allowTerminalCommand": "允许打开终端时自动执行初始命令",
+    "allowTerminalCommandHint": "开启后，MCP 客户端可在新开的终端中直接输入并执行单行启动命令。",
     "allowedRoots": "允许访问的根目录白名单（可选，每行一个绝对路径）",
     "allowedRootsPlaceholder": "留空 = 不限目录",
     "executeWarning": "授权连接默认选中全部操作。勾选即开放，无需再配置根目录或任务开关。可设为仅只读或取消高风险操作来缩小权限，保存后生效。",

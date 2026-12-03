@@ -40,6 +40,7 @@ export interface McpHostAccessPolicy {
     includePaths: boolean
     allowProjectWrite?: boolean
     allowTerminalOpen?: boolean
+    allowTerminalCommand?: boolean
     allowedRoots?: string[]
   }
   ssh: { profiles: Record<string, McpSshGrant>; commandDeny?: McpCommandDenyRule[] }
@@ -96,6 +97,7 @@ export function normalizeMcpHostAccessPolicy(policy: McpHostAccessPolicy): McpHo
       ...policy.workspace,
       allowProjectWrite: Boolean(policy.workspace.allowProjectWrite),
       allowTerminalOpen: Boolean(policy.workspace.allowTerminalOpen),
+      allowTerminalCommand: Boolean(policy.workspace.allowTerminalCommand),
       allowedRoots: policy.workspace.allowedRoots ?? []
     },
     ssh: {
@@ -122,6 +124,7 @@ export function emptyMcpHostAccessPolicy(): McpHostAccessPolicy {
       includePaths: false,
       allowProjectWrite: false,
       allowTerminalOpen: false,
+      allowTerminalCommand: false,
       allowedRoots: []
     },
     ssh: { profiles: {}, commandDeny: [] },

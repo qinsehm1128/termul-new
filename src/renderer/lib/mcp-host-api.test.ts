@@ -46,6 +46,7 @@ describe('host access facade', () => {
         includePaths: false,
         allowProjectWrite: false,
         allowTerminalOpen: false,
+        allowTerminalCommand: false,
         allowedRoots: []
       },
       ssh: { profiles: {}, commandDeny: [] },
@@ -64,19 +65,23 @@ describe('host access facade', () => {
       includePaths: true,
       allowProjectWrite: false,
       allowTerminalOpen: false,
+      allowTerminalCommand: false,
       allowedRoots: []
     })
     expect(legacy.workspace.allowProjectWrite).toBeUndefined()
+    expect(legacy.workspace.allowTerminalCommand).toBeUndefined()
     expect(legacy.workspace.allowedRoots).toBeUndefined()
   })
   it('preserves explicit workspace grants during normalization', () => {
     const policy = emptyMcpHostAccessPolicy()
     policy.workspace.allowProjectWrite = true
     policy.workspace.allowTerminalOpen = true
+    policy.workspace.allowTerminalCommand = true
     policy.workspace.allowedRoots = ['/srv/app']
     expect(normalizeMcpHostAccessPolicy(policy).workspace).toMatchObject({
       allowProjectWrite: true,
       allowTerminalOpen: true,
+      allowTerminalCommand: true,
       allowedRoots: ['/srv/app']
     })
   })

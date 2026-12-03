@@ -72,7 +72,23 @@ pub fn host_tools(provider: &str) -> Vec<Tool> {
             tool("project_get", "Read a registered project's metadata by its stable projectId, not a memory namespace.", &["projectId"], vec![("projectId",text())], true, false),
             tool("project_import", "Import an existing host directory into Se's project registry (optionally into a group). Requires explicit workspace project-write grant. Never exposes secrets.", &["path"], vec![("path", text()), ("name", text()), ("groupId", text()), ("activate", flag())], false, false),
             tool("project_remove", "Remove a registered project from Se's project registry and groups without touching any files on disk. Requires explicit workspace project-write grant.", &["projectId"], vec![("projectId", text())], false, true),
-            tool("terminal_open", "Open a new interactive shell terminal in an authorized Se project or directory (and optionally focus the desktop Se window). Requires explicit workspace terminal-open grant; never accepts commands to execute.", &[], vec![("projectId", text()), ("cwd", text()), ("title", text()), ("focusWindow", flag())], false, false),
+            tool(
+                "terminal_open",
+                "Open a new interactive shell terminal in an authorized Se project or directory (and optionally focus the desktop Se window or run a single-line initialCommand). Requires explicit workspace terminal-open grant; passing initialCommand additionally requires the workspace terminal-command grant.",
+                &[],
+                vec![
+                    ("projectId", text()),
+                    ("cwd", text()),
+                    ("title", text()),
+                    ("focusWindow", flag()),
+                    (
+                        "initialCommand",
+                        json!({"type":"string","minLength":1,"maxLength":4096}),
+                    ),
+                ],
+                false,
+                true,
+            ),
         ];
     }
     if provider != "ssh" {

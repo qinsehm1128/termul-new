@@ -26,6 +26,10 @@ pub struct WorkspaceGrant {
     /// Explicit opt-in for spawning an interactive shell (`terminal_open`).
     #[serde(default)]
     pub allow_terminal_open: bool,
+    /// Explicit opt-in for dispatching a single-line startup command inside a
+    /// newly opened terminal (`terminal_open` with `initialCommand`).
+    #[serde(default)]
+    pub allow_terminal_command: bool,
     /// Optional allowlist of directories. When non-empty, every imported or
     /// opened directory must be equal to or inside one of these canonical roots.
     #[serde(default)]
@@ -40,6 +44,7 @@ impl Default for WorkspaceGrant {
             include_paths: false,
             allow_project_write: false,
             allow_terminal_open: false,
+            allow_terminal_command: false,
             allowed_roots: Vec::new(),
         }
     }
@@ -362,11 +367,21 @@ impl WorkspaceCatalog {
                 "workspace terminal open is not granted",
             ));
         }
-        reject_unknown(&args, &["projectId", "cwd", "title", "focusWindow"])?;
+        reject_unknown(
+            &args,
+            &["projectId", "cwd", "title", "focusWindow", "initialCommand"],
+        )?;
         let project_id = string(&args, "projectId")?;
         let requested_cwd = string(&args, "cwd")?;
         let title = string(&args, "title")?;
         let focus_window = boolean(&args, "focusWindow", false)?;
+        let initial_command = initial_command_arg(&args)?;
+        if initial_command.is_some() && !grant.allow_terminal_command {
+            return Err(HostCapabilityError::new(
+                "FORBIDDEN",
+                "workspace terminal initial command is not granted",
+            ));
+        }
         if project_id.is_none() && requested_cwd.is_none() {
             return Err(invalid());
         }
@@ -434,10 +449,35 @@ impl WorkspaceCatalog {
                 cwd,
                 title: title.map(str::to_string),
                 focus_window,
+                initial_command: initial_command.map(str::to_string),
             })
             .await?;
         serde_json::to_value(outcome)
             .map_err(|_| HostCapabilityError::new("INTERNAL", "workspace response failed"))
+    }
+}
+
+const MAX_INITIAL_COMMAND_BYTES: usize = 4096;
+
+/// Parse and validate an optional single-line `initialCommand` argument.
+/// Rejects non-strings, empty/whitespace-only commands, oversized payloads,
+/// NUL bytes, and embedded CR/LF newlines to prevent multi-line paste injection.
+/// Error messages never echo the command string.
+fn initial_command_arg(args: &Map<String, Value>) -> Result<Option<&str>> {
+    match args.get("initialCommand") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            if raw.len() > MAX_INITIAL_COMMAND_BYTES
+                || raw.contains('\0')
+                || raw.contains('\r')
+                || raw.contains('\n')
+                || raw.trim().is_empty()
+            {
+                return Err(invalid());
+            }
+            Ok(Some(raw.as_str()))
+        }
+        Some(_) => Err(invalid()),
     }
 }
 

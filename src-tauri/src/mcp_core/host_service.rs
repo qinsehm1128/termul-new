@@ -40,6 +40,7 @@ pub struct OpenTerminalRequest {
     pub cwd: String,
     pub title: Option<String>,
     pub focus_window: bool,
+    pub initial_command: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -52,6 +53,7 @@ pub struct OpenTerminalOutcome {
     pub title: Option<String>,
     pub target_route: String,
     pub focused_window: bool,
+    pub command_dispatched: bool,
     pub host_mode: String,
 }
 

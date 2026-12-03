@@ -199,6 +199,32 @@ impl se_manager_lib::mcp_core::host_service::WorkspaceHostActions for Standalone
                 (terminal_id, route)
             }
         };
+        let command_dispatched = if let Some(command) = request.initial_command.as_deref() {
+            match se_manager_lib::mcp_dispatch_initial_command(&self.terminal, &terminal_id, command)
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(
+                        terminal_id = %terminal_id,
+                        bytes = command.len(),
+                        stable_code = "OK",
+                        "mcp_terminal_initial_command"
+                    );
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        terminal_id = %terminal_id,
+                        bytes = command.len(),
+                        stable_code = %error.code,
+                        "mcp_terminal_initial_command"
+                    );
+                    return Err(error);
+                }
+            }
+        } else {
+            false
+        };
         Ok(se_manager_lib::mcp_core::host_service::OpenTerminalOutcome {
             terminal_id,
             project_id,
@@ -207,6 +233,7 @@ impl se_manager_lib::mcp_core::host_service::WorkspaceHostActions for Standalone
             title: request.title,
             target_route,
             focused_window: false,
+            command_dispatched,
             host_mode: "standalone".to_string(),
         })
     }

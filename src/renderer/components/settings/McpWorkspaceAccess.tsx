@@ -174,10 +174,29 @@ export function McpWorkspaceAccess({
               className={hostCheckboxClass}
               type="checkbox"
               checked={value.allowTerminalOpen === true}
-              onChange={(e) => onChange({ ...value, allowTerminalOpen: e.target.checked })}
+              onChange={(e) =>
+                onChange({
+                  ...value,
+                  allowTerminalOpen: e.target.checked,
+                  ...(e.target.checked ? {} : { allowTerminalCommand: false })
+                })
+              }
             />
             {t('hostAccess.allowTerminalOpen')}
           </label>
+          <label className="flex min-h-8 items-center gap-2 pl-5 text-xs">
+            <input
+              className={hostCheckboxClass}
+              type="checkbox"
+              disabled={disabled || value.allowTerminalOpen !== true}
+              checked={value.allowTerminalOpen === true && value.allowTerminalCommand === true}
+              onChange={(e) => onChange({ ...value, allowTerminalCommand: e.target.checked })}
+            />
+            {t('hostAccess.allowTerminalCommand')}
+          </label>
+          <p className="pl-5 text-xs leading-relaxed text-muted-foreground">
+            {t('hostAccess.allowTerminalCommandHint')}
+          </p>
           {(value.allowProjectWrite === true ||
             value.allowTerminalOpen === true ||
             (value.allowedRoots?.length ?? 0) > 0) && (

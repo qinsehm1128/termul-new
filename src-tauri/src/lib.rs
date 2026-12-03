@@ -556,6 +556,42 @@ pub async fn mcp_open_quick_terminal(
     ))
 }
 
+/// Dispatch an authorized single-line startup command into a newly spawned PTY.
+/// Brief settling allows interactive shells (e.g. zsh/fish) to open stdin without
+/// discarding early input, while `se-pty` buffers all stdout/stderr from spawn so
+/// late-attaching UI clients replay the complete first-screen output.
+pub async fn mcp_dispatch_initial_command(
+    terminal: &crate::core::TerminalServiceHandle,
+    terminal_id: &str,
+    command: &str,
+) -> Result<(), crate::mcp_core::host_capabilities::HostCapabilityError> {
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let payload = format!("{command}\r");
+    match terminal.runtime().write(terminal_id, &payload).await {
+        Ok(()) => {
+            log::info!(
+                target: "se_manager::mcp_core::workspace",
+                "operation=mcp_terminal_initial_command terminal_id={} bytes={} stable_code=OK",
+                terminal_id,
+                command.len()
+            );
+            Ok(())
+        }
+        Err(_) => {
+            log::warn!(
+                target: "se_manager::mcp_core::workspace",
+                "operation=mcp_terminal_initial_command terminal_id={} bytes={} stable_code=TERMINAL_WRITE_FAILED",
+                terminal_id,
+                command.len()
+            );
+            Err(crate::mcp_core::host_capabilities::HostCapabilityError::new(
+                "TERMINAL_WRITE_FAILED",
+                "Initial command could not be dispatched",
+            ))
+        }
+    }
+}
+
 /// Desktop host effects for the workspace MCP provider: renderer events,
 /// shared-live broadcasts and real PTY/quick-terminal creation.
 struct DesktopWorkspaceActions {
@@ -679,6 +715,12 @@ impl crate::mcp_core::host_service::WorkspaceHostActions for DesktopWorkspaceAct
                 "targetRoute": target_route,
             }),
         );
+        let command_dispatched = if let Some(command) = request.initial_command.as_deref() {
+            mcp_dispatch_initial_command(&terminal, &terminal_id, command).await?;
+            true
+        } else {
+            false
+        };
         Ok(crate::mcp_core::host_service::OpenTerminalOutcome {
             terminal_id,
             project_id,
@@ -687,6 +729,7 @@ impl crate::mcp_core::host_service::WorkspaceHostActions for DesktopWorkspaceAct
             title: request.title,
             target_route,
             focused_window,
+            command_dispatched,
             host_mode: "desktop".to_string(),
         })
     }

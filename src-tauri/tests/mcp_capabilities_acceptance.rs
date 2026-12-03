@@ -472,6 +472,7 @@ impl se_manager_lib::mcp_core::host_service::WorkspaceHostActions
             title: request.title,
             target_route: "/".to_string(),
             focused_window: request.focus_window,
+            command_dispatched: request.initial_command.is_some(),
             host_mode: "test".to_string(),
         })
     }
@@ -517,7 +518,7 @@ async fn workspace_mutations_fail_closed_without_actions_or_grants() {
 
     policy.workspace.allow_project_write = true;
     policy.workspace.allow_terminal_open = true;
-    host.put_access(1, policy).unwrap();
+    host.put_access(1, policy.clone()).unwrap();
     let imported = host
         .call(
             "workspace",
@@ -544,4 +545,47 @@ async fn workspace_mutations_fail_closed_without_actions_or_grants() {
         .unwrap();
     assert_eq!(opened["terminalId"], "t-1");
     assert_eq!(opened["focusedWindow"], true);
+    assert_eq!(opened["commandDispatched"], false);
+
+    // Passing initialCommand without explicit allowTerminalCommand fails closed.
+    let denied_cmd = host
+        .call(
+            "workspace",
+            "terminal_open",
+            json!({
+                "cwd": path.to_str().unwrap(),
+                "initialCommand": "qin-code --resume ses_1"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied_cmd.code, "FORBIDDEN");
+    assert!(!denied_cmd.message.contains("ses_1"));
+
+    // Granting allowTerminalCommand enables initialCommand dispatch.
+    policy.workspace.allow_terminal_command = true;
+    host.put_access(2, policy).unwrap();
+    let opened_with_cmd = host
+        .call(
+            "workspace",
+            "terminal_open",
+            json!({
+                "cwd": path.to_str().unwrap(),
+                "focusWindow": true,
+                "initialCommand": "qin-code --resume ses_1"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened_with_cmd["terminalId"], "t-1");
+    assert_eq!(opened_with_cmd["focusedWindow"], true);
+    assert_eq!(opened_with_cmd["commandDispatched"], true);
 }

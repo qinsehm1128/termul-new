@@ -217,6 +217,7 @@ describe('compact host access controls', () => {
         includePaths: false,
         allowProjectWrite: false,
         allowTerminalOpen: false,
+        allowTerminalCommand: false,
         allowedRoots: []
       },
       ssh: { profiles: { p: { ...emptyMcpSshGrant(), operations: [...MCP_SSH_OPERATIONS] } } },
@@ -468,6 +469,7 @@ describe('host access management', () => {
           includePaths: true,
           allowProjectWrite: false,
           allowTerminalOpen: false,
+          allowTerminalCommand: false,
           allowedRoots: []
         },
         ssh: {
@@ -491,10 +493,14 @@ describe('host access management', () => {
     render(<McpHostAccessPanel />)
     await ready(false)
     expect(screen.getByText(en.hostAccess.allowProjectWriteHint)).toBeInTheDocument()
+    expect(screen.getByText(en.hostAccess.allowTerminalCommandHint)).toBeInTheDocument()
     expect(screen.queryByRole('textbox', { name: en.hostAccess.allowedRoots })).toBeNull()
+    expect(check(en.hostAccess.allowTerminalCommand)).toBeDisabled()
     fireEvent.click(check(en.hostAccess.allowProjectWrite))
     expect(screen.getByRole('textbox', { name: en.hostAccess.allowedRoots })).toBeInTheDocument()
     fireEvent.click(check(en.hostAccess.allowTerminalOpen))
+    expect(check(en.hostAccess.allowTerminalCommand)).not.toBeDisabled()
+    fireEvent.click(check(en.hostAccess.allowTerminalCommand))
     fireEvent.change(screen.getByRole('textbox', { name: en.hostAccess.allowedRoots }), {
       target: { value: '  /srv/app  \n\n/srv/data\n  \n' }
     })
@@ -506,7 +512,20 @@ describe('host access management', () => {
       includePaths: false,
       allowProjectWrite: true,
       allowTerminalOpen: true,
+      allowTerminalCommand: true,
       allowedRoots: ['/srv/app', '/srv/data']
+    })
+
+    // Disabling allowTerminalOpen also clears and disables allowTerminalCommand.
+    await waitFor(() => expect(button('save')).not.toBeDisabled())
+    fireEvent.click(check(en.hostAccess.allowTerminalOpen))
+    expect(check(en.hostAccess.allowTerminalCommand)).toBeDisabled()
+    expect(check(en.hostAccess.allowTerminalCommand)).not.toBeChecked()
+    fireEvent.click(button('save'))
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(2))
+    expect(put.mock.calls[1][1].workspace).toMatchObject({
+      allowTerminalOpen: false,
+      allowTerminalCommand: false
     })
   })
   it('uses null only for explicit all-project selection and removes revoked grants/fingerprints', async () => {
