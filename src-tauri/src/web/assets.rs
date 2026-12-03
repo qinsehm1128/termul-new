@@ -15,11 +15,13 @@
 //! shadow them (Story 1.3 AC1).
 
 use std::borrow::Cow;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use axum::body::Body;
-use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use flate2::{write::GzEncoder, Compression};
 use tower_http::services::{ServeDir, ServeFile};
 
 // Release builds with a missing/stale `dist-web/` fail clearly here (set by
@@ -83,20 +85,21 @@ pub struct Assets;
 ///   routes like `/v1.2/home` (last segment `home`, no `.`) as assets.
 /// - Anything else (a client-side route, no `.` in the last segment) →
 ///   `index.html` (the SPA boots + routes client-side).
-pub async fn serve_embedded(uri: Uri) -> Response {
+pub async fn serve_embedded(headers: HeaderMap, uri: Uri) -> Response {
+    let accept_gzip = accepts_gzip(&headers);
     let path = uri.path().trim_start_matches('/');
 
     if path.is_empty() || path == INDEX_HTML {
-        return embedded_index();
+        return embedded_index(accept_gzip);
     }
 
     match Assets::get(path) {
-        Some(file) => embedded_response(file.metadata.mimetype(), file.data, path),
+        Some(file) => embedded_response(file.metadata.mimetype(), file.data, path, accept_gzip),
         None => {
             if last_segment_has_extension(path) {
                 (StatusCode::NOT_FOUND, "404 Not Found").into_response()
             } else {
-                embedded_index()
+                embedded_index(accept_gzip)
             }
         }
     }
@@ -111,15 +114,48 @@ fn last_segment_has_extension(path: &str) -> bool {
         .is_some_and(|last| last.contains('.'))
 }
 
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|encoding| {
+            encoding.split(',').any(|part| {
+                let mut pieces = part.trim().split(';');
+                let token = pieces.next().unwrap_or("").trim();
+                if !token.eq_ignore_ascii_case("gzip") {
+                    return false;
+                }
+                !pieces.any(|param| {
+                    let trimmed = param.trim().to_ascii_lowercase();
+                    trimmed == "q=0" || trimmed == "q=0.0" || trimmed == "q=0.00" || trimmed == "q=0.000"
+                })
+            })
+        })
+}
+
+fn is_compressible_mime(mime: &str) -> bool {
+    let base = mime.split(';').next().unwrap_or(mime).trim();
+    base.starts_with("text/")
+        || matches!(
+            base,
+            "application/javascript"
+                | "application/x-javascript"
+                | "application/json"
+                | "image/svg+xml"
+                | "application/xml"
+        )
+}
+
 /// Serve the embedded `index.html` (the SPA entry). `index.html` is the
 /// manifest that references the content-hashed asset chunks, so it is served
 /// with `no-cache, must-revalidate` (a cached stale `index.html` would request
 /// old hashed chunks absent from a new embed → 404 after an upgrade). The hashed
 /// chunks themselves are served immutably via [`embedded_response`].
-fn embedded_index() -> Response {
+fn embedded_index(accept_gzip: bool) -> Response {
     match Assets::get(INDEX_HTML) {
         Some(file) => {
-            let mut resp = embedded_response(file.metadata.mimetype(), file.data, INDEX_HTML);
+            let mut resp =
+                embedded_response(file.metadata.mimetype(), file.data, INDEX_HTML, accept_gzip);
             resp.headers_mut().insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("no-cache, must-revalidate"),
@@ -138,16 +174,47 @@ fn embedded_index() -> Response {
 /// Content-Type (rust-embed's `Metadata::mimetype` infers from the extension).
 /// Content-hashed assets are cached immutably; the SPA `index.html` overrides
 /// this in [`embedded_index`] (see its docs).
-fn embedded_response(mime: &str, data: Cow<'static, [u8]>, _path: &str) -> Response {
+fn embedded_response(
+    mime: &str,
+    data: Cow<'static, [u8]>,
+    _path: &str,
+    accept_gzip: bool,
+) -> Response {
     let mime_val = HeaderValue::from_str(mime)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-    let mut resp = ([(header::CONTENT_TYPE, mime_val)], Body::from(data)).into_response();
+    let (body, gzipped) = if accept_gzip && data.len() >= 1024 && is_compressible_mime(mime) {
+        let mut encoder = GzEncoder::new(Vec::with_capacity(data.len() / 3), Compression::fast());
+        if encoder.write_all(data.as_ref()).is_ok() {
+            if let Ok(compressed) = encoder.finish() {
+                if compressed.len() < data.len() {
+                    (Body::from(compressed), true)
+                } else {
+                    (Body::from(data), false)
+                }
+            } else {
+                (Body::from(data), false)
+            }
+        } else {
+            (Body::from(data), false)
+        }
+    } else {
+        (Body::from(data), false)
+    };
+    let mut resp = ([(header::CONTENT_TYPE, mime_val)], body).into_response();
     // Content-hashed assets are safe to cache immutably (the hash changes per
     // build, so a stale cache never collides with a new asset name).
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=31536000, immutable"),
     );
+    if is_compressible_mime(mime) {
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if gzipped {
+        resp.headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
     resp
 }
 
@@ -375,5 +442,49 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND);
             assert!(cache.is_empty(), "empty embed → 404, no Cache-Control");
         }
+    }
+
+    #[tokio::test]
+    async fn embedded_response_gzips_compressible_assets_when_accepted() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let js = "console.log('hello se manager remote web bundle');\n".repeat(120);
+        let resp = embedded_response(
+            "text/javascript",
+            Cow::Owned(js.as_bytes().to_vec()),
+            "assets/app.js",
+            true,
+        );
+        assert_eq!(
+            resp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            resp.headers().get(header::VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        let compressed = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        assert!(compressed.len() < js.len());
+        let mut decoded = String::new();
+        GzDecoder::new(compressed.as_ref())
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, js);
+
+        // Without Accept-Encoding: gzip, return uncompressed bytes.
+        let plain = embedded_response(
+            "text/javascript",
+            Cow::Owned(js.as_bytes().to_vec()),
+            "assets/app.js",
+            false,
+        );
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            plain.headers().get(header::VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        let raw = to_bytes(plain.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(raw.as_ref(), js.as_bytes());
     }
 }

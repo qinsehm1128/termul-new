@@ -351,9 +351,6 @@ struct TerminalScreen: UIViewRepresentable {
                 if abs(host.view.frame.height - height) > 0.5 {
                     host.view.frame.size.height = height
                     host.view.invalidateIntrinsicContentSize()
-                    // The keyboard caches the accessory height; the IME
-                    // preview row grows it, so ask it to re-measure once.
-                    if view.isFirstResponder { view.reloadInputViews() }
                 }
                 return
             }
@@ -466,7 +463,7 @@ final class PhoneTerminalView: TerminalView {
     var onMarkedTextChanged: ((String) -> Void)?
     private var lastMarkedText: String?
     private var lastLayoutBoundsHeight: CGFloat = 0
-    private var textInputObserver: TerminalTextInputObserver?
+    private var markedTextPollTask: Task<Void, Never>?
 
     private var lastFitKey = ""
     /// The fit the current bounds resolved to. Phone mode uses its font size
@@ -498,7 +495,6 @@ final class PhoneTerminalView: TerminalView {
         didConfigureMobileMode = true
         tapFocusesKeyboardWhenUnfocused = false
         disableMousePanGesture()
-        installTextInputObserverIfNeeded()
         installPinchIfNeeded()
         installTUIScrollIfNeeded()
         installDismissDragIfNeeded()
@@ -522,8 +518,27 @@ final class PhoneTerminalView: TerminalView {
     override func willMove(toWindow newWindow: UIWindow?) {
         if newWindow == nil {
             cancelMomentumScroll()
+            stopMarkedTextPolling(clear: true)
         }
         super.willMove(toWindow: newWindow)
+    }
+
+    @discardableResult
+    override func becomeFirstResponder() -> Bool {
+        let became = super.becomeFirstResponder()
+        if became {
+            startMarkedTextPolling()
+        }
+        return became
+    }
+
+    @discardableResult
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned {
+            stopMarkedTextPolling(clear: true)
+        }
+        return resigned
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -541,21 +556,37 @@ final class PhoneTerminalView: TerminalView {
 
     // MARK: - IME composition
 
-    /// SwiftTerm declares `setMarkedText`/`unmarkText` and the caret rects in a
-    /// non-open extension, so the app cannot override them without editing the
-    /// vendored library. `inputDelegate` is public and SwiftTerm sends it a
-    /// `textDidChange` after every marked-text edit, so composition can be
-    /// observed without touching `ios/Vendor`.
-    private func installTextInputObserverIfNeeded() {
-        guard textInputObserver == nil else { return }
-        let observer = TerminalTextInputObserver()
-        observer.view = self
-        textInputObserver = observer
-        inputDelegate = observer
+    /// Poll `markedTextRange` on the main actor only while this view owns the
+    /// keyboard. We must NEVER overwrite `UITextInput.inputDelegate`, because
+    /// UIKit's `UIKeyboardImpl` owns that property to drive the iOS keyboard.
+    private func startMarkedTextPolling() {
+        guard markedTextPollTask == nil else { return }
+        markedTextPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.isFirstResponder else { break }
+                self.publishMarkedText()
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
+
+    private func stopMarkedTextPolling(clear: Bool) {
+        markedTextPollTask?.cancel()
+        markedTextPollTask = nil
+        if clear, lastMarkedText != "" {
+            lastMarkedText = ""
+            onMarkedTextChanged?("")
+        }
     }
 
     override func insertText(_ text: String) {
         super.insertText(text)
+        publishMarkedText()
+        revealCursorAfterInput()
+    }
+
+    override func deleteBackward() {
+        super.deleteBackward()
         publishMarkedText()
         revealCursorAfterInput()
     }
@@ -570,6 +601,9 @@ final class PhoneTerminalView: TerminalView {
         guard snapshot != lastMarkedText else { return }
         lastMarkedText = snapshot
         onMarkedTextChanged?(snapshot)
+        if !snapshot.isEmpty {
+            revealCursorAfterInput()
+        }
     }
 
     /// Typing while the user is reading history must not hide the echo behind
@@ -577,12 +611,6 @@ final class PhoneTerminalView: TerminalView {
     private func revealCursorAfterInput() {
         guard isScrolledBackInHistory else { return }
         scrollToLatestBottom()
-    }
-
-    /// Called by the text-input observer around composition and commit edits.
-    fileprivate func handleTextInputChanged() {
-        publishMarkedText()
-        revealCursorAfterInput()
     }
 
     /// The keyboard resizing the canvas changes only the row count; a viewport
@@ -978,26 +1006,4 @@ extension PhoneTerminalView: UIGestureRecognizerDelegate {
         }
         return true
     }
-}
-
-/// Observes SwiftTerm's marked-text edits through the public `inputDelegate`
-/// hook. `setMarkedText`/`unmarkText` live in a non-open extension of
-/// `TerminalView`, so this is the only override-free way to surface IME
-/// composition without editing `ios/Vendor`.
-private final class TerminalTextInputObserver: NSObject, UITextInputDelegate {
-    weak var view: PhoneTerminalView?
-
-    func textWillChange(_ textInput: (any UITextInput)?) {}
-
-    func textDidChange(_ textInput: (any UITextInput)?) {
-        view?.handleTextInputChanged()
-    }
-
-    // Selection changes also happen for caret moves and for host output, so
-    // they must not yank the user out of scrollback.
-    func selectionWillChange(_ textInput: (any UITextInput)?) {}
-
-    func selectionDidChange(_ textInput: (any UITextInput)?) {}
-
-    func conversationContext(_ context: UIConversationContext?, didChange textInput: (any UITextInput)?) {}
 }

@@ -57,13 +57,30 @@ struct PluginBrowserScreen: View {
             // `.id` is keyed by the credential fingerprint: a rotated bearer
             // rebuilds the representable (and the store builds a fresh page),
             // while switching tabs re-attaches the exact same instance.
-            PluginWebView(
-                store: store,
-                origin: origin,
-                token: token,
-                backgroundColor: UIColor(palette.canvas)
-            )
-            .id(webViewIdentity)
+            ZStack {
+                PluginWebView(
+                    store: store,
+                    origin: origin,
+                    token: token,
+                    backgroundColor: UIColor(palette.canvas)
+                )
+                .id(webViewIdentity)
+
+                if store.isLoading && !store.hasRenderedContent {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                            .tint(palette.accent)
+                        Text(store.progress > 0.05
+                             ? "\(Int(min(max(store.progress, 0), 0.99) * 100))%"
+                             : String(localized: "Loading plugins…"))
+                            .font(SeNocturneType.font(12, mono: true))
+                            .foregroundStyle(palette.inkSecondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.canvas.opacity(0.92))
+                    .allowsHitTesting(false)
+                }
+            }
         } else {
             errorState
         }

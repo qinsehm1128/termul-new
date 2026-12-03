@@ -46,9 +46,9 @@ final class PluginWebViewStore {
     static let routeHandlerName = "seRoute"
     /// The wake-up event the host sends to a rendered page on foreground.
     static let appResumeEventName = "se:app-resume"
-    /// A main-frame bootstrap that has not committed, finished or reported a
-    /// route within this window is treated as stalled.
-    static let mainFrameStallTimeout: Duration = .seconds(25)
+    /// A main-frame bootstrap that has not finished or reported an SPA route
+    /// within this window is treated as stalled.
+    static let mainFrameStallTimeout: Duration = .seconds(45)
 
     /// The origin/token currently backing `webView`.
     private(set) var key: Key?
@@ -498,8 +498,13 @@ private final class PluginWebViewCoordinator: NSObject, WKNavigationDelegate, WK
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        guard isCurrent(takeEpoch(for: navigation)) else { return }
-        store?.markMainFrameRendered()
+        // `didCommit` fires as soon as the 2KB HTML shell arrives, long before
+        // the JS bundles finish downloading over a remote tunnel. Keep the
+        // loading indicator and epoch intact until `didFinish` or `seRoute`.
+        guard isCurrent(peekEpoch(for: navigation)) else { return }
+        if let store, store.progress < 0.1 {
+            store.progress = 0.1
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -534,6 +539,11 @@ private final class PluginWebViewCoordinator: NSObject, WKNavigationDelegate, WK
         // replace it with the error state.
         store?.markMainFrameRendered()
         store?.record(route: route)
+    }
+
+    private func peekEpoch(for navigation: WKNavigation!) -> UInt64? {
+        guard let navigation else { return nil }
+        return navigationEpochs[ObjectIdentifier(navigation)]
     }
 
     private func takeEpoch(for navigation: WKNavigation!) -> UInt64? {
