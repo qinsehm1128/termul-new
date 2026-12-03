@@ -50,6 +50,30 @@ impl WebSessions {
             .iter()
             .find(|v| v.id == view && v.kind == Some(ViewKind::Web))
             .ok_or_else(|| error(PLUGIN_NOT_SUPPORTED, "view is not a web view"))?;
+        const IDLE_EVICT_GRACE: Duration = Duration::from_secs(5);
+        if self
+            .sessions
+            .values()
+            .filter(|s| s.reply.plugin_id == manifest.id && s.reply.view_id == view)
+            .count()
+            >= MAX_WEB_SESSIONS_PER_VIEW
+        {
+            self.evict_oldest_idle(IDLE_EVICT_GRACE, |s| {
+                s.reply.plugin_id == manifest.id && s.reply.view_id == view
+            });
+        }
+        if self
+            .sessions
+            .values()
+            .filter(|s| s.reply.plugin_id == manifest.id)
+            .count()
+            >= MAX_WEB_SESSIONS_PER_PLUGIN
+        {
+            self.evict_oldest_idle(IDLE_EVICT_GRACE, |s| s.reply.plugin_id == manifest.id);
+        }
+        if self.sessions.len() >= MAX_WEB_SESSIONS {
+            self.evict_oldest_idle(IDLE_EVICT_GRACE, |_| true);
+        }
         if self.sessions.len() >= MAX_WEB_SESSIONS
             || self
                 .sessions
@@ -122,6 +146,23 @@ impl WebSessions {
     fn expire(&mut self) {
         self.sessions
             .retain(|_, s| s.touched.elapsed() < Duration::from_millis(WEB_SESSION_LEASE_MS));
+    }
+    /// Evict the single oldest session matching `predicate` that has been idle
+    /// at least `min_idle`, preventing abandoned mobile/desktop reloads from
+    /// locking out new views for the full 30-minute lease window.
+    fn evict_oldest_idle<F>(&mut self, min_idle: Duration, predicate: F)
+    where
+        F: Fn(&Session) -> bool,
+    {
+        let victim = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| predicate(s) && s.touched.elapsed() >= min_idle)
+            .min_by_key(|(_, s)| s.touched)
+            .map(|(id, _)| id.clone());
+        if let Some(id) = victim {
+            self.sessions.remove(&id);
+        }
     }
     pub fn get(&mut self, id: &str) -> Result<Session> {
         self.expire();
@@ -683,5 +724,96 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn view_session_cap_evicts_oldest_idle_session_instead_of_locking_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("ui/index.html");
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, b"<html></html>").unwrap();
+        let bytes = fs::read(&entry).unwrap();
+        let descriptor = PackageDescriptor {
+            schema_version: 1,
+            native: BTreeMap::new(),
+            ui: "ui".into(),
+            files: vec![PackageFile {
+                path: "ui/index.html".into(),
+                size: bytes.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(&bytes)),
+            }],
+        };
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "id": "org.test.web",
+            "name": "Test Web",
+            "version": "1.0.0",
+            "abi": { "min": 1, "max": 1 },
+            "contributes": {
+                "commands": [],
+                "configuration": { "title": "Settings", "properties": {} },
+                "views": [{
+                    "id": "panel",
+                    "title": "Panel",
+                    "location": "panel",
+                    "kind": "web",
+                    "entry": "index.html",
+                    "allow": ["view.dispatch"]
+                }]
+            },
+            "services": { "provides": [], "requires": [] }
+        }))
+        .unwrap();
+        let boot_id = uuid::Uuid::new_v4().to_string();
+        let generation = uuid::Uuid::new_v4().to_string();
+        let mut hub = WebSessions::default();
+        let mut ids = Vec::new();
+        for _ in 0..MAX_WEB_SESSIONS_PER_VIEW {
+            let reply = hub
+                .open(
+                    &boot_id,
+                    "owner-1",
+                    &manifest,
+                    &generation,
+                    (dir.path().to_path_buf(), descriptor.clone()),
+                    &"a".repeat(64),
+                    "panel",
+                )
+                .unwrap();
+            ids.push(reply.session_id);
+        }
+        // All slots actively touched within the 5s grace window still enforce PLUGIN_BUSY.
+        let flood = hub
+            .open(
+                &boot_id,
+                "owner-1",
+                &manifest,
+                &generation,
+                (dir.path().to_path_buf(), descriptor.clone()),
+                &"a".repeat(64),
+                "panel",
+            )
+            .unwrap_err();
+        assert_eq!(flood.code, PLUGIN_BUSY);
+
+        // Once the oldest session has been idle for >= 5s (e.g. abandoned iOS WebView reload),
+        // opening a fresh view evicts it cleanly instead of failing for 30 minutes.
+        let oldest = ids[0].clone();
+        hub.sessions.get_mut(&oldest).unwrap().touched = Instant::now()
+            .checked_sub(Duration::from_secs(6))
+            .expect("monotonic instant");
+        let fresh = hub
+            .open(
+                &boot_id,
+                "owner-1",
+                &manifest,
+                &generation,
+                (dir.path().to_path_buf(), descriptor),
+                &"a".repeat(64),
+                "panel",
+            )
+            .unwrap();
+        assert!(hub.get(&oldest).is_err());
+        assert!(hub.get(&fresh.session_id).is_ok());
     }
 }

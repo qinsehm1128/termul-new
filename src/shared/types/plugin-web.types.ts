@@ -46,7 +46,7 @@ export const PLUGIN_PACKAGE_DESCRIPTOR_MAX_BYTES = 256 * 1024
 export const PLUGIN_WEB_LIMITS = {
   sessions: 16,
   sessionsPerPlugin: 8,
-  sessionsPerView: 2,
+  sessionsPerView: 6,
   leaseMs: 15000,
   pollMs: 250,
   pendingRequests: 32,

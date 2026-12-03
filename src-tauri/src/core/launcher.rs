@@ -231,6 +231,13 @@ pub fn update_reconciliation_pending(role: CoreRole) -> bool {
     configured_update_directive(role).is_some()
 }
 
+pub fn clear_update_directive(role: CoreRole) {
+    update_directives()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&role);
+}
+
 fn configured_update_directive(role: CoreRole) -> Option<CoreUpdateDirective> {
     update_directives()
         .lock()

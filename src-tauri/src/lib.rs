@@ -3188,10 +3188,12 @@ async fn reconcile_pending_core(
             .try_state::<crate::core::PluginServiceHandle>()
             .is_some_and(|handle| handle.is_connected());
     if process.reused && plugin_client_ready {
+        crate::core::launcher::clear_update_directive(role);
         finalize_pending_core_update_plan_async(app_handle, profile_root).await;
         return true;
     }
     if reconnect_supervised_core(app_handle, &process.endpoint, role).await {
+        crate::core::launcher::clear_update_directive(role);
         finalize_pending_core_update_plan_async(app_handle, profile_root).await;
         *ready = true;
         *consecutive_misses = 0;

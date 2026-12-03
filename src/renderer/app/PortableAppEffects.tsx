@@ -57,6 +57,16 @@ function EmbeddedPluginAppEffects(): React.JSX.Element {
   useAppliedColorThemeSync()
   useEffect(() => usePluginsStore.getState().subscribe(), [])
   useEffect(() => usePluginHostUiStore.getState().subscribe(), [])
+  useEffect(() => {
+    const onResume = (): void => {
+      const store = usePluginsStore.getState()
+      if (!store.connected || store.error || store.plugins.length === 0) {
+        void store.load()
+      }
+    }
+    window.addEventListener('se:app-resume', onResume)
+    return () => window.removeEventListener('se:app-resume', onResume)
+  }, [])
   return <PluginFeedback />
 }
 

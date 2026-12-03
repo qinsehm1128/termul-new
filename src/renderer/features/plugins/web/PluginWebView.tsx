@@ -253,9 +253,24 @@ export function PluginWebView({
 
   // Waking from an iOS suspension must not look like a fresh mount: nudge the
   // embedded plugin so it can probe or reconnect its own sockets immediately.
+  // If the view is currently stuck on an error/revoked screen (no live iframe),
+  // trigger a clean reopen automatically instead of trapping the user.
+  const stateRef = useRef<ViewState>(state)
+  stateRef.current = state
   useEffect(() => {
     const forward = (): void => {
-      iframe.current?.contentWindow?.postMessage({ type: 'se:app-resume' }, '*')
+      if (iframe.current?.contentWindow) {
+        iframe.current.contentWindow.postMessage({ type: 'se:app-resume' }, '*')
+        return
+      }
+      const latest = authority.current
+      if (
+        (stateRef.current === 'error' || stateRef.current === 'revoked') &&
+        latest.available &&
+        latest.generation
+      ) {
+        setReload((value) => value + 1)
+      }
     }
     const onVisibility = (): void => {
       if (document.visibilityState === 'visible') forward()

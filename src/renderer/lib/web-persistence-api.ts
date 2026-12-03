@@ -17,6 +17,7 @@ import type { IpcResult, PersistenceApi } from '@shared/types/ipc.types'
 import type { WsRequest, WsRequestType } from '@shared/types/web-protocol.types'
 import { randomUUID } from '@/lib/uuid'
 import { resolveWsUrl } from './acp-transport'
+import { getRemoteAccessCredential } from './remote-access-credential'
 
 const DEBOUNCE_MS = 500
 const CURRENT_VERSION = 1
@@ -187,7 +188,11 @@ export class WebStoreSocket {
   private authenticate(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const id = randomUUID()
-      const frame: WsRequest = { id, type: 'authenticate', payload: { token: 'dev' } }
+      const frame: WsRequest = {
+        id,
+        type: 'authenticate',
+        payload: { token: getRemoteAccessCredential() || 'dev' }
+      }
       this.pending.set(id, { resolve: () => resolve(), reject })
       this.socket?.send(JSON.stringify(frame))
     })

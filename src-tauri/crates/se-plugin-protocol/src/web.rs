@@ -17,7 +17,7 @@ pub const WEB_BRIDGE_CHANNEL: &str = "se-plugin-ui";
 pub const WEB_SHIM_VERSION: u32 = 1;
 pub const MAX_WEB_SESSIONS: usize = 16;
 pub const MAX_WEB_SESSIONS_PER_PLUGIN: usize = 8;
-pub const MAX_WEB_SESSIONS_PER_VIEW: usize = 2;
+pub const MAX_WEB_SESSIONS_PER_VIEW: usize = 6;
 /// Idle lease for a plugin web session. Long enough to survive an iOS app
 /// suspension or WebKit restore (~15s after suspension); active polling still
 /// refreshes `touched` on every read, so this only bounds genuinely idle views.

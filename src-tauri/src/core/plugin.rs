@@ -495,10 +495,19 @@ async fn serve_connection_with_events(
         }
     }));
     let mut requests = tokio::task::JoinSet::new();
+    let mut handled_any = false;
     let outcome = loop {
         tokio::select! {
             request = received.recv() => {
-                let request = match request { Some(Ok(r)) => r, Some(Err(e)) => break Err(e), None => break Ok(()) };
+                let request = match request {
+                    Some(Ok(r)) => {
+                        handled_any = true;
+                        r
+                    }
+                    Some(Err(CoreError::Io(_))) if !handled_any => break Ok(()),
+                    Some(Err(e)) => break Err(e),
+                    None => break Ok(()),
+                };
                 let host = host.clone(); let boot_id = boot_id.clone();
                 let writer = writer.clone(); let shutdown = shutdown.clone();
                 let owner = owner.clone();
