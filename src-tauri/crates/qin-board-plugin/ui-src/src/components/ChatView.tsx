@@ -112,6 +112,72 @@ function captureFirstVisibleAnchor(container: HTMLElement): ScrollPrependAnchor 
   return base
 }
 
+/** True when `node` is inside an editable form control or contentEditable host. */
+export function isEditableElement(node: unknown): boolean {
+  if (!node || typeof node !== 'object') return false
+  const el = node as {
+    tagName?: string
+    isContentEditable?: boolean
+    getAttribute?: (name: string) => string | null
+    closest?: (selector: string) => unknown
+  }
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : ''
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (el.isContentEditable) return true
+  if (typeof el.getAttribute === 'function') {
+    const ce = el.getAttribute('contenteditable')
+    if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true
+  }
+  if (typeof el.closest === 'function') {
+    if (el.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]')) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Handles `Cmd/Ctrl+A` inside the chat transcript so Select All stays scoped to
+ * conversation messages instead of spilling into header/composer or host chrome.
+ * Returns `true` when intercepted.
+ */
+export function handleScopedSelectAll(
+  e: {
+    metaKey: boolean
+    ctrlKey: boolean
+    shiftKey: boolean
+    altKey: boolean
+    key: string
+    target: unknown
+    preventDefault: () => void
+  },
+  container: HTMLElement | null,
+  opts?: {
+    blocked?: boolean
+    activeElement?: unknown
+    getSelection?: () => { removeAllRanges?: () => void; selectAllChildren: (node: Node) => void } | null
+  }
+): boolean {
+  if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'a') {
+    return false
+  }
+  if (opts?.blocked || !container) return false
+  const active = opts?.activeElement ?? (typeof document !== 'undefined' ? document.activeElement : null)
+  if (isEditableElement(e.target) || isEditableElement(active)) return false
+  // Let SidePanel keep its own focus/selection if user is interacting inside `<aside>`.
+  const inAside = (n: unknown) =>
+    !!(n && typeof (n as { closest?: (s: string) => unknown }).closest === 'function' && (n as { closest: (s: string) => unknown }).closest('aside'))
+  if (inAside(e.target) || inAside(active)) return false
+
+  e.preventDefault()
+  const sel = opts?.getSelection ? opts.getSelection() : typeof window !== 'undefined' ? window.getSelection() : null
+  if (sel) {
+    sel.removeAllRanges?.()
+    sel.selectAllChildren(container)
+  }
+  return true
+}
+
 const SEARCH_ROLE_TAG: Record<string, string> = {
   user: '用户',
   assistant: '助手',
@@ -220,6 +286,7 @@ export function ChatView({
   externalDraft?: { seq: number; text: string; append?: boolean } | null
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const transcriptRef = useRef<HTMLDivElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const [follow, setFollow] = useState(true)
   const followRef = useRef(true)
@@ -531,14 +598,16 @@ export function ChatView({
     [searchMatches, searchCursor, jumpToMessage]
   )
 
-  // Cmd/Ctrl+F opens in-session message search.
+  // Cmd/Ctrl+F opens in-session message search; Cmd/Ctrl+A stays scoped to the transcript.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
         if (preview || lightbox) return
         e.preventDefault()
         openSearch()
+        return
       }
+      handleScopedSelectAll(e, transcriptRef.current, { blocked: !!(preview || lightbox) })
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -1157,16 +1226,20 @@ export function ChatView({
           <WorkspaceImageContext.Provider value={workspaceImageCtx}>
           <FileRevealContext.Provider value={!isRemoteClient && filesApi ? revealLocalFile : null}>
           <FileLinkContext.Provider value={filesApi ? openFileRef : null}>
-          <div className={cn('mx-auto flex flex-col gap-3 sm:gap-3.5', columnClass)}>
+          <div
+            ref={transcriptRef}
+            tabIndex={-1}
+            className={cn('mx-auto flex flex-col gap-3 outline-none sm:gap-3.5', columnClass)}
+          >
             {displayEntries.length === 0 && linkState === 'attaching' ? (
-              <div className="space-y-3 py-4" aria-busy="true" aria-label="正在加载历史消息">
+              <div className="space-y-3 py-4 select-none" aria-busy="true" aria-label="正在加载历史消息">
                 <div className="ml-auto h-9 w-2/3 animate-pulse rounded-2xl bg-secondary/60" />
                 <div className="h-20 w-4/5 animate-pulse rounded-2xl bg-card/70" />
                 <div className="ml-auto h-8 w-1/2 animate-pulse rounded-2xl bg-secondary/60" />
               </div>
             ) : null}
             {effectiveStart > 0 ? (
-              <div className="flex justify-center pb-1">
+              <div className="flex justify-center pb-1 select-none">
                 <button
                   type="button"
                   disabled={loadingOlder}
@@ -1178,7 +1251,7 @@ export function ChatView({
                 </button>
               </div>
             ) : displayEntries.length > 0 && linkState === 'ready' ? (
-              <div className="flex items-center gap-3 py-1 text-[11px] text-muted-foreground/60">
+              <div className="flex items-center gap-3 py-1 text-[11px] text-muted-foreground/60 select-none">
                 <span className="h-px flex-1 bg-border/40" />
                 <span>已到最早消息</span>
                 <span className="h-px flex-1 bg-border/40" />

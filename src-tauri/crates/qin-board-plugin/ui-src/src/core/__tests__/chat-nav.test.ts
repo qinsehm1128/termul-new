@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { handleScopedSelectAll, isEditableElement } from '../../components/ChatView'
 import { createBookmarksPersistence } from '../bookmarks-store'
 import { createChatModel, groupChatItems, type DisplayEntry } from '../chat-model'
 import {
@@ -309,5 +310,68 @@ describe('bookmarks persistence, conflict retry & resolution', () => {
     expect(formatMsgTime(prevDay, now)).toBe('12-02 18:30')
     expect(formatMsgTime(prevYear, now)).toBe('2025-05-01 07:08')
     expect(formatMsgTime(null, now)).toBe('')
+  })
+})
+
+describe('scoped Cmd/Ctrl+A transcript select-all', () => {
+  const mkEvent = (overrides: Record<string, unknown> = {}) => ({
+    metaKey: true,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    key: 'a',
+    target: { tagName: 'DIV', closest: () => null },
+    preventDefault: vi.fn(),
+    ...overrides
+  })
+
+  it('selects only the transcript container and prevents default when focus is non-editable', () => {
+    const container = { tagName: 'DIV' } as unknown as HTMLElement
+    const removeAllRanges = vi.fn()
+    const selectAllChildren = vi.fn()
+    const e = mkEvent()
+
+    const handled = handleScopedSelectAll(e, container, {
+      activeElement: container,
+      getSelection: () => ({ removeAllRanges, selectAllChildren })
+    })
+
+    expect(handled).toBe(true)
+    expect(e.preventDefault).toHaveBeenCalledTimes(1)
+    expect(removeAllRanges).toHaveBeenCalledTimes(1)
+    expect(selectAllChildren).toHaveBeenCalledWith(container)
+  })
+
+  it('does not intercept Cmd/Ctrl+A inside input, textarea, contentEditable, aside or open preview', () => {
+    const container = { tagName: 'DIV' } as unknown as HTMLElement
+    const selectAllChildren = vi.fn()
+    const getSelection = () => ({ removeAllRanges: vi.fn(), selectAllChildren })
+
+    expect(isEditableElement({ tagName: 'TEXTAREA' })).toBe(true)
+    expect(isEditableElement({ tagName: 'INPUT' })).toBe(true)
+    expect(isEditableElement({ tagName: 'DIV', isContentEditable: true })).toBe(true)
+    expect(isEditableElement({ tagName: 'DIV', closest: () => null })).toBe(false)
+
+    // Inside composer textarea
+    const e1 = mkEvent({ target: { tagName: 'TEXTAREA', closest: () => null } })
+    expect(handleScopedSelectAll(e1, container, { activeElement: e1.target, getSelection })).toBe(false)
+    expect(e1.preventDefault).not.toHaveBeenCalled()
+
+    // Inside search input
+    const e2 = mkEvent({ ctrlKey: true, metaKey: false, target: { tagName: 'INPUT', closest: () => null } })
+    expect(handleScopedSelectAll(e2, container, { activeElement: e2.target, getSelection })).toBe(false)
+
+    // Inside contentEditable
+    const e3 = mkEvent({ target: { tagName: 'DIV', isContentEditable: true, closest: () => null } })
+    expect(handleScopedSelectAll(e3, container, { activeElement: e3.target, getSelection })).toBe(false)
+
+    // Inside SidePanel <aside>
+    const e4 = mkEvent({ target: { tagName: 'DIV', closest: (s: string) => (s === 'aside' ? {} : null) } })
+    expect(handleScopedSelectAll(e4, container, { activeElement: e4.target, getSelection })).toBe(false)
+
+    // Blocked when preview sheet or lightbox is open
+    const e5 = mkEvent()
+    expect(handleScopedSelectAll(e5, container, { blocked: true, activeElement: container, getSelection })).toBe(false)
+    expect(selectAllChildren).not.toHaveBeenCalled()
   })
 })
