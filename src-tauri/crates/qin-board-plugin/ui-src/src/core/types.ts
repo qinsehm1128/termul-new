@@ -98,6 +98,19 @@ export interface BoardPrefs {
   commander: CommanderConfig
   /** Last Hub Commander session the user opened; pinned on the board. */
   commanderId: string | null
+  notifications: {
+    enabled: boolean
+    p0: boolean
+    turnDone: boolean
+    bgTask: boolean
+    digest: boolean
+    minTurnSecs: number
+  }
+  pet: {
+    enabled: boolean
+    style: 'pixel-cat' | 'mini-mecha' | 'shiba-butler' | 'neon-orb' | 'cyber-fox'
+    showBubble: boolean
+  }
   panelTab: PanelTab
   panelWidth: number
   chatWidth: ChatWidth
@@ -309,6 +322,20 @@ export interface SeHostBridge {
       context?: { activeProject?: { path?: string } | null } | null
     } | null>
     onEvent: (id: string, cb: () => void) => () => void
+  }
+  feedback?: {
+    notify?: (params: Record<string, unknown>) => Promise<unknown>
+    notification?: {
+      upsert: (params: Record<string, unknown>) => Promise<unknown>
+      close?: (params: { id: string }) => Promise<unknown>
+    }
+  }
+  /** Optional host floating window API (when supported by Se host). */
+  window?: {
+    openFloating?: (params: Record<string, unknown>) => Promise<unknown>
+    closeFloating?: (params?: Record<string, unknown>) => Promise<unknown>
+    focusMain?: (params?: Record<string, unknown>) => Promise<unknown>
+    setIgnoreCursorEvents?: (ignore: boolean) => Promise<unknown>
   }
   onInvalidate: (cb: (ev: { code?: string } | null) => void) => () => void
   onResyncRequired: (cb: () => void) => () => void
