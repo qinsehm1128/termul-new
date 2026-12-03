@@ -5,13 +5,13 @@ import Testing
 
 @Suite("Terminal keyboard UX")
 struct TerminalKeyboardUXTests {
-    @Test("Accessory strip leads with Esc, Tab, Ctrl and keeps the four arrows together")
+    @Test("Accessory strip leads with Esc, Tab, Shift, Ctrl and keeps the four arrows together")
     func accessoryOrder() {
         let ids = TerminalAccessoryLayout.orderedKeyIDs
-        #expect(ids.prefix(3).elementsEqual(["escape", "tab", TerminalAccessoryLayout.controlID]))
-        #expect(ids[3 ..< 7].elementsEqual(TerminalAccessoryLayout.arrowKeyIDs),
-                "arrow cluster must stay consecutive, got \(ids[3 ..< 7])")
-        #expect(ids[7] == TerminalAccessoryLayout.pasteID)
+        #expect(ids.prefix(4).elementsEqual(["escape", "tab", TerminalAccessoryLayout.shiftID, TerminalAccessoryLayout.controlID]))
+        #expect(ids[4 ..< 8].elementsEqual(TerminalAccessoryLayout.arrowKeyIDs),
+                "arrow cluster must stay consecutive, got \(ids[4 ..< 8])")
+        #expect(ids[8] == TerminalAccessoryLayout.pasteID)
         #expect(ids.suffix(2).elementsEqual(["pageUp", "pageDown"]))
         #expect(Set(ids).count == ids.count, "no duplicate keys")
 
@@ -21,13 +21,31 @@ struct TerminalKeyboardUXTests {
         }
     }
 
-    @Test("Core leading edge contains the four arrows and paste without scrolling")
+    @Test("Core leading edge contains Shift, Ctrl, the four arrows and paste without scrolling")
     func corePrefix() {
         let core = TerminalAccessoryLayout.coreKeyIDs
-        #expect(core.count == 8)
+        #expect(core.count == 9)
         #expect(Set(TerminalAccessoryLayout.arrowKeyIDs).isSubset(of: Set(core)))
         #expect(core.contains(TerminalAccessoryLayout.pasteID))
+        #expect(core.contains(TerminalAccessoryLayout.shiftID))
         #expect(core.contains(TerminalAccessoryLayout.controlID))
+    }
+
+    @Test("Shift modifier transforms Tab, arrows and lowercase letters then unlatches")
+    func shiftModifierTransformsSequences() {
+        var shift = TerminalShiftModifier()
+        shift.toggleLatch()
+        #expect(shift.isActive)
+        #expect(shift.apply(to: "\t") == "\u{1b}[Z")
+        #expect(!shift.isActive)
+
+        shift.toggleLatch()
+        #expect(shift.apply(to: "\u{1b}[A") == "\u{1b}[1;2A")
+        #expect(!shift.isActive)
+
+        shift.toggleLatch()
+        #expect(shift.apply(to: "a") == "A")
+        #expect(!shift.isActive)
     }
 
     @Test("Marked text state follows composition then clears on commit")

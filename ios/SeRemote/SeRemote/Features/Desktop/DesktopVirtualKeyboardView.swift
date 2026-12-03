@@ -195,6 +195,7 @@ nonisolated enum DesktopVirtualKeyboardCatalog {
     static let quickShortcuts: [DesktopVirtualKey] = [
         DesktopVirtualKey(id: "quick.esc", label: "Esc", accessibilityLabel: "Escape", action: .key(code: "Escape")),
         DesktopVirtualKey(id: "quick.tab", label: "Tab", accessibilityLabel: "Tab", action: .key(code: "Tab")),
+        DesktopVirtualKey(id: "quick.shiftTab", label: "⇧Tab", accessibilityLabel: "Shift Tab", action: .combo(code: "Tab", modifiers: DesktopModifiers(shift: true))),
         DesktopVirtualKey(id: "quick.copy", label: "⌘C", accessibilityLabel: "Command C", action: .combo(code: "c", modifiers: DesktopModifiers(meta: true))),
         DesktopVirtualKey(id: "quick.paste", label: "⌘V", accessibilityLabel: "Command V", action: .combo(code: "v", modifiers: DesktopModifiers(meta: true))),
         DesktopVirtualKey(id: "quick.undo", label: "⌘Z", accessibilityLabel: "Command Z", action: .combo(code: "z", modifiers: DesktopModifiers(meta: true))),
@@ -277,6 +278,14 @@ nonisolated enum DesktopVirtualKeyboardCatalog {
             ),
         ]
         let navRow: [DesktopVirtualKey] = [
+            DesktopVirtualKey(
+                id: "fn.shift",
+                label: "⇧",
+                systemImage: "shift",
+                accessibilityLabel: "Shift",
+                widthWeight: 1.15,
+                action: .modifier(.shift)
+            ),
             DesktopVirtualKey(id: "fn.home", label: "Home", action: .key(code: "Home")),
             DesktopVirtualKey(id: "fn.end", label: "End", action: .key(code: "End")),
             DesktopVirtualKey(id: "fn.pgup", label: "PgUp", action: .key(code: "PageUp")),

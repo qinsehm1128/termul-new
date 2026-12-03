@@ -51,6 +51,7 @@ struct TerminalWorkbenchScreen: View {
     @State private var textScale = TerminalTextScale.current
     @State private var keyboardHeight: CGFloat = 0
     @State private var controlModifier = TerminalControlModifier()
+    @State private var shiftModifier = TerminalShiftModifier()
     /// Live IME composition text mirrored from the canvas' `setMarkedText`.
     @State private var markedText = ""
     @State private var computerKeyboardVisible = false
@@ -383,7 +384,8 @@ struct TerminalWorkbenchScreen: View {
                 textScale: textScale,
                 onSend: { text in
                     guard allowsInput else { return }
-                    host.sendCanvasInput(controlModifier.apply(to: text))
+                    let shifted = shiftModifier.apply(to: text)
+                    host.sendCanvasInput(controlModifier.apply(to: shifted))
                 },
                 onResize: { cols, rows in
                     host.canvasResized(cols: cols, rows: rows)
@@ -427,6 +429,7 @@ struct TerminalWorkbenchScreen: View {
     private var accessoryBar: some View {
         TerminalKeyboardAccessoryBar(
             controlModifier: $controlModifier,
+            shiftModifier: $shiftModifier,
             isEnabled: model.canvasHost != nil,
             markedText: markedText,
             isScrolledBack: isScrolledBack,

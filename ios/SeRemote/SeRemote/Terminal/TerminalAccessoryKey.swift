@@ -87,3 +87,68 @@ struct TerminalControlModifier: Equatable, Sendable {
         return String(result)
     }
 }
+
+/// A local Shift keyboard modifier for terminal accessory keys and typed ASCII.
+/// Tap to latch the next key (e.g. `Shift + Tab` -> Backtab `\u{1b}[Z`,
+/// `Shift + Arrow` -> `\u{1b}[1;2A..D`), or hold while tapping another key.
+struct TerminalShiftModifier: Equatable, Sendable {
+    private(set) var isLatched = false
+    private(set) var isHeld = false
+    private var usedDuringPress = false
+
+    var isActive: Bool { isLatched || isHeld }
+
+    mutating func beginPress() {
+        guard !isHeld else { return }
+        isHeld = true
+        usedDuringPress = false
+    }
+
+    mutating func endPress(isTap: Bool) {
+        isHeld = false
+        if isTap && !usedDuringPress { isLatched.toggle() }
+        usedDuringPress = false
+    }
+
+    mutating func toggleLatch() {
+        isLatched.toggle()
+    }
+
+    mutating func releaseHold() {
+        isHeld = false
+        usedDuringPress = false
+    }
+
+    mutating func apply(to input: String) -> String {
+        guard isActive, let shifted = Self.shiftedSequence(for: input) else { return input }
+        if isHeld { usedDuringPress = true }
+        isLatched = false
+        return shifted
+    }
+
+    static func shiftedSequence(for input: String) -> String? {
+        switch input {
+        case "\t":
+            return "\u{1b}[Z"
+        case "\u{1b}[A":
+            return "\u{1b}[1;2A"
+        case "\u{1b}[B":
+            return "\u{1b}[1;2B"
+        case "\u{1b}[C":
+            return "\u{1b}[1;2C"
+        case "\u{1b}[D":
+            return "\u{1b}[1;2D"
+        case "\u{1b}[H":
+            return "\u{1b}[1;2H"
+        case "\u{1b}[F":
+            return "\u{1b}[1;2F"
+        default:
+            break
+        }
+        guard input.unicodeScalars.count == 1, let scalar = input.unicodeScalars.first else { return nil }
+        if scalar.value >= 97 && scalar.value <= 122, let upper = UnicodeScalar(scalar.value - 32) {
+            return String(upper)
+        }
+        return nil
+    }
+}

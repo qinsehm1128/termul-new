@@ -8,23 +8,27 @@ import Foundation
 /// trail as secondary keys. The control key and paste are rendered by the bar
 /// itself rather than by `TerminalAccessoryCatalog`.
 enum TerminalAccessoryLayout {
+    static let shiftID = "shift"
     static let controlID = "ctrl"
     static let pasteID = "paste"
 
     /// Single source of truth for the accessory strip order.
     ///
-    /// `Esc Tab Ctrl ↑ ↓ ← → ⌘V` must stay in the leading core so no width
-    /// change can cut the arrow cluster; `PgUp`/`PgDn` come last.
+    /// `Esc Tab ⇧ Ctrl ↑ ↓ ← → ⌘V` stay in the leading core so Shift+Tab,
+    /// Ctrl combos, and the arrow cluster stay reachable without scrolling;
+    /// `PgUp`/`PgDn` come last.
     static let orderedKeyIDs: [String] = [
-        "escape", "tab", controlID,
+        "escape", "tab", shiftID, controlID,
         "arrowUp", "arrowDown", "arrowLeft", "arrowRight",
         pasteID, "pageUp", "pageDown",
     ]
 
     /// Keys the strip keeps at its leading edge: visible without scrolling.
-    static let coreKeyIDs: [String] = Array(orderedKeyIDs.prefix(8))
+    static let coreKeyIDs: [String] = Array(orderedKeyIDs.prefix(9))
 
     static let arrowKeyIDs: [String] = ["arrowUp", "arrowDown", "arrowLeft", "arrowRight"]
+
+    static func isShift(_ id: String) -> Bool { id == shiftID }
 
     static func isControl(_ id: String) -> Bool { id == controlID }
 

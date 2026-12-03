@@ -18,6 +18,7 @@ struct TerminalKeyboardAccessoryBar: View {
     @Environment(\.seThemeMode) private var mode
 
     @Binding var controlModifier: TerminalControlModifier
+    @Binding var shiftModifier: TerminalShiftModifier
     var isEnabled = true
     /// Live IME composition string (pinyin/candidates). Empty when idle.
     var markedText: String = ""
@@ -32,6 +33,8 @@ struct TerminalKeyboardAccessoryBar: View {
 
     @State private var controlPressStarted: Date?
     @State private var controlPressFinished = false
+    @State private var shiftPressStarted: Date?
+    @State private var shiftPressFinished = false
 
     private static let controlTapDuration: TimeInterval = 0.35
 
@@ -144,7 +147,9 @@ struct TerminalKeyboardAccessoryBar: View {
     /// are synthesized here; every other id is a catalog key.
     @ViewBuilder
     private func accessoryKey(_ id: String) -> some View {
-        if TerminalAccessoryLayout.isControl(id) {
+        if TerminalAccessoryLayout.isShift(id) {
+            shiftKey
+        } else if TerminalAccessoryLayout.isControl(id) {
             controlKey
         } else if TerminalAccessoryLayout.isPaste(id) {
             TerminalKeyButton(
@@ -176,6 +181,41 @@ struct TerminalKeyboardAccessoryBar: View {
                 }
             )
         }
+    }
+
+    private var shiftKey: some View {
+        let label: String
+        if shiftModifier.isHeld {
+            label = "⇧ · Held"
+        } else if shiftModifier.isLatched {
+            label = "⇧ · On"
+        } else {
+            label = "⇧"
+        }
+        return TerminalKeyButton(
+            label: label,
+            isActive: shiftModifier.isActive,
+            accessibilityLabel: String(localized: "Shift key"),
+            accessibilityValue: shiftModifier.isHeld
+                ? String(localized: "Held")
+                : shiftModifier.isLatched ? String(localized: "Latched") : String(localized: "Off"),
+            accessibilityHint: String(localized: "Tap to latch Shift for the next key (e.g. Shift+Tab), or hold while tapping."),
+            accessibilityIdentifier: "terminal-accessory-shift-key",
+            action: {
+                let duration = shiftPressStarted.map { Date().timeIntervalSince($0) } ?? 0
+                shiftPressFinished = true
+                shiftModifier.endPress(isTap: duration < Self.controlTapDuration)
+            },
+            onPressChanged: { pressed in
+                if pressed {
+                    shiftPressFinished = false
+                    shiftPressStarted = Date()
+                    shiftModifier.beginPress()
+                } else if !shiftPressFinished {
+                    shiftModifier.releaseHold()
+                }
+            }
+        )
     }
 
     private var controlKey: some View {
@@ -215,7 +255,8 @@ struct TerminalKeyboardAccessoryBar: View {
 
     private func send(_ bytes: String) {
         guard isEnabled else { return }
-        onSend(controlModifier.apply(to: bytes))
+        let shifted = shiftModifier.apply(to: bytes)
+        onSend(controlModifier.apply(to: shifted))
     }
 
     private func triggerPageScroll(up: Bool, fallbackBytes: String) {
