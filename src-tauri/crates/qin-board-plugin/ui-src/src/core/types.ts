@@ -285,6 +285,7 @@ export type ChatItem =
 
 export interface SeHostBridge {
   ready: Promise<void>
+  host?: { embedded?: boolean; platform?: string }
   invoke: (cmd: string, args: Record<string, unknown>) => Promise<any>
   theme: {
     get: () => Promise<{ appearance?: 'dark' | 'light' } | null>

@@ -5,19 +5,45 @@ export interface LocationParts {
   hash?: string
 }
 
-function flagTruthy(val: string | null): boolean {
+export interface EmbeddedCheckEnv {
+  location?: LocationParts | null
+  host?: { embedded?: boolean } | null
+  dataset?: { seEmbedded?: string } | null
+}
+
+function flagTruthy(val: string | null | undefined): boolean {
   if (!val) return false
   const v = val.trim().toLowerCase()
   return v === '1' || v === 'true' || v === 'yes'
 }
 
+function isLocationParts(arg: LocationParts | EmbeddedCheckEnv): arg is LocationParts {
+  return 'search' in arg || 'hash' in arg
+}
+
 /**
  * Detects whether the plugin is hosted inside a compact/native embedded shell
- * (e.g. iOS SeRemote passing `?embed=1` or `#embed=1`), which already renders
- * its own native top navigation bar and refresh button.
+ * (e.g. iOS SeRemote). Checks all three host-provided signals in priority order:
+ * 1. `window.se.host.embedded === true` (SDK contract from `se-plugin-ui.js`)
+ * 2. `document.documentElement.dataset.seEmbedded === '1'` (`:root[data-se-embedded="1"]`)
+ * 3. URL query/hash `embed=1` or `embedded=1` (`#sessionId=...&embedded=1`)
  */
-export function isEmbeddedView(loc?: LocationParts | null): boolean {
-  const target = loc ?? (typeof window !== 'undefined' ? window.location : null)
+export function isEmbeddedView(arg?: LocationParts | EmbeddedCheckEnv | null): boolean {
+  const env: EmbeddedCheckEnv =
+    arg === null
+      ? { location: null, host: null, dataset: null }
+      : arg && isLocationParts(arg)
+        ? { location: arg, host: null, dataset: null }
+        : arg ?? {
+            location: typeof window !== 'undefined' ? window.location : null,
+            host: typeof window !== 'undefined' ? window.se?.host ?? null : null,
+            dataset: typeof document !== 'undefined' ? document.documentElement.dataset : null
+          }
+
+  if (env.host?.embedded === true) return true
+  if (flagTruthy(env.dataset?.seEmbedded)) return true
+
+  const target = env.location
   if (!target) return false
   try {
     if (target.search) {
@@ -42,24 +68,43 @@ export function isCompactViewport(): boolean {
 
 /**
  * Reactive compact/embedded detector. Returns `{ embedded, compact }` where:
- * - `embedded`: host explicitly signalled embedded mode (`embed=1`)
+ * - `embedded`: host explicitly signalled embedded mode (`se.host.embedded`, `data-se-embedded="1"`, or `embedded=1`)
  * - `compact`: viewport width < 640px (phone / narrow pane)
  */
 export function useViewportMode(): { embedded: boolean; compact: boolean } {
-  const [embedded] = useState(() => isEmbeddedView())
+  const [embedded, setEmbedded] = useState(() => isEmbeddedView())
   const [compact, setCompact] = useState(() => isCompactViewport())
 
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
-    const mq = window.matchMedia('(max-width: 639px)')
-    const onChange = () => setCompact(mq.matches)
-    onChange()
-    if (typeof mq.addEventListener === 'function') {
-      mq.addEventListener('change', onChange)
-      return () => mq.removeEventListener('change', onChange)
+    const syncEmbedded = () => setEmbedded(isEmbeddedView())
+    syncEmbedded()
+    let obs: MutationObserver | null = null
+    if (typeof document !== 'undefined' && typeof MutationObserver !== 'undefined') {
+      obs = new MutationObserver(syncEmbedded)
+      obs.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-se-embedded']
+      })
     }
-    mq.addListener(onChange)
-    return () => mq.removeListener(onChange)
+
+    let cleanupMq: (() => void) | null = null
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      const mq = window.matchMedia('(max-width: 639px)')
+      const onChange = () => setCompact(mq.matches)
+      onChange()
+      if (typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', onChange)
+        cleanupMq = () => mq.removeEventListener('change', onChange)
+      } else {
+        mq.addListener(onChange)
+        cleanupMq = () => mq.removeListener(onChange)
+      }
+    }
+
+    return () => {
+      obs?.disconnect()
+      cleanupMq?.()
+    }
   }, [])
 
   return { embedded, compact }

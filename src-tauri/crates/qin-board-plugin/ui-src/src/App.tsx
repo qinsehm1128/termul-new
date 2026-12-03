@@ -1318,33 +1318,48 @@ export function App() {
       {/* Top Navigation Bar (collapsed into ChatView's unified 1-row bar on mobile / embedded) */}
       {!compactChatHeader ? (
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-border/60 bg-card/65 px-2.5 py-1.5 sm:h-11 sm:flex-nowrap sm:gap-3 sm:px-3.5 sm:py-0">
-          <div className="order-1 flex min-w-0 items-center gap-2">
-            {page === 'chat' ? (
-              <button
-                type="button"
-                onClick={backToBoard}
-                className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
-                title="返回看板"
-                aria-label="返回看板"
-              >
-                <ArrowLeft className="size-4" />
-              </button>
-            ) : null}
-            <span className="text-[13px] font-semibold tracking-tight sm:text-[13.5px]">qin-code</span>
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-secondary/45 px-2 py-0.5 text-[10.5px] text-muted-foreground sm:text-[11px]">
+          {!embedded ? (
+            <div className="order-1 flex min-w-0 items-center gap-2">
+              {page === 'chat' ? (
+                <button
+                  type="button"
+                  onClick={backToBoard}
+                  className="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                  title="返回看板"
+                  aria-label="返回看板"
+                >
+                  <ArrowLeft className="size-4" />
+                </button>
+              ) : null}
+              <span className="text-[13px] font-semibold tracking-tight sm:text-[13.5px]">qin-code</span>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-secondary/45 px-2 py-0.5 text-[10.5px] text-muted-foreground sm:text-[11px]">
+                <span
+                  className={cn(
+                    'inline-block size-1.5 rounded-full',
+                    connBadge.tone === 'run'
+                      ? 'bg-[var(--qb-run)]'
+                      : connBadge.tone === 'wait'
+                        ? 'bg-[var(--qb-wait)]'
+                        : 'bg-destructive'
+                  )}
+                />
+                <span>{connBadge.text}</span>
+              </span>
+            </div>
+          ) : connBadge.tone !== 'run' ? (
+            <span
+              className="order-1 inline-flex shrink-0 items-center gap-1 rounded-full border border-border/60 bg-secondary/45 px-2 py-0.5 text-[10.5px] text-muted-foreground"
+              title={connBadge.text}
+            >
               <span
                 className={cn(
                   'inline-block size-1.5 rounded-full',
-                  connBadge.tone === 'run'
-                    ? 'bg-[var(--qb-run)]'
-                    : connBadge.tone === 'wait'
-                      ? 'bg-[var(--qb-wait)]'
-                      : 'bg-destructive'
+                  connBadge.tone === 'wait' ? 'bg-[var(--qb-wait)]' : 'bg-destructive'
                 )}
               />
               <span>{connBadge.text}</span>
             </span>
-          </div>
+          ) : null}
 
           {page === 'board' ? (
             <div className="order-3 flex w-full min-w-0 items-center gap-1.5 sm:order-2 sm:w-auto sm:flex-1 sm:justify-center sm:gap-2">

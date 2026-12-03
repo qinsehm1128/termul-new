@@ -3,17 +3,22 @@ import { isRemoteProxyLocation, resolveSocketUrl, transportTimeouts } from '../t
 import { isEmbeddedView } from '../viewport'
 
 describe('embedded & mobile viewport detection', () => {
-  it('detects embed flag in query string or hash fragment', () => {
+  it('detects embed flag in query string, hash fragment, DOM dataset or se.host', () => {
     expect(isEmbeddedView({ search: '?embed=1', hash: '' })).toBe(true)
     expect(isEmbeddedView({ search: '?foo=bar&embedded=true', hash: '' })).toBe(true)
-    expect(isEmbeddedView({ search: '', hash: '#sessionId=s1&nonce=n1&embed=1' })).toBe(true)
+    expect(isEmbeddedView({ search: '', hash: '#sessionId=s1&nonce=n1&parentOrigin=https%3A%2F%2Fh&embedded=1' })).toBe(
+      true
+    )
     expect(isEmbeddedView({ search: '', hash: '#embedded=yes' })).toBe(true)
+    expect(isEmbeddedView({ host: { embedded: true }, location: null, dataset: null })).toBe(true)
+    expect(isEmbeddedView({ host: { embedded: false }, dataset: { seEmbedded: '1' }, location: null })).toBe(true)
   })
 
   it('returns false when embed flag is absent or falsy', () => {
     expect(isEmbeddedView({ search: '', hash: '#sessionId=s1&nonce=n1' })).toBe(false)
     expect(isEmbeddedView({ search: '?embed=0', hash: '' })).toBe(false)
     expect(isEmbeddedView({ search: '?embed=false', hash: '' })).toBe(false)
+    expect(isEmbeddedView({ host: { embedded: false }, dataset: { seEmbedded: '0' }, location: null })).toBe(false)
     expect(isEmbeddedView(null)).toBe(false)
   })
 })
