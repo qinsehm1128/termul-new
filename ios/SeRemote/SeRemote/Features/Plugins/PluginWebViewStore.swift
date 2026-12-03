@@ -414,7 +414,6 @@ final class PluginWebViewStore {
       wrap('replaceState');
       window.addEventListener('popstate', seReportRoute);
       window.addEventListener('hashchange', seReportRoute);
-      document.addEventListener('DOMContentLoaded', seReportRoute);
       window.addEventListener('load', seReportRoute);
     })();
     """
@@ -535,9 +534,12 @@ private final class PluginWebViewCoordinator: NSObject, WKNavigationDelegate, WK
     ) {
         guard message.name == PluginWebViewStore.routeHandlerName,
               let route = message.body as? String else { return }
-        // The page proved it renders host content, so a later failure must not
-        // replace it with the error state.
-        store?.markMainFrameRendered()
+        // Ignore the unstripped bootstrap fragment (`#access_token=...`) that can
+        // fire before React mounts; once the SPA strips it into `#/plugins...`,
+        // host content is genuinely rendered.
+        if !route.contains("access_token=") {
+            store?.markMainFrameRendered()
+        }
         store?.record(route: route)
     }
 

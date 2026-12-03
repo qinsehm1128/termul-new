@@ -95,4 +95,27 @@ describe('useMenuSelectAll', () => {
 
     expect(execCommand).toHaveBeenCalledWith('selectAll')
   })
+
+  it('forwards select-all to a focused plugin iframe instead of selecting outer host chrome', () => {
+    selectAllFocused.mockReturnValue(false)
+    const iframe = document.createElement('iframe')
+    const postMessage = vi.fn()
+    Object.defineProperty(iframe, 'contentWindow', { value: { postMessage }, configurable: true })
+    document.body.appendChild(iframe)
+    Object.defineProperty(document, 'activeElement', { value: iframe, configurable: true })
+    try {
+      renderHook(() => {
+        useMenuSelectAll()
+      })
+      fireSelectAll()
+      expect(postMessage).toHaveBeenCalledWith({ type: 'se:select-all' }, '*')
+      expect(execCommand).not.toHaveBeenCalled()
+    } finally {
+      Object.defineProperty(document, 'activeElement', {
+        value: document.body,
+        configurable: true
+      })
+      iframe.remove()
+    }
+  })
 })

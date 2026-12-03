@@ -971,6 +971,13 @@ struct SeDualPathTests {
         #expect(SePathTelemetry.direct(kind: .tailnet, addr: "", rttUs: nil).label == "Tailnet")
         #expect(SePathTelemetry.direct(kind: .p2p, addr: "", rttUs: 2_500_000).badge == "P2P · 2500 ms")
     }
+
+    @Test func inboundStreamFirstByteRoutesKeyframeUniWithoutMetadataRace() {
+        #expect(SeQuicTransport.classifyInboundFirstByte(SeWire.ChannelKind.desktopKeyframeUni.rawValue) == .desktopKeyframeUni)
+        #expect(SeQuicTransport.classifyInboundFirstByte(SeWire.magic) == .channelHeader)
+        #expect(SeQuicTransport.classifyInboundFirstByte(0x00) == .unknown)
+        #expect(SeQuicTransport.classifyInboundFirstByte(0xFF) == .unknown)
+    }
 }
 
 private extension SeDualPathStateMachine.Action {

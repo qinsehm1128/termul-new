@@ -3019,25 +3019,29 @@ export default function WorkspaceLayout(): React.JSX.Element {
       <div className="flex-1 flex flex-col overflow-hidden min-h-0 h-full">
         <MacOsTitlebarStrip />
         <div className="flex-1 flex overflow-hidden min-h-0">
-          <ActivityRail
-            isShortcutsOpen={isShortcutMenuOpen}
-            onShortcutsOpenChange={setIsShortcutMenuOpen}
-            onOpenGitChanges={() => handleAddGitTab()}
-            canOpenGitChanges={Boolean(activeProject?.path)}
-            onOpenGitHistory={() => handleAddGitHistoryTab()}
-            canOpenGitHistory={Boolean(activeProject?.path)}
-            isThemePickerOpen={isThemePickerOpen}
-            onToggleThemePicker={handleToggleThemePicker}
-          />
+          <div className="flex shrink-0 select-none">
+            <ActivityRail
+              isShortcutsOpen={isShortcutMenuOpen}
+              onShortcutsOpenChange={setIsShortcutMenuOpen}
+              onOpenGitChanges={() => handleAddGitTab()}
+              canOpenGitChanges={Boolean(activeProject?.path)}
+              onOpenGitHistory={() => handleAddGitHistoryTab()}
+              canOpenGitHistory={Boolean(activeProject?.path)}
+              isThemePickerOpen={isThemePickerOpen}
+              onToggleThemePicker={handleToggleThemePicker}
+            />
+          </div>
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-            <TitleBar />
+            <div className="shrink-0 select-none">
+              <TitleBar />
+            </div>
 
             <div className="flex-1 flex overflow-hidden min-h-0 h-full">
               {/* Sidebar */}
               <PanelFade
                 open={isSidebarVisible}
                 data-testid="sidebar-panel-fade"
-                className="h-full min-h-0 overflow-hidden border-r border-sidebar-border/70"
+                className="h-full min-h-0 overflow-hidden border-r border-sidebar-border/70 select-none"
               >
                 <ResizableRail
                   side="left"

@@ -32,6 +32,17 @@ export function useMenuSelectAll(): void {
     try {
       unlisten = listen(MENU_EVENT_SELECT_ALL, () => {
         if (selectAllFocused()) return
+        // When focus is inside a sandboxed plugin iframe, do not select the
+        // outer host shell (project sidebar, SSH list, chrome); instead ask
+        // the focused iframe to handle select-all locally.
+        if (document.activeElement instanceof HTMLIFrameElement) {
+          try {
+            document.activeElement.contentWindow?.postMessage({ type: 'se:select-all' }, '*')
+          } catch {
+            /* Best-effort forward to sandboxed iframe. */
+          }
+          return
+        }
         document.execCommand('selectAll')
       })
     } catch (error) {

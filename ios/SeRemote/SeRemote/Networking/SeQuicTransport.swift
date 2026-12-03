@@ -426,96 +426,104 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         }
     }
 
+    /// Classifies an incoming server-initiated QUIC stream strictly by its first
+    /// wire byte so dispatch never depends on `NWProtocolQUIC.Metadata` being
+    /// populated synchronously right after `connection.start(queue:)`:
+    /// - `0x06` (`ChannelKind.desktopKeyframeUni`): `[0x06][seq: u32 BE][len: u32 BE][payload]`
+    /// - `0x53` (`SeWire.magic`): 3-byte `[0x53][version][kind]` channel header
+    nonisolated enum InboundStreamRoute: Equatable, Sendable {
+        case desktopKeyframeUni
+        case channelHeader
+        case unknown
+    }
+
+    nonisolated static func classifyInboundFirstByte(_ byte: UInt8) -> InboundStreamRoute {
+        if byte == SeWire.ChannelKind.desktopKeyframeUni.rawValue {
+            return .desktopKeyframeUni
+        }
+        if byte == SeWire.magic {
+            return .channelHeader
+        }
+        return .unknown
+    }
+
     private func handleInboundStream(_ connection: NWConnection) {
         connection.start(queue: queue)
-        // `NWConnectionGroup.newConnectionHandler` delivers every peer-initiated
-        // stream, including server-initiated unidirectional ones. Direction is
-        // encoded in the QUIC stream id (RFC 9000 §2.1: bit 0x2 = uni), so the
-        // uni keyframe path is split off before the control-header read.
-        if Self.isUnidirectionalStream(connection) {
-            handleInboundKeyframeStream(connection)
-            return
-        }
-        Task { [weak self] in
-            guard let self else { return }
-            var registeredCore: SeQuicStreamCore?
-            defer {
-                // Server-pushed control streams end when the peer is done;
-                // without this they accumulate in `openStreams` forever.
-                if let core = registeredCore {
-                    self.unregister(core)
-                }
-            }
-            do {
-                let kind = try await SeQuicStreamCore.readChannelHeader(connection, timeout: .seconds(5))
-                guard kind == .control else {
-                    connection.cancel()
-                    return
-                }
-                let core = SeQuicStreamCore(kind: kind, frameLimit: SeWire.maxFrameSize, queue: self.queue)
-                self.register(core)
-                registeredCore = core
-                core.attach(connection)
-                for await frame in core.frames {
-                    self.handleControlFrame(frame, from: core)
-                }
-            } catch {
-                connection.cancel()
-            }
-        }
-    }
-
-    /// Whether a peer-initiated QUIC stream is unidirectional.
-    ///
-    /// Network.framework has a single `newConnectionHandler` for incoming
-    /// streams, so direction must be read from the protocol. The QUIC stream id
-    /// encodes it (RFC 9000 §2.1: bit 0x2 set = unidirectional); the negotiated
-    /// transport direction is the fallback when metadata is unavailable.
-    private static func isUnidirectionalStream(_ connection: NWConnection) -> Bool {
-        if let metadata = connection.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata {
-            return metadata.streamIdentifier & 0x2 != 0
-        }
-        if let options = connection.parameters.defaultProtocolStack.transportProtocol as? NWProtocolQUIC.Options {
-            return options.direction == .unidirectional
-        }
-        return false
-    }
-
-    /// Read one server-initiated `0x06` IDR keyframe stream and deliver the
-    /// completed payload to `observeDatagramFrames` subscribers — the exact
-    /// callback `DesktopSocket` already uses for datagram-reassembled frames,
-    /// so no desktop-side interface change is needed.
-    private func handleInboundKeyframeStream(_ connection: NWConnection) {
         let token = currentGeneration()
         Task { [weak self] in
             guard let self else {
                 connection.cancel()
                 return
             }
-            defer { connection.cancel() }
+            var registeredCore: SeQuicStreamCore?
+            var cancelOnExit = true
+            defer {
+                if let core = registeredCore {
+                    self.unregister(core)
+                }
+                if cancelOnExit {
+                    connection.cancel()
+                }
+            }
             do {
-                let keyframe = try await Self.readDesktopKeyframeStream(connection, timeout: .seconds(10))
-                guard self.currentGeneration() == token else { return }
-                self.deliverKeyframe(sequence: keyframe.sequence, payload: keyframe.payload)
+                guard let firstByte = try await Self.readExactBytes(
+                    connection,
+                    count: 1,
+                    timeout: .seconds(5)
+                ).first else {
+                    return
+                }
+                switch Self.classifyInboundFirstByte(firstByte) {
+                case .desktopKeyframeUni:
+                    let keyframe = try await Self.readDesktopKeyframeStream(
+                        connection,
+                        leadingByte: firstByte,
+                        timeout: .seconds(10)
+                    )
+                    guard self.currentGeneration() == token else { return }
+                    self.deliverKeyframe(sequence: keyframe.sequence, payload: keyframe.payload)
+                case .channelHeader:
+                    let rest = try await Self.readExactBytes(
+                        connection,
+                        count: SeWire.channelHeaderLength - 1,
+                        timeout: .seconds(5)
+                    )
+                    var header = Data([firstByte])
+                    header.append(rest)
+                    let kind = try SeWire.decodeChannelHeader(header)
+                    guard kind == .control else { return }
+                    let core = SeQuicStreamCore(kind: kind, frameLimit: SeWire.maxFrameSize, queue: self.queue)
+                    self.register(core)
+                    registeredCore = core
+                    core.attach(connection)
+                    cancelOnExit = false
+                    for await frame in core.frames {
+                        self.handleControlFrame(frame, from: core)
+                    }
+                    connection.cancel()
+                case .unknown:
+                    HostLog.session.debug("se-wire inbound stream rejected unknown leading byte: \(firstByte, privacy: .public)")
+                }
             } catch {
-                // A newer IDR aborts the older stream; the partial payload is
-                // discarded and the next keyframe carries the fresh picture.
-                HostLog.session.debug("se-wire IDR uni-stream ended early: \(String(describing: error), privacy: .public)")
+                HostLog.session.debug("se-wire inbound stream ended early: \(String(describing: error), privacy: .public)")
             }
         }
     }
 
     /// Read `[0x06][seq: u32 BE][len: u32 BE][payload]` to completion.
     ///
+    /// When `leadingByte` has already been read by first-byte stream dispatch,
+    /// it seeds the 9-byte header buffer before reading the remaining 8 bytes.
     /// The 32 MiB length cap is enforced by `SeWire.decodeDesktopKeyframeHeader`
     /// before any payload buffer is reserved.
     nonisolated static func readDesktopKeyframeStream(
         _ connection: NWConnection,
+        leadingByte: UInt8? = nil,
         timeout: Duration
     ) async throws -> (sequence: UInt32, payload: Data) {
         try await withThrowingTaskGroup(of: (UInt32, Data).self) { group in
             group.addTask {
-                var headerBytes = Data()
+                var headerBytes = leadingByte.map { Data([$0]) } ?? Data()
                 while headerBytes.count < SeWire.keyframeUniHeaderLength {
                     guard let chunk = try await receiveChunk(
                         connection,
@@ -546,6 +554,39 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             group.addTask {
                 try? await Task.sleep(for: timeout)
                 throw TransportError.timeout("desktop keyframe")
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else {
+                throw TransportError.streamClosed
+            }
+            return first
+        }
+    }
+
+    /// Read exactly `count` bytes from an inbound stream within `timeout`.
+    private nonisolated static func readExactBytes(
+        _ connection: NWConnection,
+        count: Int,
+        timeout: Duration
+    ) async throws -> Data {
+        try await withThrowingTaskGroup(of: Data.self) { group in
+            group.addTask {
+                var collected = Data()
+                collected.reserveCapacity(count)
+                while collected.count < count {
+                    guard let chunk = try await receiveChunk(
+                        connection,
+                        maximumLength: count - collected.count
+                    ) else {
+                        throw TransportError.streamClosed
+                    }
+                    collected.append(chunk)
+                }
+                return collected
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                throw TransportError.timeout("inbound stream header")
             }
             defer { group.cancelAll() }
             guard let first = try await group.next() else {
