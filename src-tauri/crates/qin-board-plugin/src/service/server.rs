@@ -71,6 +71,33 @@ fn write_http_response(stream: &mut TcpStream, status: &str, body: Option<&str>)
     let _ = stream.flush();
 }
 
+fn query_param(query: Option<&str>, target_key: &str) -> Option<String> {
+    query?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == target_key).then(|| percent_decode(v))
+    })
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Pure production HTTP `/api/*` request dispatcher (shared with unit tests).
 pub fn dispatch_http_api(
     method: &str,
@@ -101,32 +128,49 @@ pub fn dispatch_http_api(
         );
     }
 
-    let api_method = match (method, path) {
-        ("POST", "/api/open-url") => "open_url",
-        ("POST", "/api/file-preview") => "file_preview",
-        ("POST", "/api/reveal-file") => "reveal_file",
-        ("POST", "/api/open-file") => "open_file",
+    let (api_method, params): (&str, Value) = match (method, path) {
+        ("GET", "/api/file-preview") => {
+            let p = query_param(query, "path").unwrap_or_default();
+            let root = query_param(query, "cwd").or_else(|| query_param(query, "root"));
+            let mut obj = json!({ "path": p });
+            if let Some(r) = root {
+                obj["root"] = json!(r);
+            }
+            ("file_preview", obj)
+        }
+        ("POST", "/api/open-url")
+        | ("POST", "/api/file-preview")
+        | ("POST", "/api/reveal-file")
+        | ("POST", "/api/open-file") => {
+            let m = match path {
+                "/api/open-url" => "open_url",
+                "/api/file-preview" => "file_preview",
+                "/api/reveal-file" => "reveal_file",
+                _ => "open_file",
+            };
+            let v: Value = if body_bytes.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice(body_bytes) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return (
+                            "400 Bad Request",
+                            Some(
+                                json!({"ok": false, "error": format!("JSON 解析失败：{err}")})
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                }
+            };
+            (m, v)
+        }
         _ => {
             return (
                 "404 Not Found",
                 Some(json!({"ok": false, "error": "not found"}).to_string()),
             );
-        }
-    };
-
-    let params: Value = if body_bytes.is_empty() {
-        json!({})
-    } else {
-        match serde_json::from_slice(body_bytes) {
-            Ok(v) => v,
-            Err(err) => {
-                return (
-                    "400 Bad Request",
-                    Some(
-                        json!({"ok": false, "error": format!("JSON 解析失败：{err}")}).to_string(),
-                    ),
-                );
-            }
         }
     };
 
@@ -328,6 +372,22 @@ mod tests {
         let parsed: Value = serde_json::from_str(&body.unwrap()).unwrap();
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["result"]["content"], "# hi\n");
+        assert!(parsed["result"]["modified_ms"].is_u64());
+
+        // GET /api/file-preview?path=...&cwd=... also works
+        let (st, get_body) = dispatch_http_api(
+            "GET",
+            &format!(
+                "/api/file-preview?token=deadbeef01234567&path=hello.md&cwd={}",
+                dir.to_string_lossy()
+            ),
+            None,
+            b"",
+            tok,
+        );
+        assert_eq!(st, "200 OK");
+        let get_parsed: Value = serde_json::from_str(&get_body.unwrap()).unwrap();
+        assert_eq!(get_parsed["result"]["content"], "# hi\n");
 
         // Unknown route -> 404
         let (st, _) =

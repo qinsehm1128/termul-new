@@ -45,6 +45,7 @@ import {
   searchEntries
 } from '@qb/core/chat-nav'
 import { type FilesApi, relativeToRoot } from '@qb/core/files'
+import { isRemoteProxyLocation } from '@qb/core/transport'
 import type {
   AskAnswerPayload,
   BoardSession,
@@ -61,7 +62,7 @@ import { basename, cn, errorMessage, stateInfo } from '@qb/core/utils'
 import { AskCard } from './ai/AskCard'
 import { ChainOfThought } from './ai/ChainOfThought'
 import { MessageItem } from './ai/MessageItem'
-import { ExternalUrlContext, FileLinkContext, WorkspaceImageContext } from './ai/MarkdownRenderer'
+import { ExternalUrlContext, FileLinkContext, FileRevealContext, WorkspaceImageContext } from './ai/MarkdownRenderer'
 import { MediaLightboxContext, MediaLightboxModal, type MediaLightboxTarget } from './ai/MediaLightbox'
 import { PromptComposer } from './ai/PromptComposer'
 import { FilePreviewSheet, type PanelTab, type PreviewTarget, SidePanel } from './SidePanel'
@@ -251,6 +252,11 @@ export function ChatView({
   const root = meta.working_dir || null
   const columnClass = COLUMN_CLASS[chatWidth] || COLUMN_CLASS.normal
 
+  const isRemoteClient = useMemo(
+    () => (typeof window !== 'undefined' ? isRemoteProxyLocation(window.location) : false),
+    []
+  )
+
   const openFileRef = useCallback(
     (path: string, line: number | null) => {
       setPreview({ path: relativeToRoot(root, path), line, mode: 'file' })
@@ -258,9 +264,21 @@ export function ChatView({
     [root]
   )
 
+  const revealLocalFile = useCallback(
+    (path: string) => {
+      if (!filesApi || isRemoteClient) return
+      void filesApi
+        .revealFile(path, root)
+        .then(() => onNotice('已在 Finder 中显示'))
+        .catch((err) => onNotice(`显示失败：${errorMessage(err)}`))
+    },
+    [filesApi, isRemoteClient, root, onNotice]
+  )
+
   const openExternalUrl = useCallback(
     (url: string) => {
-      if (!filesApi) {
+      // Remote browser / iOS opens directly on the client device; desktop Tauri uses sidecar open-url.
+      if (isRemoteClient || !filesApi) {
         window.open(url, '_blank', 'noopener,noreferrer')
         return
       }
@@ -268,7 +286,7 @@ export function ChatView({
         onNotice(`打开链接失败：${errorMessage(err)}`)
       })
     },
-    [filesApi, onNotice]
+    [isRemoteClient, filesApi, onNotice]
   )
 
   useEffect(() => {
@@ -1137,6 +1155,7 @@ export function ChatView({
           <MediaLightboxContext.Provider value={setLightbox}>
           <ExternalUrlContext.Provider value={openExternalUrl}>
           <WorkspaceImageContext.Provider value={workspaceImageCtx}>
+          <FileRevealContext.Provider value={!isRemoteClient && filesApi ? revealLocalFile : null}>
           <FileLinkContext.Provider value={filesApi ? openFileRef : null}>
           <div className={cn('mx-auto flex flex-col gap-3 sm:gap-3.5', columnClass)}>
             {displayEntries.length === 0 && linkState === 'attaching' ? (
@@ -1215,6 +1234,7 @@ export function ChatView({
             ) : null}
           </div>
           </FileLinkContext.Provider>
+          </FileRevealContext.Provider>
           </WorkspaceImageContext.Provider>
           </ExternalUrlContext.Provider>
           </MediaLightboxContext.Provider>
@@ -1317,9 +1337,11 @@ export function ChatView({
           target={preview}
           root={root}
           api={filesApi}
+          isRemote={isRemoteClient}
           onClose={() => setPreview(null)}
           onSwitch={setPreview}
           onReference={onReferencePath}
+          onOpenLightbox={setLightbox}
           onNotice={onNotice}
         />
       ) : null}

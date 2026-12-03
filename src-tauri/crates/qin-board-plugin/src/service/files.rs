@@ -335,6 +335,11 @@ fn preview_payload(path: &Path, display_path: String) -> Result<Value, String> {
         return Err("这是一个目录".into());
     }
     let size = meta.len();
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
     let abs_path = path.to_string_lossy().into_owned();
     let name = path
         .file_name()
@@ -348,6 +353,7 @@ fn preview_payload(path: &Path, display_path: String) -> Result<Value, String> {
                 "abs_path": abs_path,
                 "name": name,
                 "size": size,
+                "modified_ms": modified_ms,
                 "reason": "图片过大"
             }));
         }
@@ -358,6 +364,7 @@ fn preview_payload(path: &Path, display_path: String) -> Result<Value, String> {
             "abs_path": abs_path,
             "name": name,
             "size": size,
+            "modified_ms": modified_ms,
             "mime": mime,
             "data_url": format!("data:{mime};base64,{}", base64(&bytes)),
         }));
@@ -372,7 +379,8 @@ fn preview_payload(path: &Path, display_path: String) -> Result<Value, String> {
             "path": display_path,
             "abs_path": abs_path,
             "name": name,
-            "size": size
+            "size": size,
+            "modified_ms": modified_ms
         }));
     }
     Ok(json!({
@@ -381,6 +389,7 @@ fn preview_payload(path: &Path, display_path: String) -> Result<Value, String> {
         "abs_path": abs_path,
         "name": name,
         "size": size,
+        "modified_ms": modified_ms,
         "truncated": size > MAX_TEXT_BYTES,
         "content": String::from_utf8_lossy(&buf),
     }))

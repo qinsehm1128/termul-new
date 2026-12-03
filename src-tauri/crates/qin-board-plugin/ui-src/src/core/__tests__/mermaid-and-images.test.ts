@@ -1,7 +1,7 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { FileLinkContext, MarkdownRenderer } from '../../components/ai/MarkdownRenderer'
+import { FileLinkContext, FileRevealContext, MarkdownRenderer } from '../../components/ai/MarkdownRenderer'
 import { MermaidDiagram } from '../../components/ai/MermaidDiagram'
 import { createChatModel } from '../chat-model'
 import { createFilesApi, splitTextWithFileRefs } from '../files'
@@ -57,22 +57,37 @@ describe('mermaid helpers & theme config', () => {
       '  A[开始] --> B[结束]',
       '```'
     ].join('\n')
-    const html = renderToStaticMarkup(
+    const desktopHtml = renderToStaticMarkup(
+      React.createElement(
+        FileRevealContext.Provider,
+        { value: () => {} },
+        React.createElement(
+          FileLinkContext.Provider,
+          { value: () => {} },
+          React.createElement(MarkdownRenderer, { content: md })
+        )
+      )
+    )
+    // Both inline-code and plain-text paths render interactive FileChips with Preview, Finder & Copy
+    expect(desktopHtml).toContain('title="预览本地文件"')
+    expect(desktopHtml).toContain('title="在 Finder 中显示"')
+    expect(desktopHtml).toContain('title="复制路径"')
+    expect(desktopHtml).toContain('/Users/qs/demo/report.md')
+    // Mermaid fence enters lazy Mermaid fallback (not generic CodeBlockCard)
+    expect(desktopHtml).toContain('加载图表引擎…')
+    // External link rendered properly
+    expect(desktopHtml).toContain('href="https://example.com/docs"')
+
+    // Remote/iOS client (FileRevealContext = null) hides desktop-only Finder button
+    const remoteHtml = renderToStaticMarkup(
       React.createElement(
         FileLinkContext.Provider,
         { value: () => {} },
-        React.createElement(MarkdownRenderer, { content: md })
+        React.createElement(MarkdownRenderer, { content: '查看 `/Users/qs/demo/a.ts:12`' })
       )
     )
-    // Inline code path is interactive (`role="button" title="预览文件"`)
-    expect(html).toContain('title="预览文件"')
-    // Plain-text local path is linkified (`title="预览本地文件"`)
-    expect(html).toContain('title="预览本地文件"')
-    expect(html).toContain('/Users/qs/demo/report.md')
-    // Mermaid fence enters lazy Mermaid fallback (not generic CodeBlockCard)
-    expect(html).toContain('加载图表引擎…')
-    // External link rendered properly
-    expect(html).toContain('href="https://example.com/docs"')
+    expect(remoteHtml).toContain('title="预览本地文件"')
+    expect(remoteHtml).not.toContain('title="在 Finder 中显示"')
   })
 
   it('serializes concurrent renders and recovers after a render error', async () => {
@@ -227,9 +242,9 @@ describe('history image anchoring in chat-model', () => {
 })
 
 describe('plain-text local path parsing & host file/url APIs', () => {
-  it('extracts absolute, tilde and relative file paths while ignoring URLs and trailing punctuation', () => {
+  it('extracts absolute, tilde and relative file paths while ignoring URLs, versions and trailing punctuation', () => {
     const segs = splitTextWithFileRefs(
-      '结果见 /Users/qs/Desktop/report.xlsx、~/notes/plan.md:18，以及 src/core/files.ts:42。不要误伤 https://example.com/a/b.ts。'
+      '版本 v0.15.88 与 0.2.12，结果见 /Users/qs/Desktop/report.xlsx、~/notes/plan.md:18，以及 src/core/files.ts:42。不要误伤 https://example.com/a/b.ts 或 a/b。'
     )
     const files = segs.filter((s) => s.kind === 'file')
     expect(files).toEqual([

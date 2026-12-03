@@ -24,7 +24,7 @@ import { splitTextWithFileRefs } from '@qb/core/files'
 import type { ChatItem } from '@qb/core/types'
 import { cn } from '@qb/core/utils'
 import { HighlightText } from './HighlightText'
-import { FileLinkContext, MarkdownRenderer } from './MarkdownRenderer'
+import { FileChip, FileLinkContext, MarkdownRenderer } from './MarkdownRenderer'
 import { MediaLightboxContext } from './MediaLightbox'
 
 function CopyButton({ text }: { text: string }) {
@@ -265,15 +265,9 @@ export const MessageItem = memo(function MessageItem({
           {openFile ? (
             splitTextWithFileRefs(item.text).map((seg, idx) =>
               seg.kind === 'file' ? (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={() => openFile(seg.path, seg.line)}
-                  title="预览本地文件"
-                  className="inline cursor-pointer rounded px-0.5 font-mono text-[0.92em] text-primary underline decoration-primary/45 decoration-dotted underline-offset-2 transition-colors hover:bg-primary/10 hover:decoration-primary"
-                >
+                <FileChip key={idx} label={seg.text} path={seg.path} line={seg.line}>
                   <HighlightText text={seg.text} query={searchQuery} active={activeSearchHit} />
-                </button>
+                </FileChip>
               ) : (
                 <React.Fragment key={idx}>
                   <HighlightText text={seg.text} query={searchQuery} active={activeSearchHit} />

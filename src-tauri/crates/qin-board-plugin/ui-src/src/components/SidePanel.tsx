@@ -45,6 +45,7 @@ import {
 import { PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, type PanelTab, type TodoItem } from '@qb/core/types'
 import { cn, errorMessage } from '@qb/core/utils'
 import { MarkdownRenderer } from './ai/MarkdownRenderer'
+import type { MediaLightboxTarget } from './ai/MediaLightbox'
 
 export { PANEL_MAX_WIDTH, PANEL_MIN_WIDTH }
 export type { PanelTab }
@@ -806,17 +807,21 @@ export function FilePreviewSheet({
   target,
   root,
   api,
+  isRemote = false,
   onClose,
   onReference,
   onSwitch,
+  onOpenLightbox,
   onNotice
 }: {
   target: PreviewTarget
   root: string | null
   api: FilesApi | null
+  isRemote?: boolean
   onClose: () => void
   onReference: (path: string) => void
   onSwitch: (target: PreviewTarget) => void
+  onOpenLightbox?: (target: MediaLightboxTarget) => void
   onNotice?: (msg: string) => void
 }) {
   const [file, setFile] = useState<FilePreview | null>(null)
@@ -824,6 +829,7 @@ export function FilePreviewSheet({
   const [error, setError] = useState<string | null>(null)
   const [rendered, setRendered] = useState(true)
   const [copied, setCopied] = useState(false)
+  const [copiedContent, setCopiedContent] = useState(false)
   const [busyAction, setBusyAction] = useState<'reveal' | 'open' | null>(null)
 
   useEffect(() => {
@@ -871,6 +877,14 @@ export function FilePreviewSheet({
     })
   }
 
+  const copyContent = () => {
+    if (!file || file.kind !== 'text') return
+    void navigator.clipboard?.writeText(file.content).then(() => {
+      setCopiedContent(true)
+      window.setTimeout(() => setCopiedContent(false), 1400)
+    })
+  }
+
   const handleReveal = () => {
     if (!api || busyAction) return
     setBusyAction('reveal')
@@ -907,33 +921,55 @@ export function FilePreviewSheet({
     body =
       file.kind === 'image' ? (
         <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
-          <img src={file.data_url} alt={file.path} className="max-h-full max-w-full rounded-lg border border-border/60 object-contain" />
+          <img
+            src={file.data_url}
+            alt={file.path}
+            title={onOpenLightbox ? '点击放大查看' : file.path}
+            onClick={
+              onOpenLightbox
+                ? () => onOpenLightbox({ kind: 'image', src: file.data_url, alt: file.name || file.path })
+                : undefined
+            }
+            className={cn(
+              'max-h-full max-w-full rounded-lg border border-border/60 object-contain',
+              onOpenLightbox && 'cursor-zoom-in'
+            )}
+          />
         </div>
       ) : file.kind === 'binary' ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
-          <div className="text-[13px] text-muted-foreground">
-            {file.reason || '二进制文件，不支持文本预览'}（{formatBytes(file.size)}）
+          <div className="space-y-1">
+            <div className="text-[13px] text-muted-foreground">
+              {file.reason || '二进制文件，不支持文本预览'}（{formatBytes(file.size)}）
+            </div>
+            {file.modified_ms ? (
+              <div className="font-mono text-[11px] text-muted-foreground/75">
+                修改时间：{formatMsgTime(file.modified_ms)}
+              </div>
+            ) : null}
           </div>
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            <button
-              type="button"
-              disabled={!!busyAction}
-              onClick={handleReveal}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-secondary/60 px-3 text-[12px] text-foreground hover:bg-secondary disabled:opacity-50"
-            >
-              <FolderOpen className="size-3.5 text-primary" />
-              <span>在 Finder 中显示</span>
-            </button>
-            <button
-              type="button"
-              disabled={!!busyAction}
-              onClick={handleOpen}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-[12px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
-            >
-              <ExternalLink className="size-3.5" />
-              <span>默认应用打开</span>
-            </button>
-          </div>
+          {!isRemote ? (
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                disabled={!!busyAction}
+                onClick={handleReveal}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-secondary/60 px-3 text-[12px] text-foreground hover:bg-secondary disabled:opacity-50"
+              >
+                <FolderOpen className="size-3.5 text-primary" />
+                <span>在 Finder 中显示</span>
+              </button>
+              <button
+                type="button"
+                disabled={!!busyAction}
+                onClick={handleOpen}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-[12px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+              >
+                <ExternalLink className="size-3.5" />
+                <span>默认应用打开</span>
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : isMarkdown && rendered ? (
         <div className="min-h-0 flex-1 overflow-auto px-5 py-4">
@@ -994,30 +1030,47 @@ export function FilePreviewSheet({
               <span className="hidden sm:inline">{target.mode === 'diff' ? '文件' : '改动'}</span>
             </button>
           ) : null}
-          <button
-            type="button"
-            disabled={!!busyAction}
-            className={btn}
-            onClick={handleReveal}
-            title="在 Finder 中显示"
-            aria-label="在 Finder 中显示"
-          >
-            <FolderOpen className="size-3.5" />
-            <span className="hidden sm:inline">Finder</span>
-          </button>
-          <button
-            type="button"
-            disabled={!!busyAction}
-            className={btn}
-            onClick={handleOpen}
-            title="用默认应用打开"
-            aria-label="用默认应用打开"
-          >
-            <ExternalLink className="size-3.5" />
-            <span className="hidden sm:inline">打开</span>
-          </button>
+          {!isRemote ? (
+            <>
+              <button
+                type="button"
+                disabled={!!busyAction}
+                className={btn}
+                onClick={handleReveal}
+                title="在 Finder 中显示"
+                aria-label="在 Finder 中显示"
+              >
+                <FolderOpen className="size-3.5" />
+                <span className="hidden sm:inline">Finder</span>
+              </button>
+              <button
+                type="button"
+                disabled={!!busyAction}
+                className={btn}
+                onClick={handleOpen}
+                title="用默认应用打开"
+                aria-label="用默认应用打开"
+              >
+                <ExternalLink className="size-3.5" />
+                <span className="hidden sm:inline">打开</span>
+              </button>
+            </>
+          ) : null}
+          {file?.kind === 'text' ? (
+            <button
+              type="button"
+              className={btn}
+              onClick={copyContent}
+              title="复制文件内容"
+              aria-label="复制文件内容"
+            >
+              {copiedContent ? <Check className="size-3.5 text-[var(--qb-run)]" /> : <Copy className="size-3.5" />}
+              <span className="hidden sm:inline">{copiedContent ? '已复制' : '内容'}</span>
+            </button>
+          ) : null}
           <button type="button" className={btn} onClick={copyPath} title="复制路径" aria-label="复制路径">
             {copied ? <Check className="size-3.5 text-[var(--qb-run)]" /> : <Copy className="size-3.5" />}
+            <span className="hidden md:inline">{copied ? '已复制' : '路径'}</span>
           </button>
           <button
             type="button"

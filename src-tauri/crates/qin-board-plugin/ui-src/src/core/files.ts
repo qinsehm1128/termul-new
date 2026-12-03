@@ -15,9 +15,35 @@ export interface DirListing {
 }
 
 export type FilePreview =
-  | { kind: 'text'; path: string; abs_path?: string; name?: string; size: number; truncated: boolean; content: string }
-  | { kind: 'image'; path: string; abs_path?: string; name?: string; size: number; mime?: string; data_url: string }
-  | { kind: 'binary'; path: string; abs_path?: string; name?: string; size: number; reason?: string }
+  | {
+      kind: 'text'
+      path: string
+      abs_path?: string
+      name?: string
+      size: number
+      modified_ms?: number | null
+      truncated: boolean
+      content: string
+    }
+  | {
+      kind: 'image'
+      path: string
+      abs_path?: string
+      name?: string
+      size: number
+      modified_ms?: number | null
+      mime?: string
+      data_url: string
+    }
+  | {
+      kind: 'binary'
+      path: string
+      abs_path?: string
+      name?: string
+      size: number
+      modified_ms?: number | null
+      reason?: string
+    }
 
 export interface SearchHit {
   path: string

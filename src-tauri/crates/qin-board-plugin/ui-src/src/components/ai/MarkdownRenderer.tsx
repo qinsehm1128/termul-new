@@ -1,4 +1,4 @@
-import { Check, Copy, ImageOff, Loader2 } from 'lucide-react'
+import { Check, Copy, FileText, FolderOpen, ImageOff, Loader2 } from 'lucide-react'
 import React, { createContext, memo, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import { type Components, Streamdown } from 'streamdown'
 import { type FilesApi, parseFileRef, relativeToRoot, splitTextWithFileRefs } from '@qb/core/files'
@@ -9,8 +9,73 @@ import { MediaLightboxContext } from './MediaLightbox'
 /** Opens a local/workspace file preview; provided by the chat view, absent elsewhere. */
 export const FileLinkContext = createContext<((path: string, line: number | null) => void) | null>(null)
 
+/** Reveals a local file in Finder (desktop only; null on remote/iOS clients). */
+export const FileRevealContext = createContext<((path: string) => void) | null>(null)
+
 /** Opens an external http(s)/mailto URL via sidecar (`open_url`), bypassing iframe restrictions. */
 export const ExternalUrlContext = createContext<((url: string) => void) | null>(null)
+
+/** Interactive inline file chip with preview click + hover quick Finder & Copy Path actions. */
+export function FileChip({
+  label,
+  path,
+  line,
+  children
+}: {
+  label: string
+  path: string
+  line: number | null
+  children?: React.ReactNode
+}) {
+  const openFile = useContext(FileLinkContext)
+  const revealFile = useContext(FileRevealContext)
+  const [copied, setCopied] = useState(false)
+
+  const copyPath = (e: React.MouseEvent) => {
+    e.stopPropagation()
+    void navigator.clipboard?.writeText(line ? `${path}:${line}` : path).then(() => {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1400)
+    })
+  }
+
+  return (
+    <span className="group/chip inline-flex max-w-full items-center gap-1 rounded-md border border-primary/25 bg-primary/8 px-1.5 py-[1px] align-baseline font-mono text-[0.88em] transition-colors hover:border-primary/50 hover:bg-primary/14">
+      <button
+        type="button"
+        onClick={() => openFile?.(path, line)}
+        title="预览本地文件"
+        className="inline-flex min-w-0 items-center gap-1 text-left text-primary hover:underline"
+      >
+        <FileText className="size-3 shrink-0 opacity-80" />
+        <span className="truncate">{children ?? label}</span>
+      </button>
+      {revealFile ? (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            revealFile(path)
+          }}
+          title="在 Finder 中显示"
+          aria-label={`在 Finder 中显示 ${label}`}
+          className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground opacity-70 transition-opacity hover:bg-secondary hover:text-foreground sm:opacity-0 sm:group-hover/chip:opacity-100 focus-visible:opacity-100"
+        >
+          <FolderOpen className="size-2.5" />
+        </button>
+      ) : null}
+      <button
+        type="button"
+        onClick={copyPath}
+        title="复制路径"
+        aria-label={`复制路径 ${label}`}
+        className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground opacity-70 transition-opacity hover:bg-secondary hover:text-foreground sm:opacity-0 sm:group-hover/chip:opacity-100 focus-visible:opacity-100"
+      >
+        {copied ? <Check className="size-2.5 text-[var(--qb-run)]" /> : <Copy className="size-2.5" />}
+      </button>
+    </span>
+  )
+}
 
 /** Provides read-only workspace access for Markdown inline images using local/relative paths. */
 export const WorkspaceImageContext = createContext<{ root: string | null; api: FilesApi | null }>({
@@ -161,21 +226,9 @@ function MarkdownCode({
   }
 
   return (
-    <code
-      role="button"
-      tabIndex={0}
-      title="预览文件"
-      onClick={() => openFile(ref.path, ref.line)}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault()
-          openFile(ref.path, ref.line)
-        }
-      }}
-      className={`${className || ''} cursor-pointer underline decoration-primary/45 decoration-dotted underline-offset-2 hover:text-primary hover:decoration-primary`}
-    >
+    <FileChip label={text} path={ref.path} line={ref.line}>
       {rendered}
-    </code>
+    </FileChip>
   )
 }
 
@@ -195,19 +248,13 @@ function linkifyLocalPathsNode(
     }
     return segs.map((seg, idx) =>
       seg.kind === 'file' ? (
-        <button
-          key={idx}
-          type="button"
-          onClick={() => openFile(seg.path, seg.line)}
-          title="预览本地文件"
-          className="inline cursor-pointer rounded px-0.5 font-mono text-[0.92em] text-primary/95 underline decoration-primary/45 decoration-dotted underline-offset-2 transition-colors hover:bg-primary/10 hover:text-primary hover:decoration-primary"
-        >
+        <FileChip key={idx} label={seg.text} path={seg.path} line={seg.line}>
           {highlightQuery ? (
             <HighlightText text={seg.text} query={highlightQuery} active={activeHighlight} />
           ) : (
             seg.text
           )}
-        </button>
+        </FileChip>
       ) : (
         <React.Fragment key={idx}>
           {highlightQuery ? (
