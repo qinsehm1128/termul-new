@@ -1,7 +1,7 @@
 {
   "name": "se-manager",
   "productName": "Se Manager",
-  "version": "0.15.89",
+  "version": "0.15.90",
   "description": "Project-aware terminal that treats workspaces as first-class citizens",
   "author": "qinsehm1128",
   "contributors": [
