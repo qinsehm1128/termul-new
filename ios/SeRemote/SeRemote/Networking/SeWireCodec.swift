@@ -52,6 +52,12 @@ nonisolated enum SeWire {
         case desktopPointer = 0x11
         /// Striped XOR parity packet for `desktopFrameChunk` stripes.
         case desktopFrameFec = 0x15
+        /// Dual-path liveness probe (`SePathProbe`, 11 bytes). A host echoes
+        /// it back as `pathAck` with its measured RTT. Byte-compatible with the
+        /// Phase 3A Rust `se-transport` encoder.
+        case pathProbe = 0x13
+        /// Reply to `pathProbe` (`SePathAck`, 15 bytes).
+        case pathAck = 0x14
     }
 
     nonisolated enum CodecError: Error, Equatable, Sendable {
@@ -211,6 +217,13 @@ extension UInt16 {
     }
 }
 
+extension UInt64 {
+    /// Big-endian byte representation, as the wire requires.
+    nonisolated var bigEndianBytes: [UInt8] {
+        withUnsafeBytes(of: self.bigEndian) { Array($0) }
+    }
+}
+
 /// Incremental frame decoder: feed raw stream bytes, pull out whole frames.
 /// Enforces the channel's frame cap so a hostile or broken peer cannot make
 /// the client buffer an unbounded "frame".
@@ -322,6 +335,10 @@ nonisolated struct SeWireTransportDescriptor: Codable, Equatable, Sendable {
     let alpn: String
     let mode: String
     let datagrams: Bool
+    /// Phase 3B dual-path racing: direct candidates (LAN, Tailnet, P2P) the
+    /// phone may try in parallel with the relay. Absent on older hosts, where
+    /// it decodes as `[]` and the link stays relay-only.
+    let candidates: [SeWireTransportCandidate]
 
     init(
         quicPort: UInt16,
@@ -329,7 +346,8 @@ nonisolated struct SeWireTransportDescriptor: Codable, Equatable, Sendable {
         spkiSha256: String,
         alpn: String = SeWire.alpn,
         mode: String = "direct",
-        datagrams: Bool = true
+        datagrams: Bool = true,
+        candidates: [SeWireTransportCandidate] = []
     ) {
         self.quicPort = quicPort
         self.quicHost = quicHost
@@ -337,10 +355,11 @@ nonisolated struct SeWireTransportDescriptor: Codable, Equatable, Sendable {
         self.alpn = alpn
         self.mode = mode
         self.datagrams = datagrams
+        self.candidates = candidates
     }
 
     enum CodingKeys: String, CodingKey {
-        case quicPort, quicHost, spkiSha256, alpn, mode, datagrams
+        case quicPort, quicHost, spkiSha256, alpn, mode, datagrams, candidates
     }
 
     init(from decoder: Decoder) throws {
@@ -351,6 +370,10 @@ nonisolated struct SeWireTransportDescriptor: Codable, Equatable, Sendable {
         alpn = try container.decodeIfPresent(String.self, forKey: .alpn) ?? SeWire.alpn
         mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "direct"
         datagrams = try container.decodeIfPresent(Bool.self, forKey: .datagrams) ?? true
+        // Backward compatible: a host that predates Phase 3B omits `candidates`.
+        // A malformed entry never poisons the whole descriptor: unusable
+        // candidates are dropped rather than failing the decode.
+        candidates = (try? container.decodeIfPresent([SeWireTransportCandidate].self, forKey: .candidates)) ?? []
     }
 
     /// Lowercased, whitespace-free pin. Empty or malformed pins are never usable.
@@ -363,6 +386,286 @@ nonisolated struct SeWireTransportDescriptor: Codable, Equatable, Sendable {
     /// Usable only with a well-formed pin and the ALPN this build speaks.
     var isUsable: Bool {
         alpn == SeWire.alpn && normalizedPin != nil && quicPort > 0
+    }
+
+    /// True when the base link must be established through the relay and any
+    /// direct candidate is only an upgrade target raced alongside it.
+    var isRelayMode: Bool { mode.lowercased() == "relay" }
+
+    /// Direct (non-relay) candidates in ladder order LAN -> Tailnet -> P2P.
+    /// Invalid entries are dropped; `relay` entries never appear here.
+    var directCandidates: [SeWireTransportCandidate] {
+        candidates.filter { $0.kind.isDirect && $0.isUsable }
+            .sorted { $0.kind.ladderRank < $1.kind.ladderRank }
+    }
+
+    /// The relay entry, when the host advertises one. The persistent
+    /// `groupRelay` transport binds to it.
+    var relayCandidate: SeWireTransportCandidate? {
+        candidates.first { $0.kind == .relay && $0.isUsable }
+    }
+}
+
+/// One reachable address a host advertises for dual-path racing.
+///
+/// Wire: `{"kind":"lan"|"tailnet"|"p2p"|"relay","addr":"ip:port","dns":"..."}`
+nonisolated struct SeWireTransportCandidate: Codable, Equatable, Hashable, Sendable {
+    let kind: SeWireTransportCandidateKind
+    /// `host:port`. The port is the QUIC port for that path.
+    let addr: String
+    /// Optional DNS name to verify/SNI against instead of the literal IP.
+    let dns: String?
+
+    init(kind: SeWireTransportCandidateKind, addr: String, dns: String? = nil) {
+        self.kind = kind
+        self.addr = addr
+        self.dns = dns
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, addr, dns
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawKind = try container.decode(String.self, forKey: .kind)
+        guard let kind = SeWireTransportCandidateKind(rawValue: rawKind.lowercased()) else {
+            throw DecodingError.dataCorruptedError(forKey: .kind, in: container, debugDescription: "unknown candidate kind \(rawKind)")
+        }
+        self.kind = kind
+        addr = try container.decode(String.self, forKey: .addr)
+        dns = try container.decodeIfPresent(String.self, forKey: .dns)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(kind.rawValue, forKey: .kind)
+        try container.encode(addr, forKey: .addr)
+        try container.encodeIfPresent(dns, forKey: .dns)
+    }
+
+    var isUsable: Bool { !parseEndpoint.host.isEmpty && parseEndpoint.port > 0 }
+
+    /// Split `addr` into host and port. Tolerates bracketed IPv6 literals.
+    var parseEndpoint: (host: String, port: UInt16) {
+        let trimmed = addr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", 0) }
+        if trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") {
+            let host = String(trimmed[trimmed.index(after: trimmed.startIndex) ..< close])
+            let rest = trimmed[trimmed.index(after: close)...]
+            let port = UInt16(rest.drop(while: { $0 == ":" || $0 == " " }))
+            return (host, port ?? 0)
+        }
+        guard let colon = trimmed.lastIndex(of: ":") else { return ("", 0) }
+        let host = String(trimmed[..<colon])
+        let port = UInt16(trimmed[trimmed.index(after: colon)...])
+        return (host, port ?? 0)
+    }
+}
+
+nonisolated enum SeWireTransportCandidateKind: String, Codable, Equatable, Sendable {
+    case lan
+    case tailnet
+    case p2p
+    case relay
+
+    /// Ladder order: lower wins. `.relay` is last resort and never a direct win.
+    var ladderRank: Int {
+        switch self {
+        case .lan: return 0
+        case .tailnet: return 1
+        case .p2p: return 2
+        case .relay: return 3
+        }
+    }
+
+    var isDirect: Bool { self != .relay }
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        guard let kind = SeWireTransportCandidateKind(rawValue: raw.lowercased()) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "unknown candidate kind \(raw)"))
+        }
+        self = kind
+    }
+}
+
+// MARK: - Dual-path probe datagrams
+
+/// `0x13` liveness probe: `[0x13][nonce: u64 BE][candidateIdx: u16 BE]` (11 bytes).
+nonisolated struct SePathProbe: Equatable, Sendable {
+    static let encodedLength = 11
+
+    let nonce: UInt64
+    let candidateIdx: UInt16
+
+    init(nonce: UInt64, candidateIdx: UInt16) {
+        self.nonce = nonce
+        self.candidateIdx = candidateIdx
+    }
+
+    func encode() -> Data {
+        var out = Data(capacity: Self.encodedLength)
+        out.append(SeWire.DatagramKind.pathProbe.rawValue)
+        out.append(contentsOf: nonce.bigEndianBytes)
+        out.append(contentsOf: candidateIdx.bigEndianBytes)
+        return out
+    }
+
+    /// Strict: exactly 11 bytes, kind `0x13`. Anything else is rejected.
+    static func decode(_ data: Data) -> SePathProbe? {
+        guard data.count == encodedLength, data.first == SeWire.DatagramKind.pathProbe.rawValue else { return nil }
+        let bytes = [UInt8](data)
+        var nonce: UInt64 = 0
+        for i in 1 ..< 9 { nonce = nonce << 8 | UInt64(bytes[i]) }
+        let idx = UInt16(bytes[9]) << 8 | UInt16(bytes[10])
+        return SePathProbe(nonce: nonce, candidateIdx: idx)
+    }
+}
+
+/// `0x14` probe reply: `[0x14][nonce: u64 BE][candidateIdx: u16 BE][rttUs: u32 BE]` (15 bytes).
+nonisolated struct SePathAck: Equatable, Sendable {
+    static let encodedLength = 15
+
+    let nonce: UInt64
+    let candidateIdx: UInt16
+    let rttUs: UInt32
+
+    init(nonce: UInt64, candidateIdx: UInt16, rttUs: UInt32) {
+        self.nonce = nonce
+        self.candidateIdx = candidateIdx
+        self.rttUs = rttUs
+    }
+
+    func encode() -> Data {
+        var out = Data(capacity: Self.encodedLength)
+        out.append(SeWire.DatagramKind.pathAck.rawValue)
+        out.append(contentsOf: nonce.bigEndianBytes)
+        out.append(contentsOf: candidateIdx.bigEndianBytes)
+        out.append(contentsOf: rttUs.bigEndianBytes)
+        return out
+    }
+
+    /// Strict: exactly 15 bytes, kind `0x14`. Anything else is rejected.
+    static func decode(_ data: Data) -> SePathAck? {
+        guard data.count == encodedLength, data.first == SeWire.DatagramKind.pathAck.rawValue else { return nil }
+        let bytes = [UInt8](data)
+        var nonce: UInt64 = 0
+        for i in 1 ..< 9 { nonce = nonce << 8 | UInt64(bytes[i]) }
+        let idx = UInt16(bytes[9]) << 8 | UInt16(bytes[10])
+        let rtt = UInt32(bytes[11]) << 24 | UInt32(bytes[12]) << 16 | UInt32(bytes[13]) << 8 | UInt32(bytes[14])
+        return SePathAck(nonce: nonce, candidateIdx: idx, rttUs: rtt)
+    }
+
+    var rtt: Duration { .microseconds(Int64(rttUs)) }
+}
+
+// MARK: - Dual-path control JSON
+
+/// `{"type":"punch_candidates","candidates":[...]}` — relay pushes the
+/// host's direct addresses so the phone can race them against the relay.
+nonisolated struct SePunchCandidates: Equatable, Sendable {
+    let candidates: [SeWireTransportCandidate]
+
+    init(candidates: [SeWireTransportCandidate]) {
+        self.candidates = candidates
+    }
+
+    static let messageType = "punch_candidates"
+
+    /// Decode from a control-stream JSON object. Returns nil unless the
+    /// `type` matches; malformed entries are dropped, never fatal.
+    static func from(object: [String: Any]) -> SePunchCandidates? {
+        guard object["type"] as? String == messageType else { return nil }
+        return SePunchCandidates(candidates: Self.decodeCandidates(object["candidates"]))
+    }
+
+    static func decodeCandidates(_ raw: Any?) -> [SeWireTransportCandidate] {
+        guard let array = raw as? [[String: Any]] else { return [] }
+        return array.compactMap { entry in
+            guard let kindRaw = entry["kind"] as? String,
+                  let kind = SeWireTransportCandidateKind(rawValue: kindRaw.lowercased()),
+                  let addr = entry["addr"] as? String else { return nil }
+            let dns = entry["dns"] as? String
+            let candidate = SeWireTransportCandidate(kind: kind, addr: addr, dns: dns)
+            return candidate.isUsable ? candidate : nil
+        }
+    }
+
+    func toJSON() -> [String: Any] {
+        ["type": Self.messageType, "candidates": candidates.map { $0.toJSON() }]
+    }
+}
+
+/// `{"type":"client_hello","nat":"..."}` — announces the phone's NAT class
+/// so the host/relay can decide whether P2P is worth attempting.
+nonisolated struct SeClientHello: Equatable, Sendable {
+    static let messageType = "client_hello"
+
+    /// `"symmetric"` makes the ladder skip P2P outright.
+    let nat: String
+
+    init(nat: String = "unknown") {
+        self.nat = nat
+    }
+
+    static func from(object: [String: Any]) -> SeClientHello? {
+        guard object["type"] as? String == messageType else { return nil }
+        return SeClientHello(nat: object["nat"] as? String ?? "unknown")
+    }
+
+    func toJSON() -> [String: Any] {
+        ["type": Self.messageType, "nat": nat]
+    }
+
+    var isSymmetricNat: Bool { nat.lowercased() == "symmetric" }
+}
+
+/// `{"type":"path_switch","path":"lan","addr":"...","rttUs":123,"reason":"lower_rtt"}`
+/// — tells the host which path the phone now sends on, so the host can
+/// follow the move and keep every live PTY/desktop stream bound to it.
+nonisolated struct SePathSwitch: Equatable, Sendable {
+    static let messageType = "path_switch"
+
+    enum Reason: String, Equatable, Sendable {
+        case lowerRTT = "lower_rtt"
+        case pathFailed = "path_failed"
+        case networkChanged = "network_changed"
+    }
+
+    let path: SeWireTransportCandidateKind
+    let addr: String
+    let rttUs: UInt32
+    let reason: Reason
+
+    init(path: SeWireTransportCandidateKind, addr: String, rttUs: UInt32, reason: Reason) {
+        self.path = path
+        self.addr = addr
+        self.rttUs = rttUs
+        self.reason = reason
+    }
+
+    static func from(object: [String: Any]) -> SePathSwitch? {
+        guard object["type"] as? String == messageType,
+              let pathRaw = object["path"] as? String,
+              let path = SeWireTransportCandidateKind(rawValue: pathRaw.lowercased()),
+              let addr = object["addr"] as? String,
+              let reasonRaw = object["reason"] as? String,
+              let reason = Reason(rawValue: reasonRaw) else { return nil }
+        let rtt = UInt32(exactly: (object["rttUs"] as? NSNumber)?.int64Value ?? 0) ?? 0
+        return SePathSwitch(path: path, addr: addr, rttUs: rtt, reason: reason)
+    }
+
+    func toJSON() -> [String: Any] {
+        ["type": Self.messageType, "path": path.rawValue, "addr": addr, "rttUs": Int(rttUs), "reason": reason.rawValue]
+    }
+}
+
+extension SeWireTransportCandidate {
+    nonisolated func toJSON() -> [String: Any] {
+        var out: [String: Any] = ["kind": kind.rawValue, "addr": addr]
+        if let dns { out["dns"] = dns }
+        return out
     }
 }
 

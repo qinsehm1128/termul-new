@@ -26,6 +26,7 @@
 //! se-transport` exercises the whole crate.
 
 pub mod datagram;
+pub mod path;
 pub mod quic;
 pub mod tls;
 pub mod wire;
@@ -33,14 +34,20 @@ pub mod wire;
 pub use datagram::{
     DATAGRAM_HEADER_LEN, DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_INFLIGHT, DEFAULT_STALE_TTL,
     DatagramError, DatagramKind, DatagramReassembler, DatagramRef, FEC_HEADER_LEN, FEC_STRIPE_SIZE,
-    FecPacket, FecPolicy, ReassembleLimits, ReassembleStats, ReassembledFrame,
-    RELAY_ENVELOPE_HEADER_LEN, chunk_payload, decode_datagram, decode_fec_packet,
-    decode_relay_datagram, encode_datagram, encode_fec_stripe, encode_relay_datagram,
-    recover_fec_chunk,
+    FecPacket, FecPolicy, PATH_ACK_LEN, PATH_PROBE_LEN, ReassembleLimits, ReassembleStats,
+    ReassembledFrame, RELAY_ENVELOPE_HEADER_LEN, chunk_payload, decode_datagram,
+    decode_fec_packet, decode_path_ack, decode_path_probe, decode_relay_datagram,
+    encode_datagram, encode_fec_stripe, encode_path_ack, encode_path_probe,
+    encode_relay_datagram, recover_fec_chunk,
+};
+pub use path::{
+    ActivePathKind, PathController, PathEvent, PathState, PathStats, DEFAULT_DIRECT_PROBE_INTERVAL,
+    DEFAULT_RELAY_RETRY_INTERVAL, DIRECT_ACKS_TO_CONFIRM, MISSED_ACKS_TO_FALLBACK,
 };
 pub use quic::{
-    QuicError, QuicResult, app_close_code, app_close_reason, bind_server, build_pinned_client_config,
-    build_server_config, build_transport_config, connect_pinned, ensure_crypto_provider,
+    QuicError, QuicResult, app_close_code, app_close_reason, bind_server,
+    bind_server_shared_socket, build_pinned_client_config, build_server_config,
+    build_transport_config, connect_pinned, connect_pinned_from_socket, ensure_crypto_provider,
 };
 pub use tls::{
     CERT_FILE, CertIdentity, IdentityError, IdentityResult, KEY_FILE, PinError, SpkiError,
@@ -50,15 +57,16 @@ pub use tls::{
 pub use wire::{
     ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED, APP_ERR_DEVICE_REVOKED, APP_ERR_GOING_AWAY,
     CHANNEL_HEADER_LEN, ChannelKind, CloseCode, ControlAuthErr, ControlAuthOk, ControlAuthRequest,
-    ControlClosePayload, FRAME_HEADER_LEN, Frame, FrameType, HttpRpcRequestMeta,
+    ControlClientHello, ControlClientHelloOk, ControlClosePayload, ControlPathSwitch,
+    ControlPunchCandidates, FRAME_HEADER_LEN, Frame, FrameType, HttpRpcRequestMeta,
     HttpRpcResponseMeta, KEYFRAME_UNI_HEADER_LEN, KeyframeUniHeader, MAX_DESKTOP_FRAME_BYTES,
-    MAX_DESKTOP_FRAME_SIZE, MAX_FRAME_SIZE, PING_PAYLOAD_LEN, RELAY_KEYFRAME_UNI_HEADER_LEN,
-    TransportDescriptor, WireError, WireResult, channel_header_bytes, decode_channel_header,
-    decode_desktop_keyframe_uni_header, decode_relay_desktop_keyframe_uni_header,
-    encode_desktop_keyframe_uni, encode_frame, encode_relay_desktop_keyframe_uni,
-    is_desktop_keyframe_packet, is_valid_spki_pin, ping_nonce, read_channel_header,
-    read_desktop_keyframe_uni, read_frame, read_frame_for, read_relay_desktop_keyframe_uni,
-    write_channel_header, write_frame,
+    MAX_DESKTOP_FRAME_SIZE, MAX_FRAME_SIZE, NatKind, ObservedEndpoint, PING_PAYLOAD_LEN,
+    RELAY_KEYFRAME_UNI_HEADER_LEN, TransportCandidate, TransportDescriptor, WireError, WireResult,
+    channel_header_bytes, decode_channel_header, decode_desktop_keyframe_uni_header,
+    decode_relay_desktop_keyframe_uni_header, encode_desktop_keyframe_uni, encode_frame,
+    encode_relay_desktop_keyframe_uni, is_desktop_keyframe_packet, is_valid_spki_pin, ping_nonce,
+    read_channel_header, read_desktop_keyframe_uni, read_frame, read_frame_for,
+    read_relay_desktop_keyframe_uni, write_channel_header, write_frame,
 };
 
 #[cfg(test)]
@@ -550,6 +558,7 @@ mod tests {
             alpn: "se-wire/1".into(),
             mode: "lan".into(),
             datagrams: true,
+            candidates: Vec::new(),
         };
         let v = serde_json::to_value(&d).unwrap();
         assert_eq!(v, serde_json::json!({

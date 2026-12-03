@@ -548,3 +548,434 @@ struct SeQuicTransportTests {
         #expect(counter.get() == 1)
     }
 }
+
+/// Phase 3B: dual `NWConnectionGroup` racing (persistent `groupRelay` +
+/// concurrent `groupP2P`). Pure codec/model tests: no QUIC stack required, so
+/// a regression in probe framing, backward-compatible descriptor decoding or
+/// the ladder/promotion/fallback rules fails here, not on a device.
+@Suite("Phase 3B dual-path")
+struct SeDualPathTests {
+
+    // MARK: - Helpers
+
+    private func pin() -> String {
+        // 64 hex chars: a well-formed (not otherwise meaningful) SPKI pin.
+        String(repeating: "ab", count: 32)
+    }
+
+    private func candidate(_ kind: SeWireTransportCandidateKind, _ addr: String, dns: String? = nil) -> SeWireTransportCandidate {
+        SeWireTransportCandidate(kind: kind, addr: addr, dns: dns)
+    }
+
+    private func descriptor(
+        mode: String = "relay",
+        candidates: [SeWireTransportCandidate]? = nil
+    ) -> SeWireTransportDescriptor {
+        SeWireTransportDescriptor(
+            quicPort: 4433,
+            quicHost: "host.example",
+            spkiSha256: pin(),
+            mode: mode,
+            datagrams: true,
+            candidates: candidates ?? []
+        )
+    }
+
+    // MARK: - Datagram kinds
+
+    @Test func datagramKindAllocatesPathProbeAndAck() {
+        #expect(SeWire.DatagramKind.pathProbe.rawValue == 0x13)
+        #expect(SeWire.DatagramKind.pathAck.rawValue == 0x14)
+        #expect(SeWire.DatagramKind(rawValue: 0x13) == .pathProbe)
+        #expect(SeWire.DatagramKind(rawValue: 0x14) == .pathAck)
+    }
+
+    // MARK: - PathProbe / PathAck binary codec
+
+    @Test func pathProbeEncodesExactlyElevenBytes() {
+        let probe = SePathProbe(nonce: 0x0102030405060708, candidateIdx: 0x0002)
+        let bytes = probe.encode()
+        #expect(bytes.count == 11)
+        #expect(bytes.count == SePathProbe.encodedLength)
+        let expected: [UInt8] = [0x13, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x00, 0x02]
+        #expect([UInt8](bytes) == expected)
+    }
+
+    @Test func pathProbeRoundTrips() throws {
+        let probe = SePathProbe(nonce: 0xDEADBEEFCAFEBABE, candidateIdx: 7)
+        let decoded = try #require(SePathProbe.decode(probe.encode()))
+        #expect(decoded == probe)
+        #expect(decoded.nonce == 0xDEADBEEFCAFEBABE)
+        #expect(decoded.candidateIdx == 7)
+    }
+
+    @Test func pathProbeRejectsMalformedInput() {
+        // Truncated.
+        #expect(SePathProbe.decode(Data([0x13, 0x00, 0x00])) == nil)
+        // Trailing byte: exact length is enforced.
+        var trailing = SePathProbe(nonce: 1, candidateIdx: 1).encode()
+        trailing.append(0x00)
+        #expect(SePathProbe.decode(trailing) == nil)
+        // Wrong kind.
+        var wrongKind = SePathProbe(nonce: 1, candidateIdx: 1).encode()
+        wrongKind[0] = 0x14
+        #expect(SePathProbe.decode(wrongKind) == nil)
+        // Empty.
+        #expect(SePathProbe.decode(Data()) == nil)
+    }
+
+    @Test func pathAckEncodesExactlyFifteenBytes() {
+        let ack = SePathAck(nonce: 0x0102030405060708, candidateIdx: 0x0002, rttUs: 0x0000ABCD)
+        let bytes = ack.encode()
+        #expect(bytes.count == 15)
+        #expect(bytes.count == SePathAck.encodedLength)
+        let expected: [UInt8] = [0x14, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x00, 0x02, 0x00, 0x00, 0xAB, 0xCD]
+        #expect([UInt8](bytes) == expected)
+    }
+
+    @Test func pathAckRoundTrips() throws {
+        let ack = SePathAck(nonce: 0xDEADBEEFCAFEBABE, candidateIdx: 9, rttUs: 12_345)
+        let decoded = try #require(SePathAck.decode(ack.encode()))
+        #expect(decoded == ack)
+        #expect(decoded.rtt == .microseconds(12_345))
+    }
+
+    @Test func pathAckRejectsMalformedInput() {
+        #expect(SePathAck.decode(Data([0x14, 0x00])) == nil)
+        var trailing = SePathAck(nonce: 1, candidateIdx: 1, rttUs: 1).encode()
+        trailing.append(0x00)
+        #expect(SePathAck.decode(trailing) == nil)
+        var wrongKind = SePathAck(nonce: 1, candidateIdx: 1, rttUs: 1).encode()
+        wrongKind[0] = 0x13
+        #expect(SePathAck.decode(wrongKind) == nil)
+    }
+
+    @Test func pathProbeAndAckByteCompatibleWithRustLayout() {
+        // Cross-check against the Phase 3A Rust encoder layout by re-reading
+        // each field with an independent big-endian reader.
+        let probe = SePathProbe(nonce: 0x0000000000000042, candidateIdx: 0x0100).encode()
+        let pb = [UInt8](probe)
+        #expect(pb[0] == 0x13)
+        #expect(Array(pb[1 ... 8]) == UInt64(0x42).bigEndianBytes)
+        #expect(Array(pb[9 ... 10]) == UInt16(0x0100).bigEndianBytes)
+
+        let ack = SePathAck(nonce: 0x0000000000000042, candidateIdx: 0x0100, rttUs: 0x0001_0000).encode()
+        let ab = [UInt8](ack)
+        #expect(ab[0] == 0x14)
+        #expect(Array(ab[11 ... 14]) == UInt32(0x0001_0000).bigEndianBytes)
+    }
+
+    // MARK: - Backward-compatible descriptor decoding
+
+    @Test func descriptorDecodesWithoutCandidatesOnOlderHosts() throws {
+        let json = """
+        {"quicPort":4433,"quicHost":"h","spkiSha256":"\(pin())","mode":"direct"}
+        """
+        let descriptor = try JSONDecoder().decode(SeWireTransportDescriptor.self, from: Data(json.utf8))
+        #expect(descriptor.candidates.isEmpty, "absent candidates default to []")
+        #expect(descriptor.mode == "direct")
+        #expect(descriptor.directCandidates.isEmpty)
+        #expect(descriptor.relayCandidate == nil)
+    }
+
+    @Test func descriptorDecodesWithCandidates() throws {
+        let json = """
+        {"quicPort":4433,"spkiSha256":"\(pin())","mode":"relay","candidates":[
+          {"kind":"p2p","addr":"203.0.113.5:4433"},
+          {"kind":"lan","addr":"192.168.1.20:4433","dns":"host.local"},
+          {"kind":"tailnet","addr":"100.64.0.9:4433"},
+          {"kind":"relay","addr":"relay.example:4433"}
+        ]}
+        """
+        let descriptor = try JSONDecoder().decode(SeWireTransportDescriptor.self, from: Data(json.utf8))
+        #expect(descriptor.isUsable)
+        #expect(descriptor.isRelayMode)
+        #expect(descriptor.candidates.count == 4)
+        // Ladder order: LAN -> Tailnet -> P2P; relay excluded.
+        #expect(descriptor.directCandidates.map(\.kind) == [.lan, .tailnet, .p2p])
+        #expect(descriptor.relayCandidate?.addr == "relay.example:4433")
+        // Round-trips through Codable.
+        let reencoded = try JSONEncoder().encode(descriptor)
+        let again = try JSONDecoder().decode(SeWireTransportDescriptor.self, from: reencoded)
+        #expect(again == descriptor)
+    }
+
+    @Test func descriptorMalformedCandidatesDegradeToEmptyInsteadOfFailing() throws {
+        let json = """
+        {"quicPort":4433,"spkiSha256":"\(pin())","candidates":[{"kind":"bogus","addr":"1.2.3.4:1"}]}
+        """
+        let descriptor = try JSONDecoder().decode(SeWireTransportDescriptor.self, from: Data(json.utf8))
+        #expect(descriptor.isUsable, "a bad candidate never poisons the descriptor")
+        #expect(descriptor.candidates.isEmpty)
+    }
+
+    @Test func candidateParseEndpointHandlesIPv4AndBracketedIPv6() {
+        #expect(candidate(.lan, "192.168.1.20:4433").parseEndpoint.host == "192.168.1.20")
+        #expect(candidate(.lan, "192.168.1.20:4433").parseEndpoint.port == 4433)
+        #expect(candidate(.lan, "[fe80::1]:4433").parseEndpoint.host == "fe80::1")
+        #expect(candidate(.lan, "[fe80::1]:4433").parseEndpoint.port == 4433)
+        // No port -> unusable, never a crash.
+        #expect(candidate(.lan, "192.168.1.20").isUsable == false)
+        #expect(candidate(.lan, "").isUsable == false)
+    }
+
+    // MARK: - Control JSON
+
+    @Test func punchCandidatesDecodesAndDropsInvalidEntries() throws {
+        let object: [String: Any] = [
+            "type": "punch_candidates",
+            "candidates": [
+                ["kind": "lan", "addr": "192.168.1.20:4433"],
+                ["kind": "tailnet", "addr": "100.64.0.9:4433", "dns": "ts.example"],
+                ["kind": "bogus", "addr": "1.2.3.4:1"],
+                ["kind": "lan", "addr": "no-port"],
+            ]
+        ]
+        let punch = try #require(SePunchCandidates.from(object: object))
+        #expect(punch.candidates.map(\.kind) == [.lan, .tailnet])
+        #expect(punch.candidates.last?.dns == "ts.example")
+        // Round-trips.
+        let again = try #require(SePunchCandidates.from(object: punch.toJSON()))
+        #expect(again == punch)
+        // Wrong type is ignored.
+        #expect(SePunchCandidates.from(object: ["type": "other"]) == nil)
+    }
+
+    @Test func clientHelloEncodesNatClass() {
+        let hello = SeClientHello(nat: "symmetric")
+        #expect(hello.isSymmetricNat)
+        #expect(SeClientHello.from(object: hello.toJSON()) == hello)
+        #expect(SeClientHello(nat: "unknown").isSymmetricNat == false)
+    }
+
+    @Test func pathSwitchEncodesAndDecodes() throws {
+        let message = SePathSwitch(path: .lan, addr: "192.168.1.20:4433", rttUs: 1200, reason: .lowerRTT)
+        let json = message.toJSON()
+        #expect(json["type"] as? String == "path_switch")
+        #expect(json["path"] as? String == "lan")
+        #expect(json["reason"] as? String == "lower_rtt")
+        #expect(json["rttUs"] as? Int == 1200)
+        let decoded = try #require(SePathSwitch.from(object: json))
+        #expect(decoded == message)
+        // Missing reason -> rejected.
+        #expect(SePathSwitch.from(object: ["type": "path_switch", "path": "lan", "addr": "x:1", "rttUs": 1]) == nil)
+    }
+
+    // MARK: - SeDualPathStateMachine: ladder ordering
+
+    @Test func ladderOrdersLanOverTailnetOverP2PAndExcludesRelay() {
+        let machine = SeDualPathStateMachine(descriptorCandidates: [
+            candidate(.p2p, "203.0.113.5:4433"),
+            candidate(.tailnet, "100.64.0.9:4433"),
+            candidate(.relay, "relay.example:4433"),
+            candidate(.lan, "192.168.1.20:4433"),
+        ])
+        #expect(machine.ladder.map(\.kind) == [.lan, .tailnet, .p2p])
+        #expect(machine.hasDirectCandidates)
+        #expect(machine.isOnRelay)
+    }
+
+    @Test func ladderSkipsP2PImmediatelyOnSymmetricNat() {
+        let machine = SeDualPathStateMachine(
+            descriptorCandidates: [
+                candidate(.lan, "192.168.1.20:4433"),
+                candidate(.p2p, "203.0.113.5:4433"),
+                candidate(.tailnet, "100.64.0.9:4433"),
+            ],
+            nat: "symmetric"
+        )
+        #expect(machine.ladder.map(\.kind) == [.lan, .tailnet], "P2P dropped at once")
+        // With ONLY P2P, there is nothing to race: stay on relay.
+        var onlyP2P = SeDualPathStateMachine(descriptorCandidates: [candidate(.p2p, "203.0.113.5:4433")], nat: "symmetric")
+        #expect(onlyP2P.ladder.isEmpty)
+        #expect(onlyP2P.startRacing() == .none)
+    }
+
+    @Test func ladderDeduplicatesAndRejectsUnusableCandidates() {
+        let machine = SeDualPathStateMachine(
+            descriptorCandidates: [candidate(.lan, "192.168.1.20:4433")],
+            punchCandidates: [
+                candidate(.lan, "192.168.1.20:4433"),   // duplicate
+                candidate(.tailnet, "no-port"),          // unusable
+                candidate(.tailnet, "100.64.0.9:4433"),  // new rung
+            ]
+        )
+        #expect(machine.ladder.map(\.addr) == ["192.168.1.20:4433", "100.64.0.9:4433"])
+    }
+
+    // MARK: - SeDualPathStateMachine: promotion
+
+    @Test func startRacingProbesTheFirstRungLan() {
+        var machine = SeDualPathStateMachine(descriptorCandidates: [
+            candidate(.lan, "192.168.1.20:4433"),
+            candidate(.tailnet, "100.64.0.9:4433"),
+        ])
+        #expect(machine.startRacing() == .probe(candidateIdx: 0))
+        #expect(machine.candidate(at: 0)?.kind == .lan, "LAN is rung 0")
+    }
+
+    @Test func threeAcksPromoteTheDirectPath() {
+        var machine = SeDualPathStateMachine(descriptorCandidates: [candidate(.lan, "192.168.1.20:4433")])
+        #expect(machine.startRacing() == .probe(candidateIdx: 0))
+        // Ack 1 and 2: still racing, nothing to do.
+        #expect(machine.ack(candidateIdx: 0, rttUs: 1000) == .none)
+        #expect(machine.ack(candidateIdx: 0, rttUs: 1000) == .none)
+        #expect(machine.isOnRelay)
+        // Ack 3 promotes.
+        let action = machine.ack(candidateIdx: 0, rttUs: 900)
+        #expect(action == .promoteDirect(kind: .lan, candidateIdx: 0, rttUs: 900))
+        #expect(machine.isOnDirect)
+        #expect(machine.activePath == .direct(kind: .lan, candidateIdx: 0, rttUs: 900))
+    }
+
+    @Test func ackForADifferentCandidateIsIgnored() {
+        var machine = SeDualPathStateMachine(descriptorCandidates: [
+            candidate(.lan, "192.168.1.20:4433"),
+            candidate(.tailnet, "100.64.0.9:4433"),
+        ])
+        _ = machine.startRacing() // probing idx 0 (LAN)
+        // A stale reply from a rung we never probed must not count.
+        #expect(machine.ack(candidateIdx: 1, rttUs: 10) == .none)
+        #expect(machine.consecutiveAcks == 0)
+        #expect(machine.isOnRelay)
+    }
+
+    @Test func missesWhileRacingAdvanceTheLadderInsteadOfFallingBack() {
+        var machine = SeDualPathStateMachine(descriptorCandidates: [
+            candidate(.lan, "192.168.1.20:4433"),
+            candidate(.tailnet, "100.64.0.9:4433"),
+            candidate(.p2p, "203.0.113.5:4433"),
+        ])
+        #expect(machine.startRacing() == .probe(candidateIdx: 0))
+        // LAN unreachable: next rung, relay untouched.
+        #expect(machine.probeMissed() == .probe(candidateIdx: 1))
+        #expect(machine.probeMissed() == .probe(candidateIdx: 2))
+        #expect(machine.isOnRelay)
+        // All rungs exhausted: stay on relay, arm the 30 s retry.
+        #expect(machine.probeMissed() == .scheduleUpgradeRetry)
+        #expect(machine.isOnRelay)
+        #expect(machine.probingCandidateIdx == nil)
+    }
+
+    // MARK: - SeDualPathStateMachine: fast fallback (~1 s)
+
+    @Test func twoConsecutiveMissesFallBackToRelayImmediately() {
+        var machine = SeDualPathStateMachine(descriptorCandidates: [candidate(.lan, "192.168.1.20:4433")])
+        _ = machine.startRacing()
+        _ = machine.directTransportReady(candidateIdx: 0)
+        _ = machine.ack(candidateIdx: 0, rttUs: 1000)
+        _ = machine.ack(candidateIdx: 0, rttUs: 1000)
+        #expect(machine.ack(candidateIdx: 0, rttUs: 1000).isPromotion)
+        #expect(machine.isOnDirect)
+        // Miss 1 (~500 ms): keep probing, still direct.
+        let first = machine.probeMissed()
+        #expect(first == .probe(candidateIdx: 0))
+        #expect(machine.isOnDirect, "one missed probe is tolerated")
+        // Miss 2 (~1 s): fall back NOW.
+        #expect(machine.probeMissed() == .fallbackToRelay(reason: .pathFailed))
+        #expect(machine.isOnRelay)
+        #expect(machine.activePath == .relay)
+    }
+
+    @Test func anAckResetsTheMissCounter() {
+        var machine = SeDualPathStateMachine(descriptorCandidates: [candidate(.lan, "192.168.1.20:4433")])
+        _ = machine.startRacing()
+        _ = machine.directTransportReady(candidateIdx: 0)
+        for _ in 0 ..< 3 { _ = machine.ack(candidateIdx: 0, rttUs: 500) }
+        #expect(machine.isOnDirect)
+        _ = machine.probeMissed()
+        #expect(machine.consecutiveMisses == 1)
+        // A late ack arrives: the path is alive again, counter resets.
+        #expect(machine.ack(candidateIdx: 0, rttUs: 500) == .none)
+        #expect(machine.consecutiveMisses == 0)
+        // So the NEXT miss alone does not fall back.
+        #expect(machine.probeMissed() == .probe(candidateIdx: 0))
+        #expect(machine.isOnDirect)
+    }
+
+    @Test func directTransportFailureFallsBackWithoutWaitingForMisses() {
+        var machine = SeDualPathStateMachine(descriptorCandidates: [candidate(.lan, "192.168.1.20:4433")])
+        _ = machine.startRacing()
+        _ = machine.directTransportReady(candidateIdx: 0)
+        for _ in 0 ..< 3 { _ = machine.ack(candidateIdx: 0, rttUs: 500) }
+        #expect(machine.isOnDirect)
+        #expect(machine.directTransportFailed() == .fallbackToRelay(reason: .pathFailed))
+        #expect(machine.isOnRelay)
+    }
+
+    // MARK: - SeDualPathStateMachine: upgrade retry (30 s / network change)
+
+    @Test func upgradeRetryFiresOnlyAfterThirtySeconds() {
+        var machine = SeDualPathStateMachine(descriptorCandidates: [candidate(.lan, "192.168.1.20:4433")])
+        let start: Duration = .seconds(100)
+        _ = machine.startRacing(now: start)
+        // Exhaust the ladder -> on relay with the retry armed.
+        _ = machine.probeMissed()
+        #expect(machine.isOnRelay)
+        // Too early: ignored.
+        #expect(machine.upgradeRetryTimerFired(now: start + .seconds(10)) == .none)
+        #expect(machine.upgradeRetryTimerFired(now: start + .seconds(29)) == .none)
+        // At 30 s: re-probe from the top.
+        #expect(machine.upgradeRetryTimerFired(now: start + .seconds(30)) == .probe(candidateIdx: 0))
+    }
+
+    @Test func networkChangeRetriesTheLanRungImmediatelyOnRelay() {
+        var machine = SeDualPathStateMachine(descriptorCandidates: [
+            candidate(.lan, "192.168.1.20:4433"),
+            candidate(.tailnet, "100.64.0.9:4433"),
+        ])
+        _ = machine.startRacing(now: .seconds(0))
+        // Race lost, on relay.
+        _ = machine.probeMissed()
+        _ = machine.probeMissed()
+        #expect(machine.isOnRelay)
+        // Interface change (cellular -> home Wi-Fi): immediate L1 LAN probe,
+        // never waiting for the 30 s cadence.
+        #expect(machine.networkChanged(now: .seconds(1)) == .probe(candidateIdx: 0))
+        #expect(machine.candidate(at: 0)?.kind == .lan)
+        #expect(machine.networkChangeCount == 1)
+    }
+
+    @Test func networkChangeOnDirectPathReprobesActiveCandidate() {
+        var machine = SeDualPathStateMachine(descriptorCandidates: [
+            candidate(.lan, "192.168.1.20:4433"),
+            candidate(.tailnet, "100.64.0.9:4433"),
+        ])
+        _ = machine.startRacing()
+        _ = machine.directTransportReady(candidateIdx: 1)
+        for _ in 0 ..< 3 { _ = machine.ack(candidateIdx: 1, rttUs: 800) }
+        #expect(machine.isOnDirect)
+        // A change while direct re-probes the ACTIVE candidate (idx 1) so a
+        // path that silently died is caught within one probe interval.
+        #expect(machine.networkChanged() == .probe(candidateIdx: 1))
+        #expect(machine.isOnDirect)
+    }
+
+    @Test func upgradeRetryIsIgnoredWhileOnDirect() {
+        var machine = SeDualPathStateMachine(descriptorCandidates: [candidate(.lan, "192.168.1.20:4433")])
+        _ = machine.startRacing(now: .seconds(0))
+        _ = machine.directTransportReady(candidateIdx: 0)
+        for _ in 0 ..< 3 { _ = machine.ack(candidateIdx: 0, rttUs: 800) }
+        #expect(machine.isOnDirect)
+        #expect(machine.upgradeRetryTimerFired(now: .seconds(100)) == .none)
+    }
+
+    // MARK: - SePathTelemetry badge
+
+    @Test func pathTelemetryBadgeReflectsLivePathAndRtt() {
+        #expect(SePathTelemetry.relay(rttUs: nil).label == "Relay")
+        #expect(SePathTelemetry.relay(rttUs: nil).badge == "Relay")
+        let lan = SePathTelemetry.direct(kind: .lan, addr: "192.168.1.20:4433", rttUs: 12_000)
+        #expect(lan.isDirect)
+        #expect(lan.badge == "LAN · 12 ms")
+        #expect(SePathTelemetry.direct(kind: .tailnet, addr: "", rttUs: nil).label == "Tailnet")
+        #expect(SePathTelemetry.direct(kind: .p2p, addr: "", rttUs: 2_500_000).badge == "P2P · 2500 ms")
+    }
+}
+
+private extension SeDualPathStateMachine.Action {
+    var isPromotion: Bool {
+        if case .promoteDirect = self { return true }
+        return false
+    }
+}

@@ -27,6 +27,12 @@ pub struct RelayConfig {
     pub cert_dir: PathBuf,
     /// Subject alternative names baked into a freshly generated certificate.
     pub san_names: Vec<String>,
+    /// Optional secondary UDP port for a stateless STUN-style observer.
+    ///
+    /// When set, a tiny responder echoes `[0x53,0x54,0x55,0x4E][addr_utf8]`
+    /// so a peer can compare its public mapping from two source ports and
+    /// detect symmetric NAT. Off (`None`) unless configured.
+    pub observe_port: Option<u16>,
 }
 
 impl RelayConfig {
@@ -79,6 +85,7 @@ impl RelayConfig {
             relay_secret: raw.relay_secret,
             cert_dir,
             san_names,
+            observe_port: raw.observe_port,
         })
     }
 }
@@ -127,6 +134,8 @@ struct RawConfig {
     cert_dir: Option<String>,
     #[serde(default)]
     san_names: Vec<String>,
+    #[serde(default)]
+    observe_port: Option<u16>,
 }
 
 /// Parse the process argument vector (excluding the program name).
@@ -212,6 +221,7 @@ pub fn load_for_print_spki(config_path: Option<PathBuf>) -> ConfigResult<RelayCo
             relay_secret: String::new(),
             cert_dir: default_state_dir(),
             san_names: vec![DEFAULT_SAN.to_string()],
+            observe_port: None,
         }),
     }
 }

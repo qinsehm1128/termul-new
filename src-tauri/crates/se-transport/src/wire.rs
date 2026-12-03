@@ -711,6 +711,178 @@ impl CloseCode {
     }
 }
 
+/// A public address the relay observed for a peer, tagged with its vantage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedEndpoint {
+    /// Which observer reported this address (e.g. `relay`).
+    pub src: String,
+    /// The observed `ip:port`.
+    pub addr: String,
+}
+
+impl ObservedEndpoint {
+    /// Build an observed endpoint.
+    pub fn new(src: impl Into<String>, addr: impl Into<String>) -> Self {
+        Self {
+            src: src.into(),
+            addr: addr.into(),
+        }
+    }
+}
+
+/// NAT behaviour inferred from how a peer's public mapping changed between
+/// two observations from the same local port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatKind {
+    /// Same public port for both probes: endpoint-independent (cone) mapping.
+    Cone,
+    /// Different public ports: address/port-dependent (symmetric) mapping.
+    Symmetric,
+    /// Fewer than two observations; classification is not possible.
+    Unknown,
+}
+
+impl NatKind {
+    /// Wire/JSON string for this classification.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cone => "cone",
+            Self::Symmetric => "symmetric",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parse a classification string; unknown inputs map to [`Self::Unknown`].
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "cone" => Self::Cone,
+            "symmetric" => Self::Symmetric,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Serialize a typed control message and inject its `"type"` discriminator,
+/// keeping the field names exactly as serde renders them (camelCase for the
+/// rendezvous messages) so encode and decode agree across platforms.
+fn control_message_with_type<T: Serialize>(value: &T, kind: &str) -> Result<Vec<u8>, serde_json::Error> {
+    let mut value = serde_json::to_value(value)?;
+    if let serde_json::Value::Object(ref mut map) = value {
+        map.insert(
+            "type".to_string(),
+            serde_json::Value::String(kind.to_string()),
+        );
+    }
+    serde_json::to_vec(&value)
+}
+
+/// Client → relay/peer: advertise this client and ask for observed endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlClientHello {
+    /// Target host id when the relay serves more than one host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    /// Client's private LAN addresses (`ip:port`), for L1 direct attempts.
+    #[serde(default)]
+    pub client_lan: Vec<String>,
+    /// Client's Tailnet addresses (`ip:port`), for L2 direct attempts.
+    #[serde(default)]
+    pub client_tailnet: Vec<String>,
+}
+
+impl ControlClientHello {
+    /// Serialize with `"type": "client_hello"` for cross-platform clients.
+    pub fn to_wire_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        control_message_with_type(self, "client_hello")
+    }
+}
+
+/// Relay → client: assignment plus the client's relay-observed endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlClientHelloOk {
+    /// Relay-assigned client id (matches the relay datagram envelope id).
+    pub client_id: u64,
+    /// Public endpoints the relay observed for this client.
+    #[serde(default)]
+    pub observed: Vec<ObservedEndpoint>,
+    /// Inferred NAT classification (`cone` / `symmetric` / `unknown`).
+    #[serde(default)]
+    pub nat: String,
+}
+
+impl ControlClientHelloOk {
+    /// Serialize with `"type": "client_hello_ok"`.
+    pub fn to_wire_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        control_message_with_type(self, "client_hello_ok")
+    }
+}
+
+/// Relay → both peers: the full candidate picture for a hole-punch attempt.
+///
+/// Carries each side's observed public endpoint plus its advertised LAN and
+/// Tailnet addresses, and the aggregate NAT verdict, so both ends can start
+/// punching toward each other without another round trip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlPunchCandidates {
+    /// Client the punch is for.
+    pub client_id: u64,
+    /// Host's relay-observed public endpoint, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_observed: Option<String>,
+    /// Host's private LAN addresses.
+    #[serde(default)]
+    pub host_lan: Vec<String>,
+    /// Host's Tailnet addresses.
+    #[serde(default)]
+    pub host_tailnet: Vec<String>,
+    /// Client's relay-observed public endpoint, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_observed: Option<String>,
+    /// Client's private LAN addresses.
+    #[serde(default)]
+    pub client_lan: Vec<String>,
+    /// Client's Tailnet addresses.
+    #[serde(default)]
+    pub client_tailnet: Vec<String>,
+    /// Aggregate NAT verdict (`cone` / `symmetric` / `unknown`).
+    #[serde(default)]
+    pub nat: String,
+}
+
+impl ControlPunchCandidates {
+    /// Serialize with `"type": "punch_candidates"`.
+    pub fn to_wire_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        control_message_with_type(self, "punch_candidates")
+    }
+}
+
+/// Peer → peer: this session switched its active path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlPathSwitch {
+    /// New active path (`relay` / `lan` / `tailnet` / `p2p`).
+    pub path: String,
+    /// The address now in use (`ip:port`, empty for relay).
+    #[serde(default)]
+    pub addr: String,
+    /// Measured round-trip time on the new path, microseconds.
+    #[serde(default)]
+    pub rtt_us: u32,
+    /// Why the switch happened (e.g. `path_failed`, `upgrade`).
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl ControlPathSwitch {
+    /// Serialize with `"type": "path_switch"`.
+    pub fn to_wire_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        control_message_with_type(self, "path_switch")
+    }
+}
+
 /// Serialize HTTP headers as a JSON object `{ "k": "v" }` (matching iOS Swift
 /// `[String: String]`), while deserializing either a JSON object or a legacy
 /// `[["k", "v"]]` array of pairs.
@@ -801,6 +973,35 @@ fn is_zero(v: &u64) -> bool {
     *v == 0
 }
 
+/// One reachable address for a host, ordered by the candidate ladder the
+/// client walks (L1 LAN → L2 Tailnet → L3 P2P reflexive → L4 Relay).
+///
+/// `addr` is always `ip:port`; `dns` optionally carries a MagicDNS/host name
+/// the client may prefer to resolve first. Everything is additive on the wire
+/// (`candidates` defaults to empty), so older hosts keep advertising/receiving
+/// a descriptor with no candidate list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportCandidate {
+    /// Candidate class: `lan`, `tailnet`, `p2p` or `relay`.
+    pub kind: String,
+    /// Reachable `ip:port`.
+    pub addr: String,
+    /// Optional resolvable name for the same endpoint (e.g. MagicDNS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<String>,
+}
+
+impl TransportCandidate {
+    /// Build a candidate.
+    pub fn new(kind: impl Into<String>, addr: impl Into<String>, dns: Option<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            addr: addr.into(),
+            dns,
+        }
+    }
+}
+
 /// Transport discovery contract exposed via `/info`, `/pair` and
 /// `/remote/transport`.
 ///
@@ -821,6 +1022,11 @@ pub struct TransportDescriptor {
     pub mode: String,
     /// Whether the path supports QUIC unreliable datagrams.
     pub datagrams: bool,
+    /// Ordered candidate addresses (LAN/Tailnet/P2P/Relay) so a client can
+    /// race direct paths before falling back to the relay. Empty for hosts
+    /// that predate candidate discovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<TransportCandidate>,
 }
 
 impl TransportDescriptor {
@@ -1170,6 +1376,7 @@ mod tests {
             alpn: "se-wire/1".into(),
             mode: "lan".into(),
             datagrams: true,
+            candidates: Vec::new(),
         };
         assert!(good.validate().is_ok());
 

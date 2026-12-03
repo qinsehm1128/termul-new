@@ -45,6 +45,14 @@ pub enum DatagramKind {
     DesktopPointer = 0x11,
     /// `se-relay` envelope carrying a client datagram.
     RelayEnvelope = 0x12,
+    /// Direct-path probe (path state machine liveness/latency).
+    ///
+    /// Distinct from [`crate::wire::ChannelKind::RelayDesktopKeyframeUni`],
+    /// which also uses wire byte `0x13` but lives in the *stream* channel
+    /// namespace, not the datagram namespace.
+    PathProbe = 0x13,
+    /// Direct-path probe acknowledgement carrying the measured RTT.
+    PathAck = 0x14,
     /// Desktop frame striped-XOR FEC parity packet.
     DesktopFrameFec = 0x15,
 }
@@ -61,6 +69,8 @@ impl DatagramKind {
             0x10 => Self::DesktopFrameChunk,
             0x11 => Self::DesktopPointer,
             0x12 => Self::RelayEnvelope,
+            0x13 => Self::PathProbe,
+            0x14 => Self::PathAck,
             0x15 => Self::DesktopFrameFec,
             _ => return None,
         })
@@ -110,6 +120,10 @@ pub enum DatagramError {
     /// A `0x15` FEC packet was fed to the chunk decoder; use `decode_fec_packet`.
     #[error("kind 0x15 is an FEC parity packet, not a chunk datagram")]
     FecNotAChunk,
+    /// A `0x13`/`0x14` path probe/ack was fed to the chunk decoder; use
+    /// `decode_path_probe` / `decode_path_ack`.
+    #[error("kind 0x{0:02x} is a path probe/ack, not a chunk datagram")]
+    PathNotAChunk(u8),
 }
 
 /// Result alias for datagram operations.
@@ -193,6 +207,11 @@ pub fn decode_datagram(bytes: &[u8]) -> DatagramResult<DatagramRef<'_>> {
         // header layout — decoding them as chunks would silently mis-parse.
         return Err(DatagramError::FecNotAChunk);
     }
+    if matches!(kind, DatagramKind::PathProbe | DatagramKind::PathAck) {
+        // Path probes/acks share the kind byte space but use their own fixed
+        // layouts; the chunk decoder must never treat them as video chunks.
+        return Err(DatagramError::PathNotAChunk(bytes[0]));
+    }
     let seq = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
     let chunk_index = u16::from_be_bytes([bytes[5], bytes[6]]);
     let chunk_total = u16::from_be_bytes([bytes[7], bytes[8]]);
@@ -223,6 +242,66 @@ pub fn encode_datagram(kind: DatagramKind, seq: u32, payload: &[u8]) -> Bytes {
     buf.put_u16(1);
     buf.extend_from_slice(payload);
     buf.freeze()
+}
+
+/// Fixed length of a `0x13` path probe: `[0x13][nonce: u64][candidate_idx: u16]`.
+pub const PATH_PROBE_LEN: usize = 11;
+/// Fixed length of a `0x14` path ack:
+/// `[0x14][nonce: u64][candidate_idx: u16][rtt_us: u32]`.
+pub const PATH_ACK_LEN: usize = 15;
+
+/// Encode a direct-path probe: `[0x13][nonce: u64 BE][candidate_idx: u16 BE]`.
+///
+/// A probe is a tiny heartbeat toward one direct candidate; the peer echoes
+/// the `nonce` and `candidate_idx` back in a [`PathAck`](DatagramKind::PathAck).
+/// The wire layout is shared byte-for-byte with the iOS client.
+pub fn encode_path_probe(nonce: u64, candidate_idx: u16) -> Bytes {
+    let mut buf = BytesMut::with_capacity(PATH_PROBE_LEN);
+    buf.put_u8(DatagramKind::PathProbe.code());
+    buf.put_u64(nonce);
+    buf.put_u16(candidate_idx);
+    buf.freeze()
+}
+
+/// Decode a `0x13` path probe into `(nonce, candidate_idx)`.
+///
+/// Returns `None` for a wrong kind byte or any length other than
+/// [`PATH_PROBE_LEN`]; hostile input can never panic.
+pub fn decode_path_probe(bytes: &[u8]) -> Option<(u64, u16)> {
+    if bytes.len() != PATH_PROBE_LEN || bytes[0] != DatagramKind::PathProbe.code() {
+        return None;
+    }
+    let nonce = u64::from_be_bytes(bytes[1..9].try_into().ok()?);
+    let candidate_idx = u16::from_be_bytes(bytes[9..11].try_into().ok()?);
+    Some((nonce, candidate_idx))
+}
+
+/// Encode a direct-path ack:
+/// `[0x14][nonce: u64 BE][candidate_idx: u16 BE][rtt_us: u32 BE]`.
+///
+/// Echoes the probe's `nonce` and `candidate_idx` so the prober can match the
+/// measurement, and reports the locally measured `rtt_us`.
+pub fn encode_path_ack(nonce: u64, candidate_idx: u16, rtt_us: u32) -> Bytes {
+    let mut buf = BytesMut::with_capacity(PATH_ACK_LEN);
+    buf.put_u8(DatagramKind::PathAck.code());
+    buf.put_u64(nonce);
+    buf.put_u16(candidate_idx);
+    buf.put_u32(rtt_us);
+    buf.freeze()
+}
+
+/// Decode a `0x14` path ack into `(nonce, candidate_idx, rtt_us)`.
+///
+/// Returns `None` for a wrong kind byte or any length other than
+/// [`PATH_ACK_LEN`]; hostile input can never panic.
+pub fn decode_path_ack(bytes: &[u8]) -> Option<(u64, u16, u32)> {
+    if bytes.len() != PATH_ACK_LEN || bytes[0] != DatagramKind::PathAck.code() {
+        return None;
+    }
+    let nonce = u64::from_be_bytes(bytes[1..9].try_into().ok()?);
+    let candidate_idx = u16::from_be_bytes(bytes[9..11].try_into().ok()?);
+    let rtt_us = u32::from_be_bytes(bytes[11..15].try_into().ok()?);
+    Some((nonce, candidate_idx, rtt_us))
 }
 
 /// Wrap a client datagram for the `se-relay` reverse tunnel:
@@ -1401,5 +1480,68 @@ mod tests {
         assert!(custom.enabled());
         assert_eq!(custom.enable_above_permille, 100);
         assert_eq!(custom.disable_at_or_below_permille, 20);
+    }
+
+    // -----------------------------------------------------------------------
+    // Path probe / ack (kinds 0x13 / 0x14)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn path_probe_layout_is_exact_and_round_trips() {
+        let nonce = 0x0102_0304_0506_0708u64;
+        let bytes = encode_path_probe(nonce, 7);
+        assert_eq!(bytes.len(), PATH_PROBE_LEN);
+        assert_eq!(bytes.len(), 11);
+        assert_eq!(bytes[0], 0x13);
+        assert_eq!(&bytes[1..9], &nonce.to_be_bytes());
+        assert_eq!(&bytes[9..11], &7u16.to_be_bytes());
+
+        assert_eq!(decode_path_probe(&bytes), Some((nonce, 7)));
+        // Wrong length, wrong kind, and empty input all fail without panicking.
+        assert_eq!(decode_path_probe(&bytes[..10]), None);
+        assert_eq!(decode_path_probe(&[]), None);
+        let mut wrong_kind = bytes.to_vec();
+        wrong_kind[0] = 0x14;
+        assert_eq!(decode_path_probe(&wrong_kind), None);
+    }
+
+    #[test]
+    fn path_ack_layout_is_exact_and_round_trips() {
+        let nonce = 0xA1A2_A3A4_A5A6_A7A8u64;
+        let bytes = encode_path_ack(nonce, 2, 12_345);
+        assert_eq!(bytes.len(), PATH_ACK_LEN);
+        assert_eq!(bytes.len(), 15);
+        assert_eq!(bytes[0], 0x14);
+        assert_eq!(&bytes[1..9], &nonce.to_be_bytes());
+        assert_eq!(&bytes[9..11], &2u16.to_be_bytes());
+        assert_eq!(&bytes[11..15], &12_345u32.to_be_bytes());
+
+        assert_eq!(decode_path_ack(&bytes), Some((nonce, 2, 12_345)));
+        assert_eq!(decode_path_ack(&bytes[..14]), None);
+        assert_eq!(decode_path_ack(&[]), None);
+        let mut wrong_kind = bytes.to_vec();
+        wrong_kind[0] = 0x13;
+        assert_eq!(decode_path_ack(&wrong_kind), None);
+    }
+
+    #[test]
+    fn chunk_decoder_rejects_path_probe_and_ack_kinds() {
+        // 0x13/0x14 must never be parsed as a 0x10 chunk header.
+        let probe = encode_path_probe(1, 0);
+        assert!(matches!(
+            decode_datagram(&probe),
+            Err(DatagramError::PathNotAChunk(0x13))
+        ));
+        let ack = encode_path_ack(1, 0, 5);
+        assert!(matches!(
+            decode_datagram(&ack),
+            Err(DatagramError::PathNotAChunk(0x14))
+        ));
+        // The reassembler surfaces the same error instead of corrupting state.
+        let mut r = DatagramReassembler::new();
+        assert!(matches!(
+            r.push(&probe),
+            Err(DatagramError::PathNotAChunk(0x13))
+        ));
     }
 }

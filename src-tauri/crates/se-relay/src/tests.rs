@@ -12,8 +12,8 @@ use std::time::Duration;
 use quinn::{Connection, Endpoint};
 use se_transport::{
     connect_pinned, encode_datagram, read_channel_header, read_frame, read_frame_for, write_frame,
-    write_channel_header, ChannelKind, DatagramKind, Frame, FrameType, ALPN_SE_RELAY, ALPN_SE_WIRE,
-    APP_ERR_AUTH_FAILED,
+    write_channel_header, ChannelKind, ControlClientHello, DatagramKind, Frame, FrameType,
+    ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -45,6 +45,7 @@ async fn start_relay(secret: &str) -> Fixture {
         relay_secret: secret.to_string(),
         cert_dir: dir.path().to_path_buf(),
         san_names: vec!["localhost".to_string()],
+        observe_port: None,
     };
     let relay = start(config).await.expect("relay starts");
     Fixture { relay, _dir: dir }
@@ -513,6 +514,7 @@ async fn print_spki_returns_64_char_hex() {
         relay_secret: String::new(),
         cert_dir: dir.path().to_path_buf(),
         san_names: vec!["localhost".to_string()],
+        observe_port: None,
     };
     let spki = crate::server::persist_spki(&config).expect("persist spki");
     assert_eq!(spki.len(), 64, "SPKI SHA-256 is 64 hex chars");
@@ -524,4 +526,173 @@ async fn print_spki_returns_64_char_hex() {
         dir.path().join("spki.txt").exists(),
         "spki.txt written next to the cert"
     );
+}
+
+// ----------------------------------------------------------------------------
+// 7. Built-in STUN: register_ok reports the relay-observed host endpoint
+// ----------------------------------------------------------------------------
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn register_ok_reports_relay_observed_endpoint() {
+    let fixture = start_relay("s3cret").await;
+    let (endpoint, conn) = connect_host(&fixture.relay).await;
+    let reply = register(&conn, "s3cret").await;
+    assert_eq!(reply["type"], "register_ok");
+
+    let observed = reply["observed"].as_array().expect("observed array");
+    assert_eq!(observed.len(), 1, "primary QUIC observation is always present");
+    assert_eq!(observed[0]["src"], "relay");
+    let addr = observed[0]["addr"].as_str().expect("observed addr");
+    let parsed: SocketAddr = addr.parse().expect("observed addr is ip:port");
+    assert_eq!(
+        parsed.ip(),
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        "host dialled from loopback, so the relay observes loopback"
+    );
+    assert!(parsed.port() > 0, "observed port is concrete");
+    drop(endpoint);
+}
+
+// ----------------------------------------------------------------------------
+// 8. Rendezvous signaling: client_hello → client_hello_ok + punch_candidates
+//    to BOTH the client and the registered host
+// ----------------------------------------------------------------------------
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_hello_delivers_punch_candidates_to_client_and_host() {
+    let fixture = start_relay("s3cret").await;
+    let (host_endpoint, host_conn) = connect_host(&fixture.relay).await;
+
+    // Register a host that advertises LAN + Tailnet candidates and reports a
+    // cone NAT. Keep the register stream open so the relay can push signaling.
+    let (mut h_tx, mut h_rx) = host_conn.open_bi().await.expect("host register stream");
+    write_channel_header(&mut h_tx, ChannelKind::RelayRegister)
+        .await
+        .expect("write register header");
+    let request = serde_json::json!({
+        "type": "register",
+        "secret": "s3cret",
+        "hostId": "host-1",
+        "version": "test",
+        "candidates": [
+            {"kind": "lan", "addr": "192.168.1.10:4433"},
+            {"kind": "tailnet", "addr": "100.64.0.4:4433", "dns": "mac.ts.net"}
+        ],
+        "nat": "cone"
+    });
+    write_frame(&mut h_tx, &Frame::text(serde_json::to_vec(&request).unwrap()))
+        .await
+        .expect("write register frame");
+    h_tx.flush().await.expect("flush register");
+    let reply: serde_json::Value =
+        serde_json::from_slice(&read_frame(&mut h_rx, 64 * 1024).await.expect("register reply").payload)
+            .expect("register reply JSON");
+    assert_eq!(reply["type"], "register_ok");
+    let host_observed = reply["observed"][0]["addr"]
+        .as_str()
+        .expect("host observed addr")
+        .to_string();
+
+    // Client opens a control stream and sends client_hello.
+    let (_client_endpoint, client_conn) = connect_client(&fixture.relay).await;
+    let (mut c_tx, mut c_rx) = client_conn.open_bi().await.expect("rendezvous stream");
+    write_channel_header(&mut c_tx, ChannelKind::Control)
+        .await
+        .expect("write control header");
+    let hello = ControlClientHello {
+        host_id: Some("host-1".to_string()),
+        client_lan: vec!["192.168.1.20:40000".to_string()],
+        client_tailnet: vec![],
+    };
+    write_frame(&mut c_tx, &Frame::text(hello.to_wire_json().unwrap()))
+        .await
+        .expect("write client_hello");
+    c_tx.flush().await.expect("flush client_hello");
+
+    // client_hello_ok.
+    let ok_frame = timeout(STEP, read_frame(&mut c_rx, 64 * 1024))
+        .await
+        .expect("client_hello_ok within timeout")
+        .expect("client_hello_ok frame");
+    let ok: serde_json::Value = serde_json::from_slice(&ok_frame.payload).unwrap();
+    assert_eq!(ok["type"], "client_hello_ok");
+    assert!(ok["clientId"].as_u64().expect("clientId") >= 1);
+    let client_observed = ok["observed"][0]["addr"]
+        .as_str()
+        .expect("client observed addr")
+        .to_string();
+    assert!(client_observed.parse::<SocketAddr>().is_ok());
+
+    // punch_candidates on the client rendezvous stream.
+    let punch_frame = timeout(STEP, read_frame(&mut c_rx, 64 * 1024))
+        .await
+        .expect("punch_candidates within timeout")
+        .expect("punch_candidates frame");
+    let punch: serde_json::Value = serde_json::from_slice(&punch_frame.payload).unwrap();
+    assert_eq!(punch["type"], "punch_candidates");
+    assert_eq!(punch["clientId"], ok["clientId"]);
+    assert_eq!(punch["hostObserved"], host_observed);
+    assert_eq!(punch["clientObserved"], client_observed);
+    assert_eq!(punch["hostLan"], serde_json::json!(["192.168.1.10:4433"]));
+    assert_eq!(punch["hostTailnet"], serde_json::json!(["100.64.0.4:4433"]));
+    assert_eq!(punch["clientLan"], serde_json::json!(["192.168.1.20:40000"]));
+
+    // The SAME punch_candidates is pushed to the host over its register stream.
+    let host_punch_frame = timeout(STEP, read_frame(&mut h_rx, 64 * 1024))
+        .await
+        .expect("host punch_candidates within timeout")
+        .expect("host punch_candidates frame");
+    let host_punch: serde_json::Value = serde_json::from_slice(&host_punch_frame.payload).unwrap();
+    assert_eq!(host_punch["type"], "punch_candidates");
+    assert_eq!(host_punch["clientId"], punch["clientId"]);
+    assert_eq!(host_punch["clientObserved"], punch["clientObserved"]);
+    assert_eq!(host_punch["clientLan"], punch["clientLan"]);
+
+    drop(host_endpoint);
+}
+
+// ----------------------------------------------------------------------------
+// 9. Optional STUN-style observer echoes the peer's observed address
+// ----------------------------------------------------------------------------
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observe_port_echoes_peer_address() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    // Reserve an ephemeral UDP port, then hand it to the relay as observe_port.
+    let reserve = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve udp port");
+    let observe_port = reserve.local_addr().expect("reserve addr").port();
+    drop(reserve);
+
+    let config = RelayConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("loopback addr"),
+        relay_secret: "s3cret".to_string(),
+        cert_dir: dir.path().to_path_buf(),
+        san_names: vec!["localhost".to_string()],
+        observe_port: Some(observe_port),
+    };
+    let relay = start(config).await.expect("relay starts");
+
+    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("probe socket");
+    let target: SocketAddr = format!("127.0.0.1:{observe_port}").parse().unwrap();
+    let mut buf = [0u8; 128];
+    let mut reply: Option<Vec<u8>> = None;
+    // The observer task binds just after start(); retry briefly.
+    for _ in 0..40 {
+        let _ = probe.send_to(b"probe", target).await;
+        if let Ok(Ok((len, _peer))) =
+            timeout(Duration::from_millis(100), probe.recv_from(&mut buf)).await
+        {
+            reply = Some(buf[..len].to_vec());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let reply = reply.expect("observer echoes within retry window");
+    assert_eq!(&reply[..4], &[0x53, 0x54, 0x55, 0x4E], "STUN magic prefix");
+    let addr = std::str::from_utf8(&reply[4..]).expect("observed addr is UTF-8");
+    assert!(
+        addr.parse::<SocketAddr>().is_ok(),
+        "observer echoes a concrete ip:port, got {addr}"
+    );
+
+    relay.shutdown();
 }

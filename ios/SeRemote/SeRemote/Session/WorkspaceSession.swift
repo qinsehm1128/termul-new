@@ -102,6 +102,36 @@ final class WorkspaceSession {
     private var runningRefreshTask: Task<Void, Never>?
     private var quicUpgradeTask: Task<Void, Never>?
     private var bootstrapRefreshTask: Task<Void, Never>?
+    // MARK: Phase 3B dual-path racing
+    /// Persistent relay transport (`groupRelay`). Always kept warm and
+    /// authenticated while the base link is relay so it is a hot standby the
+    /// application channels can rebind to in ~1 s without a reconnect.
+    private var relayQuicTransport: SeQuicTransport?
+    /// Concurrent direct transport (`groupP2P`) raced across LAN -> Tailnet ->
+    /// P2P. `nil` while no race is in flight.
+    private var directQuicTransport: SeQuicTransport?
+    /// Pure state machine driving the race (ladder, promotion, fallback, retry).
+    private var dualPath = SeDualPathStateMachine(descriptorCandidates: [])
+    /// The descriptor the race was built from (candidates + pin).
+    private var dualPathDescriptor: SeWireTransportDescriptor?
+    /// Extra candidates pushed by the relay over the control stream.
+    private var punchedCandidates: [SeWireTransportCandidate] = []
+    /// Symmetric NAT skips the P2P rung immediately.
+    private var clientNat = "unknown"
+    /// Probe loop on the direct transport (500 ms cadence).
+    private var directProbeTask: Task<Void, Never>?
+    /// 30 s upgrade retry while on relay.
+    private var upgradeRetryTask: Task<Void, Never>?
+    /// Direct transport connect/handshake task, for the race in flight.
+    private var directConnectTask: Task<Void, Never>?
+    /// nonce -> send time for in-flight probes, to derive RTT from the ack.
+    private var pathProbeSentAt: [UInt64: ContinuousClock.Instant] = [:]
+    private var nextPathProbeNonce: UInt64 = 0
+    /// Live path telemetry for the UI badge (relay vs direct kind + RTT).
+    private(set) var activePathTelemetry: SePathTelemetry = .relay(rttUs: nil)
+    /// Interface change generation; bumps on every NWPathMonitor update so an
+    /// in-flight race started on the old interface is abandoned.
+    private var interfaceGeneration = 0
     private var startEpoch = 0
     private let notificationSettings: AppSettings?
     /// Stable host id for notification payloads; `nil` on hosts that predate it.
@@ -431,15 +461,39 @@ final class WorkspaceSession {
     }
 
     private func bindReadyQuicTransport(_ transport: SeQuicTransport) {
-        if let stale = http.quicTransport, stale !== transport {
+        if let stale = http.quicTransport, stale !== transport, stale !== relayQuicTransport, stale !== directQuicTransport {
             stale.cancel()
         }
+        rebindChannels(to: transport)
+        // Phase 3B: the FIRST ready transport in relay mode is the persistent
+        // `groupRelay`. Keep it as the hot standby and start racing direct
+        // candidates alongside it; the application channels stay on the relay
+        // until a direct path has proven itself.
+        if transport.candidateKind == nil, transport.descriptor.isRelayMode, relayQuicTransport == nil {
+            relayQuicTransport = transport
+            activePathTelemetry = .relay(rttUs: nil)
+            // Relay-side Phase 3B events: relay-pushed punch candidates.
+            transport.observeControl { [weak self] event in
+                Task { @MainActor in
+                    self?.handleRelayControlEvent(event)
+                }
+            }
+            startDualPathRace(descriptor: transport.descriptor)
+        }
+        refreshTransportTelemetry()
+        HostLog.session.info("QUIC transport attached to http/acp/terminal/desktop")
+    }
+
+    /// Point every application channel at `transport` WITHOUT closing the
+    /// previous one. `TerminalSocket.attachQuic` only swaps the pointer a
+    /// future connect uses: a live PTY's QUIC stream is left untouched, so a
+    /// rebind never kills or recreates a live PTY. `HostHTTP`, `AcpSocket`
+    /// and `DesktopSocket` follow the same pattern.
+    private func rebindChannels(to transport: SeQuicTransport) {
         http.bindQuic(transport)
         acp.attachQuic(transport)
         terminalSocket.attachQuic(transport)
         desktopSocket.attachQuic(transport)
-        refreshTransportTelemetry()
-        HostLog.session.info("QUIC transport attached to http/acp/terminal/desktop")
     }
 
     private func refreshTransportTelemetry() {
@@ -450,6 +504,320 @@ final class WorkspaceSession {
         } else {
             telemetry.setTransport(.offline)
         }
+        // Keep the live-path badge in step with the transport really bound.
+        if let active = http.quicTransport, active === directQuicTransport, active.isReady {
+            if case .direct(let kind, let idx, let rtt) = dualPath.activePath {
+                let addr = dualPath.candidate(at: idx)?.addr ?? ""
+                activePathTelemetry = .direct(kind: kind, addr: addr, rttUs: rtt)
+            }
+        } else if relayQuicTransport?.isReady == true || activePathTelemetry.isDirect == false {
+            if case .relay(let rtt) = activePathTelemetry {
+                activePathTelemetry = .relay(rttUs: rtt)
+            } else {
+                activePathTelemetry = .relay(rttUs: nil)
+            }
+        }
+    }
+
+    // MARK: - Phase 3B dual-path racing
+
+    /// Build the ladder and start racing direct candidates alongside the
+    /// persistent relay. The relay transport is NEVER touched here: it stays
+    /// bound and authenticated as the hot standby until a direct path has
+    /// earned promotion, and it is what we fall back to within ~1 s.
+    private func startDualPathRace(descriptor: SeWireTransportDescriptor) {
+        guard phase != .revoked else { return }
+        dualPathDescriptor = descriptor
+        dualPath = SeDualPathStateMachine(
+            descriptorCandidates: descriptor.directCandidates,
+            punchCandidates: punchedCandidates,
+            nat: clientNat
+        )
+        guard dualPath.hasDirectCandidates else {
+            HostLog.session.info("No direct candidates to race; staying on relay (30 s retry armed)")
+            armUpgradeRetry()
+            return
+        }
+        // Announce our NAT class so the host/relay can decide on P2P.
+        let hello = SeClientHello(nat: clientNat)
+        Task { @MainActor [weak self] in
+            guard let self, let relay = self.relayQuicTransport else { return }
+            try? await relay.sendControlJSON(hello.toJSON())
+        }
+        let action = dualPath.startRacing(now: .seconds(0))
+        applyDualPathAction(action)
+    }
+
+    /// Act on a state-machine `Action`. Every branch preserves the invariant:
+    /// the relay transport is never cancelled while it is the active path.
+    private func applyDualPathAction(_ action: SeDualPathStateMachine.Action) {
+        switch action {
+        case .none:
+            break
+        case .probe(let candidateIdx):
+            connectDirectCandidate(candidateIdx)
+        case .promoteDirect(let kind, let candidateIdx, let rttUs):
+            promoteDirectPath(kind: kind, candidateIdx: candidateIdx, rttUs: rttUs)
+        case .fallbackToRelay(let reason):
+            fallbackToRelay(reason: reason)
+        case .scheduleUpgradeRetry:
+            armUpgradeRetry()
+        case .cancelUpgradeRetry:
+            upgradeRetryTask?.cancel()
+            upgradeRetryTask = nil
+        }
+    }
+
+    /// Connect a lightweight `groupP2P` transport to one candidate, reusing
+    /// the relay transport's exact SPKI pin, ALPN and bearer token. Probing
+    /// (and promotion) only begins once that transport is authenticated.
+    private func connectDirectCandidate(_ candidateIdx: UInt16) {
+        guard let descriptor = dualPathDescriptor,
+              let candidate = dualPath.candidate(at: candidateIdx) else {
+            applyDualPathAction(dualPath.raceExhausted())
+            return
+        }
+        // Abandon any previous rung's transport; it is never the relay.
+        directConnectTask?.cancel()
+        directProbeTask?.cancel()
+        directProbeTask = nil
+        if let old = directQuicTransport {
+            old.cancel()
+            directQuicTransport = nil
+        }
+        let transport = SeQuicTransport(
+            descriptor: descriptor,
+            origin: origin,
+            credentials: credentials,
+            candidate: candidate
+        )
+        directQuicTransport = transport
+        let generation = interfaceGeneration
+        HostLog.session.info("Racing direct \(candidate.kind.rawValue, privacy: .public) candidate \(candidate.addr, privacy: .public)")
+        transport.observeControl { [weak self] event in
+            Task { @MainActor in
+                self?.handleDirectControlEvent(event, candidateIdx: candidateIdx)
+            }
+        }
+        _ = transport.observePathAcks { [weak self] ack in
+            Task { @MainActor in
+                self?.handlePathAck(ack)
+            }
+        }
+        directConnectTask = Task { @MainActor [weak self] in
+            do {
+                try await transport.connect()
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                // This rung is unreachable (LAN while away from home, etc.).
+                // Move to the next rung; relay keeps serving traffic.
+                HostLog.session.info("Direct candidate \(candidate.kind.rawValue, privacy: .public) unreachable: \(String(describing: error), privacy: .public)")
+                self.discardDirectTransport(transport)
+                self.applyDualPathAction(self.dualPath.probeMissed())
+                return
+            }
+            guard let self, !Task.isCancelled, generation == self.interfaceGeneration else {
+                transport.cancel()
+                return
+            }
+            self.applyDualPathAction(self.dualPath.directTransportReady(candidateIdx: candidateIdx))
+            self.startDirectProbeLoop(candidateIdx: candidateIdx)
+        }
+    }
+
+    /// 500 ms probe cadence on the direct transport. Each tick sends a
+    /// `0x13 PathProbe`; an ack is expected before the next tick, otherwise
+    /// the tick counts as a miss. Two misses (~1 s) fall back to relay.
+    private func startDirectProbeLoop(candidateIdx: UInt16) {
+        directProbeTask?.cancel()
+        let interval = dualPath.tuning.probeInterval
+        directProbeTask = Task { @MainActor [weak self] in
+            var ticksWithNoAck = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard let self, !Task.isCancelled else { return }
+                guard let transport = self.directQuicTransport, transport.isReady else {
+                    // Transport gone: the connect task / failure handler owns
+                    // the next step.
+                    return
+                }
+                if ticksWithNoAck >= 1 {
+                    // A full interval passed with no ack for the last probe.
+                    HostLog.session.info("Direct path probe missed (\(self.dualPath.consecutiveMisses + 1, privacy: .public))")
+                    self.applyDualPathAction(self.dualPath.probeMissed())
+                    if self.dualPath.isOnRelay { return }
+                    ticksWithNoAck = 0
+                }
+                let nonce = self.nextPathProbe()
+                self.pathProbeSentAt[nonce] = .now
+                transport.sendPathProbe(nonce: nonce, candidateIdx: candidateIdx)
+                ticksWithNoAck += 1
+                // Bound the nonce table so a long-lived direct path never grows it.
+                if self.pathProbeSentAt.count > 64 {
+                    self.pathProbeSentAt.removeAll()
+                }
+            }
+        }
+    }
+
+    private func nextPathProbe() -> UInt64 {
+        nextPathProbeNonce &+= 1
+        return nextPathProbeNonce
+    }
+
+    /// `0x14 PathAck` on the direct transport: derive the real RTT from the
+    /// nonce's send time (the host echo carries 0) and feed the state machine.
+    private func handlePathAck(_ ack: SePathAck) {
+        guard let sent = pathProbeSentAt.removeValue(forKey: ack.nonce) else { return }
+        let rtt = sent.duration(to: .now)
+        let rttUs = UInt32(min(Double(rtt.components.attoseconds) / 1_000_000_000_000, Double(UInt32.max)))
+        // A live ack proves the direct transport is healthy; record it.
+        if case .direct(_, _, _) = dualPath.activePath {
+            activePathTelemetry = .direct(kind: dualPath.activePath.kindForTelemetry, addr: "", rttUs: rttUs)
+        }
+        applyDualPathAction(dualPath.ack(candidateIdx: ack.candidateIdx, rttUs: rttUs))
+    }
+
+    /// Control events on the DIRECT transport (auth_ok / close) only drive
+    /// the race; the relay transport's events are handled by `bindReadyQuicTransport`.
+    private func handleDirectControlEvent(_ event: SeQuicTransport.ControlEvent, candidateIdx: UInt16) {
+        switch event {
+        case .closed, .authFailed, .revoked:
+            // The direct path died. Fall back at once; the relay is still bound.
+            applyDualPathAction(dualPath.directTransportFailed())
+        case .punchCandidates(let extra):
+            punchedCandidates = extra
+        default:
+            break
+        }
+    }
+
+    /// Relay-side control events: relay-pushed candidates join the ladder and
+    /// `client_hello_ok` is informational.
+    private func handleRelayControlEvent(_ event: SeQuicTransport.ControlEvent) {
+        switch event {
+        case .punchCandidates(let extra):
+            guard !extra.isEmpty else { return }
+            punchedCandidates = extra
+            // Only re-race if we are still on relay and the new candidates
+            // add a rung we did not have.
+            let merged = SeDualPathStateMachine(
+                descriptorCandidates: dualPathDescriptor?.directCandidates ?? [],
+                punchCandidates: extra,
+                nat: clientNat
+            )
+            guard merged.ladder.count > dualPath.ladder.count, dualPath.isOnRelay else { return }
+            dualPath = merged
+            applyDualPathAction(dualPath.startRacing(now: .seconds(0)))
+        default:
+            break
+        }
+    }
+
+    /// Promotion: 3 acks confirmed a direct path. Rebind every application
+    /// channel to the direct transport (live PTYs untouched), tell the host
+    /// with `path_switch`, and keep the relay as the hot standby.
+    private func promoteDirectPath(kind: SeWireTransportCandidateKind, candidateIdx: UInt16, rttUs: UInt32) {
+        guard let transport = directQuicTransport, transport.isReady, dualPathDescriptor != nil else {
+            applyDualPathAction(dualPath.directTransportFailed())
+            return
+        }
+        let addr = dualPath.candidate(at: candidateIdx)?.addr ?? ""
+        rebindChannels(to: transport)
+        activePathTelemetry = .direct(kind: kind, addr: addr, rttUs: rttUs)
+        upgradeRetryTask?.cancel()
+        upgradeRetryTask = nil
+        let message = SePathSwitch(path: kind, addr: addr, rttUs: rttUs, reason: .lowerRTT)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Tell BOTH sides: the host must follow the move on the path we
+            // now send on; the relay only needs to know we left (it keeps the
+            // session warm for the fallback).
+            try? await transport.sendControlJSON(message.toJSON())
+            if let relay = self.relayQuicTransport { try? await relay.sendControlJSON(message.toJSON()) }
+        }
+        refreshTransportTelemetry()
+        HostLog.session.info("Promoted to direct \(kind.rawValue, privacy: .public) path (\(rttUs, privacy: .public) µs); relay kept warm")
+    }
+
+    /// ~1 s fallback: the direct path missed 2 probes or dropped. Rebind to
+    /// the hot-standby relay at once (no reconnect, no PTY drop), cancel the
+    /// dead direct transport, and arm the 30 s / network-change re-probe.
+    private func fallbackToRelay(reason: SePathSwitch.Reason) {
+        directProbeTask?.cancel()
+        directProbeTask = nil
+        pathProbeSentAt.removeAll()
+        guard let relay = relayQuicTransport else { return }
+        // Relay must be ready; it is kept warm, so this is normally instant.
+        if relay.isReady {
+            rebindChannels(to: relay)
+        }
+        let deadAddr = directQuicTransport?.candidateKind.map { _ in "" } ?? ""
+        let message = SePathSwitch(path: .relay, addr: deadAddr, rttUs: 0, reason: reason)
+        if let dead = directQuicTransport {
+            dead.cancel()
+            directQuicTransport = nil
+        }
+        activePathTelemetry = .relay(rttUs: nil)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await relay.sendControlJSON(message.toJSON())
+            self.refreshTransportTelemetry()
+        }
+        armUpgradeRetry()
+        HostLog.session.info("Direct path failed (\(reason.rawValue, privacy: .public)); rebound to hot-standby relay")
+    }
+
+    /// 30 s upgrade retry while on relay. Cancelled on promotion and on
+    /// `stop()`; a network interface change fires an immediate extra probe.
+    private func armUpgradeRetry() {
+        upgradeRetryTask?.cancel()
+        guard dualPath.hasDirectCandidates else { return }
+        let interval = dualPath.tuning.upgradeRetryInterval
+        upgradeRetryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard let self, !Task.isCancelled, self.phase == .connected else { return }
+                guard self.dualPath.isOnRelay else { return }
+                HostLog.session.info("Dual-path upgrade retry")
+                self.applyDualPathAction(self.dualPath.upgradeRetryTimerFired(now: .seconds(0)))
+                if self.dualPath.isOnRelay == false { return }
+            }
+        }
+    }
+
+    /// Immediate L1 LAN probe when the interface changes back to Wi-Fi.
+    private func dualPathNetworkChanged() {
+        guard dualPath.hasDirectCandidates, phase == .connected else { return }
+        interfaceGeneration += 1
+        applyDualPathAction(dualPath.networkChanged(now: .seconds(0)))
+    }
+
+    private func discardDirectTransport(_ transport: SeQuicTransport) {
+        if directQuicTransport === transport {
+            directQuicTransport = nil
+        }
+        transport.cancel()
+    }
+
+    /// Tear down every Phase 3B task and transport (session stop / revoke).
+    private func stopDualPath() {
+        directConnectTask?.cancel()
+        directConnectTask = nil
+        directProbeTask?.cancel()
+        directProbeTask = nil
+        upgradeRetryTask?.cancel()
+        upgradeRetryTask = nil
+        pathProbeSentAt.removeAll()
+        directQuicTransport?.cancel()
+        directQuicTransport = nil
+        // The relay transport is cancelled by the owner's full teardown
+        // (`http.quicTransport?.cancel()`); only drop our reference here.
+        relayQuicTransport = nil
+        dualPath = SeDualPathStateMachine(descriptorCandidates: [])
+        dualPathDescriptor = nil
+        punchedCandidates = []
+        activePathTelemetry = .relay(rttUs: nil)
     }
 
     /// Terminals connect through the (possibly QUIC-backed) terminal channel.
@@ -538,6 +906,7 @@ final class WorkspaceSession {
         terminalSocket.stop()
         desktopSocket.close()
         telemetry.setTransport(.offline)
+        stopDualPath()
         // Full teardown: release the shared transport and every channel.
         // (`retry()` keeps it bound so the reconnect can reuse a live QUIC.)
         http.quicTransport?.cancel()
@@ -621,6 +990,9 @@ final class WorkspaceSession {
         // next request for the full timeout. Flush the pool before we retry.
         HostURLSession.resetPool(reason: "path_change")
         HostLog.session.info("Network path changed")
+        // Phase 3B: an interface change (e.g. cellular -> home Wi-Fi) is an
+        // immediate, free upgrade attempt; never wait for the 30 s cadence.
+        dualPathNetworkChanged()
         scheduleTransportRefresh(reason: "path-change")
     }
 

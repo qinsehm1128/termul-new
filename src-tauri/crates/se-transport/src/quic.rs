@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use quinn::congestion::BbrConfig;
-use quinn::{ClientConfig, Endpoint, IdleTimeout, MtuDiscoveryConfig, ServerConfig, TransportConfig, VarInt};
+use quinn::{ClientConfig, Endpoint, EndpointConfig, IdleTimeout, MtuDiscoveryConfig, ServerConfig, TransportConfig, VarInt};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tracing::debug;
 
@@ -182,6 +182,63 @@ pub fn bind_server(
     Ok(endpoint)
 }
 
+/// Resolve the quinn async runtime, or fail with a descriptive error.
+///
+/// `quinn::default_runtime()` returns `None` only when no async runtime is
+/// active (e.g. called outside a tokio context); every caller here runs inside
+/// one, so this is surfaced as a `Connection`-style error rather than a panic.
+fn quinn_runtime() -> QuicResult<Arc<dyn quinn::Runtime>> {
+    quinn::default_runtime().ok_or_else(|| QuicError::Connection("no async runtime for quinn".into()))
+}
+
+/// Bind a QUIC server on `addr` while keeping a second handle to the *same*
+/// UDP socket, so raw punch / STUN probe packets leave from the exact port
+/// QUIC uses and therefore share one NAT mapping.
+///
+/// UDP sockets are datagram-oriented and connectionless: a `try_clone()`d
+/// descriptor delivers the same kernel receive queue to both holders. QUIC
+/// only ever parses packets addressed to one of its connections and silently
+/// ignores non-QUIC bytes, so a raw probe arriving on this port is harmless
+/// to the transport, while probes *sent* from the clone carry the public
+/// `ip:port` the relay observed for this endpoint. This is what makes a
+/// host-initiated pinhole open toward the client's reflexive address useful:
+/// the client's QUIC Initial then punches straight through.
+///
+/// Returns the endpoint and the cloned tokio socket bound to the same port.
+pub fn bind_server_shared_socket(
+    addr: SocketAddr,
+    identity: &CertIdentity,
+    alpns: &[&[u8]],
+) -> QuicResult<(Endpoint, Arc<tokio::net::UdpSocket>)> {
+    let config = build_server_config(identity, alpns)?;
+    let std_sock = std::net::UdpSocket::bind(addr)?;
+    let shared = std_sock.try_clone()?;
+    let endpoint = Endpoint::new(EndpointConfig::default(), Some(config), std_sock, quinn_runtime()?)?;
+    debug!(%addr, "bound QUIC server endpoint with shared UDP socket");
+    Ok((endpoint, Arc::new(tokio::net::UdpSocket::from_std(shared)?)))
+}
+
+/// Connect to `addr` with server name `server_name`, pinning `expected_spki_sha256`,
+/// sending from the already-bound `local` UDP socket.
+///
+/// The outbound punch/probe path needs the client's QUIC traffic to originate
+/// from the exact local port its earlier probes used, so the NAT keeps a single
+/// mapping. The caller owns the socket for the lifetime of the connection.
+pub async fn connect_pinned_from_socket(
+    local: std::net::UdpSocket,
+    addr: SocketAddr,
+    server_name: &str,
+    expected_spki_sha256: &str,
+    alpns: &[&[u8]],
+) -> QuicResult<(Endpoint, quinn::Connection)> {
+    let config = build_pinned_client_config(expected_spki_sha256, alpns)?;
+    let mut endpoint = Endpoint::new(EndpointConfig::default(), None, local, quinn_runtime()?)?;
+    endpoint.set_default_client_config(config);
+    let connecting = endpoint.connect(addr, server_name).map_err(|e| QuicError::Connection(e.to_string()))?;
+    let connection = connecting.await.map_err(|e| QuicError::Connection(e.to_string()))?;
+    Ok((endpoint, connection))
+}
+
 /// Connect to `addr` with server name `server_name`, pinning `expected_spki_sha256`.
 ///
 /// Returns the client endpoint and the established connection. The endpoint
@@ -265,5 +322,90 @@ mod tests {
         let _ = s;
         let c = build_pinned_client_config(&id.spki_sha256, &[crate::wire::ALPN_SE_WIRE]).unwrap();
         let _ = c;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_socket_serves_quic_and_sends_raw_udp_probes_from_the_same_port() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::timeout;
+
+        let id = crate::tls::generate_identity(&["localhost".into(), "127.0.0.1".into()]).unwrap();
+        // Reserve a concrete UDP port, then let the shared binder take it.
+        let reserve = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = reserve.local_addr().unwrap();
+        drop(reserve);
+
+        let (server_endpoint, shared) =
+            bind_server_shared_socket(addr, &id, &[crate::wire::ALPN_SE_WIRE]).unwrap();
+        let bound = server_endpoint.local_addr().unwrap();
+        assert_eq!(
+            shared.local_addr().unwrap().port(),
+            bound.port(),
+            "shared socket must be bound to the exact QUIC port"
+        );
+
+        // A raw UDP probe from the shared socket reaches another loopback
+        // socket AND originates from the QUIC listener's port, so it shares the
+        // same NAT mapping QUIC traffic uses.
+        let sink = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        shared.send_to(b"raw-punch", sink_addr).await.unwrap();
+        let mut probe_buf = [0u8; 32];
+        let (n, from) = timeout(Duration::from_secs(5), sink.recv_from(&mut probe_buf))
+            .await
+            .expect("probe delivered")
+            .expect("probe recv");
+        assert_eq!(&probe_buf[..n], b"raw-punch");
+        assert_eq!(from.port(), bound.port(), "probe must leave from the QUIC port");
+
+        // The endpoint still handshakes and serves a stream after the raw probe
+        // (QUIC ignores non-QUIC bytes on its port).
+        let accept = server_endpoint.clone();
+        let server_task = tokio::spawn(async move {
+            let incoming = accept.accept().await.expect("server accepts");
+            let conn = incoming.await.expect("handshake");
+            let remote = conn.remote_address();
+            let (mut tx, mut rx) = conn.accept_bi().await.expect("bi stream");
+            let mut payload = [0u8; 4];
+            rx.read_exact(&mut payload).await.expect("read request");
+            tx.write_all(&payload).await.expect("write echo");
+            tx.flush().await.expect("flush echo");
+            let _ = tx.finish();
+            // Return the connection so its last handle stays alive (and the
+            // connection is not implicitly closed) until the client reads.
+            (remote, conn)
+        });
+
+        // The client connects from a caller-provided socket so its QUIC source
+        // port is the exact port the punch probes use.
+        let client_std = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client_local = client_std.local_addr().unwrap();
+        let (client_endpoint, client_conn) = timeout(
+            Duration::from_secs(20),
+            connect_pinned_from_socket(client_std, bound, "localhost", &id.spki_sha256, &[crate::wire::ALPN_SE_WIRE]),
+        )
+        .await
+        .expect("client handshake within timeout")
+        .unwrap();
+
+        let (mut tx, mut rx) = client_conn.open_bi().await.unwrap();
+        tx.write_all(b"ping").await.unwrap();
+        tx.flush().await.unwrap();
+        let mut echoed = [0u8; 4];
+        rx.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping", "QUIC stream still works after raw probes");
+
+        let (observed, server_conn) = timeout(Duration::from_secs(20), server_task)
+            .await
+            .expect("server task done")
+            .expect("server task join");
+        assert_eq!(
+            observed.port(),
+            client_local.port(),
+            "client QUIC traffic must originate from the caller-provided socket port"
+        );
+        drop(server_conn);
+        server_endpoint.close(0u32.into(), b"");
+        client_endpoint.close(0u32.into(), b"");
     }
 }

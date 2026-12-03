@@ -67,6 +67,11 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         case pong
         case closed(code: String, message: String)
         case unknown(type: String)
+        /// Phase 3B: the relay pushed the host's direct addresses so the
+        /// phone can race them. Malformed entries are already dropped.
+        case punchCandidates([SeWireTransportCandidate])
+        /// Phase 3B: the host accepted our `client_hello` (NAT class noted).
+        case clientHelloOk
     }
 
     nonisolated enum PathEvent: Sendable, Equatable {
@@ -82,6 +87,12 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     let host: NWEndpoint.Host
     let configuration: Configuration
     let queue: DispatchQueue
+    /// Port actually dialled. Normally `descriptor.quicPort`; a Phase 3B
+    /// direct-path transport dials the candidate's own port instead.
+    private let port: NWEndpoint.Port
+    /// Phase 3B: the candidate kind this transport races (`lan`/`tailnet`/`p2p`)
+    /// or `nil` for the base (relay) transport.
+    let candidateKind: SeWireTransportCandidateKind?
 
     // All mutable state below is guarded by `lock`.
     private let lock = NSLock()
@@ -106,6 +117,8 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     private var datagramHandlers: [UUID: @Sendable (Data) -> Void] = [:]
     private var pathHandlers: [UUID: @Sendable (PathEvent) -> Void] = [:]
     private var pingRTTHandler: (@Sendable (Duration) -> Void)?
+    /// Phase 3B: inbound `0x14 PathAck` observer (nonce, candidateIdx, rttUs).
+    private var pathAckHandlers: [UUID: @Sendable (SePathAck) -> Void] = [:]
 
     func setPingRTTHandler(_ handler: (@Sendable (Duration) -> Void)?) {
         lock.withLock { pingRTTHandler = handler }
@@ -121,7 +134,36 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         self.configuration = configuration
         let hostString = descriptor.quicHost?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.host = NWEndpoint.Host(hostString.flatMap { $0.isEmpty ? nil : $0 } ?? origin.host() ?? "localhost")
+        self.port = NWEndpoint.Port(rawValue: descriptor.quicPort) ?? 443
+        self.candidateKind = nil
         self.queue = DispatchQueue(label: "\(HostLog.subsystem).se-wire.quic")
+    }
+
+    /// Phase 3B: connect directly to an explicit candidate endpoint while
+    /// reusing the SAME SPKI pin, ALPN and bearer token as the base transport.
+    ///
+    /// Security: the pin is never relaxed. The candidate only chooses WHERE to
+    /// dial; `makeParameters` still rejects any certificate whose SPKI does not
+    /// hash to the descriptor's pin, so a hostile LAN address cannot MITM the
+    /// direct path even when it was injected into `candidates`.
+    init(
+        descriptor: SeWireTransportDescriptor,
+        origin: URL,
+        credentials: HostCredentials,
+        configuration: Configuration = Configuration(),
+        candidate: SeWireTransportCandidate
+    ) {
+        self.descriptor = descriptor
+        self.origin = origin
+        self.credentials = credentials
+        self.configuration = configuration
+        let endpoint = candidate.parseEndpoint
+        let hostString = candidate.dns?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = hostString.flatMap { $0.isEmpty ? nil : $0 } ?? endpoint.host
+        self.host = NWEndpoint.Host(host.isEmpty ? (origin.host() ?? "localhost") : host)
+        self.port = NWEndpoint.Port(rawValue: endpoint.port) ?? NWEndpoint.Port(rawValue: descriptor.quicPort) ?? 443
+        self.candidateKind = candidate.kind
+        self.queue = DispatchQueue(label: "\(HostLog.subsystem).se-wire.quic.\(candidate.kind.rawValue)")
     }
 
     /// A leaked owner (closed workspace, dropped store) must never leave a
@@ -166,11 +208,20 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         return token
     }
 
+    /// Phase 3B: observe inbound `0x14 PathAck` datagrams (host echo of our
+    /// `0x13 PathProbe`, carrying the host-measured RTT in microseconds).
+    func observePathAcks(_ handler: @escaping @Sendable (SePathAck) -> Void) -> UUID {
+        let token = UUID()
+        lock.withLock { pathAckHandlers[token] = handler }
+        return token
+    }
+
     func removeObserver(_ token: UUID) {
         lock.withLock {
             controlHandlers.removeValue(forKey: token)
             datagramHandlers.removeValue(forKey: token)
             pathHandlers.removeValue(forKey: token)
+            pathAckHandlers.removeValue(forKey: token)
         }
     }
 
@@ -280,7 +331,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             state = .connecting
             return generation
         }
-        let port = NWEndpoint.Port(rawValue: descriptor.quicPort)!
+        let port = self.port
         let multiplex = NWMultiplexGroup(to: NWEndpoint.hostPort(host: host, port: port))
         let newGroup = NWConnectionGroup(with: multiplex, using: parameters)
         lock.withLock { group = newGroup }
@@ -743,6 +794,26 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         try await core.sendText(String(decoding: try SeWireJSON.data(from: object), as: UTF8.self))
     }
 
+    /// Phase 3B: send one JSON object over the AUTHENTICATED control stream.
+    /// Thin alias of `sendControl` kept for the dual-path owner so call sites
+    /// read as "control JSON" (`client_hello`, `path_switch`); throws
+    /// `notReady` until the control stream has authenticated.
+    func sendControlJSON(_ payload: [String: Any]) async throws {
+        try await sendControl(payload)
+    }
+
+    /// Phase 3B: fire-and-forget `0x13 PathProbe` datagram (11 bytes).
+    /// The host echoes it as `0x14 PathAck` with its measured RTT.
+    func sendPathProbe(nonce: UInt64, candidateIdx: UInt16) {
+        sendDatagramPacket(SePathProbe(nonce: nonce, candidateIdx: candidateIdx).encode())
+    }
+
+    /// Phase 3B: reply to an inbound `0x13 PathProbe` with `0x14 PathAck`
+    /// echoing the nonce/candidateIdx and carrying `rttUs`.
+    func sendPathAck(nonce: UInt64, candidateIdx: UInt16, rttUs: UInt32) {
+        sendDatagramPacket(SePathAck(nonce: nonce, candidateIdx: candidateIdx, rttUs: rttUs).encode())
+    }
+
     /// Round-trip one ping frame; `TransportError.timeout` after `pingTimeout`.
     /// Registers the pending slot BEFORE transmitting the ping frame so a fast
     /// LAN pong arriving before the waiter task runs is never dropped.
@@ -1008,6 +1079,21 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             }
             return
         }
+        if data.first == SeWire.DatagramKind.pathProbe.rawValue {
+            // `0x13` probe: echo `0x14` at once so the peer's liveness gate
+            // measures the real round trip, never a delayed control-stream hop.
+            guard let probe = SePathProbe.decode(data) else { return }
+            sendPathAck(nonce: probe.nonce, candidateIdx: probe.candidateIdx, rttUs: 0)
+            return
+        }
+        if data.first == SeWire.DatagramKind.pathAck.rawValue {
+            // `0x14` reply: hand to the dual-path owner, which owns the
+            // nonce -> probe-time table needed to derive the RTT.
+            guard let ack = SePathAck.decode(data) else { return }
+            let handlers: [@Sendable (SePathAck) -> Void] = lock.withLock { Array(pathAckHandlers.values) }
+            for handler in handlers { handler(ack) }
+            return
+        }
         guard let datagram = SeWireDatagram.decode(data) else { return }
         switch datagram.kind {
         case .desktopFrameChunk:
@@ -1023,6 +1109,9 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             break
         case .desktopFrameFec:
             // Handled above; never reached here.
+            break
+        case .pathProbe, .pathAck:
+            // Handled above (fixed-layout probe datagrams); never reached here.
             break
         }
     }
@@ -1061,6 +1150,13 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
                 emit(.revoked(message: object["message"] as? String ?? "DEVICE_REVOKED"))
             case "generation_changed":
                 emit(.generationChanged)
+            case SePunchCandidates.messageType:
+                // Phase 3B: relay-pushed direct addresses for the race.
+                if let punch = SePunchCandidates.from(object: object) {
+                    emit(.punchCandidates(punch.candidates))
+                }
+            case "client_hello_ok":
+                emit(.clientHelloOk)
             case let type?: emit(.unknown(type: type))
             default: emit(.unknown(type: "unknown"))
             }
@@ -1112,6 +1208,332 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             }
         }
         return String(describing: error)
+    }
+}
+
+// MARK: - Dual-path path telemetry (Phase 3B)
+
+/// Which path the application channels are bound to right now, for the UI
+/// badge. Kept beside `ConnectionTelemetry` (which only knows QUIC vs WS)
+/// so the badge can show "LAN 12ms" vs "Relay 85ms" without touching that
+/// type's public surface.
+nonisolated enum SePathTelemetry: Equatable, Sendable {
+    /// Bound to the persistent relay. `rttUs` is the latest relay ping RTT.
+    case relay(rttUs: UInt32?)
+    /// Bound to a confirmed direct path with its live RTT.
+    case direct(kind: SeWireTransportCandidateKind, addr: String, rttUs: UInt32?)
+
+    /// Short badge label, e.g. "Relay", "LAN", "Tailnet", "P2P".
+    var label: String {
+        switch self {
+        case .relay: return "Relay"
+        case .direct(let kind, _, _):
+            switch kind {
+            case .lan: return "LAN"
+            case .tailnet: return "Tailnet"
+            case .p2p: return "P2P"
+            case .relay: return "Relay"
+            }
+        }
+    }
+
+    var isDirect: Bool {
+        if case .direct = self { return true }
+        return false
+    }
+
+    var rttUs: UInt32? {
+        switch self {
+        case .relay(let rtt), .direct(_, _, let rtt): return rtt
+        }
+    }
+
+    /// "LAN · 12 ms" / "Relay" — the badge string the UI renders.
+    var badge: String {
+        if let rttUs, let ms = Int(exactly: rttUs / 1000) {
+            return "\(label) · \(ms) ms"
+        }
+        return label
+    }
+}
+
+// MARK: - Dual-path state machine (Phase 3B)
+
+/// Pure, clock-injected state machine for the dual `NWConnectionGroup` race:
+/// a persistent `groupRelay` plus a concurrent `groupP2P` across
+/// LAN -> Tailnet -> P2P candidates.
+///
+/// It owns NO sockets and NO timers; `WorkspaceSession` feeds it probe
+/// outcomes and timestamps and acts on the `Action`s it returns. That keeps
+/// every rule below unit-testable without a QUIC stack:
+///   * Ladder: `.lan` -> `.tailnet` -> `.p2p` (skip `.p2p` at once when the
+///     NAT is symmetric) -> `.relay` as the persistent fallback.
+///   * Promotion: 3 confirmed `PathAck`s for the active candidate.
+///   * Fast fallback: on the direct path, probe every 500 ms; 2 consecutive
+///     missed acks (~1 s) fall back to the warm relay immediately.
+///   * Upgrade retry: on relay, retry every 30 s, or at once on a network
+///     interface change.
+nonisolated struct SeDualPathStateMachine: Equatable, Sendable {
+    /// Which transport the application channels are bound to right now.
+    nonisolated enum ActivePath: Equatable, Sendable {
+        /// Bound to the persistent relay; `directCandidateIdx` is `nil`.
+        case relay
+        /// Bound to a confirmed direct candidate.
+        case direct(kind: SeWireTransportCandidateKind, candidateIdx: UInt16, rttUs: UInt32)
+
+        var isDirect: Bool {
+            if case .direct = self { return true }
+            return false
+        }
+
+        /// Kind of the active path (`.relay` when on the relay).
+        var kindForTelemetry: SeWireTransportCandidateKind {
+            if case .direct(let kind, _, _) = self { return kind }
+            return .relay
+        }
+
+        /// RTT of the active direct path, if known.
+        var rttUs: UInt32? {
+            if case .direct(_, _, let rtt) = self { return rtt }
+            return nil
+        }
+    }
+
+    /// What the owner should do after feeding an event.
+    nonisolated enum Action: Equatable, Sendable {
+        /// Nothing to do.
+        case none
+        /// Probe `candidateIdx` on the direct transport now.
+        case probe(candidateIdx: UInt16)
+        /// Enough acks: rebind application channels to the direct path.
+        case promoteDirect(kind: SeWireTransportCandidateKind, candidateIdx: UInt16, rttUs: UInt32)
+        /// Direct path died: rebind back to the warm relay and arm the retry.
+        case fallbackToRelay(reason: SePathSwitch.Reason)
+        /// Start (or restart) the 30 s upgrade retry while on relay.
+        case scheduleUpgradeRetry
+        /// Cancel the 30 s retry timer (we are direct now).
+        case cancelUpgradeRetry
+    }
+
+    struct Tuning: Equatable, Sendable {
+        /// Acknowledgements required before a direct path is promoted.
+        var acksToPromote: Int = 3
+        /// Consecutive missed probes on the direct path before fallback (~1 s
+        /// at a 500 ms probe cadence).
+        var missesToFallback: Int = 2
+        /// Upgrade retry cadence while on relay.
+        var upgradeRetryInterval: Duration = .seconds(30)
+        /// Direct-path probe cadence.
+        var probeInterval: Duration = .milliseconds(500)
+    }
+
+    /// Ladder of candidates to race, already filtered and ordered.
+    private(set) var ladder: [SeWireTransportCandidate]
+    let tuning: Tuning
+    private(set) var activePath: ActivePath = .relay
+    /// Candidate currently being probed (index into `ladder`), if any.
+    private(set) var probingCandidateIdx: UInt16?
+    /// Ladder position of the candidate being probed, so the next rung is known.
+    private var probingLadderPosition: Int?
+    private(set) var consecutiveAcks = 0
+    private(set) var consecutiveMisses = 0
+    private(set) var lastAckRttUs: UInt32?
+    /// Time of the last upgrade attempt (on relay).
+    private(set) var lastUpgradeAttemptAt: Duration?
+    /// Interface generation bumped on every `networkChanged`; lets tests
+    /// assert an immediate re-probe was triggered by the change.
+    private(set) var networkChangeCount = 0
+
+    /// Build the ladder from the descriptor and relay-pushed candidates.
+    ///
+    /// Symmetric NAT drops `.p2p` IMMEDIATELY. Duplicates (same kind + addr)
+    /// are collapsed, invalid entries dropped, and the ladder is ordered
+    /// LAN -> Tailnet -> P2P so the best path is always raced first.
+    init(
+        descriptorCandidates: [SeWireTransportCandidate],
+        punchCandidates: [SeWireTransportCandidate] = [],
+        nat: String = "unknown",
+        tuning: Tuning = Tuning()
+    ) {
+        var seen = Set<String>()
+        var ordered: [SeWireTransportCandidate] = []
+        let symmetric = nat.lowercased() == "symmetric"
+        for candidate in descriptorCandidates + punchCandidates {
+            guard candidate.kind.isDirect, candidate.isUsable else { continue }
+            if symmetric && candidate.kind == .p2p { continue }
+            let key = "\(candidate.kind.rawValue)|\(candidate.addr)"
+            guard seen.insert(key).inserted else { continue }
+            ordered.append(candidate)
+        }
+        ordered.sort { lhs, rhs in
+            if lhs.kind.ladderRank != rhs.kind.ladderRank { return lhs.kind.ladderRank < rhs.kind.ladderRank }
+            return lhs.addr < rhs.addr
+        }
+        self.ladder = ordered
+        self.tuning = tuning
+    }
+
+    /// Convenience: build straight from a descriptor.
+    init(descriptor: SeWireTransportDescriptor, punchCandidates: [SeWireTransportCandidate] = [], nat: String = "unknown", tuning: Tuning = Tuning()) {
+        self.init(
+            descriptorCandidates: descriptor.directCandidates,
+            punchCandidates: punchCandidates,
+            nat: nat,
+            tuning: tuning
+        )
+    }
+
+    var hasDirectCandidates: Bool { !ladder.isEmpty }
+    var isOnDirect: Bool { activePath.isDirect }
+    var isOnRelay: Bool { !activePath.isDirect }
+
+    /// Candidate at a ladder index (the `candidateIdx` carried on the wire).
+    func candidate(at idx: UInt16) -> SeWireTransportCandidate? {
+        guard let position = Int(exactly: idx), position < ladder.count else { return nil }
+        return ladder[position]
+    }
+
+    /// Begin the race: probe the first rung. Returns `.none` when no direct
+    /// candidate exists (relay-only host, or symmetric NAT with only P2P).
+    mutating func startRacing(now: Duration = .seconds(0)) -> Action {
+        guard !ladder.isEmpty else { return .none }
+        return beginProbing(ladderPosition: 0, now: now)
+    }
+
+    /// A network interface changed (Wi-Fi <-> Cellular). Always retries the
+    /// ladder from the top: home Wi-Fi after cellular is exactly the LAN
+    /// upgrade case. Returns the probe to send now.
+    mutating func networkChanged(now: Duration = .seconds(0)) -> Action {
+        networkChangeCount += 1
+        consecutiveAcks = 0
+        consecutiveMisses = 0
+        guard !ladder.isEmpty else { return .none }
+        if isOnRelay {
+            // The interface change is an immediate, free retry: it never
+            // waits for the 30 s cadence.
+            return beginProbing(ladderPosition: 0, now: now)
+        }
+        // On the direct path, re-probe the active candidate at once so a
+        // path that silently died across the interface change is detected
+        // within one probe interval rather than after the full 30 s.
+        return probeActiveOrRestart(now: now)
+    }
+
+    /// The 30 s timer fired while on relay. Probes only when the interval has
+    /// elapsed (or no attempt has been made yet); returns `.none` otherwise
+    /// so a spurious early wake is ignored.
+    mutating func upgradeRetryTimerFired(now: Duration) -> Action {
+        guard isOnRelay, !ladder.isEmpty else { return .none }
+        if let last = lastUpgradeAttemptAt, now - last < tuning.upgradeRetryInterval {
+            return .none
+        }
+        return beginProbing(ladderPosition: 0, now: now)
+    }
+
+    /// A direct candidate's transport finished connecting (auth_ok). Probing
+    /// of that candidate starts; the acks still decide promotion.
+    mutating func directTransportReady(candidateIdx: UInt16) -> Action {
+        guard let position = Int(exactly: candidateIdx), position < ladder.count else { return .none }
+        consecutiveAcks = 0
+        consecutiveMisses = 0
+        probingCandidateIdx = candidateIdx
+        probingLadderPosition = position
+        return .probe(candidateIdx: candidateIdx)
+    }
+
+    /// A `PathAck` arrived for `candidateIdx` with the measured RTT.
+    ///
+    /// Promotion needs `acksToPromote` consecutive acks for the SAME
+    /// candidate. An ack for a different candidate than the one being probed
+    /// is ignored (stale reply from an abandoned rung).
+    mutating func ack(candidateIdx: UInt16, rttUs: UInt32) -> Action {
+        guard probingCandidateIdx == candidateIdx else { return .none }
+        consecutiveMisses = 0
+        consecutiveAcks += 1
+        lastAckRttUs = rttUs
+        guard consecutiveAcks >= tuning.acksToPromote else { return .none }
+        guard let candidate = candidate(at: candidateIdx) else { return .none }
+        activePath = .direct(kind: candidate.kind, candidateIdx: candidateIdx, rttUs: rttUs)
+        consecutiveAcks = 0
+        return .promoteDirect(kind: candidate.kind, candidateIdx: candidateIdx, rttUs: rttUs)
+    }
+
+    /// A probe interval elapsed with no ack ("miss"). On the direct path,
+    /// `missesToFallback` consecutive misses fall back to relay at once.
+    /// While merely probing (not yet promoted), misses advance the ladder
+    /// to the next rung instead, so an unreachable LAN address never blocks
+    /// Tailnet/P2P.
+    mutating func probeMissed() -> Action {
+        guard isOnDirect else {
+            // Still racing: give up on this rung, try the next one.
+            return advanceLadder()
+        }
+        consecutiveAcks = 0
+        consecutiveMisses += 1
+        guard consecutiveMisses >= tuning.missesToFallback else {
+            return probingCandidateIdx.map { .probe(candidateIdx: $0) } ?? .none
+        }
+        // Direct path is dead: fall back NOW to the warm relay. No reconnect
+        // delay, and the owner keeps every live PTY/desktop session bound.
+        return fallback(reason: .pathFailed)
+    }
+
+    /// The direct transport dropped (stream closed, group failed). This is
+    /// an immediate fallback, independent of the miss counter.
+    mutating func directTransportFailed() -> Action {
+        guard isOnDirect || probingCandidateIdx != nil else { return .none }
+        return fallback(reason: .pathFailed)
+    }
+
+    /// Every direct candidate failed while on relay: stay on relay and arm
+    /// the 30 s / network-change retry.
+    mutating func raceExhausted() -> Action {
+        probingCandidateIdx = nil
+        probingLadderPosition = nil
+        consecutiveAcks = 0
+        consecutiveMisses = 0
+        guard isOnRelay else { return .none }
+        return .scheduleUpgradeRetry
+    }
+
+    // MARK: Private
+
+    private mutating func beginProbing(ladderPosition: Int, now: Duration) -> Action {
+        guard ladderPosition < ladder.count, let idx = UInt16(exactly: ladderPosition) else {
+            return raceExhausted()
+        }
+        probingLadderPosition = ladderPosition
+        probingCandidateIdx = idx
+        consecutiveAcks = 0
+        consecutiveMisses = 0
+        lastUpgradeAttemptAt = now
+        return .probe(candidateIdx: idx)
+    }
+
+    private mutating func advanceLadder() -> Action {
+        guard let position = probingLadderPosition, let now = lastUpgradeAttemptAt else { return .none }
+        return beginProbing(ladderPosition: position + 1, now: now)
+    }
+
+    private mutating func probeActiveOrRestart(now: Duration) -> Action {
+        if case .direct(_, let idx, _) = activePath {
+            probingCandidateIdx = idx
+            probingLadderPosition = Int(idx)
+            consecutiveMisses = 0
+            return .probe(candidateIdx: idx)
+        }
+        return beginProbing(ladderPosition: 0, now: now)
+    }
+
+    private mutating func fallback(reason: SePathSwitch.Reason) -> Action {
+        let wasDirect = isOnDirect
+        activePath = .relay
+        probingCandidateIdx = nil
+        probingLadderPosition = nil
+        consecutiveAcks = 0
+        consecutiveMisses = 0
+        guard wasDirect else { return .scheduleUpgradeRetry }
+        return .fallbackToRelay(reason: reason)
     }
 }
 

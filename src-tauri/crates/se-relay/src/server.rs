@@ -26,14 +26,15 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
 
 use se_transport::{
-    channel_header_bytes, decode_relay_datagram, encode_desktop_keyframe_uni, encode_relay_datagram,
-    load_or_generate_identity, read_channel_header, read_frame_for, read_relay_desktop_keyframe_uni,
-    write_frame, CertIdentity, ChannelKind, Frame, FrameType, ALPN_SE_RELAY, ALPN_SE_WIRE,
-    APP_ERR_AUTH_FAILED, APP_ERR_GOING_AWAY,
+    channel_header_bytes, decode_relay_datagram, encode_desktop_keyframe_uni, encode_frame,
+    encode_relay_datagram, load_or_generate_identity, read_channel_header, read_frame_for,
+    read_relay_desktop_keyframe_uni, write_frame, CertIdentity, ChannelKind, ControlClientHello,
+    ControlClientHelloOk, ControlPunchCandidates, Frame, FrameType, NatKind, ObservedEndpoint,
+    TransportCandidate, ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED, APP_ERR_GOING_AWAY,
 };
 
 use crate::config::{ConfigError, RelayConfig};
@@ -73,6 +74,15 @@ struct HostConnection {
     /// Monotonic generation; a replaced host must not clear a newer one.
     generation: u64,
     host_id: String,
+    /// Candidate addresses the host advertised (LAN/Tailnet/P2P/Relay).
+    candidates: Vec<TransportCandidate>,
+    /// Public endpoint the relay observed for the host's QUIC connection.
+    observed_addr: Option<String>,
+    /// Host-reported NAT classification (`cone` / `symmetric` / `unknown`).
+    nat: String,
+    /// Relay-initiated JSON (e.g. `punch_candidates`) forwarded to the host
+    /// over its register control stream by `host_ping_loop`.
+    signal_tx: mpsc::Sender<serde_json::Value>,
 }
 
 /// Tracked forwarding task for one in-flight IDR keyframe uni-stream.
@@ -97,7 +107,15 @@ struct RelayState {
 
 impl RelayState {
     /// Install `conn` as the active host, replacing (and closing) any prior one.
-    async fn install_host(&self, conn: &Connection, host_id: &str) -> u64 {
+    async fn install_host(
+        &self,
+        conn: &Connection,
+        host_id: &str,
+        candidates: Vec<TransportCandidate>,
+        observed_addr: Option<String>,
+        nat: String,
+        signal_tx: mpsc::Sender<serde_json::Value>,
+    ) -> u64 {
         let generation = {
             let mut generation = self.host_generation.lock().await;
             *generation += 1;
@@ -118,6 +136,10 @@ impl RelayState {
             conn: conn.clone(),
             generation,
             host_id: host_id.to_string(),
+            candidates,
+            observed_addr,
+            nat,
+            signal_tx,
         });
         generation
     }
@@ -287,6 +309,7 @@ pub async fn start(config: RelayConfig) -> Result<RunningRelay, RelayError> {
     let quic_port = addr.port();
 
     let endpoint = se_transport::bind_server(addr, &identity, &[ALPN_SE_RELAY, ALPN_SE_WIRE])?;
+    let observe_port = config.observe_port;
 
     let state = Arc::new(RelayState {
         relay_secret: config.relay_secret,
@@ -299,10 +322,24 @@ pub async fn start(config: RelayConfig) -> Result<RunningRelay, RelayError> {
         keyframe_tasks: Mutex::new(HashMap::new()),
     });
 
-    let tasks = vec![
+    let mut tasks = vec![
         tokio::spawn(quic_accept_loop(state.clone(), endpoint.clone())),
         tokio::spawn(tcp_accept_loop(state, tcp_listener)),
     ];
+    // Optional secondary observer used for two-port symmetric-NAT detection.
+    // Failure to bind is non-fatal: the primary QUIC observation still works.
+    if let Some(observe_port) = observe_port {
+        let observe_addr = SocketAddr::new(addr.ip(), observe_port);
+        match tokio::net::UdpSocket::bind(observe_addr).await {
+            Ok(socket) => {
+                info!(%observe_addr, "se-relay STUN-style observer listening (UDP)");
+                tasks.push(tokio::spawn(stun_observe_loop(socket)));
+            }
+            Err(error) => {
+                warn!(%observe_addr, %error, "se-relay: could not bind observe_port; continuing without it");
+            }
+        }
+    }
 
     info!(
         addr = %addr,
@@ -328,6 +365,35 @@ fn negotiated_alpn(conn: &Connection) -> Option<Vec<u8>> {
         .downcast::<quinn::crypto::rustls::HandshakeData>()
         .ok()?;
     data.protocol.clone()
+}
+
+/// Stateless STUN-style observer: echo `[0x53,0x54,0x55,0x4E][addr_utf8]`.
+///
+/// A peer probes this secondary port from a second local socket; comparing the
+/// returned public port against the port the main QUIC observation reported
+/// reveals whether its NAT is endpoint-independent (cone) or symmetric.
+fn stun_magic() -> [u8; 4] {
+    [0x53, 0x54, 0x55, 0x4E]
+}
+
+async fn stun_observe_loop(socket: tokio::net::UdpSocket) {
+    let mut buf = [0u8; 512];
+    loop {
+        match socket.recv_from(&mut buf).await {
+            Ok((_len, peer)) => {
+                let mut reply = Vec::with_capacity(4 + 32);
+                reply.extend_from_slice(&stun_magic());
+                reply.extend_from_slice(peer.to_string().as_bytes());
+                if let Err(error) = socket.send_to(&reply, peer).await {
+                    debug!(%peer, %error, "relay: STUN observer send failed");
+                }
+            }
+            Err(error) => {
+                debug!(%error, "relay: STUN observer receive failed");
+                return;
+            }
+        }
+    }
 }
 
 /// Accept QUIC connections forever, dispatching by negotiated ALPN.
@@ -365,6 +431,12 @@ struct RegisterRequest {
     host_id: String,
     #[serde(default)]
     version: String,
+    /// Candidate addresses the host advertises (additive; older hosts omit it).
+    #[serde(default)]
+    candidates: Vec<TransportCandidate>,
+    /// Host-reported NAT classification (additive; older hosts omit it).
+    #[serde(default)]
+    nat: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -375,6 +447,8 @@ struct RegisterOk<'a> {
     relay_version: &'a str,
     #[serde(rename = "spkiSha256")]
     spki_sha256: &'a str,
+    /// Public endpoints the relay observed for this host (built-in STUN).
+    observed: Vec<ObservedEndpoint>,
 }
 
 #[derive(Debug, Serialize)]
@@ -464,11 +538,29 @@ async fn handle_host(state: Arc<RelayState>, conn: Connection) {
         return;
     }
 
-    let generation = state.install_host(&conn, &request.host_id).await;
+    // Built-in STUN: the relay always knows the host's public endpoint from
+    // the QUIC connection's remote address — no external STUN needed.
+    let observed_addr = conn.remote_address().to_string();
+    let host_nat = request.nat.clone().unwrap_or_else(|| "unknown".to_string());
+    // Relay-initiated JSON (punch_candidates) is queued here and forwarded to
+    // the host over its register control stream by `host_ping_loop`.
+    let (signal_tx, signal_rx) = mpsc::channel::<serde_json::Value>(16);
+
+    let generation = state
+        .install_host(
+            &conn,
+            &request.host_id,
+            request.candidates.clone(),
+            Some(observed_addr.clone()),
+            host_nat,
+            signal_tx,
+        )
+        .await;
     let ok = RegisterOk {
         msg_type: "register_ok",
         relay_version: VERSION,
         spki_sha256: &state.spki_sha256,
+        observed: vec![ObservedEndpoint::new("relay", observed_addr)],
     };
     match serde_json::to_vec(&ok) {
         Ok(bytes) => {
@@ -487,7 +579,7 @@ async fn handle_host(state: Arc<RelayState>, conn: Connection) {
 
     info!(host_id = %request.host_id, version = %request.version, "relay: host registered");
 
-    let pings = tokio::spawn(host_ping_loop(tx, rx, kind));
+    let pings = tokio::spawn(host_ping_loop(tx, rx, kind, signal_rx));
     let datagrams = tokio::spawn(host_datagram_loop(state.clone(), conn.clone()));
     let keyframes = tokio::spawn(host_keyframe_uni_loop(state.clone(), conn.clone()));
 
@@ -585,22 +677,43 @@ async fn forward_keyframe_to_client(client: Connection, seq: u32, payload: Bytes
     }
 }
 
-/// Answer `Ping` frames on the host's register stream with `Pong`.
-async fn host_ping_loop(mut tx: SendStream, mut rx: RecvStream, kind: ChannelKind) {
+/// Answer `Ping` frames on the host's register stream with `Pong`, and forward
+/// relay-initiated JSON messages (e.g. `punch_candidates`) to the host.
+async fn host_ping_loop(
+    mut tx: SendStream,
+    mut rx: RecvStream,
+    kind: ChannelKind,
+    mut signal_rx: mpsc::Receiver<serde_json::Value>,
+) {
     loop {
-        match read_frame_for(&mut rx, kind).await {
-            Ok(frame) if frame.frame_type == FrameType::Ping => {
-                if let Some(nonce) = frame.ping_nonce() {
-                    if write_frame(&mut tx, &Frame::pong(nonce)).await.is_err() {
+        tokio::select! {
+            frame = read_frame_for(&mut rx, kind) => match frame {
+                Ok(frame) if frame.frame_type == FrameType::Ping => {
+                    if let Some(nonce) = frame.ping_nonce() {
+                        if write_frame(&mut tx, &Frame::pong(nonce)).await.is_err() {
+                            return;
+                        }
+                        if tx.flush().await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            },
+            signal = signal_rx.recv() => match signal {
+                Some(value) => {
+                    let Ok(bytes) = serde_json::to_vec(&value) else { continue };
+                    if write_frame(&mut tx, &Frame::text(bytes)).await.is_err() {
                         return;
                     }
                     if tx.flush().await.is_err() {
                         return;
                     }
                 }
-            }
-            Ok(_) => {}
-            Err(_) => return,
+                // Every sender dropped (host connection torn down).
+                None => return,
+            },
         }
     }
 }
@@ -646,7 +759,8 @@ async fn handle_client(state: Arc<RelayState>, conn: Connection) {
             accepted = conn.accept_bi() => match accepted {
                 Ok((tx, rx)) => {
                     let state = state.clone();
-                    tokio::spawn(forward_client_stream(state, client_id, tx, rx));
+                    let remote = conn.remote_address();
+                    tokio::spawn(route_client_stream(state, client_id, tx, rx, remote));
                 }
                 Err(_) => break,
             },
@@ -676,12 +790,143 @@ async fn client_datagram_loop(state: Arc<RelayState>, conn: Connection, client_i
     }
 }
 
-/// Open a host bidi stream, write the `RelayClientStream` header, then pump.
+/// Peek an accepted client stream and either handle `client_hello` locally or
+/// forward it to the host unchanged.
+///
+/// The 3-byte channel header (and, for Control streams, the first frame) is
+/// consumed here so a `client_hello` can be recognised. Anything that is not a
+/// rendezvous hello is replayed to the host via `prefix`, so ordinary clients
+/// (which never send `client_hello`) are forwarded byte-for-byte as before.
+async fn route_client_stream(
+    state: Arc<RelayState>,
+    client_id: u64,
+    tx: SendStream,
+    mut rx: RecvStream,
+    client_remote: SocketAddr,
+) {
+    let kind = match read_channel_header(&mut rx).await {
+        Ok(kind) => kind,
+        Err(error) => {
+            debug!(client_id, %error, "relay: bad client channel header");
+            return;
+        }
+    };
+    let mut prefix = channel_header_bytes(kind).to_vec();
+    if kind == ChannelKind::Control {
+        let frame = match read_frame_for(&mut rx, kind).await {
+            Ok(frame) => frame,
+            Err(_) => return,
+        };
+        let is_hello = frame
+            .as_json::<serde_json::Value>()
+            .is_some_and(|value| value.get("type").and_then(|t| t.as_str()) == Some("client_hello"));
+        if is_hello {
+            handle_client_hello(state, client_id, tx, frame, client_remote).await;
+            return;
+        }
+        // Preserve the exact bytes (header + first frame) for the host.
+        prefix.extend_from_slice(&encode_frame(&frame));
+    }
+    forward_client_stream(state, client_id, tx, rx, prefix).await;
+}
+
+/// Handle a `client_hello`: reply `client_hello_ok` with the relay-observed
+/// endpoint, then push `punch_candidates` to both the client and the host.
+async fn handle_client_hello(
+    state: Arc<RelayState>,
+    client_id: u64,
+    mut tx: SendStream,
+    frame: Frame,
+    client_remote: SocketAddr,
+) {
+    let hello: ControlClientHello = match frame.as_json() {
+        Some(hello) => hello,
+        None => {
+            debug!(client_id, "relay: malformed client_hello");
+            let _ = tx.finish();
+            return;
+        }
+    };
+    let client_observed = client_remote.to_string();
+    let observed = vec![ObservedEndpoint::new("relay", client_observed.clone())];
+    // One relay observation cannot distinguish cone from symmetric on its own.
+    let client_nat = se_transport::path::classify_nat(&observed);
+    let ok = ControlClientHelloOk {
+        client_id,
+        observed,
+        nat: client_nat.as_str().to_string(),
+    };
+    if let Ok(bytes) = ok.to_wire_json() {
+        if write_frame(&mut tx, &Frame::text(bytes)).await.is_err() {
+            return;
+        }
+    }
+
+    let Some(host) = state.current_host().await else {
+        // No host yet: the client still gets its assignment; the punch will be
+        // retried when the host registers and another hello is sent.
+        let _ = tx.flush().await;
+        let _ = tx.finish();
+        return;
+    };
+
+    let aggregate = aggregate_nat(&host.nat, client_nat);
+    let punch = ControlPunchCandidates {
+        client_id,
+        host_observed: host.observed_addr.clone(),
+        host_lan: candidates_of_kind(&host.candidates, "lan"),
+        host_tailnet: candidates_of_kind(&host.candidates, "tailnet"),
+        client_observed: Some(client_observed),
+        client_lan: hello.client_lan.clone(),
+        client_tailnet: hello.client_tailnet.clone(),
+        nat: aggregate,
+    };
+    // To the client on this rendezvous stream.
+    if let Ok(bytes) = punch.to_wire_json() {
+        let _ = write_frame(&mut tx, &Frame::text(bytes)).await;
+        let _ = tx.flush().await;
+    }
+    // To the host over its register control stream (same JSON incl. "type").
+    if let Ok(bytes) = punch.to_wire_json() {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if host.signal_tx.send(value).await.is_err() {
+                debug!(client_id, "relay: host signaling channel closed");
+            }
+        }
+    }
+    let _ = tx.finish();
+}
+
+/// Extract the addresses of one candidate kind (`lan` / `tailnet` / ...).
+fn candidates_of_kind(candidates: &[TransportCandidate], kind: &str) -> Vec<String> {
+    candidates
+        .iter()
+        .filter(|candidate| candidate.kind == kind)
+        .map(|candidate| candidate.addr.clone())
+        .collect()
+}
+
+/// Combine the host and client NAT verdicts: one symmetric side defeats a P2P
+/// punch; only a cone-on-both verdict allows it.
+fn aggregate_nat(host_nat: &str, client_nat: NatKind) -> String {
+    let host = NatKind::parse(host_nat);
+    if matches!(host, NatKind::Symmetric) || matches!(client_nat, NatKind::Symmetric) {
+        NatKind::Symmetric.as_str().to_string()
+    } else if matches!(host, NatKind::Cone) && matches!(client_nat, NatKind::Cone) {
+        NatKind::Cone.as_str().to_string()
+    } else {
+        NatKind::Unknown.as_str().to_string()
+    }
+}
+
+/// Open a host bidi stream, write the `RelayClientStream` header, replay any
+/// already-consumed `prefix`, then pump the remaining bytes.
 async fn forward_client_stream(
     state: Arc<RelayState>,
     client_id: u64,
     mut client_tx: SendStream,
     client_rx: RecvStream,
+    prefix: Vec<u8>,
 ) {
     let Some(host) = state.current_host().await else {
         debug!(client_id, "relay: no host connected; resetting client stream");
@@ -710,6 +955,13 @@ async fn forward_client_stream(
         debug!(client_id, %error, "relay: failed writing relay stream header");
         let _ = client_tx.reset(VarInt::from_u32(APP_ERR_GOING_AWAY));
         return;
+    }
+    if !prefix.is_empty() {
+        if let Err(error) = host_tx.write_all(&prefix).await {
+            debug!(client_id, %error, "relay: failed replaying client stream prefix");
+            let _ = client_tx.reset(VarInt::from_u32(APP_ERR_GOING_AWAY));
+            return;
+        }
     }
 
     debug!(client_id, "relay: tunneling client stream to host");

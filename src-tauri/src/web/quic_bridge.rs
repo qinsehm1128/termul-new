@@ -26,11 +26,12 @@ use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use se_transport::{
-    chunk_payload, decode_datagram, decode_relay_datagram, encode_desktop_keyframe_uni,
-    encode_fec_stripe, encode_relay_datagram, encode_relay_desktop_keyframe_uni,
-    is_desktop_keyframe_packet, read_channel_header, read_frame_for, write_channel_header,
-    write_frame, ControlAuthErr, ControlAuthOk, ControlAuthRequest, ControlClosePayload,
-    DatagramKind, FecPolicy, Frame, FrameType, HttpRpcRequestMeta, HttpRpcResponseMeta,
+    chunk_payload, decode_datagram, decode_path_probe, decode_relay_datagram,
+    encode_desktop_keyframe_uni, encode_fec_stripe, encode_path_ack, encode_path_probe,
+    encode_relay_datagram, encode_relay_desktop_keyframe_uni, is_desktop_keyframe_packet,
+    read_channel_header, read_frame_for, write_channel_header, write_frame, ControlAuthErr,
+    ControlAuthOk, ControlAuthRequest, ControlClosePayload, ControlPathSwitch, DatagramKind,
+    FecPolicy, Frame, FrameType, HttpRpcRequestMeta, HttpRpcResponseMeta, PathStats,
     TransportDescriptor, ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED, APP_ERR_DEVICE_REVOKED,
     DATAGRAM_HEADER_LEN, FEC_STRIPE_SIZE, MAX_FRAME_SIZE,
 };
@@ -111,6 +112,15 @@ fn desktop_frame_datagrams(seq: u32, payload: &[u8], max: usize, fec_enabled: bo
     out
 }
 
+/// Decide whether a desktop delta frame should carry FEC parity.
+///
+/// Direct paths are pure loss-triggered (the hysteresis policy alone decides);
+/// the relay path keeps baseline FEC on so a lossy relay hop is protected even
+/// before the loss measurement has settled.
+fn fec_for_frame(stats: &PathStats, loss_permille: u32, policy: &mut FecPolicy) -> bool {
+    policy.update(loss_permille) || stats.fec_baseline_enabled
+}
+
 /// How desktop binary frames leave this host for a given stream's client.
 #[derive(Clone)]
 enum DatagramSink {
@@ -130,8 +140,8 @@ impl DatagramSink {
         }
     }
 
-    fn send_desktop_frame(&self, seq: u32, payload: &[u8], fec_enabled: bool) {
-        let Some(max) = self.max_size() else {
+    fn send_desktop_frame(&self, seq: u32, payload: &[u8], fec_enabled: bool, budget_cap: usize) {
+        let Some(max) = self.max_size().map(|max| max.min(budget_cap)) else {
             return;
         };
         let datagrams = desktop_frame_datagrams(seq, payload, max, fec_enabled);
@@ -264,6 +274,8 @@ struct StreamCtx {
     datagram_sink: DatagramSink,
     peer: SocketAddr,
     desktop_input: RwLock<Option<mpsc::Sender<Bytes>>>,
+    /// Active path metrics (updated by `path_switch`) driving MTU/FEC choices.
+    path_stats: RwLock<PathStats>,
 }
 
 impl StreamCtx {
@@ -277,6 +289,16 @@ impl StreamCtx {
 
     fn desktop_input_tx(&self) -> Option<mpsc::Sender<Bytes>> {
         self.desktop_input.read().clone()
+    }
+
+    /// Snapshot of the active path metrics.
+    fn path_stats(&self) -> PathStats {
+        *self.path_stats.read()
+    }
+
+    /// Apply a peer `path_switch` to this session's metrics.
+    fn set_path_from_switch(&self, switch: &ControlPathSwitch) {
+        *self.path_stats.write() = PathStats::for_path(&switch.path, switch.rtt_us);
     }
 
     /// Close the whole connection with a stable app close code.
@@ -332,6 +354,7 @@ impl QuicHostHandle {
                 alpn: "se-wire/1".to_string(),
                 mode: "direct".to_string(),
                 datagrams: true,
+                candidates: Vec::new(),
             },
         }
     }
@@ -342,6 +365,17 @@ static GLOBAL_HANDLE: LazyLock<RwLock<Option<QuicHostHandle>>> =
 static GLOBAL_APP: LazyLock<RwLock<Option<Router>>> = LazyLock::new(|| RwLock::new(None));
 static GLOBAL_AUTHORITY: LazyLock<RwLock<Option<Arc<RemoteAccessAuthority>>>> =
     LazyLock::new(|| RwLock::new(None));
+/// The host QUIC listener's shared UDP socket (same local port as the listener),
+/// retained so relay-driven hole punches leave from the exact NAT mapping the
+/// P2P client will dial.
+static GLOBAL_SHARED_UDP: LazyLock<RwLock<Option<Arc<tokio::net::UdpSocket>>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+/// Clone of the host QUIC listener's shared UDP socket, if the server is up.
+#[must_use]
+pub fn shared_udp_socket() -> Option<Arc<tokio::net::UdpSocket>> {
+    GLOBAL_SHARED_UDP.read().clone()
+}
 
 /// Process-wide handle of the running QUIC host, if any.
 #[must_use]
@@ -391,19 +425,21 @@ pub fn start_quic_server(
     let bind_ip = bind_addr.ip();
     let preferred: SocketAddr = (bind_ip, http_local_addr.port()).into();
     let wildcard_fallback: SocketAddr = (bind_ip, 0).into();
-    let (endpoint, bound) = match se_transport::bind_server(preferred, &identity, &[ALPN_SE_WIRE]) {
-        Ok(endpoint) => (endpoint, preferred),
-        Err(error) => {
-            warn!(
-                target: "se_manager::web::quic_bridge",
-                "QUIC UDP port {} unavailable ({error}); falling back to an OS-assigned port",
-                preferred.port()
-            );
-            let endpoint = se_transport::bind_server(wildcard_fallback, &identity, &[ALPN_SE_WIRE])
-                .map_err(|error| format!("failed to bind QUIC endpoint: {error}"))?;
-            (endpoint, wildcard_fallback)
-        }
-    };
+    let (endpoint, shared_udp, bound) =
+        match se_transport::bind_server_shared_socket(preferred, &identity, &[ALPN_SE_WIRE]) {
+            Ok((endpoint, shared_udp)) => (endpoint, shared_udp, preferred),
+            Err(error) => {
+                warn!(
+                    target: "se_manager::web::quic_bridge",
+                    "QUIC UDP port {} unavailable ({error}); falling back to an OS-assigned port",
+                    preferred.port()
+                );
+                let (endpoint, shared_udp) =
+                    se_transport::bind_server_shared_socket(wildcard_fallback, &identity, &[ALPN_SE_WIRE])
+                        .map_err(|error| format!("failed to bind QUIC endpoint: {error}"))?;
+                (endpoint, shared_udp, wildcard_fallback)
+            }
+        };
     let local_addr = endpoint
         .local_addr()
         .map_err(|error| format!("failed to read QUIC endpoint address: {error}"))?;
@@ -427,6 +463,7 @@ pub fn start_quic_server(
         alpn: "se-wire/1".to_string(),
         mode: mode.to_string(),
         datagrams: true,
+        candidates: crate::remote::host::advertised_transport_candidates(local_addr.port()),
     };
     let handle = QuicHostHandle {
         local_quic_port: local_addr.port(),
@@ -437,6 +474,7 @@ pub fn start_quic_server(
     *GLOBAL_HANDLE.write() = Some(handle.clone());
     *GLOBAL_APP.write() = Some(app.clone());
     *GLOBAL_AUTHORITY.write() = Some(Arc::clone(&authority));
+    *GLOBAL_SHARED_UDP.write() = Some(shared_udp);
 
     info!(
         target: "se_manager::web::quic_bridge",
@@ -516,6 +554,7 @@ async fn serve_se_wire_connection_at(
         datagram_sink: DatagramSink::Direct(conn.clone()),
         peer: conn.remote_address(),
         desktop_input: RwLock::new(None),
+        path_stats: RwLock::new(PathStats::relay()),
         conn: conn.clone(),
     });
     spawn_direct_datagram_loop(Arc::clone(&ctx));
@@ -539,6 +578,12 @@ fn spawn_direct_datagram_loop(ctx: Arc<StreamCtx>) {
         loop {
             match ctx.conn.read_datagram().await {
                 Ok(datagram) => {
+                    // Direct-path liveness probe: echo the nonce + candidate_idx
+                    // immediately so the peer can confirm this lane.
+                    if let Some((nonce, candidate_idx)) = decode_path_probe(&datagram) {
+                        let _ = ctx.conn.send_datagram(encode_path_ack(nonce, candidate_idx, 0));
+                        continue;
+                    }
                     if let Ok(d) = decode_datagram(&datagram) {
                         if d.kind == DatagramKind::DesktopPointer {
                             if let Some(tx) = ctx.desktop_input_tx() {
@@ -663,6 +708,19 @@ async fn handle_control(
                             }
                         }
                         FrameType::Pong => {}
+                        FrameType::Text => {
+                            // A peer `path_switch` updates this session's MTU/FEC
+                            // guidance (Direct vs Relay) for the desktop pump.
+                            if let Some(value) = frame.as_json::<serde_json::Value>() {
+                                if value.get("type").and_then(|t| t.as_str()) == Some("path_switch") {
+                                    if let Ok(switch) =
+                                        serde_json::from_value::<ControlPathSwitch>(value)
+                                    {
+                                        ctx.set_path_from_switch(&switch);
+                                    }
+                                }
+                            }
+                        }
                         FrameType::Close => return Ok(()),
                         _ => {}
                     },
@@ -996,8 +1054,21 @@ async fn pump_ws_quic(
                             }
                             DesktopFrameRoute::Datagram => {
                                 datagram_seq = datagram_seq.wrapping_add(1);
-                                let fec_enabled = fec_policy.update(super::remote_desktop::current_loss_permille());
-                                ctx.datagram_sink.send_desktop_frame(datagram_seq, &binary, fec_enabled);
+                                // Direct paths use a larger MTU and pure
+                                // loss-triggered FEC; the relay path stays
+                                // conservative (smaller MTU + baseline FEC).
+                                let stats = ctx.path_stats();
+                                let fec_enabled = fec_for_frame(
+                                    &stats,
+                                    super::remote_desktop::current_loss_permille(),
+                                    &mut fec_policy,
+                                );
+                                ctx.datagram_sink.send_desktop_frame(
+                                    datagram_seq,
+                                    &binary,
+                                    fec_enabled,
+                                    stats.recommended_mtu as usize,
+                                );
                             }
                             DesktopFrameRoute::Reliable => {
                                 if write_frame(&mut send, &Frame::binary(binary.to_vec())).await.is_err() {
@@ -1172,6 +1243,37 @@ impl std::fmt::Debug for RelayReverseConnector {
     }
 }
 
+/// Extract the client's observed `ip:port` from a `punch_candidates` message.
+fn punch_target_from(value: &serde_json::Value) -> Option<SocketAddr> {
+    value
+        .get("clientObserved")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+}
+
+/// Fire a burst of UDP hole-punch packets from the host QUIC listener's shared
+/// socket toward `target`, opening the host NAT pinhole so the client's P2P
+/// QUIC Initial can pass.
+fn fire_punch(target: SocketAddr) {
+    let Some(socket) = shared_udp_socket() else {
+        return;
+    };
+    tokio::spawn(async move {
+        send_punches(&socket, target, 3).await;
+    });
+}
+
+/// Send `count` spaced path probes from `socket` to `target`.
+async fn send_punches(socket: &tokio::net::UdpSocket, target: SocketAddr, count: u32) {
+    for index in 0..count {
+        let probe = encode_path_probe(u64::from(index), 0);
+        if socket.send_to(probe.as_ref(), target).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Connect outbound from this host to `relay_host:relay_port` with the SPKI
 /// pin and keep registering with `relay_secret`, reconnecting with exponential
 /// backoff. Incoming relayed client/TCP streams are dispatched exactly like
@@ -1343,6 +1445,18 @@ async fn run_one_relay_connection(
                             }
                         }
                         Ok(frame) if frame.frame_type == FrameType::Close => return,
+                        Ok(frame) if frame.frame_type == FrameType::Text => {
+                            // The relay pushes punch_candidates here; open the
+                            // host NAT pinhole toward the client's observed
+                            // endpoint from the listener's shared UDP port.
+                            if let Some(value) = frame.as_json::<serde_json::Value>() {
+                                if value.get("type").and_then(|t| t.as_str()) == Some("punch_candidates") {
+                                    if let Some(target) = punch_target_from(&value) {
+                                        fire_punch(target);
+                                    }
+                                }
+                            }
+                        }
                         Ok(_) => {}
                         Err(_) => return,
                     }
@@ -1368,6 +1482,16 @@ async fn run_one_relay_connection(
                 match conn.read_datagram().await {
                     Ok(datagram) => {
                         if let Some((client_id, inner)) = decode_relay_datagram(&datagram) {
+                            // Path probe arriving through the relay: echo an
+                            // ack back to the same client through the envelope.
+                            if let Some((nonce, candidate_idx)) = decode_path_probe(inner) {
+                                let ack = encode_relay_datagram(
+                                    client_id,
+                                    &encode_path_ack(nonce, candidate_idx, 0),
+                                );
+                                let _ = conn.send_datagram(ack);
+                                continue;
+                            }
                             if let Ok(d) = decode_datagram(inner) {
                                 if d.kind == DatagramKind::DesktopPointer {
                                     let entry = clients.lock().get(&client_id).cloned();
@@ -1478,6 +1602,7 @@ async fn dispatch_relay_stream(
                                 },
                                 peer: conn.remote_address(),
                                 desktop_input: RwLock::new(None),
+                                path_stats: RwLock::new(PathStats::relay()),
                             }),
                             active_streams: std::sync::atomic::AtomicUsize::new(0),
                         })
@@ -1914,6 +2039,7 @@ mod tests {
             alpn: "se-wire/1".to_string(),
             mode: "relay".to_string(),
             datagrams: true,
+            candidates: Vec::new(),
         };
         update_global_active_descriptor(Some(relay_desc.clone()));
 
@@ -1969,6 +2095,7 @@ mod tests {
                     },
                     peer: conn.remote_address(),
                     desktop_input: RwLock::new(None),
+                    path_stats: RwLock::new(PathStats::relay()),
                 }),
                 active_streams: std::sync::atomic::AtomicUsize::new(0),
             })
@@ -2319,5 +2446,110 @@ mod tests {
 
         client_endpoint.close(VarInt::from_u32(0), b"done");
         ws_server.abort();
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 3A direct-path probing / punch / ABR-FEC linkage
+    // -----------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_path_probe_is_echoed_with_a_path_ack() {
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        let (handle, _shutdown, _dir) = start_test_host(authority, Router::new()).await;
+        let (client_endpoint, conn) = connect_client(&handle).await;
+
+        conn.send_datagram(se_transport::encode_path_probe(42, 3))
+            .expect("send path probe");
+        let ack = timeout(Duration::from_secs(10), conn.read_datagram())
+            .await
+            .expect("path ack within timeout")
+            .expect("read path ack");
+        assert_eq!(
+            se_transport::decode_path_ack(&ack),
+            Some((42, 3, 0)),
+            "host must echo the exact nonce and candidate_idx"
+        );
+        client_endpoint.close(VarInt::from_u32(0), b"done");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn punch_candidates_target_and_probe_dispatch() {
+        // Target extraction from a punch_candidates message.
+        let value = serde_json::json!({
+            "type": "punch_candidates",
+            "clientObserved": "127.0.0.1:5555"
+        });
+        assert_eq!(
+            punch_target_from(&value),
+            Some("127.0.0.1:5555".parse().unwrap())
+        );
+        assert_eq!(
+            punch_target_from(&serde_json::json!({"type": "punch_candidates"})),
+            None
+        );
+        assert_eq!(
+            punch_target_from(&serde_json::json!({"clientObserved": "not-an-addr"})),
+            None
+        );
+
+        // Punch dispatch: probes leave the sender socket for the observed addr.
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        send_punches(&sender, target_addr, 2).await;
+
+        let mut buf = [0u8; 64];
+        let (len, from) = timeout(Duration::from_secs(5), target.recv_from(&mut buf))
+            .await
+            .expect("punch probe within timeout")
+            .expect("read punch probe");
+        assert_eq!(from, sender.local_addr().unwrap());
+        assert_eq!(
+            se_transport::decode_path_probe(&buf[..len]),
+            Some((0, 0)),
+            "the first punch packet is a 0x13 path probe"
+        );
+    }
+
+    #[test]
+    fn path_stats_link_to_fec_and_datagram_budget() {
+        let relay = PathStats::relay();
+        assert_eq!(relay.active_kind, None);
+        assert!(relay.fec_baseline_enabled, "relay keeps baseline FEC");
+
+        let p2p = PathStats::for_path("p2p", 1200);
+        assert_eq!(p2p.active_kind, Some(se_transport::ActivePathKind::P2p));
+        assert!(!p2p.fec_baseline_enabled, "direct path is pure loss-triggered");
+        assert!(
+            p2p.recommended_mtu > relay.recommended_mtu,
+            "direct P2P budget must exceed the relay budget"
+        );
+
+        let mut clean_relay = FecPolicy::new();
+        assert!(
+            fec_for_frame(&relay, 0, &mut clean_relay),
+            "relay must keep FEC on even at 0 permille loss"
+        );
+        let mut clean_direct = FecPolicy::new();
+        assert!(
+            !fec_for_frame(&p2p, 0, &mut clean_direct),
+            "direct path stays FEC-free at 0 loss"
+        );
+        let mut lossy_direct = FecPolicy::new();
+        assert!(
+            fec_for_frame(&p2p, 50, &mut lossy_direct),
+            "loss still enables FEC on a direct path"
+        );
+
+        // Budget linkage: the relay's smaller MTU splits a frame into more chunks.
+        let payload = vec![0x7Au8; 4000];
+        let relay_chunks =
+            desktop_frame_datagrams(1, &payload, relay.recommended_mtu as usize, false).len();
+        let p2p_chunks =
+            desktop_frame_datagrams(1, &payload, p2p.recommended_mtu as usize, false).len();
+        assert!(
+            relay_chunks > p2p_chunks,
+            "relay budget must produce more chunks ({relay_chunks}) than P2P ({p2p_chunks})"
+        );
     }
 }

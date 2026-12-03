@@ -1429,6 +1429,9 @@ pub async fn start_in_process_connector(
     )
     .await?;
 
+    let direct_candidates = crate::web::quic_bridge::global_handle()
+        .map(|handle| crate::remote::host::advertised_transport_candidates(handle.local_quic_port))
+        .unwrap_or_default();
     handle.set_active_descriptor(Some(se_transport::TransportDescriptor {
         quic_port: parsed.1,
         quic_host: Some(parsed.0),
@@ -1436,6 +1439,7 @@ pub async fn start_in_process_connector(
         alpn: "se-wire/1".to_string(),
         mode: "relay".to_string(),
         datagrams: true,
+        candidates: direct_candidates,
     }));
     Ok(connector)
 }

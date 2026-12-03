@@ -27,6 +27,15 @@ struct RemoteLink: Identifiable, Hashable, Codable {
     var quicHost: String? = nil
     var quicSpkiSha256: String? = nil
     var quicAlpn: String? = nil
+    /// Phase 3B: link mode (`"relay"` when the base link must go through the
+    /// relay). `nil` on links saved before dual-path racing, which means
+    /// `"direct"` exactly as before.
+    var quicMode: String? = nil
+    /// Phase 3B: direct candidates (LAN/Tailnet/P2P) the host advertised.
+    /// Persisted so a relay-mode link can race its LAN candidate on the next
+    /// launch without a fresh `/remote/transport` round trip. `nil`/empty on
+    /// older links, which stay relay-only.
+    var quicCandidates: [SeWireTransportCandidate]? = nil
 
     init(id: UUID = UUID(), title: String? = nil, accessURL: URL, bearer: String? = nil, createdAt: Date = .now) {
         self.id = id
@@ -40,6 +49,11 @@ struct RemoteLink: Identifiable, Hashable, Codable {
     /// The QUIC descriptor this link can dial, or `nil` when it has none (or
     /// only a partial one). Validates the pin so a corrupt record never
     /// reaches the transport.
+    ///
+    /// Phase 3B: a relay-mode link keeps its direct candidates. They are safe
+    /// to race because every candidate dials with the SAME strict SPKI pin
+    /// (`SeQuicTransport` never relaxes it), so a hostile address injected
+    /// into `candidates` cannot MITM the direct path.
     var quicDescriptor: SeWireTransportDescriptor? {
         guard let port = quicPort, let pin = quicSpkiSha256 else { return nil }
         let descriptor = SeWireTransportDescriptor(
@@ -47,10 +61,28 @@ struct RemoteLink: Identifiable, Hashable, Codable {
             quicHost: quicHost,
             spkiSha256: pin,
             alpn: quicAlpn ?? SeWire.alpn,
-            mode: "direct",
-            datagrams: true
+            mode: quicMode ?? "direct",
+            datagrams: true,
+            candidates: acceptedDirectCandidates
         )
         return descriptor.isUsable ? descriptor : nil
+    }
+
+    /// Phase 3B acceptance rule: LAN and Tailnet (and P2P) candidates advertised
+    /// by a trusted, SPKI-pinned host are accepted even when the base link mode
+    /// is `.relay`, so the phone can race them alongside the persistent relay.
+    ///
+    /// Safety rests on two invariants, both enforced elsewhere and re-checked
+    /// here defensively:
+    ///   1. The pin is mandatory: no pin, no candidates (a relay-mode link
+    ///      without a pin would otherwise dial an unauthenticated direct path).
+    ///   2. Every candidate must be a usable direct (`lan`/`tailnet`/`p2p`)
+    ///      address; `relay` entries are the base link, not upgrade targets.
+    /// The transport itself applies the same pin on every direct connection,
+    /// so this only gates which addresses are worth racing.
+    var acceptedDirectCandidates: [SeWireTransportCandidate] {
+        guard quicSpkiSha256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else { return [] }
+        return (quicCandidates ?? []).filter { $0.kind.isDirect && $0.isUsable }
     }
 
     /// Adopt a descriptor learned from `/remote/transport` (or `/pair`).
@@ -61,6 +93,8 @@ struct RemoteLink: Identifiable, Hashable, Codable {
         quicHost = descriptor.quicHost
         quicSpkiSha256 = descriptor.normalizedPin
         quicAlpn = descriptor.alpn
+        quicMode = descriptor.mode
+        quicCandidates = descriptor.candidates.isEmpty ? nil : descriptor.candidates
     }
 
     var originHost: String {
@@ -181,7 +215,7 @@ struct RemoteLink: Identifiable, Hashable, Codable {
 
     enum CodingKeys: String, CodingKey {
         case id, title, accessURL, accessURLString, bearer, createdAt, hostId, deviceId, deviceName, scopes, isRevoked
-        case quicPort, quicHost, quicSpkiSha256, quicAlpn
+        case quicPort, quicHost, quicSpkiSha256, quicAlpn, quicMode, quicCandidates
     }
 
     init(from decoder: Decoder) throws {
@@ -209,6 +243,11 @@ struct RemoteLink: Identifiable, Hashable, Codable {
         quicHost = try container.decodeIfPresent(String.self, forKey: .quicHost)
         quicSpkiSha256 = try container.decodeIfPresent(String.self, forKey: .quicSpkiSha256)
         quicAlpn = try container.decodeIfPresent(String.self, forKey: .quicAlpn)
+        // Phase 3B: absent on links saved before dual-path racing. A malformed
+        // candidate list must never make an otherwise valid link undecodable,
+        // so it degrades to `nil` (relay-only) instead of throwing.
+        quicMode = try container.decodeIfPresent(String.self, forKey: .quicMode)
+        quicCandidates = (try? container.decodeIfPresent([SeWireTransportCandidate].self, forKey: .quicCandidates)) ?? nil
     }
 
     func encode(to encoder: Encoder) throws {
@@ -234,6 +273,8 @@ struct RemoteLink: Identifiable, Hashable, Codable {
         try container.encodeIfPresent(quicHost, forKey: .quicHost)
         try container.encodeIfPresent(quicSpkiSha256, forKey: .quicSpkiSha256)
         try container.encodeIfPresent(quicAlpn, forKey: .quicAlpn)
+        try container.encodeIfPresent(quicMode, forKey: .quicMode)
+        try container.encodeIfPresent(quicCandidates, forKey: .quicCandidates)
     }
 
     /// Deep-link schemes this build owns, read out of its own `CFBundleURLTypes`

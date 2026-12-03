@@ -169,6 +169,31 @@ impl RemoteBindMode {
     }
 }
 
+/// Direct-path candidates (LAN + Tailnet) advertised alongside the active
+/// transport mode, so a phone learns reachable direct addresses even while the
+/// host is publishing through `se-relay`.
+///
+/// `quic_port` is the host's own QUIC listener port (not the relay's): direct
+/// candidates must point at the endpoint a P2P client dials.
+pub fn advertised_transport_candidates(quic_port: u16) -> Vec<se_transport::TransportCandidate> {
+    let mut candidates = Vec::new();
+    if let Some(ip) = crate::remote::lan::discover_lan_ipv4() {
+        candidates.push(se_transport::TransportCandidate::new(
+            "lan",
+            format!("{ip}:{quic_port}"),
+            None,
+        ));
+    }
+    if let Ok(tailnet) = crate::remote::tailnet::discover_tailnet() {
+        candidates.push(se_transport::TransportCandidate::new(
+            "tailnet",
+            format!("{}:{quic_port}", tailnet.ipv4),
+            tailnet.dns_name.clone(),
+        ));
+    }
+    candidates
+}
+
 /// Status of the desktop-hosted web server, returned to the frontend.
 ///
 /// Field shape is preserved verbatim from the legacy PTY server so the renderer's
