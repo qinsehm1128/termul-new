@@ -165,10 +165,13 @@ struct PluginWireRequest {
 struct ConnectionOwner {
     host: Arc<PluginHost>,
     id: String,
+    active: std::sync::atomic::AtomicBool,
 }
 impl Drop for ConnectionOwner {
     fn drop(&mut self) {
-        self.host.detach_host_context(&self.id);
+        if self.active.load(std::sync::atomic::Ordering::Acquire) {
+            self.host.detach_host_context(&self.id);
+        }
     }
 }
 struct AbortReader(tokio::task::JoinHandle<()>);
@@ -470,6 +473,7 @@ async fn serve_connection_with_events(
     let owner = Arc::new(ConnectionOwner {
         host: host.clone(),
         id: uuid::Uuid::new_v4().to_string(),
+        active: std::sync::atomic::AtomicBool::new(false),
     });
     let hello: CoreHello =
         tokio::time::timeout(Duration::from_secs(5), read_json_frame(&mut stream))
@@ -502,6 +506,7 @@ async fn serve_connection_with_events(
                 let request = match request {
                     Some(Ok(r)) => {
                         handled_any = true;
+                        owner.active.store(true, std::sync::atomic::Ordering::Release);
                         r
                     }
                     Some(Err(CoreError::Io(_))) if !handled_any => break Ok(()),

@@ -2003,4 +2003,27 @@ mod tests {
             .await
             .is_err());
     }
+
+    #[test]
+    fn clear_update_directive_clears_only_target_role() {
+        let _lock = lock_update_policy();
+        let _clear = ClearUpdatePolicy;
+        configure_update_policy(Some(&serde_json::json!({
+            "metadataState": "declared",
+            "components": {
+                "acpCore": { "action": "defer-if-active", "buildId": "acp-next" },
+                "terminalCore": { "action": "defer-if-active", "buildId": "term-next" },
+                "pluginCore": { "action": "defer-if-active", "buildId": "plugin-next" }
+            }
+        })));
+        assert!(update_reconciliation_pending(CoreRole::AcpCore));
+        assert!(update_reconciliation_pending(CoreRole::TerminalCore));
+        assert!(update_reconciliation_pending(CoreRole::PluginCore));
+
+        clear_update_directive(CoreRole::PluginCore);
+        clear_update_directive(CoreRole::AcpCore);
+        assert!(!update_reconciliation_pending(CoreRole::PluginCore));
+        assert!(!update_reconciliation_pending(CoreRole::AcpCore));
+        assert!(update_reconciliation_pending(CoreRole::TerminalCore));
+    }
 }
