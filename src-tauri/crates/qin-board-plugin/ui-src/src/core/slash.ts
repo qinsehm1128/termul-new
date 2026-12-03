@@ -470,9 +470,14 @@ export function extractMessageBlocks(role: string, rawText: string): DraftBlock[
     const pushSegments = (chunk: string) => {
       const segments = chunk.trim().split(INJECTED_SPLIT_RE)
       for (const seg of segments) {
-        const clean = seg.trim().replace(USER_TS_PREFIX, '').trim()
+        const trimmedSeg = seg.trim()
+        const tsMatch = /^\[(\d{4}-\d{2}-\d{2}T[\d:.+\-Z]+)\]/.exec(trimmedSeg)
+        const ts = tsMatch ? tsMatch[1] : null
+        const clean = trimmedSeg.replace(USER_TS_PREFIX, '').trim()
         if (!clean) continue
-        out.push(parsePeerOrTeammate(clean) || { kind: 'user', text: clean, pending: false })
+        const blk = parsePeerOrTeammate(clean) || { kind: 'user', text: clean, pending: false }
+        if (ts) (blk as any).timestamp = ts
+        out.push(blk)
       }
     }
     const reqOpen = '<requirement-evidence>'

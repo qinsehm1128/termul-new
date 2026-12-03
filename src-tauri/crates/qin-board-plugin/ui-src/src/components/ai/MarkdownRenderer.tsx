@@ -2,6 +2,7 @@ import { Check, Copy } from 'lucide-react'
 import React, { createContext, memo, useCallback, useContext, useMemo, useState } from 'react'
 import { type Components, Streamdown } from 'streamdown'
 import { parseFileRef } from '@qb/core/files'
+import { highlightReactNode } from './HighlightText'
 
 /** Opens a workspace file preview; provided by the chat view, absent elsewhere. */
 export const FileLinkContext = createContext<((path: string, line: number | null) => void) | null>(null)
@@ -98,16 +99,60 @@ const STREAMDOWN_COMPONENTS: Components = {
   )
 }
 
+function buildHighlightedComponents(query: string, active?: boolean): Components {
+  const wrap =
+    <K extends keyof React.JSX.IntrinsicElements>(Tag: K) =>
+    ({ children, node: _node, ...props }: any) => {
+      const El = Tag as any
+      return <El {...props}>{highlightReactNode(children, query, active)}</El>
+    }
+  return {
+    pre: ({ children }) => <CodeBlock>{highlightReactNode(children, query, active)}</CodeBlock>,
+    inlineCode: (({ children, ...props }: any) => (
+      <InlineCode {...props}>{highlightReactNode(children, query, active)}</InlineCode>
+    )) as Components['inlineCode'],
+    a: ({ href, children, node: _node, ...props }: any) => (
+      <a href={href} target="_blank" rel="noreferrer noopener" {...props}>
+        {highlightReactNode(children, query, active)}
+      </a>
+    ),
+    p: wrap('p'),
+    li: wrap('li'),
+    td: wrap('td'),
+    th: wrap('th'),
+    blockquote: wrap('blockquote'),
+    h1: wrap('h1'),
+    h2: wrap('h2'),
+    h3: wrap('h3'),
+    h4: wrap('h4'),
+    h5: wrap('h5'),
+    h6: wrap('h6'),
+    strong: wrap('strong'),
+    em: wrap('em'),
+    del: wrap('del')
+  }
+}
+
 export const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
-  streaming
+  streaming,
+  highlightQuery,
+  activeHighlight
 }: {
   content: string
   streaming?: boolean
+  highlightQuery?: string
+  activeHighlight?: boolean
 }) {
+  const trimmedQuery = !streaming && highlightQuery ? highlightQuery.trim() : ''
+  const components = useMemo(
+    () => (trimmedQuery ? buildHighlightedComponents(trimmedQuery, activeHighlight) : STREAMDOWN_COMPONENTS),
+    [trimmedQuery, activeHighlight]
+  )
+
   return (
     <div className="qb-markdown">
-      <Streamdown isAnimating={!!streaming} components={STREAMDOWN_COMPONENTS}>
+      <Streamdown isAnimating={!!streaming} components={components}>
         {content}
       </Streamdown>
       {streaming ? (

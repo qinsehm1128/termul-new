@@ -1,4 +1,6 @@
 import {
+  ArrowUpDown,
+  Bookmark,
   Check,
   CheckCircle2,
   ChevronRight,
@@ -12,15 +14,23 @@ import {
   GitBranch,
   GitCompare,
   ListTodo,
+  ListTree,
   Loader2,
   Lock,
   MessageSquarePlus,
+  Paperclip,
   RefreshCw,
   Search,
   X,
   XCircle
 } from 'lucide-react'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  filterSendNodes,
+  formatMsgTime,
+  type ResolvedBookmark,
+  type SendNode
+} from '@qb/core/chat-nav'
 import {
   type DirEntry,
   type FilePreview,
@@ -31,11 +41,11 @@ import {
   type SearchHit,
   formatBytes
 } from '@qb/core/files'
-import type { TodoItem } from '@qb/core/types'
+import type { PanelTab, TodoItem } from '@qb/core/types'
 import { cn, errorMessage } from '@qb/core/utils'
 import { MarkdownRenderer } from './ai/MarkdownRenderer'
 
-export type PanelTab = 'todo' | 'files' | 'changes'
+export type { PanelTab }
 
 export interface PreviewTarget {
   path: string
@@ -383,6 +393,208 @@ function ChangesTab({
   )
 }
 
+const ROLE_BADGE: Record<string, { label: string; className: string }> = {
+  user: { label: '用户', className: 'bg-primary/15 text-primary' },
+  assistant: { label: '助手', className: 'bg-secondary text-foreground' },
+  data: { label: '卡片', className: 'bg-secondary/80 text-muted-foreground' },
+  activity: { label: '工具', className: 'bg-secondary/80 text-muted-foreground' },
+  notice: { label: '通知', className: 'bg-secondary/80 text-muted-foreground' }
+}
+
+function OutlineTab({
+  nodes,
+  activeMsgKey,
+  onJump
+}: {
+  nodes: SendNode[]
+  activeMsgKey: string | null
+  onJump: (msgKey: string) => void
+}) {
+  const [filter, setFilter] = useState('')
+  const [onlyMarked, setOnlyMarked] = useState(false)
+  const [newestFirst, setNewestFirst] = useState(false)
+
+  const list = useMemo(() => {
+    const filtered = filterSendNodes(nodes, filter, onlyMarked)
+    return newestFirst ? filtered.slice().reverse() : filtered
+  }, [nodes, filter, onlyMarked, newestFirst])
+
+  if (!nodes.length) {
+    return <div className="py-10 text-center text-[12px] text-muted-foreground">暂无发送节点</div>
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex shrink-0 items-center gap-1.5 border-b border-border/40 px-2.5 py-2">
+        <div className="relative min-w-0 flex-1">
+          <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <input
+            type="search"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="筛选节点"
+            aria-label="筛选发送节点"
+            className="h-7 w-full rounded-lg border border-border/70 bg-background/60 pl-7 pr-2 text-[12px] outline-none placeholder:text-muted-foreground focus:border-primary/60"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={() => setOnlyMarked((v) => !v)}
+          className={cn(
+            'inline-flex size-7 shrink-0 items-center justify-center rounded-lg border text-muted-foreground transition-colors',
+            onlyMarked
+              ? 'border-primary/45 bg-primary/12 text-primary'
+              : 'border-border/60 bg-background/50 hover:text-foreground'
+          )}
+          title={onlyMarked ? '显示全部节点' : '仅看已标记节点'}
+          aria-label={onlyMarked ? '显示全部节点' : '仅看已标记节点'}
+          aria-pressed={onlyMarked}
+        >
+          <Bookmark className={cn('size-3.5', onlyMarked && 'fill-current')} />
+        </button>
+        <button
+          type="button"
+          onClick={() => setNewestFirst((v) => !v)}
+          className={cn(
+            'inline-flex size-7 shrink-0 items-center justify-center rounded-lg border text-muted-foreground transition-colors',
+            newestFirst
+              ? 'border-primary/45 bg-primary/12 text-primary'
+              : 'border-border/60 bg-background/50 hover:text-foreground'
+          )}
+          title={newestFirst ? '当前：最新在前（点击切换）' : '当前：按顺序（点击切换倒序）'}
+          aria-label="切换排序方向"
+          aria-pressed={newestFirst}
+        >
+          <ArrowUpDown className="size-3.5" />
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+        {list.length === 0 ? (
+          <div className="py-8 text-center text-[12px] text-muted-foreground">无匹配节点</div>
+        ) : (
+          <ol className="space-y-1">
+            {list.map((node) => {
+              const time = formatMsgTime(node.timestamp)
+              const active = activeMsgKey === node.msgKey
+              return (
+                <li key={node.msgKey}>
+                  <button
+                    type="button"
+                    onClick={() => onJump(node.msgKey)}
+                    className={cn(
+                      'flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors',
+                      active
+                        ? 'border-primary/50 bg-primary/10'
+                        : 'border-transparent bg-background/35 hover:border-border/60 hover:bg-secondary/55'
+                    )}
+                    title={node.preview}
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground">
+                        #{node.ordinal}
+                      </span>
+                      {node.soft ? (
+                        <span className="shrink-0 rounded bg-primary/12 px-1 py-0.5 text-[10px] text-primary">
+                          插队
+                        </span>
+                      ) : null}
+                      {node.hasAttachments ? (
+                        <Paperclip className="size-3 shrink-0 text-muted-foreground" aria-label="含附件" />
+                      ) : null}
+                      <span className="flex-1" />
+                      {node.bookmarked ? (
+                        <Bookmark className="size-3 shrink-0 fill-current text-primary" aria-label="已标记" />
+                      ) : null}
+                      {time ? <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{time}</span> : null}
+                    </div>
+                    <div className="line-clamp-2 text-[12px] leading-snug text-foreground/95 break-words">
+                      {node.preview}
+                    </div>
+                  </button>
+                </li>
+              )
+            })}
+          </ol>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function BookmarksTab({
+  bookmarks,
+  activeMsgKey,
+  onJump,
+  onRemove
+}: {
+  bookmarks: ResolvedBookmark[]
+  activeMsgKey: string | null
+  onJump: (msgKey: string) => void
+  onRemove: (msgKey: string) => void
+}) {
+  if (!bookmarks.length) {
+    return <div className="py-10 text-center text-[12px] text-muted-foreground">暂无标记消息</div>
+  }
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+      <ol className="space-y-1">
+        {bookmarks.map((bm) => {
+          const badge = ROLE_BADGE[bm.role] || ROLE_BADGE.assistant
+          const time = formatMsgTime(bm.timestamp || bm.bookmarkedAt)
+          const active = activeMsgKey === bm.msgKey
+          return (
+            <li
+              key={bm.msgKey}
+              className={cn(
+                'group/bm flex items-start gap-1 rounded-lg border transition-colors',
+                active
+                  ? 'border-primary/50 bg-primary/10'
+                  : 'border-transparent bg-background/35 hover:border-border/60 hover:bg-secondary/55'
+              )}
+            >
+              <button
+                type="button"
+                disabled={!bm.present}
+                onClick={() => onJump(bm.msgKey)}
+                className={cn(
+                  'flex min-w-0 flex-1 flex-col gap-1 px-2.5 py-2 text-left',
+                  !bm.present && 'cursor-not-allowed opacity-55'
+                )}
+                title={bm.present ? bm.preview : '该消息已不在当前会话历史中'}
+              >
+                <div className="flex items-center gap-1.5">
+                  <span className={cn('shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium', badge.className)}>
+                    {bm.label || badge.label}
+                  </span>
+                  {!bm.present ? (
+                    <span className="shrink-0 rounded bg-secondary px-1 py-0.5 text-[10px] text-muted-foreground">
+                      已移除
+                    </span>
+                  ) : null}
+                  <span className="flex-1" />
+                  {time ? <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{time}</span> : null}
+                </div>
+                <div className="line-clamp-2 text-[12px] leading-snug text-foreground/95 break-words">
+                  {bm.preview || '（无摘要）'}
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => onRemove(bm.msgKey)}
+                className="mt-1.5 mr-1 inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-70 transition-opacity hover:bg-secondary hover:text-foreground sm:opacity-0 sm:group-hover/bm:opacity-100 focus-visible:opacity-100"
+                title="取消标记"
+                aria-label="取消标记"
+              >
+                <X className="size-3.5" />
+              </button>
+            </li>
+          )
+        })}
+      </ol>
+    </div>
+  )
+}
+
 export function SidePanel({
   tab,
   width,
@@ -391,11 +603,16 @@ export function SidePanel({
   todos,
   todoError,
   activeTodoCount,
+  sendNodes,
+  bookmarks,
+  activeMsgKey,
   refreshKey,
   onTab,
   onResize,
   onClose,
-  onOpen
+  onOpen,
+  onJumpToMessage,
+  onRemoveBookmark
 }: {
   tab: PanelTab
   width: number
@@ -404,11 +621,16 @@ export function SidePanel({
   todos: TodoItem[] | null
   todoError: string | null
   activeTodoCount: number
+  sendNodes: SendNode[]
+  bookmarks: ResolvedBookmark[]
+  activeMsgKey: string | null
   refreshKey: number
   onTab: (tab: PanelTab) => void
   onResize: (width: number, done: boolean) => void
   onClose: () => void
   onOpen: (target: PreviewTarget) => void
+  onJumpToMessage: (msgKey: string) => void
+  onRemoveBookmark: (msgKey: string) => void
 }) {
   const [localRefresh, setLocalRefresh] = useState(0)
   const key = refreshKey + localRefresh
@@ -434,6 +656,8 @@ export function SidePanel({
   }
 
   const tabs: Array<{ id: PanelTab; label: string; icon: React.ReactNode; badge?: number }> = [
+    { id: 'outline', label: '大纲', icon: <ListTree className="size-3.5" />, badge: sendNodes.length },
+    { id: 'bookmarks', label: '标记', icon: <Bookmark className="size-3.5" />, badge: bookmarks.length },
     { id: 'todo', label: 'Todo', icon: <ListTodo className="size-3.5" />, badge: activeTodoCount },
     { id: 'files', label: '文件', icon: <FolderTree className="size-3.5" /> },
     { id: 'changes', label: '变更', icon: <GitCompare className="size-3.5" /> }
@@ -461,7 +685,7 @@ export function SidePanel({
       </div>
 
       <div className="flex shrink-0 items-center gap-1 border-b border-border/50 px-2 py-1.5">
-        <div className="flex min-w-0 flex-1 items-center gap-0.5" role="tablist">
+        <div className="qb-no-scrollbar flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto" role="tablist">
           {tabs.map((t) => (
             <button
               key={t.id}
@@ -470,7 +694,7 @@ export function SidePanel({
               aria-selected={tab === t.id}
               onClick={() => onTab(t.id)}
               className={cn(
-                'inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] transition-colors',
+                'inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11.5px] transition-colors',
                 tab === t.id ? 'bg-secondary font-medium text-foreground' : 'text-muted-foreground hover:text-foreground'
               )}
             >
@@ -482,11 +706,11 @@ export function SidePanel({
             </button>
           ))}
         </div>
-        {tab !== 'todo' ? (
+        {tab === 'files' || tab === 'changes' ? (
           <button
             type="button"
             onClick={() => setLocalRefresh((n) => n + 1)}
-            className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
+            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
             title="刷新"
             aria-label="刷新"
           >
@@ -496,7 +720,7 @@ export function SidePanel({
         <button
           type="button"
           onClick={onClose}
-          className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
+          className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
           title="收起侧栏"
           aria-label="收起侧栏"
         >
@@ -505,7 +729,16 @@ export function SidePanel({
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-        {tab === 'todo' ? (
+        {tab === 'outline' ? (
+          <OutlineTab nodes={sendNodes} activeMsgKey={activeMsgKey} onJump={onJumpToMessage} />
+        ) : tab === 'bookmarks' ? (
+          <BookmarksTab
+            bookmarks={bookmarks}
+            activeMsgKey={activeMsgKey}
+            onJump={onJumpToMessage}
+            onRemove={onRemoveBookmark}
+          />
+        ) : tab === 'todo' ? (
           <TodoTab todos={todos} error={todoError} />
         ) : !root || !api ? (
           <div className="py-10 text-center text-[12px] text-muted-foreground">会话没有工作目录</div>

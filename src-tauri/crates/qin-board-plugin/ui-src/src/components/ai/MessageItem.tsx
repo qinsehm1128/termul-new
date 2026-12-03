@@ -1,6 +1,7 @@
 import * as Collapsible from '@radix-ui/react-collapsible'
 import {
   Activity,
+  Bookmark,
   Bot,
   Check,
   ChevronRight,
@@ -16,10 +17,12 @@ import {
   X,
   Zap
 } from 'lucide-react'
-import React, { memo, useCallback, useState } from 'react'
+import React, { memo, useCallback, useEffect, useState } from 'react'
 import { prettyMaybeJson } from '@qb/core/chat-model'
+import { formatMsgTime } from '@qb/core/chat-nav'
 import type { ChatItem } from '@qb/core/types'
 import { cn } from '@qb/core/utils'
+import { HighlightText } from './HighlightText'
 import { MarkdownRenderer } from './MarkdownRenderer'
 
 function CopyButton({ text }: { text: string }) {
@@ -46,79 +49,176 @@ function CopyButton({ text }: { text: string }) {
   )
 }
 
-function FoldDataCard({ item }: { item: Extract<ChatItem, { kind: 'data' }> }) {
+function BookmarkButton({
+  bookmarked,
+  onClick,
+  compact
+}: {
+  bookmarked?: boolean
+  onClick: () => void
+  compact?: boolean
+}) {
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation()
+        onClick()
+      }}
+      className={cn(
+        'inline-flex items-center gap-1 rounded-md transition-opacity',
+        compact ? 'p-1' : 'px-1.5 py-1 text-[11px]',
+        bookmarked
+          ? 'text-primary opacity-100 hover:bg-primary/12'
+          : 'text-muted-foreground opacity-80 hover:bg-secondary hover:text-foreground sm:opacity-0 sm:group-hover/msg:opacity-100 focus-visible:opacity-100'
+      )}
+      title={bookmarked ? '取消标记' : '标记此消息'}
+      aria-label={bookmarked ? '取消标记' : '标记此消息'}
+      aria-pressed={!!bookmarked}
+    >
+      <Bookmark className={cn('size-3.5', bookmarked && 'fill-current')} />
+      {!compact ? <span>{bookmarked ? '已标记' : '标记'}</span> : null}
+    </button>
+  )
+}
+
+function FoldDataCard({
+  item,
+  msgKey,
+  bookmarked,
+  highlighted,
+  searchQuery,
+  activeSearchHit,
+  onToggleBookmark
+}: {
+  item: Extract<ChatItem, { kind: 'data' }>
+  msgKey?: string
+  bookmarked?: boolean
+  highlighted?: boolean
+  searchQuery?: string
+  activeSearchHit?: boolean
+  onToggleBookmark?: () => void
+}) {
   const [open, setOpen] = useState(item.open)
+
+  useEffect(() => {
+    if (activeSearchHit) setOpen(true)
+  }, [activeSearchHit])
+
   const Icon =
     item.subtype === 'proactive'
       ? Sparkles
       : item.subtype === 'workspace'
-      ? Radio
-      : item.subtype === 'teammate'
-        ? Bot
-        : item.subtype === 'background'
-          ? Activity
-          : item.subtype === 'loop'
-            ? Clock
-            : item.subtype === 'permission'
-              ? ShieldAlert
-              : FileCode2
+        ? Radio
+        : item.subtype === 'teammate'
+          ? Bot
+          : item.subtype === 'background'
+            ? Activity
+            : item.subtype === 'loop'
+              ? Clock
+              : item.subtype === 'permission'
+                ? ShieldAlert
+                : FileCode2
 
   return (
-    <Collapsible.Root
-      open={open}
-      onOpenChange={setOpen}
-      className="my-1 overflow-hidden rounded-xl border border-border/60 bg-card/55"
-    >
-      <Collapsible.Trigger asChild>
-        <button
-          type="button"
-          className="flex w-full items-center gap-2 px-3 py-2 text-left text-[12px] transition-colors hover:bg-secondary/35"
-        >
-          <ChevronRight className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform', open && 'rotate-90')} />
-          <Icon className="size-3.5 shrink-0 text-primary/80" />
-          <span className="shrink-0 font-medium text-foreground">{item.label}</span>
-          {item.summary ? (
-            <span className="min-w-0 flex-1 truncate text-muted-foreground">{item.summary}</span>
-          ) : (
-            <span className="flex-1" />
-          )}
-          {item.badge ? (
-            <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[10.5px] text-muted-foreground">
-              {item.badge}
-            </span>
+    <div data-msg-key={msgKey} className={cn('group/msg scroll-mt-16', highlighted && 'qb-msg-highlight')}>
+      <Collapsible.Root
+        open={open}
+        onOpenChange={setOpen}
+        className={cn(
+          'my-1 overflow-hidden rounded-xl border border-border/60 bg-card/55',
+          bookmarked && 'border-primary/45'
+        )}
+      >
+        <div className="flex items-center">
+          <Collapsible.Trigger asChild>
+            <button
+              type="button"
+              className="flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left text-[12px] transition-colors hover:bg-secondary/35"
+            >
+              <ChevronRight
+                className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform', open && 'rotate-90')}
+              />
+              <Icon className="size-3.5 shrink-0 text-primary/80" />
+              <span className="shrink-0 font-medium text-foreground">
+                <HighlightText text={item.label} query={searchQuery} active={activeSearchHit} />
+              </span>
+              {item.summary ? (
+                <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                  <HighlightText text={item.summary} query={searchQuery} active={activeSearchHit} />
+                </span>
+              ) : (
+                <span className="flex-1" />
+              )}
+              {item.badge ? (
+                <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[10.5px] text-muted-foreground">
+                  {item.badge}
+                </span>
+              ) : null}
+            </button>
+          </Collapsible.Trigger>
+          {onToggleBookmark ? (
+            <div className="pr-1.5">
+              <BookmarkButton bookmarked={bookmarked} onClick={onToggleBookmark} compact />
+            </div>
           ) : null}
-        </button>
-      </Collapsible.Trigger>
-      <Collapsible.Content className="space-y-1.5 border-t border-border/50 px-3 py-2">
-        {item.meta ? <div className="text-[11px] text-muted-foreground">{item.meta}</div> : null}
-        <pre className="max-h-72 overflow-auto rounded-md border border-border/50 bg-background/70 p-2.5 text-[11.5px] leading-relaxed whitespace-pre-wrap break-words">
-          {prettyMaybeJson(item.detail)}
-        </pre>
-      </Collapsible.Content>
-    </Collapsible.Root>
+        </div>
+        <Collapsible.Content className="space-y-1.5 border-t border-border/50 px-3 py-2">
+          {item.meta ? (
+            <div className="text-[11px] text-muted-foreground">
+              <HighlightText text={item.meta} query={searchQuery} active={activeSearchHit} />
+            </div>
+          ) : null}
+          <pre className="max-h-72 overflow-auto rounded-md border border-border/50 bg-background/70 p-2.5 text-[11.5px] leading-relaxed whitespace-pre-wrap break-words">
+            <HighlightText text={prettyMaybeJson(item.detail)} query={searchQuery} active={activeSearchHit} />
+          </pre>
+        </Collapsible.Content>
+      </Collapsible.Root>
+    </div>
   )
 }
 
 export const MessageItem = memo(function MessageItem({
   item,
+  msgKey,
   busy,
+  bookmarked,
+  highlighted,
+  searchQuery,
+  activeSearchHit,
+  onToggleBookmark,
   onRewind,
   onCancelSoft
 }: {
   item: ChatItem
+  msgKey?: string
   busy?: boolean
+  bookmarked?: boolean
+  highlighted?: boolean
+  searchQuery?: string
+  activeSearchHit?: boolean
+  onToggleBookmark?: () => void
   onRewind?: (historyIndex: number, text: string) => void
   onCancelSoft?: () => void
 }) {
   if (item.kind === 'user') {
     const canRewind = !busy && !item.pending && typeof item.historyIndex === 'number' && item.historyIndex >= 1 && !!onRewind
+    const timeText = formatMsgTime(item.timestamp)
     return (
-      <div className={cn('group/msg flex flex-col items-end gap-1', item.pending && 'opacity-75')}>
+      <div
+        data-msg-key={msgKey}
+        className={cn(
+          'group/msg flex scroll-mt-16 flex-col items-end gap-1 p-0.5',
+          item.pending && 'opacity-75',
+          highlighted && 'qb-msg-highlight'
+        )}
+      >
         <div
           className={cn(
             'max-w-[85%] rounded-2xl rounded-br-sm border border-border/70 bg-secondary/75 px-3.5 py-2.5 text-[13.5px] leading-relaxed text-foreground whitespace-pre-wrap break-words',
             item.soft && !item.urgent && 'border-primary/40 bg-primary/10',
-            item.urgent && 'border-[color-mix(in_srgb,var(--qb-wait)_55%,transparent)] bg-[color-mix(in_srgb,var(--qb-wait)_12%,transparent)]'
+            item.urgent && 'border-[color-mix(in_srgb,var(--qb-wait)_55%,transparent)] bg-[color-mix(in_srgb,var(--qb-wait)_12%,transparent)]',
+            bookmarked && 'border-primary/55'
           )}
         >
           {item.images && item.images.length > 0 ? (
@@ -141,14 +241,19 @@ export const MessageItem = memo(function MessageItem({
                   className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/60 px-2 py-0.5 text-[11px] text-muted-foreground"
                 >
                   <FileText className="size-3 shrink-0" />
-                  <span className="max-w-[160px] truncate">{f.name}</span>
+                  <span className="max-w-[160px] truncate">
+                    <HighlightText text={f.name} query={searchQuery} active={activeSearchHit} />
+                  </span>
                 </span>
               ))}
             </div>
           ) : null}
-          {item.text}
+          <HighlightText text={item.text} query={searchQuery} active={activeSearchHit} />
         </div>
         <div className="flex items-center gap-1.5 pr-1">
+          {timeText ? (
+            <span className="font-mono text-[10.5px] text-muted-foreground/70">{timeText}</span>
+          ) : null}
           {item.soft ? (
             <span
               className={cn(
@@ -171,6 +276,9 @@ export const MessageItem = memo(function MessageItem({
               <span>撤回插队</span>
             </button>
           ) : null}
+          {!item.pending && onToggleBookmark ? (
+            <BookmarkButton bookmarked={bookmarked} onClick={onToggleBookmark} />
+          ) : null}
           {canRewind ? (
             <button
               type="button"
@@ -191,7 +299,14 @@ export const MessageItem = memo(function MessageItem({
 
   if (item.kind === 'assistant') {
     return (
-      <div className="group/msg flex flex-col gap-1">
+      <div
+        data-msg-key={msgKey}
+        className={cn(
+          'group/msg flex scroll-mt-16 flex-col gap-1 rounded-xl p-0.5',
+          bookmarked && 'border-l-2 border-primary/60 pl-2.5',
+          highlighted && 'qb-msg-highlight'
+        )}
+      >
         <div className="min-w-0 px-0.5">
           {item.images && item.images.length > 0 ? (
             <div className="mb-2 flex flex-wrap gap-2">
@@ -205,11 +320,19 @@ export const MessageItem = memo(function MessageItem({
               ))}
             </div>
           ) : null}
-          {item.text ? <MarkdownRenderer content={item.text} streaming={item.streaming} /> : null}
+          {item.text ? (
+            <MarkdownRenderer
+              content={item.text}
+              streaming={item.streaming}
+              highlightQuery={searchQuery}
+              activeHighlight={activeSearchHit}
+            />
+          ) : null}
         </div>
-        {!item.streaming && item.text ? (
+        {!item.streaming && (item.text || item.images?.length) ? (
           <div className="flex items-center gap-1 pt-0.5">
-            <CopyButton text={item.text} />
+            {onToggleBookmark ? <BookmarkButton bookmarked={bookmarked} onClick={onToggleBookmark} /> : null}
+            {item.text ? <CopyButton text={item.text} /> : null}
           </div>
         ) : null}
       </div>
@@ -217,25 +340,42 @@ export const MessageItem = memo(function MessageItem({
   }
 
   if (item.kind === 'data') {
-    return <FoldDataCard item={item} />
+    return (
+      <FoldDataCard
+        item={item}
+        msgKey={msgKey}
+        bookmarked={bookmarked}
+        highlighted={highlighted}
+        searchQuery={searchQuery}
+        activeSearchHit={activeSearchHit}
+        onToggleBookmark={onToggleBookmark}
+      />
+    )
   }
 
   if (item.kind === 'notice') {
     return (
-      <div className="flex justify-center py-1">
+      <div
+        data-msg-key={msgKey}
+        className={cn('group/msg flex scroll-mt-16 items-center justify-center gap-1 py-1', highlighted && 'qb-msg-highlight')}
+      >
         <div
           className={cn(
             'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px]',
             item.tone === 'error'
               ? 'border-destructive/40 bg-destructive/10 text-destructive'
               : item.tone === 'info'
-                ? 'border-primary/35 bg-primary/10 text-foreground'
-                : 'border-border/60 bg-secondary/40 text-muted-foreground'
+                ? 'border-border/70 bg-card text-muted-foreground'
+                : 'border-border/50 bg-secondary/45 text-muted-foreground',
+            bookmarked && 'border-primary/50'
           )}
         >
-          <Info className="size-3 shrink-0" />
-          <span>{item.text}</span>
+          <Info className="size-3.5 shrink-0" />
+          <span className="break-words">
+            <HighlightText text={item.text} query={searchQuery} active={activeSearchHit} />
+          </span>
         </div>
+        {onToggleBookmark ? <BookmarkButton bookmarked={bookmarked} onClick={onToggleBookmark} compact /> : null}
       </div>
     )
   }

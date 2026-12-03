@@ -10,7 +10,9 @@ import {
   projectDir,
   shouldKeepHeadlessOnDetach
 } from '@qb/core/board-model'
+import { createBookmarksPersistence, type BookmarksPersistence } from '@qb/core/bookmarks-store'
 import { createChatModel, type ChatModel, type ChatState } from '@qb/core/chat-model'
+import { removeSessionBookmark, toggleSessionBookmark } from '@qb/core/chat-nav'
 import { createFilesApi, type FilesApi } from '@qb/core/files'
 import { createRefresher, type Refresher } from '@qb/core/refresh'
 import { createTransport, type Transport } from '@qb/core/transport'
@@ -19,10 +21,13 @@ import type {
   BoardPrefs,
   BoardReply,
   BoardSession,
+  BookmarksBySession,
   ChatImageRef,
   CommanderConfig,
   ConnectionState,
+  MessageBookmark,
   ModelRouteInfo,
+  PanelTab,
   PermissionMode,
   SendPayload,
   SlashCatalogItem,
@@ -108,6 +113,9 @@ export function App() {
   const [filesApi, setFilesApi] = useState<FilesApi | null>(null)
   // Bumped after every finished turn so the file tree and git changes refresh.
   const [fsRev, setFsRev] = useState(0)
+  const [bookmarksBySession, setBookmarksBySession] = useState<BookmarksBySession>({})
+  const bookmarksRef = useRef<BookmarksBySession>({})
+  const bookmarksStoreRef = useRef<BookmarksPersistence | null>(null)
   const draftSeqRef = useRef(0)
 
   // Mutable refs for async callbacks
@@ -704,7 +712,13 @@ export function App() {
             todoOpen: typeof v.todoOpen === 'boolean' ? v.todoOpen : !isMobileViewport(),
             commander: normalizeCommanderConfig(v.commander),
             commanderId: typeof v.commanderId === 'string' && v.commanderId ? v.commanderId : null,
-            panelTab: v.panelTab === 'files' || v.panelTab === 'changes' ? v.panelTab : 'todo',
+            panelTab:
+              v.panelTab === 'outline' ||
+              v.panelTab === 'bookmarks' ||
+              v.panelTab === 'files' ||
+              v.panelTab === 'changes'
+                ? (v.panelTab as PanelTab)
+                : 'todo',
             panelWidth: clampPanelWidth(v.panelWidth),
             chatWidth: v.chatWidth === 'wide' || v.chatWidth === 'full' ? v.chatWidth : 'normal'
           }
@@ -755,8 +769,12 @@ export function App() {
         })
       )
 
-      await loadPrefs()
+      const bmStore = createBookmarksPersistence(se, makeRequestId)
+      bookmarksStoreRef.current = bmStore
+      const [loadedBookmarks] = await Promise.all([bmStore.load(), loadPrefs()])
       if (disposedRef.current) return
+      bookmarksRef.current = loadedBookmarks
+      setBookmarksBySession(loadedBookmarks)
       await readProject()
       if (disposedRef.current) return
       void transport.start()
@@ -814,6 +832,47 @@ export function App() {
   const appendDraft = useCallback((text: string) => {
     draftSeqRef.current += 1
     setComposerDraft({ seq: draftSeqRef.current, text, append: true })
+  }, [])
+
+  const handleToggleBookmark = useCallback(
+    (bookmark: MessageBookmark) => {
+      const sid = activeSessionRef.current?.session_id
+      if (!sid) return
+      const { next, added } = toggleSessionBookmark(bookmarksRef.current, sid, bookmark)
+      bookmarksRef.current = next
+      setBookmarksBySession(next)
+      notify(added ? '已标记消息' : '已取消标记')
+      const store = bookmarksStoreRef.current
+      if (store) {
+        void store.save(next, sid).then((persisted) => {
+          if (disposedRef.current) return
+          if (persisted !== next) {
+            bookmarksRef.current = persisted
+            setBookmarksBySession(persisted)
+          }
+        })
+      }
+    },
+    [notify]
+  )
+
+  const handleRemoveBookmark = useCallback((msgKey: string) => {
+    const sid = activeSessionRef.current?.session_id
+    if (!sid) return
+    const next = removeSessionBookmark(bookmarksRef.current, sid, msgKey)
+    if (next === bookmarksRef.current) return
+    bookmarksRef.current = next
+    setBookmarksBySession(next)
+    const store = bookmarksStoreRef.current
+    if (store) {
+      void store.save(next, sid).then((persisted) => {
+        if (disposedRef.current) return
+        if (persisted !== next) {
+          bookmarksRef.current = persisted
+          setBookmarksBySession(persisted)
+        }
+      })
+    }
   }, [])
 
   const handleSend = useCallback(
@@ -1304,6 +1363,9 @@ export function App() {
           chatWidth={prefs.chatWidth}
           filesApi={filesApi}
           fsRev={fsRev}
+          bookmarks={bookmarksBySession[activeSession.session_id] || []}
+          onToggleBookmark={handleToggleBookmark}
+          onRemoveBookmark={handleRemoveBookmark}
           parentSession={parentSession}
           onToggleTodo={() => savePrefs({ ...prefs, todoOpen: !prefs.todoOpen })}
           onPanelTab={(panelTab) => savePrefs({ ...prefsRef.current, panelTab, todoOpen: true })}

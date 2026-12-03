@@ -225,3 +225,42 @@ textarea::-webkit-resizer {
   line-height: 1.55;
   background: color-mix(in srgb, var(--qb-page) 82%, var(--qb-surface));
 }
+
+.qb-search-hit {
+  background: color-mix(in srgb, var(--qb-wait) 34%, transparent);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.qb-search-hit-active {
+  background: color-mix(in srgb, var(--qb-wait) 62%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--qb-wait) 80%, transparent);
+}
+
+@keyframes qb-msg-flash {
+  0% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--qb-accent) 85%, transparent);
+    background-color: color-mix(in srgb, var(--qb-accent) 16%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--qb-accent) 45%, transparent);
+    background-color: color-mix(in srgb, var(--qb-accent) 7%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    background-color: transparent;
+  }
+}
+
+.qb-msg-highlight {
+  border-radius: 14px;
+  animation: qb-msg-flash 2.1s ease-out;
+}
+
+.qb-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.qb-no-scrollbar {
+  scrollbar-width: none;
+}

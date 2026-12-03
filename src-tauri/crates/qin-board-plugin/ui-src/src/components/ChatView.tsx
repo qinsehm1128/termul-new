@@ -1,29 +1,53 @@
 import {
   Activity,
   ArrowDown,
+  Bookmark,
   Check,
+  ChevronDown,
+  ChevronUp,
   ClipboardCopy,
   CornerUpLeft,
   Folder,
+  List,
+  ListTree,
   Loader2,
   Maximize2,
   Minimize2,
   MoveHorizontal,
   PanelRight,
   RotateCcw,
+  Search,
   Settings2,
   ShieldAlert,
-  Sparkles
+  Sparkles,
+  X
 } from 'lucide-react'
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { type ChatState, groupChatItems } from '@qb/core/chat-model'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { isCommander } from '@qb/core/board-model'
+import { type ChatState, groupChatItems } from '@qb/core/chat-model'
+import {
+  buildBookmarkFromEntry,
+  computePreservedScrollTop,
+  DEFAULT_VISIBLE_MESSAGES,
+  expandWindowForIndex,
+  expandWindowOlder,
+  extractSendNodes,
+  formatMsgTime,
+  initialWindowStart,
+  JUMP_CONTEXT_BEFORE,
+  LOAD_OLDER_BATCH,
+  reconcileWindowStart,
+  resolveSessionBookmarks,
+  type ScrollPrependAnchor,
+  searchEntries
+} from '@qb/core/chat-nav'
 import { type FilesApi, relativeToRoot } from '@qb/core/files'
 import type {
   AskAnswerPayload,
   BoardSession,
   ChatItem,
   ChatWidth,
+  MessageBookmark,
   ModelRouteInfo,
   PermissionMode,
   SendPayload,
@@ -56,6 +80,41 @@ export function transcriptMarkdown(title: string, items: ChatItem[]): string {
   return `${parts.join('\n\n')}\n`
 }
 
+function findMsgElement(container: HTMLElement, msgKey: string): HTMLElement | null {
+  const nodes = container.querySelectorAll<HTMLElement>('[data-msg-key]')
+  for (let i = 0; i < nodes.length; i += 1) {
+    if (nodes[i].getAttribute('data-msg-key') === msgKey) return nodes[i]
+  }
+  return null
+}
+
+function captureFirstVisibleAnchor(container: HTMLElement): ScrollPrependAnchor {
+  const base: ScrollPrependAnchor = {
+    prevScrollHeight: container.scrollHeight,
+    prevScrollTop: container.scrollTop
+  }
+  const cRect = container.getBoundingClientRect()
+  const nodes = container.querySelectorAll<HTMLElement>('[data-msg-key]')
+  for (let i = 0; i < nodes.length; i += 1) {
+    const el = nodes[i]
+    const rect = el.getBoundingClientRect()
+    if (rect.bottom >= cRect.top) {
+      base.anchorKey = el.getAttribute('data-msg-key')
+      base.anchorTopDelta = rect.top - cRect.top
+      break
+    }
+  }
+  return base
+}
+
+const SEARCH_ROLE_TAG: Record<string, string> = {
+  user: '用户',
+  assistant: '助手',
+  data: '卡片',
+  activity: '工具',
+  notice: '通知'
+}
+
 export function ChatView({
   meta,
   chatState,
@@ -74,6 +133,9 @@ export function ChatView({
   chatWidth,
   filesApi,
   fsRev,
+  bookmarks,
+  onToggleBookmark,
+  onRemoveBookmark,
   parentSession,
   onToggleTodo,
   onPanelTab,
@@ -116,6 +178,9 @@ export function ChatView({
   chatWidth: ChatWidth
   filesApi: FilesApi | null
   fsRev: number
+  bookmarks: MessageBookmark[]
+  onToggleBookmark: (bookmark: MessageBookmark) => void
+  onRemoveBookmark: (msgKey: string) => void
   parentSession: BoardSession | null
   onToggleTodo: () => void
   onPanelTab: (tab: PanelTab) => void
@@ -142,11 +207,33 @@ export function ChatView({
   externalDraft?: { seq: number; text: string; append?: boolean } | null
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
   const [follow, setFollow] = useState(true)
+  const followRef = useRef(true)
   const [preview, setPreview] = useState<PreviewTarget | null>(null)
   // Live width while dragging; persisted only on release to avoid a storage write per frame.
   const [dragWidth, setDragWidth] = useState<number | null>(null)
   const [copiedAll, setCopiedAll] = useState(false)
+
+  // Pagination window (default recent 300 entries; load older upward without scroll jump)
+  const [windowStart, setWindowStart] = useState<number | null>(null)
+  const [loadingOlder, setLoadingOlder] = useState(false)
+  const loadingOlderRef = useRef(false)
+  const prependAnchorRef = useRef<ScrollPrependAnchor | null>(null)
+  const initialScrollDoneRef = useRef(false)
+
+  // Message search & jump-highlight state
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchCursor, setSearchCursor] = useState(-1)
+  const [searchListOpen, setSearchListOpen] = useState(false)
+  const [highlightedKey, setHighlightedKey] = useState<string | null>(null)
+  const [activeNavKey, setActiveNavKey] = useState<string | null>(null)
+  const [pendingJump, setPendingJump] = useState<{ msgKey: string; seq: number } | null>(null)
+  const pendingJumpRef = useRef<string | null>(null)
+  const jumpSeqRef = useRef(0)
+  const highlightTimerRef = useRef<number | null>(null)
+
   const root = meta.working_dir || null
   const columnClass = COLUMN_CLASS[chatWidth] || COLUMN_CLASS.normal
 
@@ -159,12 +246,72 @@ export function ChatView({
 
   useEffect(() => {
     setPreview(null)
+    setWindowStart(null)
+    setLoadingOlder(false)
+    loadingOlderRef.current = false
+    prependAnchorRef.current = null
+    initialScrollDoneRef.current = false
+    setFollow(true)
+    followRef.current = true
+    setSearchOpen(false)
+    setSearchQuery('')
+    setSearchCursor(-1)
+    setSearchListOpen(false)
+    setHighlightedKey(null)
+    setActiveNavKey(null)
+    setPendingJump(null)
+    pendingJumpRef.current = null
   }, [meta.session_id])
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current != null) window.clearTimeout(highlightTimerRef.current)
+    }
+  }, [])
+
   const cmdFlag = isCommander(meta)
   const isHeadless = !!(meta.managed_headless || meta.is_headless)
   const isSub = meta.kind === 'teammate'
 
   const displayEntries = useMemo(() => groupChatItems(chatState.items), [chatState.items])
+  const effectiveStart = reconcileWindowStart(windowStart, displayEntries.length, DEFAULT_VISIBLE_MESSAGES) ?? 0
+  const visibleEntries = useMemo(() => displayEntries.slice(effectiveStart), [displayEntries, effectiveStart])
+
+  const bookmarkedSet = useMemo(() => new Set(bookmarks.map((b) => b.msgKey)), [bookmarks])
+  const resolvedBookmarks = useMemo(
+    () => resolveSessionBookmarks(bookmarks, displayEntries),
+    [bookmarks, displayEntries]
+  )
+  const sendNodes = useMemo(
+    () => extractSendNodes(displayEntries, bookmarkedSet),
+    [displayEntries, bookmarkedSet]
+  )
+  const searchMatches = useMemo(
+    () => (searchOpen && searchQuery.trim() ? searchEntries(displayEntries, searchQuery) : []),
+    [displayEntries, searchOpen, searchQuery]
+  )
+  const searchHitSet = useMemo(() => new Set(searchMatches.map((m) => m.msgKey)), [searchMatches])
+  const activeSearchKey =
+    searchCursor >= 0 && searchCursor < searchMatches.length ? searchMatches[searchCursor].msgKey : null
+
+  // Lock windowStart once initial history settles or if history shrinks (rewind/clear).
+  useEffect(() => {
+    if (linkState === 'ready' && displayEntries.length > 0 && windowStart === null) {
+      setWindowStart(initialWindowStart(displayEntries.length, DEFAULT_VISIBLE_MESSAGES))
+      return
+    }
+    if (windowStart !== null && windowStart > displayEntries.length) {
+      setWindowStart(reconcileWindowStart(windowStart, displayEntries.length, DEFAULT_VISIBLE_MESSAGES))
+    }
+  }, [linkState, displayEntries.length, windowStart])
+
+  // Keep searchCursor in bounds when searchMatches updates.
+  useEffect(() => {
+    if (searchCursor >= searchMatches.length) {
+      setSearchCursor(searchMatches.length ? searchMatches.length - 1 : -1)
+    }
+  }, [searchCursor, searchMatches.length])
+
   const pendingSoftCount = useMemo(
     () => chatState.items.filter((it) => it.kind === 'user' && it.soft && it.pending).length,
     [chatState.items]
@@ -189,19 +336,178 @@ export function ChatView({
     const el = scrollRef.current
     if (!el) return
     el.scrollTop = el.scrollHeight
+    followRef.current = true
     setFollow(true)
   }, [])
+
+  // Initial scroll to bottom before enabling upward auto-load on scroll.
+  useLayoutEffect(() => {
+    if (initialScrollDoneRef.current) return
+    if (linkState !== 'ready') return
+    const el = scrollRef.current
+    if (el) el.scrollTop = el.scrollHeight
+    initialScrollDoneRef.current = true
+  }, [linkState, displayEntries.length, meta.session_id])
+
+  // Restore exact scroll anchor synchronously before paint when prepending older messages.
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current
+    const el = scrollRef.current
+    if (!anchor || !el) return
+    prependAnchorRef.current = null
+    let currentAnchorTopDelta: number | null = null
+    if (anchor.anchorKey) {
+      const anchorEl = findMsgElement(el, anchor.anchorKey)
+      if (anchorEl) {
+        currentAnchorTopDelta = anchorEl.getBoundingClientRect().top - el.getBoundingClientRect().top
+      }
+    }
+    el.scrollTop = computePreservedScrollTop(anchor, {
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+      currentAnchorTopDelta
+    })
+    window.requestAnimationFrame(() => {
+      loadingOlderRef.current = false
+      setLoadingOlder(false)
+    })
+  }, [effectiveStart])
 
   useEffect(() => {
     if (follow) scrollToBottom()
   }, [chatState.rev, follow, scrollToBottom])
 
+  const loadOlder = useCallback(() => {
+    const el = scrollRef.current
+    if (!el || effectiveStart <= 0 || loadingOlderRef.current) return
+    prependAnchorRef.current = captureFirstVisibleAnchor(el)
+    loadingOlderRef.current = true
+    setLoadingOlder(true)
+    setWindowStart(expandWindowOlder(effectiveStart, LOAD_OLDER_BATCH))
+  }, [effectiveStart])
+
   const onScroll = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64
+    followRef.current = nearBottom
     setFollow(nearBottom)
+    if (
+      initialScrollDoneRef.current &&
+      !nearBottom &&
+      !pendingJumpRef.current &&
+      effectiveStart > 0 &&
+      el.scrollTop < 120 &&
+      el.scrollHeight > el.clientHeight
+    ) {
+      loadOlder()
+    }
+  }, [effectiveStart, loadOlder])
+
+  const flashHighlight = useCallback((msgKey: string) => {
+    if (highlightTimerRef.current != null) window.clearTimeout(highlightTimerRef.current)
+    setHighlightedKey(null)
+    window.requestAnimationFrame(() => {
+      setHighlightedKey(msgKey)
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedKey(null)
+        highlightTimerRef.current = null
+      }, 2200)
+    })
   }, [])
+
+  const jumpToMessage = useCallback(
+    (msgKey: string, opts?: { closeMobilePanel?: boolean }) => {
+      const targetIdx = displayEntries.findIndex((e) => e.msgKey === msgKey)
+      if (targetIdx === -1) {
+        onNotice('未找到对应消息（可能已被清理或撤回）')
+        return
+      }
+      followRef.current = false
+      setFollow(false)
+      prependAnchorRef.current = null
+      loadingOlderRef.current = false
+      setLoadingOlder(false)
+      setActiveNavKey(msgKey)
+      if (targetIdx < effectiveStart) {
+        setWindowStart(expandWindowForIndex(effectiveStart, targetIdx, JUMP_CONTEXT_BEFORE))
+      }
+      jumpSeqRef.current += 1
+      pendingJumpRef.current = msgKey
+      setPendingJump({ msgKey, seq: jumpSeqRef.current })
+      if (opts?.closeMobilePanel && todoOpen && typeof window !== 'undefined' && window.innerWidth < 768) {
+        onToggleTodo()
+      }
+    },
+    [displayEntries, effectiveStart, onNotice, todoOpen, onToggleTodo]
+  )
+
+  useEffect(() => {
+    if (!pendingJump || !scrollRef.current) return
+    const targetEl = findMsgElement(scrollRef.current, pendingJump.msgKey)
+    if (!targetEl) return
+    if (typeof targetEl.scrollIntoView === 'function') {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+    flashHighlight(pendingJump.msgKey)
+    pendingJumpRef.current = null
+    setPendingJump(null)
+  }, [pendingJump, effectiveStart, displayEntries.length, flashHighlight])
+
+  const openSearch = useCallback(() => {
+    setSearchOpen(true)
+    window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus()
+      searchInputRef.current?.select()
+    })
+  }, [])
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false)
+    setSearchQuery('')
+    setSearchCursor(-1)
+    setSearchListOpen(false)
+  }, [])
+
+  const stepSearch = useCallback(
+    (dir: -1 | 1) => {
+      if (!searchMatches.length) return
+      let next: number
+      if (searchCursor < 0) {
+        next = dir > 0 ? searchMatches.length - 1 : 0
+      } else {
+        next = (searchCursor + dir + searchMatches.length) % searchMatches.length
+      }
+      setSearchCursor(next)
+      setSearchListOpen(false)
+      jumpToMessage(searchMatches[next].msgKey)
+    },
+    [searchMatches, searchCursor, jumpToMessage]
+  )
+
+  // Cmd/Ctrl+F opens in-session message search.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+        if (preview) return
+        e.preventDefault()
+        openSearch()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [openSearch, preview])
+
+  const toggleSideTab = useCallback(
+    (targetTab: PanelTab) => {
+      if (todoOpen && panelTab === targetTab) {
+        onToggleTodo()
+      } else {
+        onPanelTab(targetTab)
+      }
+    },
+    [todoOpen, panelTab, onToggleTodo, onPanelTab]
+  )
 
   const activeTodoCount = (todos || []).filter((t) => t.status === 'in_progress' || t.status === 'pending').length
   const title =
@@ -291,6 +597,56 @@ export function ChatView({
 
             <button
               type="button"
+              onClick={() => (searchOpen ? closeSearch() : openSearch())}
+              className={cn(
+                'inline-flex size-7 items-center justify-center rounded-lg transition-colors',
+                searchOpen
+                  ? 'bg-primary/15 text-primary'
+                  : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
+              )}
+              title="搜索消息 (⌘F)"
+              aria-label="搜索消息"
+              aria-pressed={searchOpen}
+            >
+              <Search className="size-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => toggleSideTab('outline')}
+              className={cn(
+                'inline-flex h-7 items-center gap-1 rounded-lg px-1.5 text-[11.5px] transition-colors',
+                todoOpen && panelTab === 'outline'
+                  ? 'bg-primary/15 text-primary'
+                  : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
+              )}
+              title="发送节点大纲"
+              aria-label="发送节点大纲"
+              aria-pressed={todoOpen && panelTab === 'outline'}
+            >
+              <ListTree className="size-3.5" />
+              {sendNodes.length > 0 ? <span className="hidden font-mono text-[10.5px] sm:inline">{sendNodes.length}</span> : null}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => toggleSideTab('bookmarks')}
+              className={cn(
+                'inline-flex h-7 items-center gap-1 rounded-lg px-1.5 text-[11.5px] transition-colors',
+                todoOpen && panelTab === 'bookmarks'
+                  ? 'bg-primary/15 text-primary'
+                  : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
+              )}
+              title="已标记消息"
+              aria-label="已标记消息"
+              aria-pressed={todoOpen && panelTab === 'bookmarks'}
+            >
+              <Bookmark className={cn('size-3.5', bookmarks.length > 0 && 'fill-current text-primary')} />
+              {bookmarks.length > 0 ? <span className="font-mono text-[10.5px] text-primary">{bookmarks.length}</span> : null}
+            </button>
+
+            <button
+              type="button"
               onClick={() => onChatWidth(NEXT_WIDTH[chatWidth] || 'normal')}
               className="hidden size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground md:inline-flex"
               title={`对话宽度：${WIDTH_LABEL[chatWidth]}（点击切换）`}
@@ -334,7 +690,7 @@ export function ChatView({
                   : 'border-border/70 bg-secondary/40 text-muted-foreground hover:text-foreground'
               )}
               aria-expanded={todoOpen}
-              title="侧栏：Todo / 文件 / 变更"
+              title="侧栏：大纲 / 标记 / Todo / 文件 / 变更"
             >
               <PanelRight className="size-3.5" />
               <span>侧栏</span>
@@ -346,6 +702,131 @@ export function ChatView({
             </button>
           </div>
         </header>
+
+        {/* In-session Message Search Bar */}
+        {searchOpen ? (
+          <div className="relative z-20 shrink-0 border-b border-border/60 bg-card/90 px-4 py-2 backdrop-blur-sm">
+            <div className={cn('mx-auto flex items-center gap-1.5', columnClass)}>
+              <div className="relative min-w-0 flex-1">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <input
+                  ref={searchInputRef}
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => {
+                    const next = e.target.value
+                    setSearchQuery(next)
+                    setSearchCursor(-1)
+                    setSearchListOpen(!!next.trim())
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault()
+                      closeSearch()
+                    } else if (e.key === 'Enter') {
+                      e.preventDefault()
+                      stepSearch(e.shiftKey ? -1 : 1)
+                    }
+                  }}
+                  placeholder="搜索当前会话消息…"
+                  aria-label="搜索当前会话消息"
+                  className="h-7 w-full rounded-lg border border-border/70 bg-background/75 pl-8 pr-2.5 text-[12.5px] outline-none placeholder:text-muted-foreground focus:border-primary/60"
+                />
+              </div>
+              {searchQuery.trim() ? (
+                <>
+                  <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                    {searchMatches.length === 0
+                      ? '0 结果'
+                      : searchCursor >= 0
+                        ? `${searchCursor + 1} / ${searchMatches.length}`
+                        : `${searchMatches.length} 条`}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={!searchMatches.length}
+                    onClick={() => stepSearch(-1)}
+                    className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground disabled:opacity-40"
+                    title="上一条 (Shift+Enter)"
+                    aria-label="上一条命中"
+                  >
+                    <ChevronUp className="size-4" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!searchMatches.length}
+                    onClick={() => stepSearch(1)}
+                    className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground disabled:opacity-40"
+                    title="下一条 (Enter)"
+                    aria-label="下一条命中"
+                  >
+                    <ChevronDown className="size-4" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!searchMatches.length}
+                    onClick={() => setSearchListOpen((v) => !v)}
+                    className={cn(
+                      'inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground disabled:opacity-40',
+                      searchListOpen && 'bg-secondary text-foreground'
+                    )}
+                    title="展开/收起命中列表"
+                    aria-label="展开命中列表"
+                    aria-expanded={searchListOpen}
+                  >
+                    <List className="size-3.5" />
+                  </button>
+                </>
+              ) : null}
+              <button
+                type="button"
+                onClick={closeSearch}
+                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
+                title="关闭搜索 (Esc)"
+                aria-label="关闭搜索"
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
+
+            {searchListOpen && searchMatches.length > 0 ? (
+              <div className={cn('mx-auto mt-2 max-h-56 overflow-y-auto rounded-xl border border-border/70 bg-popover p-1 shadow-xl', columnClass)}>
+                {searchMatches.map((m, idx) => {
+                  const time = formatMsgTime(m.timestamp)
+                  const active = idx === searchCursor
+                  return (
+                    <button
+                      key={m.msgKey}
+                      type="button"
+                      onClick={() => {
+                        setSearchCursor(idx)
+                        setSearchListOpen(false)
+                        jumpToMessage(m.msgKey)
+                      }}
+                      className={cn(
+                        'flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors',
+                        active ? 'bg-primary/15 text-foreground' : 'hover:bg-secondary/70'
+                      )}
+                    >
+                      <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                        {SEARCH_ROLE_TAG[m.role] || m.label}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-foreground/90">
+                        {m.snippet.before}
+                        <mark className="qb-search-hit">{m.snippet.match}</mark>
+                        {m.snippet.after}
+                      </span>
+                      {m.matchCount > 1 ? (
+                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">×{m.matchCount}</span>
+                      ) : null}
+                      {time ? <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{time}</span> : null}
+                    </button>
+                  )
+                })}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {/* Link / Error Banner */}
         {linkState === 'error' && linkError ? (
@@ -450,25 +931,66 @@ export function ChatView({
         <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
           <FileLinkContext.Provider value={root && filesApi ? openFileRef : null}>
           <div className={cn('mx-auto flex flex-col gap-3.5', columnClass)}>
+            {effectiveStart > 0 ? (
+              <div className="flex justify-center pb-1">
+                <button
+                  type="button"
+                  disabled={loadingOlder}
+                  onClick={loadOlder}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-card/80 px-3 py-1 text-[11.5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-60"
+                >
+                  {loadingOlder ? <Loader2 className="size-3 animate-spin text-primary" /> : null}
+                  <span>{loadingOlder ? '正在加载更早消息…' : `加载更早消息（还有 ${effectiveStart} 条）`}</span>
+                </button>
+              </div>
+            ) : displayEntries.length > 0 && linkState === 'ready' ? (
+              <div className="flex items-center gap-3 py-1 text-[11px] text-muted-foreground/60">
+                <span className="h-px flex-1 bg-border/40" />
+                <span>已到最早消息</span>
+                <span className="h-px flex-1 bg-border/40" />
+              </div>
+            ) : null}
+
             {displayEntries.length === 0 && linkState === 'ready' ? (
               <div className="py-16 text-center text-[13px] text-muted-foreground">
                 {cmdFlag ? '主总控已就绪，直接输入跨项目目标开始调度' : '暂无对话记录'}
               </div>
             ) : null}
 
-            {displayEntries.map((entry) =>
-              entry.kind === 'activity' ? (
-                <ChainOfThought key={entry.key} items={entry.items} />
+            {visibleEntries.map((entry) => {
+              const isMarked = bookmarkedSet.has(entry.msgKey)
+              const isHighlighted = highlightedKey === entry.msgKey
+              const isSearchHit = searchOpen && searchHitSet.has(entry.msgKey)
+              const entryQuery = isSearchHit ? searchQuery : undefined
+              const isActiveHit = isSearchHit && activeSearchKey === entry.msgKey
+              const toggleMark = () => onToggleBookmark(buildBookmarkFromEntry(entry))
+              return entry.kind === 'activity' ? (
+                <ChainOfThought
+                  key={entry.key}
+                  msgKey={entry.msgKey}
+                  items={entry.items}
+                  bookmarked={isMarked}
+                  highlighted={isHighlighted}
+                  searchQuery={entryQuery}
+                  activeSearchHit={isActiveHit}
+                  onToggleBookmark={toggleMark}
+                />
               ) : (
                 <MessageItem
                   key={entry.key}
+                  msgKey={entry.msgKey}
                   item={entry.item}
                   busy={chatState.busy}
+                  bookmarked={isMarked}
+                  highlighted={isHighlighted}
+                  searchQuery={entryQuery}
+                  activeSearchHit={isActiveHit}
+                  onToggleBookmark={toggleMark}
                   onRewind={onRewind}
                   onCancelSoft={onCancelSoftInterrupts}
                 />
               )
-            )}
+            })}
 
             {thinkingLabel && chatState.asks.length === 0 ? (
               <div className="flex items-center gap-2 py-1 text-[12px] text-muted-foreground">
@@ -551,6 +1073,9 @@ export function ChatView({
             todos={todos}
             todoError={todoError}
             activeTodoCount={activeTodoCount}
+            sendNodes={sendNodes}
+            bookmarks={resolvedBookmarks}
+            activeMsgKey={activeNavKey}
             refreshKey={fsRev}
             onTab={onPanelTab}
             onResize={(w, done) => {
@@ -563,6 +1088,8 @@ export function ChatView({
             }}
             onClose={onToggleTodo}
             onOpen={setPreview}
+            onJumpToMessage={(msgKey) => jumpToMessage(msgKey, { closeMobilePanel: true })}
+            onRemoveBookmark={onRemoveBookmark}
           />
         </>
       ) : null}

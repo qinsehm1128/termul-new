@@ -1,6 +1,7 @@
 import * as Collapsible from '@radix-ui/react-collapsible'
 import {
   AlertCircle,
+  Bookmark,
   Bot,
   Brain,
   Check,
@@ -18,10 +19,11 @@ import {
   TerminalSquare,
   Wrench
 } from 'lucide-react'
-import React, { memo, useMemo, useState } from 'react'
+import React, { memo, useEffect, useMemo, useState } from 'react'
 import { parseBatchSubCalls, prettyMaybeJson, toolSummary } from '@qb/core/chat-model'
 import type { ChatItem } from '@qb/core/types'
 import { cn } from '@qb/core/utils'
+import { HighlightText } from './HighlightText'
 
 const TOOL_OUTPUT_MAX = 3600
 
@@ -149,7 +151,15 @@ function ExpandableCode({ text, isError }: { text: string; isError?: boolean }) 
   )
 }
 
-function ReasoningRow({ item }: { item: Extract<ChatItem, { kind: 'reasoning' }> }) {
+function ReasoningRow({
+  item,
+  searchQuery,
+  activeSearchHit
+}: {
+  item: Extract<ChatItem, { kind: 'reasoning' }>
+  searchQuery?: string
+  activeSearchHit?: boolean
+}) {
   const [open, setOpen] = useState(false)
   const label = item.done
     ? `思考过程${item.secs && item.secs > 0 ? ` · ${Math.round(item.secs)}s` : ''}`
@@ -166,17 +176,29 @@ function ReasoningRow({ item }: { item: Extract<ChatItem, { kind: 'reasoning' }>
           <ChevronRight className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform', open && 'rotate-90')} />
           <Brain className={cn('size-3.5 shrink-0', item.done ? 'text-muted-foreground' : 'text-primary animate-pulse')} />
           <span className={cn('shrink-0 font-medium', !item.done && 'qb-shimmer')}>{label}</span>
-          {preview ? <span className="min-w-0 flex-1 truncate text-muted-foreground">{preview}</span> : null}
+          {preview ? (
+            <span className="min-w-0 flex-1 truncate text-muted-foreground">
+              <HighlightText text={preview} query={searchQuery} active={activeSearchHit} />
+            </span>
+          ) : null}
         </button>
       </Collapsible.Trigger>
       <Collapsible.Content className="border-t border-border/40 px-3 py-2 text-[12px] leading-relaxed text-muted-foreground whitespace-pre-wrap break-words">
-        {item.text || '…'}
+        <HighlightText text={item.text || '…'} query={searchQuery} active={activeSearchHit} />
       </Collapsible.Content>
     </Collapsible.Root>
   )
 }
 
-function ToolRow({ item }: { item: Extract<ChatItem, { kind: 'tool' }> }) {
+function ToolRow({
+  item,
+  searchQuery,
+  activeSearchHit
+}: {
+  item: Extract<ChatItem, { kind: 'tool' }>
+  searchQuery?: string
+  activeSearchHit?: boolean
+}) {
   const [open, setOpen] = useState(item.status === 'error')
   const Icon = toolIcon(item.name)
   const summary = useMemo(() => toolSummary(item.input), [item.input])
@@ -208,10 +230,12 @@ function ToolRow({ item }: { item: Extract<ChatItem, { kind: 'tool' }> }) {
             <CheckCircle2 className="size-3.5 shrink-0 text-primary/75" />
           )}
           <Icon className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="shrink-0 font-mono text-[11.5px] font-medium text-foreground">{item.name}</span>
+          <span className="shrink-0 font-mono text-[11.5px] font-medium text-foreground">
+            <HighlightText text={item.name} query={searchQuery} active={activeSearchHit} />
+          </span>
           {summary ? (
             <span className="min-w-0 flex-1 truncate text-muted-foreground" title={summary}>
-              {summary}
+              <HighlightText text={summary} query={searchQuery} active={activeSearchHit} />
             </span>
           ) : (
             <span className="flex-1" />
@@ -260,59 +284,110 @@ function ToolRow({ item }: { item: Extract<ChatItem, { kind: 'tool' }> }) {
   )
 }
 
-export const ChainOfThought = memo(function ChainOfThought({ items }: { items: ActivityItem[] }) {
+export const ChainOfThought = memo(function ChainOfThought({
+  items,
+  msgKey,
+  bookmarked,
+  highlighted,
+  searchQuery,
+  activeSearchHit,
+  onToggleBookmark
+}: {
+  items: ActivityItem[]
+  msgKey?: string
+  bookmarked?: boolean
+  highlighted?: boolean
+  searchQuery?: string
+  activeSearchHit?: boolean
+  onToggleBookmark?: () => void
+}) {
   const summary = useMemo(() => summarizeActivity(items), [items])
   const [open, setOpen] = useState(false)
 
+  useEffect(() => {
+    if (activeSearchHit) setOpen(true)
+  }, [activeSearchHit])
+
   return (
-    <Collapsible.Root
-      open={open}
-      onOpenChange={setOpen}
-      className={cn(
-        'my-1 overflow-hidden rounded-xl border border-border/70 bg-card/70 transition-colors',
-        summary.live && 'border-primary/40 bg-card'
-      )}
-    >
-      <Collapsible.Trigger asChild>
-        <button
-          type="button"
-          className="flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] transition-colors hover:bg-secondary/35"
-        >
-          <ChevronRight className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform', open && 'rotate-90')} />
-          {summary.live ? (
-            <Loader2 className="size-3.5 shrink-0 animate-spin text-[var(--qb-run)]" />
-          ) : summary.errors ? (
-            <AlertCircle className="size-3.5 shrink-0 text-destructive" />
-          ) : (
-            <CheckCircle2 className="size-3.5 shrink-0 text-primary/80" />
-          )}
-          <span className={cn('shrink-0 font-medium', summary.live ? 'qb-shimmer' : 'text-foreground')}>
-            {summary.title}
-          </span>
-          {summary.sub ? (
-            <span className="min-w-0 flex-1 truncate text-[12px] text-muted-foreground" title={summary.sub}>
-              {summary.sub}
-            </span>
-          ) : (
-            <span className="flex-1" />
-          )}
-          {summary.badge ? (
-            <span
-              className={cn(
-                'shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium',
-                summary.errors ? 'bg-destructive/15 text-destructive' : 'bg-secondary text-muted-foreground'
-              )}
-            >
-              {summary.badge}
-            </span>
-          ) : null}
-        </button>
-      </Collapsible.Trigger>
-      <Collapsible.Content className="space-y-1.5 border-t border-border/50 px-2.5 py-2">
-        {items.map((it) =>
-          it.kind === 'reasoning' ? <ReasoningRow key={it.id} item={it} /> : <ToolRow key={it.id} item={it} />
+    <div data-msg-key={msgKey} className={cn('group/msg scroll-mt-16', highlighted && 'qb-msg-highlight')}>
+      <Collapsible.Root
+        open={open}
+        onOpenChange={setOpen}
+        className={cn(
+          'my-1 overflow-hidden rounded-xl border border-border/70 bg-card/70 transition-colors',
+          summary.live && 'border-primary/40 bg-card',
+          bookmarked && 'border-primary/45'
         )}
-      </Collapsible.Content>
-    </Collapsible.Root>
+      >
+        <div className="flex items-center">
+          <Collapsible.Trigger asChild>
+            <button
+              type="button"
+              className="flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left text-[12.5px] transition-colors hover:bg-secondary/35"
+            >
+              <ChevronRight className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform', open && 'rotate-90')} />
+              {summary.live ? (
+                <Loader2 className="size-3.5 shrink-0 animate-spin text-[var(--qb-run)]" />
+              ) : summary.errors ? (
+                <AlertCircle className="size-3.5 shrink-0 text-destructive" />
+              ) : (
+                <CheckCircle2 className="size-3.5 shrink-0 text-primary/80" />
+              )}
+              <span className={cn('shrink-0 font-medium', summary.live ? 'qb-shimmer' : 'text-foreground')}>
+                {summary.title}
+              </span>
+              {summary.sub ? (
+                <span className="min-w-0 flex-1 truncate text-[12px] text-muted-foreground" title={summary.sub}>
+                  <HighlightText text={summary.sub} query={searchQuery} active={activeSearchHit} />
+                </span>
+              ) : (
+                <span className="flex-1" />
+              )}
+              {summary.badge ? (
+                <span
+                  className={cn(
+                    'shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium',
+                    summary.errors ? 'bg-destructive/15 text-destructive' : 'bg-secondary text-muted-foreground'
+                  )}
+                >
+                  {summary.badge}
+                </span>
+              ) : null}
+            </button>
+          </Collapsible.Trigger>
+          {onToggleBookmark ? (
+            <div className="pr-1.5">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onToggleBookmark()
+                }}
+                className={cn(
+                  'inline-flex items-center rounded-md p-1 transition-opacity',
+                  bookmarked
+                    ? 'text-primary opacity-100 hover:bg-primary/12'
+                    : 'text-muted-foreground opacity-80 hover:bg-secondary hover:text-foreground sm:opacity-0 sm:group-hover/msg:opacity-100 focus-visible:opacity-100'
+                )}
+                title={bookmarked ? '取消标记' : '标记此工具卡片'}
+                aria-label={bookmarked ? '取消标记' : '标记此工具卡片'}
+                aria-pressed={!!bookmarked}
+              >
+                <Bookmark className={cn('size-3.5', bookmarked && 'fill-current')} />
+              </button>
+            </div>
+          ) : null}
+        </div>
+        <Collapsible.Content className="space-y-1.5 border-t border-border/50 px-2.5 py-2">
+          {items.map((it) =>
+            it.kind === 'reasoning' ? (
+              <ReasoningRow key={it.id} item={it} searchQuery={searchQuery} activeSearchHit={activeSearchHit} />
+            ) : (
+              <ToolRow key={it.id} item={it} searchQuery={searchQuery} activeSearchHit={activeSearchHit} />
+            )
+          )}
+        </Collapsible.Content>
+      </Collapsible.Root>
+    </div>
   )
 })

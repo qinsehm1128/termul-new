@@ -86,6 +86,8 @@ export interface CommanderConfig {
   workingDir: string | null
 }
 
+export type PanelTab = 'outline' | 'bookmarks' | 'todo' | 'files' | 'changes'
+
 export interface BoardPrefs {
   dir: string | null
   filter: 'active' | 'all'
@@ -93,12 +95,25 @@ export interface BoardPrefs {
   commander: CommanderConfig
   /** Last Hub Commander session the user opened; pinned on the board. */
   commanderId: string | null
-  panelTab: 'todo' | 'files' | 'changes'
+  panelTab: PanelTab
   panelWidth: number
   chatWidth: ChatWidth
 }
 
 export type ChatWidth = 'normal' | 'wide' | 'full'
+
+export type BookmarkRole = 'user' | 'assistant' | 'data' | 'activity' | 'notice'
+
+export interface MessageBookmark {
+  msgKey: string
+  role: BookmarkRole
+  preview: string
+  label?: string
+  timestamp?: string | null
+  bookmarkedAt: number
+}
+
+export type BookmarksBySession = Record<string, MessageBookmark[]>
 
 export interface SlashCatalogItem {
   kind: 'command' | 'skill'
@@ -200,6 +215,7 @@ export type ChatItem =
       rev: number
       kind: 'user'
       text: string
+      timestamp?: string | null
       pending?: boolean
       soft?: boolean
       urgent?: boolean
@@ -213,6 +229,7 @@ export type ChatItem =
       rev: number
       kind: 'assistant'
       text: string
+      timestamp?: string | null
       streaming: boolean
       historyIndex?: number | null
       images?: ChatImageRef[]
@@ -222,6 +239,7 @@ export type ChatItem =
       rev: number
       kind: 'reasoning'
       text: string
+      timestamp?: string | null
       done: boolean
       secs: number | null
       open: boolean
@@ -236,6 +254,7 @@ export type ChatItem =
       output: string | null
       error: string | null
       duration: string | null
+      timestamp?: string | null
       status: 'pending' | 'running' | 'done' | 'error' | 'stopped'
       open: boolean
     }
@@ -249,6 +268,7 @@ export type ChatItem =
       badge: string
       meta: string
       detail: string
+      timestamp?: string | null
       open: boolean
     }
   | {
@@ -256,6 +276,7 @@ export type ChatItem =
       rev: number
       kind: 'notice'
       text: string
+      timestamp?: string | null
       tone: 'info' | 'muted' | 'error'
     }
 

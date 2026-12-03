@@ -303,6 +303,12 @@ export function createChatModel(): ChatModel {
     list.forEach((m, idx) => {
       if (!m || typeof m !== 'object') return
       const text = typeof m.content === 'string' ? m.content : ''
+      const msgTs =
+        typeof m.timestamp === 'string' && m.timestamp.trim()
+          ? m.timestamp.trim()
+          : typeof m.timestamp === 'number' && Number.isFinite(m.timestamp)
+            ? new Date(m.timestamp).toISOString()
+            : null
       if (m.role === 'tool') {
         const data = m.tool_data || {}
         const parsed = splitToolTiming(text)
@@ -310,6 +316,7 @@ export function createChatModel(): ChatModel {
         if (typeof data.input === 'string' && data.input) t.input = data.input
         t.output = parsed.body
         if (parsed.duration) t.duration = parsed.duration
+        if (msgTs && !t.timestamp) t.timestamp = msgTs
         t.status = 'done'
         return
       }
@@ -318,6 +325,9 @@ export function createChatModel(): ChatModel {
       blocks.forEach((blk) => {
         if ((blk.kind === 'user' || blk.kind === 'assistant') && msgHistoryIdx != null) {
           ;(blk as any).historyIndex = msgHistoryIdx
+        }
+        if (msgTs && !(blk as any).timestamp) {
+          ;(blk as any).timestamp = msgTs
         }
         add(blk, false)
       })
@@ -376,6 +386,7 @@ export function createChatModel(): ChatModel {
       {
         kind: 'user',
         text,
+        timestamp: new Date().toISOString(),
         pending: true,
         soft,
         urgent,
@@ -432,7 +443,9 @@ export function createChatModel(): ChatModel {
         if (typeof ev.text !== 'string' || !ev.text) return false
         endReason()
         s.phase = null
-        if (!curText) curText = add({ kind: 'assistant', text: '', streaming: true }, true) as any
+        if (!curText) {
+          curText = add({ kind: 'assistant', text: '', timestamp: new Date().toISOString(), streaming: true }, true) as any
+        }
         curText!.text += ev.text
         s.busy = true
         touch(curText!)
@@ -440,7 +453,9 @@ export function createChatModel(): ChatModel {
       }
       case 'text_replace': {
         if (typeof ev.text !== 'string') return false
-        if (!curText) curText = add({ kind: 'assistant', text: '', streaming: true }, true) as any
+        if (!curText) {
+          curText = add({ kind: 'assistant', text: '', timestamp: new Date().toISOString(), streaming: true }, true) as any
+        }
         curText!.text = ev.text
         touch(curText!)
         return true
@@ -828,17 +843,64 @@ export function createChatModel(): ChatModel {
   }
 }
 
-export type DisplayEntry =
+type RawDisplayEntry =
   | { kind: 'item'; key: string; item: ChatItem }
   | { kind: 'activity'; key: string; items: Array<Extract<ChatItem, { kind: 'tool' | 'reasoning' }>> }
 
-/** Group consecutive reasoning + tool items into collapsible Chain-of-Thought cards. */
+export type DisplayEntry =
+  | { kind: 'item'; key: string; msgKey: string; item: ChatItem }
+  | { kind: 'activity'; key: string; msgKey: string; items: Array<Extract<ChatItem, { kind: 'tool' | 'reasoning' }>> }
+
+/** Deterministic 32-bit FNV-1a hex hash for reload-stable message identities. */
+export function fnv1aHex(input: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+function normalizeForMsgKey(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().slice(0, 512)
+}
+
+function computeEntrySignature(entry: RawDisplayEntry): string {
+  if (entry.kind === 'activity') {
+    const firstCall = entry.items.find((it) => it.kind === 'tool' && it.callId)
+    if (firstCall && firstCall.kind === 'tool' && firstCall.callId) {
+      return `act:call:${firstCall.callId}`
+    }
+    const raw = entry.items
+      .map((it) => (it.kind === 'tool' ? `${it.name}:${toolSummary(it.input)}` : `r:${it.text.slice(0, 80)}`))
+      .join('|')
+    return `act:${fnv1aHex(normalizeForMsgKey(raw))}`
+  }
+  const item = entry.item
+  if (item.kind === 'user') {
+    const files = item.files?.map((f) => f.name).join(',') || ''
+    return `user:${fnv1aHex(normalizeForMsgKey(`${item.text}\n${files}`))}`
+  }
+  if (item.kind === 'assistant') {
+    if (item.streaming) return `live-assistant:${item.id}`
+    return `assistant:${fnv1aHex(normalizeForMsgKey(item.text))}`
+  }
+  if (item.kind === 'data') {
+    return `data:${fnv1aHex(normalizeForMsgKey(`${item.subtype}|${item.label}|${item.summary}|${item.detail.slice(0, 200)}`))}`
+  }
+  if (item.kind === 'notice') {
+    return `notice:${fnv1aHex(normalizeForMsgKey(item.text))}`
+  }
+  return `item:${item.id}`
+}
+
+/** Group consecutive reasoning + tool items into collapsible Chain-of-Thought cards with stable `msgKey`s. */
 export function groupChatItems(items: ChatItem[]): DisplayEntry[] {
-  const out: DisplayEntry[] = []
+  const raw: RawDisplayEntry[] = []
   let buf: Array<Extract<ChatItem, { kind: 'tool' | 'reasoning' }>> = []
   const flush = () => {
     if (!buf.length) return
-    out.push({ kind: 'activity', key: `act-${buf[0].id}`, items: buf })
+    raw.push({ kind: 'activity', key: `act-${buf[0].id}`, items: buf })
     buf = []
   }
   for (const item of items) {
@@ -846,9 +908,16 @@ export function groupChatItems(items: ChatItem[]): DisplayEntry[] {
       buf.push(item)
     } else {
       flush()
-      out.push({ kind: 'item', key: `it-${item.id}`, item })
+      raw.push({ kind: 'item', key: `it-${item.id}`, item })
     }
   }
   flush()
-  return out
+  const seen = new Map<string, number>()
+  return raw.map((entry) => {
+    const sig = computeEntrySignature(entry)
+    const occ = seen.get(sig) ?? 0
+    seen.set(sig, occ + 1)
+    const msgKey = sig.startsWith('live-') ? sig : `${sig}:${occ}`
+    return { ...entry, msgKey } as DisplayEntry
+  })
 }
