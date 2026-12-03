@@ -204,7 +204,28 @@ struct SettingsScreen: View {
     }
 
     private var versionLine: String {
-        "SeRemote \(ShellPairingAppInfo.version()) · build \(ShellPairingAppInfo.build())"
+        let base = "SeRemote v0.15.87 · \(ShellPairingAppInfo.version()) (\(ShellPairingAppInfo.build()))"
+        if let compiledAt = Self.binaryBuildTimestamp() {
+            return "\(base) · 编译 \(compiledAt)"
+        }
+        return base
+    }
+
+    private static func binaryBuildTimestamp() -> String? {
+        let candidates: [URL] = [
+            Bundle.main.bundleURL.appendingPathComponent("SeRemote.debug.dylib"),
+            Bundle.main.executableURL,
+        ].compactMap { $0 }
+        for url in candidates {
+            if let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+               let date = values.contentModificationDate {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "zh_CN")
+                formatter.dateFormat = "MM-dd HH:mm"
+                return formatter.string(from: date)
+            }
+        }
+        return nil
     }
 
     private func languageTitle(_ language: AppLanguage) -> String {

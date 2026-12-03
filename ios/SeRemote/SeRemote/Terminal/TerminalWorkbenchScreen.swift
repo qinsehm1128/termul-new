@@ -53,50 +53,97 @@ struct TerminalWorkbenchScreen: View {
     @State private var controlModifier = TerminalControlModifier()
     /// Live IME composition text mirrored from the canvas' `setMarkedText`.
     @State private var markedText = ""
+    @State private var computerKeyboardVisible = false
+    @AppStorage("se.terminal.keyboardMode") private var terminalKeyboardModeRaw = DesktopKeyboardMode.phone.rawValue
     @State private var toolCover: ToolRoute?
     @State private var showsSnapshotReader = false
 
     private var allowsInput: Bool { deviceLink?.allows("terminal.input") ?? true }
     private var allowsAgentView: Bool { deviceLink?.allows("view") ?? true }
+    private var terminalKeyboardMode: DesktopKeyboardMode {
+        DesktopKeyboardMode(rawValue: terminalKeyboardModeRaw) ?? .phone
+    }
+    private var anyKeyboardVisible: Bool {
+        TerminalKeyboard.isVisible(keyboardHeight) || computerKeyboardVisible
+    }
 
     var body: some View {
-        TerminalWorkbenchChrome(
-            model: model,
-            keyboardVisible: TerminalKeyboard.isVisible(keyboardHeight),
-            allowsInput: allowsInput,
-            isScrolledBack: isScrolledBack,
-            canvas: canvas,
-            onBack: {
-                onBack()
-                Task { await model.back() }
-            },
-            onFocusKeyboard: {
-                if allowsInput { focusToken &+= 1 }
-            },
-            onScroll: triggerScroll,
-            onDismissError: { model.clearError() },
-            onReload: reloadActiveTerminal,
-            onOpenSnapshotReader: model.canvasHost?.canvasTerminalID != nil ? { showsSnapshotReader = true } : nil,
-            onToggleFit: toggleFit,
-            onNudgeTextScale: nudgeTextScale,
-            onSelectTab: { id in
-                let keepKeyboard = TerminalKeyboard.isVisible(keyboardHeight)
-                Task {
-                    await model.select(id)
-                    if keepKeyboard, allowsInput {
+        VStack(spacing: 0) {
+            TerminalWorkbenchChrome(
+                model: model,
+                keyboardVisible: anyKeyboardVisible,
+                allowsInput: allowsInput,
+                isScrolledBack: isScrolledBack,
+                canvas: canvas,
+                onBack: {
+                    computerKeyboardVisible = false
+                    onBack()
+                    Task { await model.back() }
+                },
+                onFocusKeyboard: {
+                    guard allowsInput else { return }
+                    if computerKeyboardVisible {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            computerKeyboardVisible = false
+                        }
+                    } else if terminalKeyboardMode == .computer {
+                        blurToken &+= 1
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            computerKeyboardVisible = true
+                        }
+                        triggerScroll(.bottom)
+                    } else {
                         focusToken &+= 1
                     }
-                }
-            },
-            onSpawnTerminal: { Task { await spawnTerminal() } },
-            onOpenSwitcher: onOpenSwitcher,
-            showsInspectorToggle: showsInspectorToggle,
-            isInspectorOpen: isInspectorOpen,
-            onToggleInspector: onToggleInspector,
-            usesSystemToolbar: usesSystemToolbar,
-            stripItems: stripItems,
-            onSelectStripItem: onSelectStripItem
-        )
+                },
+                onScroll: triggerScroll,
+                onDismissError: { model.clearError() },
+                onReload: reloadActiveTerminal,
+                onOpenSnapshotReader: model.canvasHost?.canvasTerminalID != nil ? { showsSnapshotReader = true } : nil,
+                onToggleFit: toggleFit,
+                onNudgeTextScale: nudgeTextScale,
+                onSelectTab: { id in
+                    let keepSystemKeyboard = TerminalKeyboard.isVisible(keyboardHeight)
+                    Task {
+                        await model.select(id)
+                        if keepSystemKeyboard, allowsInput {
+                            focusToken &+= 1
+                        }
+                    }
+                },
+                onSpawnTerminal: { Task { await spawnTerminal() } },
+                onOpenSwitcher: onOpenSwitcher,
+                showsInspectorToggle: showsInspectorToggle,
+                isInspectorOpen: isInspectorOpen,
+                onToggleInspector: onToggleInspector,
+                usesSystemToolbar: usesSystemToolbar,
+                stripItems: stripItems,
+                onSelectStripItem: onSelectStripItem
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if computerKeyboardVisible && allowsInput && model.canvasHost != nil {
+                DesktopVirtualKeyboardView(
+                    enabled: allowsInput && model.canvasHost != nil,
+                    onInput: handleVirtualKeyboardInput,
+                    onSwitchToPhoneKeyboard: {
+                        terminalKeyboardModeRaw = DesktopKeyboardMode.phone.rawValue
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            computerKeyboardVisible = false
+                        }
+                        DispatchQueue.main.async {
+                            if allowsInput { focusToken &+= 1 }
+                        }
+                    },
+                    onHide: {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            computerKeyboardVisible = false
+                        }
+                    }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.terminalCanvas)
         .toolbar {
@@ -393,6 +440,15 @@ struct TerminalWorkbenchScreen: View {
             onJumpToBottom: {
                 triggerScroll(.bottom)
             },
+            onSwitchToComputerKeyboard: {
+                terminalKeyboardModeRaw = DesktopKeyboardMode.computer.rawValue
+                blurToken &+= 1
+                session.dismissTerminalKeyboard()
+                withAnimation(.easeOut(duration: 0.18)) {
+                    computerKeyboardVisible = true
+                }
+                triggerScroll(.bottom)
+            },
             onAttach: {
                 blurToken &+= 1
                 model.present(.attach)
@@ -402,6 +458,20 @@ struct TerminalWorkbenchScreen: View {
                 session.dismissTerminalKeyboard()
             }
         )
+    }
+
+    private func handleVirtualKeyboardInput(_ message: DesktopInputMessage) {
+        guard allowsInput, let host = model.canvasHost else { return }
+        switch TerminalVirtualKeyboardAdapter.action(for: message) {
+        case .send(let seq):
+            host.sendCanvasInput(seq)
+        case .pasteClipboard:
+            if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
+                host.sendCanvasInput(pasted)
+            }
+        case .none:
+            break
+        }
     }
 
     private func triggerScroll(_ command: TerminalScrollCommand) {

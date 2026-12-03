@@ -79,4 +79,19 @@ struct TerminalKeyboardUXTests {
         #expect(TerminalKeyboardFollowPolicy.pinnedBottomOffset(contentHeight: 1200, viewportHeight: 300) == 900)
         #expect(TerminalKeyboardFollowPolicy.pinnedBottomOffset(contentHeight: 200, viewportHeight: 300) == 0)
     }
+
+    @Test("Virtual computer keyboard adapter translates keys to VT100/ANSI sequences")
+    func virtualKeyboardAdapterSequences() {
+        #expect(TerminalVirtualKeyboardAdapter.action(for: .text("!")) == .send("!"))
+        #expect(TerminalVirtualKeyboardAdapter.action(for: .key(code: "Escape", down: true, modifiers: .init())) == .send("\u{1b}"))
+        #expect(TerminalVirtualKeyboardAdapter.action(for: .key(code: "Escape", down: false, modifiers: .init())) == .none)
+        #expect(TerminalVirtualKeyboardAdapter.action(for: .key(code: "Enter", down: true, modifiers: .init())) == .send("\r"))
+        #expect(TerminalVirtualKeyboardAdapter.action(for: .key(code: "Backspace", down: true, modifiers: .init())) == .send("\u{7f}"))
+        #expect(TerminalVirtualKeyboardAdapter.action(for: .key(code: "Delete", down: true, modifiers: .init())) == .send("\u{1b}[3~"))
+        #expect(TerminalVirtualKeyboardAdapter.action(for: .key(code: "Tab", down: true, modifiers: .init(shift: true))) == .send("\u{1b}[Z"))
+        #expect(TerminalVirtualKeyboardAdapter.action(for: .key(code: "ArrowUp", down: true, modifiers: .init())) == .send("\u{1b}[A"))
+        #expect(TerminalVirtualKeyboardAdapter.action(for: .key(code: "c", down: true, modifiers: .init(control: true))) == .send("\u{03}"))
+        #expect(TerminalVirtualKeyboardAdapter.action(for: .key(code: "v", down: true, modifiers: .init(meta: true))) == .pasteClipboard)
+        #expect(TerminalVirtualKeyboardAdapter.action(for: .key(code: "F5", down: true, modifiers: .init())) == .send("\u{1b}[15~"))
+    }
 }

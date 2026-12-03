@@ -26,6 +26,7 @@ struct TerminalKeyboardAccessoryBar: View {
     var onSend: (String) -> Void
     var onPageScroll: ((Bool) -> Void)? = nil
     var onJumpToBottom: (() -> Void)? = nil
+    var onSwitchToComputerKeyboard: (() -> Void)? = nil
     var onAttach: () -> Void
     var onHide: () -> Void
 
@@ -115,6 +116,15 @@ struct TerminalKeyboardAccessoryBar: View {
                     accessibilityLabel: String(localized: "Jump to bottom"),
                     accessibilityIdentifier: "terminal-jump-bottom-accessory",
                     action: onJumpToBottom
+                )
+            }
+
+            if let onSwitchToComputerKeyboard {
+                TerminalKeyButton(
+                    systemImage: "laptopcomputer",
+                    accessibilityLabel: String(localized: "Switch to computer keyboard"),
+                    accessibilityIdentifier: "terminal-switch-computer-keyboard",
+                    action: onSwitchToComputerKeyboard
                 )
             }
 
