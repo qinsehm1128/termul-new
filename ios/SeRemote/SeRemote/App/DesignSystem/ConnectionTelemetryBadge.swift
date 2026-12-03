@@ -22,12 +22,16 @@ struct ConnectionTelemetryBadge: View {
                     .foregroundStyle(palette.inkSecondary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 6)
             .padding(.vertical, 4)
             .background(palette.cardAlt.opacity(0.85), in: Capsule())
             .overlay {
                 Capsule().stroke(palette.stroke, lineWidth: 0.75)
             }
+            // Never let the toolbar compress the pill into `• QUIC…`: hold the
+            // compact label's intrinsic width and win the layout-priority fight.
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(String(localized: "Connection telemetry"))

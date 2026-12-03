@@ -2,6 +2,10 @@
 ;(() => {
   if (window.se) return
   const fragment = new URLSearchParams(window.location.hash.slice(1))
+  const isEmbedded = fragment.get('embedded') === '1'
+  // The iOS plugin tab marks the frame so qin-board / tidy-cat can drop chrome
+  // the native screen already owns. It is a layout hint, never a secret.
+  if (isEmbedded) document.documentElement.dataset.seEmbedded = '1'
   const boot = window.__SE_PLUGIN_UI_BOOTSTRAP__ || {}
   const sessionId = boot.sessionId || fragment.get('sessionId')
   const nonce = boot.nonce || fragment.get('nonce')
@@ -241,6 +245,7 @@
   Object.freeze(Object.assign(progress, { upsert: progress }))
   window.se = Object.freeze({
     version: 1,
+    host: Object.freeze({ embedded: isEmbedded, platform: isEmbedded ? 'ios' : 'web' }),
     ready,
     invoke: (command, args = {}) => request('invoke', { command, args }),
     view: Object.freeze({
@@ -297,6 +302,6 @@
   const handshakeTimer = setTimeout(() => {
     rejectReady(fault('PLUGIN_UI_HANDSHAKE_TIMEOUT', 'Handshake timed out'))
     teardown()
-  }, 5000)
+  }, 20000)
   hello()
 })()

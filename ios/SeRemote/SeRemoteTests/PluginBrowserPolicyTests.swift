@@ -193,6 +193,133 @@ struct PluginBrowserPolicyTests {
         #expect(!store.isInsidePlugin)
     }
 
+    // MARK: - Deterministic load state machine
+
+    /// `didCommit`/`didFinish`/`seRoute` are the earliest proof that the main
+    /// frame rendered host content: the state becomes ready and the stalled
+    /// bootstrap watchdog is cancelled immediately.
+    @MainActor
+    @Test func renderingDisarmsTheEpochBoundWatchdog() {
+        let store = PluginWebViewStore()
+        store.beginNavigation()
+        #expect(store.loadState == .loading)
+        #expect(!store.hasRenderedContent)
+        #expect(store.isWatchdogArmed)
+
+        store.markMainFrameRendered()
+        #expect(store.loadState == .ready)
+        #expect(store.hasRenderedContent)
+        #expect(!store.isWatchdogArmed)
+    }
+
+    /// The key anti-false-positive rule: once the page rendered, a late
+    /// main-frame failure (an SPA subrequest or a cancelled jump) must never
+    /// replace what the user is looking at with the error state.
+    @MainActor
+    @Test func renderedPageIgnoresALateMainFrameFailure() {
+        let store = PluginWebViewStore()
+        store.beginNavigation()
+        store.markMainFrameRendered()
+
+        store.handleNavigationFailure(
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost),
+            isMainFrame: true,
+            epoch: store.navigationEpoch
+        )
+
+        #expect(store.loadState == .ready)
+        #expect(!store.loadFailed)
+        #expect(store.lastErrorMessage == nil)
+    }
+
+    /// Sandboxed plugin iframes may fail on their own; the host's CSP governs
+    /// them, so a non-main-frame failure never fails the whole page.
+    @MainActor
+    @Test func subframeFailureNeverFailsThePage() {
+        let store = PluginWebViewStore()
+        store.beginNavigation()
+
+        store.handleNavigationFailure(
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost),
+            isMainFrame: false,
+            epoch: store.navigationEpoch
+        )
+
+        #expect(store.loadState == .loading)
+        #expect(!store.loadFailed)
+    }
+
+    /// A failure tagged with an older epoch belongs to a navigation a newer
+    /// reload already superseded.
+    @MainActor
+    @Test func staleEpochFailureIsIgnored() {
+        let store = PluginWebViewStore()
+        store.beginNavigation()
+        let supersededEpoch = store.navigationEpoch
+        store.beginNavigation()
+
+        store.handleNavigationFailure(
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut),
+            isMainFrame: true,
+            epoch: supersededEpoch
+        )
+        #expect(store.loadState == .loading)
+        #expect(!store.loadFailed)
+
+        // The current attempt still reports a genuine first-load failure.
+        store.handleNavigationFailure(
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut),
+            isMainFrame: true,
+            epoch: store.navigationEpoch
+        )
+        #expect(store.loadFailed)
+        #expect(store.isWatchdogArmed == false)
+    }
+
+    /// The 25s watchdog is bound to the epoch that armed it, so a firing from a
+    /// superseded bootstrap can never fail the current one.
+    @MainActor
+    @Test func staleWatchdogCannotFailTheCurrentAttempt() {
+        let store = PluginWebViewStore()
+        store.beginNavigation()
+        let supersededEpoch = store.navigationEpoch
+        store.beginNavigation()
+
+        store.mainFrameStalled(epoch: supersededEpoch)
+        #expect(store.loadState == .loading)
+        #expect(!store.loadFailed)
+
+        store.mainFrameStalled(epoch: store.navigationEpoch)
+        #expect(store.loadFailed)
+        #expect(store.lastErrorMessage != nil)
+    }
+
+    /// A stall that fires after the page committed is stale by definition.
+    @MainActor
+    @Test func watchdogCannotFailARenderedPage() {
+        let store = PluginWebViewStore()
+        store.beginNavigation()
+        store.markMainFrameRendered()
+
+        store.mainFrameStalled(epoch: store.navigationEpoch)
+
+        #expect(store.loadState == .ready)
+        #expect(!store.loadFailed)
+    }
+
+    /// Cancelled (-999) and frame-load-interrupted (102) errors are never
+    /// first-load failures.
+    @Test func cancelledAndInterruptedFailuresAreIgnored() {
+        #expect(PluginWebViewStore.failureDecision(
+            error: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled),
+            isMainFrame: true, hasRenderedContent: false, epoch: 1, currentEpoch: 1
+        ) == .ignored)
+        #expect(PluginWebViewStore.failureDecision(
+            error: NSError(domain: "WebKitErrorDomain", code: 102),
+            isMainFrame: true, hasRenderedContent: false, epoch: 1, currentEpoch: 1
+        ) == .ignored)
+    }
+
     // MARK: - Entry gating
 
     @Test func pluginsEntryNeedsBothViewAndPluginScope() {

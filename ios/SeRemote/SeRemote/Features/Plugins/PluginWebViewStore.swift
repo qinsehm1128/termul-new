@@ -13,7 +13,9 @@ import WebKit
 ///
 /// The configuration stays `.nonPersistent()`: nothing is written to disk, yet
 /// the DOM, JS heap, `sessionStorage` and WebSockets live in RAM for the whole
-/// connected session because this store keeps the instance alive.
+/// connected session because this store keeps the instance alive. Requests
+/// still use the protocol cache policy, so a reload can reuse the host's
+/// in-memory `ETag`/`Cache-Control` responses.
 @MainActor
 @Observable
 final class PluginWebViewStore {
@@ -23,23 +25,67 @@ final class PluginWebViewStore {
         let token: String
     }
 
+    /// Explicit main-frame navigation state. Every transition is decided by
+    /// the store, never by the raw `WKNavigationDelegate` callbacks, so a late
+    /// or unrelated web-view event can no longer flip a rendered page into
+    /// the error state.
+    enum LoadState: Equatable, Sendable {
+        case idle
+        case loading
+        case ready
+        case failed(String?)
+    }
+
+    /// The verdict for one navigation failure.
+    enum NavigationFailure: Equatable, Sendable {
+        case ignored
+        case reported(String)
+    }
+
     /// The page script posts its current SPA route here.
     static let routeHandlerName = "seRoute"
+    /// The wake-up event the host sends to a rendered page on foreground.
+    static let appResumeEventName = "se:app-resume"
+    /// A main-frame bootstrap that has not committed, finished or reported a
+    /// route within this window is treated as stalled.
+    static let mainFrameStallTimeout: Duration = .seconds(25)
 
     /// The origin/token currently backing `webView`.
     private(set) var key: Key?
     /// The last route the renderer reported, always at least `/plugins`.
     private(set) var currentRoute = PluginBrowserPolicy.pluginsRoute
 
+    /// The deterministic navigation state of the retained page.
+    private(set) var loadState: LoadState = .idle
+    /// Bumped on every bootstrap reload; a callback carrying an older epoch is
+    /// stale and must never touch the current page.
+    private(set) var navigationEpoch: UInt64 = 0
+    /// Set by `didCommit`, `didFinish`, or the `seRoute` bridge — the earliest
+    /// of them proves the main frame actually rendered host content.
+    private(set) var hasRenderedContent = false
+
     var progress: Double = 0
-    var isLoading = false
-    var loadFailed = false
+
+    /// `true` until the main frame commits, finishes, reports a route or fails.
+    var isLoading: Bool { loadState == .loading }
+    /// `true` only for an unrecovered first-load failure; a rendered page is
+    /// never replaced by the error state.
+    var loadFailed: Bool {
+        if case .failed = loadState { return true }
+        return false
+    }
     /// Concise reason for the last real navigation failure, shown by the
     /// error state. `nil` while the page is healthy.
-    var lastErrorMessage: String?
+    var lastErrorMessage: String? {
+        if case .failed(let message) = loadState { return message }
+        return nil
+    }
 
     @ObservationIgnored private(set) var webView: WKWebView?
     @ObservationIgnored private var coordinator: PluginWebViewCoordinator?
+    /// Tests observe this; production only needs the task itself.
+    @ObservationIgnored private(set) var isWatchdogArmed = false
+    @ObservationIgnored private var watchdogTask: Task<Void, Never>?
 
     /// The route to return to after a process termination or an explicit
     /// refresh: `/plugins` until the user opens a specific plugin view.
@@ -95,9 +141,10 @@ final class PluginWebViewStore {
         loadBootstrap(route: PluginBrowserPolicy.pluginsRoute)
     }
 
-    /// The app came back from the Home Screen. A healthy page is left exactly
-    /// as it is and only receives a wake-up event; a blank or dead page is
-    /// silently re-bootstrapped on the last route.
+    /// The app came back from the Home Screen. A rendered page is left exactly
+    /// as it is and only receives a wake-up event; a blank or failed page is
+    /// silently re-bootstrapped on the last route. A page that is still on its
+    /// first load is not disturbed either — its own watchdog owns that attempt.
     func handleForegroundResume() {
         guard let webView, key != nil else { return }
         let blank = webView.url == nil || webView.url?.absoluteString == "about:blank"
@@ -105,7 +152,10 @@ final class PluginWebViewStore {
             loadBootstrap(route: currentRoute)
             return
         }
-        webView.evaluateJavaScript("window.dispatchEvent(new Event('se:app-resume'));")
+        guard hasRenderedContent else { return }
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new Event('\(Self.appResumeEventName)'));"
+        )
     }
 
     /// iOS reclaimed the WebContent process while the app was backgrounded.
@@ -135,6 +185,88 @@ final class PluginWebViewStore {
         record(route: raw)
     }
 
+    // MARK: - Navigation state machine
+
+    /// Start a fresh main-frame bootstrap: invalidate earlier navigation
+    /// callbacks, drop the rendered marker and arm the epoch-bound watchdog.
+    /// Split from `loadBootstrap` so the state machine is exercised without a
+    /// live web view.
+    func beginNavigation() {
+        navigationEpoch &+= 1
+        hasRenderedContent = false
+        loadState = .loading
+        progress = 0
+        armWatchdog(epoch: navigationEpoch)
+    }
+
+    /// A provisional main-frame load began. The first load is already owned by
+    /// `beginNavigation`; a later in-app navigation keeps the rendered page and
+    /// only restarts its progress line.
+    func navigationStarted() {
+        guard !hasRenderedContent else {
+            progress = 0
+            return
+        }
+        loadState = .loading
+        progress = 0
+    }
+
+    /// `didCommit`, `didFinish` or a `seRoute` message: the main frame proved it
+    /// renders real host content, so the error state is closed for good and the
+    /// stall watchdog is cancelled immediately.
+    func markMainFrameRendered() {
+        hasRenderedContent = true
+        loadState = .ready
+        disarmWatchdog()
+    }
+
+    /// Apply a navigation failure. Cancelled/interrupted errors, stale epochs
+    /// and any failure after the page rendered are ignored; everything else
+    /// becomes the error state with a concise reason.
+    func handleNavigationFailure(_ error: Error, isMainFrame: Bool, epoch: UInt64?) {
+        guard case .reported(let message) = Self.failureDecision(
+            error: error,
+            isMainFrame: isMainFrame,
+            hasRenderedContent: hasRenderedContent,
+            epoch: epoch,
+            currentEpoch: navigationEpoch
+        ) else { return }
+
+        let failure = error as NSError
+        HostLog.ui.error("plugins load failed: \(failure.domain, privacy: .public) \(failure.code)")
+        disarmWatchdog()
+        loadState = .failed(message)
+        progress = 0
+    }
+
+    /// The epoch-bound watchdog fired: only the current, not-yet-rendered
+    /// bootstrap may fail, and only while no other failure already landed.
+    func mainFrameStalled(epoch: UInt64) {
+        guard epoch == navigationEpoch, !hasRenderedContent else { return }
+        if case .failed = loadState { return }
+        HostLog.ui.error("plugins load stalled after \(Int(Self.mainFrameStallTimeout.components.seconds), privacy: .public)s")
+        disarmWatchdog()
+        loadState = .failed(String(localized: "The page took too long to load."))
+        progress = 0
+    }
+
+    /// Pure failure verdict, so the anti-false-positive rules are testable
+    /// without a web view. Only a genuine, current, first-load main-frame
+    /// failure may reach the error state.
+    nonisolated static func failureDecision(
+        error: Error,
+        isMainFrame: Bool,
+        hasRenderedContent: Bool,
+        epoch: UInt64?,
+        currentEpoch: UInt64
+    ) -> NavigationFailure {
+        guard isMainFrame else { return .ignored }
+        guard !ignoresNavigationError(error) else { return .ignored }
+        if let epoch, epoch != currentEpoch { return .ignored }
+        guard !hasRenderedContent else { return .ignored }
+        return .reported(conciseErrorMessage(for: error))
+    }
+
     // MARK: - Navigation decisions
 
     /// `PluginBrowserPolicy.decide` against the credential's origin.
@@ -159,11 +291,29 @@ final class PluginWebViewStore {
               let url = PluginBrowserPolicy.bootstrapURL(origin: key.origin, token: key.token, route: route)
         else { return }
         currentRoute = PluginBrowserPolicy.sanitizedRoute(route)
-        loadFailed = false
-        lastErrorMessage = nil
-        progress = 0
-        isLoading = true
-        webView?.load(URLRequest(url: url))
+        beginNavigation()
+        var request = URLRequest(url: url)
+        // `.nonPersistent()` keeps DOM/storage in RAM only, but WKWebView still
+        // honours `URLCache`: the host's ETag/Cache-Control let a reload reuse
+        // the in-memory SPA shell instead of refetching it.
+        request.cachePolicy = .useProtocolCachePolicy
+        webView?.load(request)
+    }
+
+    private func armWatchdog(epoch: UInt64) {
+        watchdogTask?.cancel()
+        isWatchdogArmed = true
+        watchdogTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.mainFrameStallTimeout)
+            guard let self, !Task.isCancelled, self.navigationEpoch == epoch else { return }
+            self.mainFrameStalled(epoch: epoch)
+        }
+    }
+
+    private func disarmWatchdog() {
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        isWatchdogArmed = false
     }
 
     /// True when a web-view navigation error is an expected interruption, not
@@ -228,14 +378,16 @@ final class PluginWebViewStore {
             webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.routeHandlerName)
             webView.removeFromSuperview()
         }
+        disarmWatchdog()
         webView = nil
         coordinator = nil
         key = nil
         currentRoute = PluginBrowserPolicy.pluginsRoute
+        // Invalidate every callback that still carries the previous page's epoch.
+        navigationEpoch &+= 1
+        hasRenderedContent = false
+        loadState = .idle
         progress = 0
-        isLoading = false
-        loadFailed = false
-        lastErrorMessage = nil
     }
 
     /// Reports the SPA's route on load and on every history change. Only the
@@ -285,6 +437,9 @@ struct PluginWebViewIdentity: Hashable {
 private final class PluginWebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     weak var store: PluginWebViewStore?
     private var observations: [NSKeyValueObservation] = []
+    /// Maps each in-flight `WKNavigation` to the bootstrap epoch it belongs to,
+    /// so a failure from an older load can be recognised as stale.
+    private var navigationEpochs: [ObjectIdentifier: UInt64] = [:]
 
     init(store: PluginWebViewStore) {
         self.store = store
@@ -295,10 +450,6 @@ private final class PluginWebViewCoordinator: NSObject, WKNavigationDelegate, WK
             webView.observe(\.estimatedProgress, options: [.new]) { [weak self] _, change in
                 guard let value = change.newValue else { return }
                 Task { @MainActor [weak self] in self?.store?.progress = value }
-            },
-            webView.observe(\.isLoading, options: [.new]) { [weak self] _, change in
-                guard let value = change.newValue else { return }
-                Task { @MainActor [weak self] in self?.store?.isLoading = value }
             },
         ]
     }
@@ -340,27 +491,34 @@ private final class PluginWebViewCoordinator: NSObject, WKNavigationDelegate, WK
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        store?.isLoading = true
-        store?.progress = 0
+        if let navigation, let epoch = store?.navigationEpoch {
+            navigationEpochs[ObjectIdentifier(navigation)] = epoch
+        }
+        store?.navigationStarted()
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard isCurrent(takeEpoch(for: navigation)) else { return }
+        store?.markMainFrameRendered()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard isCurrent(takeEpoch(for: navigation)) else { return }
+        store?.markMainFrameRendered()
         store?.record(url: webView.url)
-        store?.loadFailed = false
-        store?.lastErrorMessage = nil
-        store?.isLoading = false
         store?.progress = 1
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        report(error)
+        store?.handleNavigationFailure(error, isMainFrame: true, epoch: takeEpoch(for: navigation))
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        report(error)
+        store?.handleNavigationFailure(error, isMainFrame: true, epoch: takeEpoch(for: navigation))
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        navigationEpochs.removeAll()
         store?.recoverAfterProcessTermination()
     }
 
@@ -372,18 +530,21 @@ private final class PluginWebViewCoordinator: NSObject, WKNavigationDelegate, WK
     ) {
         guard message.name == PluginWebViewStore.routeHandlerName,
               let route = message.body as? String else { return }
+        // The page proved it renders host content, so a later failure must not
+        // replace it with the error state.
+        store?.markMainFrameRendered()
         store?.record(route: route)
     }
 
-    private func report(_ error: Error) {
-        // Cancelled navigations (-999) and WebKit's frame-load interruption
-        // (102) are expected: the policy opened a link externally or a newer
-        // navigation superseded this one. They are not page failures.
-        guard !PluginWebViewStore.ignoresNavigationError(error) else { return }
-        let failure = error as NSError
-        HostLog.ui.error("plugins load failed: \(failure.domain, privacy: .public) \(failure.code)")
-        store?.lastErrorMessage = PluginWebViewStore.conciseErrorMessage(for: error)
-        store?.loadFailed = true
-        store?.isLoading = false
+    private func takeEpoch(for navigation: WKNavigation!) -> UInt64? {
+        guard let navigation else { return nil }
+        return navigationEpochs.removeValue(forKey: ObjectIdentifier(navigation))
+    }
+
+    /// A callback without a recorded epoch predates the map and is treated as
+    /// current; a recorded epoch must match the live bootstrap.
+    private func isCurrent(_ epoch: UInt64?) -> Bool {
+        guard let epoch else { return true }
+        return epoch == store?.navigationEpoch
     }
 }

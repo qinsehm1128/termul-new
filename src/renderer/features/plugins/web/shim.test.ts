@@ -6,6 +6,7 @@ import { webSession } from './test-fixtures'
 
 interface ShimApi {
   ready: Promise<void>
+  host: { embedded: boolean; platform: string }
   invoke(command: string): Promise<unknown>
   view: { dispatch(action: string): Promise<unknown> }
   config: { get(): Promise<unknown>; set(params: object): Promise<unknown> }
@@ -64,15 +65,19 @@ function realm(value: object): object {
 function last(): Record<string, unknown> {
   return JSON.parse(postMessage.mock.calls.at(-1)?.[0] as string)
 }
-beforeEach(() => {
-  vi.clearAllMocks()
-  dom = new JSDOM('<!doctype html><html><body></body></html>', {
-    url: `https://plugin.invalid/#${new URLSearchParams({ sessionId: webSession.sessionId, nonce: webSession.nonce, parentOrigin: origin })}`,
+function boot(params: Record<string, string> = {}): JSDOM {
+  const created = new JSDOM('<!doctype html><html><body></body></html>', {
+    url: `https://plugin.invalid/#${new URLSearchParams({ sessionId: webSession.sessionId, nonce: webSession.nonce, parentOrigin: origin, ...params })}`,
     runScripts: 'outside-only'
   })
-  Object.defineProperty(dom.window, 'parent', { value: parent })
-  Object.assign(dom.window, { TextEncoder })
-  dom.window.eval(source)
+  Object.defineProperty(created.window, 'parent', { value: parent })
+  Object.assign(created.window, { TextEncoder })
+  created.window.eval(source)
+  return created
+}
+beforeEach(() => {
+  vi.clearAllMocks()
+  dom = boot()
   api = (dom.window as unknown as { se: ShimApi }).se
 })
 afterEach(() => {
@@ -239,5 +244,19 @@ describe('classic se-plugin-ui shim in jsdom with fake parent', () => {
     await expect(result).rejects.toMatchObject({ code: 'PLUGIN_UI_SESSION_EXPIRED' })
     await expect(api.config.get()).rejects.toMatchObject({ code: 'PLUGIN_UI_SESSION_EXPIRED' })
     expect(postMessage).toHaveBeenCalledTimes(requests)
+  })
+
+  it('exposes the frozen embedded host marker from the capability fragment', () => {
+    dom.window.close()
+    dom = boot({ embedded: '1' })
+    api = (dom.window as unknown as { se: ShimApi }).se
+    expect(api.host).toEqual({ embedded: true, platform: 'ios' })
+    expect(Object.isFrozen(api.host)).toBe(true)
+    expect(dom.window.document.documentElement.dataset.seEmbedded).toBe('1')
+  })
+
+  it('reports platform web outside the iOS plugin host', () => {
+    expect(api.host).toEqual({ embedded: false, platform: 'web' })
+    expect(dom.window.document.documentElement.dataset.seEmbedded).toBeUndefined()
   })
 })

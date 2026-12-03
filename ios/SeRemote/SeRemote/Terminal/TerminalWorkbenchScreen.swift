@@ -51,6 +51,8 @@ struct TerminalWorkbenchScreen: View {
     @State private var textScale = TerminalTextScale.current
     @State private var keyboardHeight: CGFloat = 0
     @State private var controlModifier = TerminalControlModifier()
+    /// Live IME composition text mirrored from the canvas' `setMarkedText`.
+    @State private var markedText = ""
     @State private var toolCover: ToolRoute?
     @State private var showsSnapshotReader = false
 
@@ -105,8 +107,19 @@ struct TerminalWorkbenchScreen: View {
         .duoCompressionBehavior(.prefersToolbarItems)
         .navigationBarTitleDisplayMode(.inline)
         .terminalKeyboardHeight($keyboardHeight)
-        .onChange(of: keyboardHeight) { _, newHeight in
+        .onChange(of: keyboardHeight) { oldHeight, newHeight in
             model.noteKeyboardHeight(isActive ? newHeight : 0)
+            // The keyboard rising leaves the cursor line below the keys; pull
+            // the canvas to the bottom now, then again after the SwiftUI
+            // keyboard animation and the PTY refit settle, so the prompt row
+            // always ends up above the keyboard.
+            if TerminalKeyboardFollowPolicy.shouldAutoFollow(previousHeight: oldHeight, newHeight: newHeight) {
+                triggerScroll(.bottom)
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    triggerScroll(.bottom)
+                }
+            }
         }
         .onAppear(perform: syncCapabilities)
         .onDisappear {
@@ -227,7 +240,7 @@ struct TerminalWorkbenchScreen: View {
             ToolbarItem(placement: .topBarTrailing) {
                 ConnectionTelemetryBadge(telemetry: session.telemetry)
             }
-            .duoVisibilityPriority(.low)
+            .duoVisibilityPriority(.high)
         }
 
         if horizontalSizeClass == .regular, model.canvasHost?.canvasTerminalID != nil {
@@ -349,10 +362,15 @@ struct TerminalWorkbenchScreen: View {
                 onDiscardPendingScrollInput: {
                     session.terminals.discardPendingWrites(for: id)
                 },
-                inputAccessory: allowsInput ? AnyView(accessoryBar) : nil
+                inputAccessory: allowsInput ? AnyView(accessoryBar) : nil,
+                inputAccessoryHeight: TerminalKeyboardAccessoryBar.preferredHeight(markedText: markedText),
+                onMarkedTextChanged: { markedText = $0 }
             )
             .id(id)
-            .onChange(of: id) { _, _ in isScrolledBack = false }
+            .onChange(of: id) { _, _ in
+                isScrolledBack = false
+                markedText = ""
+            }
             .transaction { $0.animation = nil }
         } else {
             emptyState
@@ -363,12 +381,17 @@ struct TerminalWorkbenchScreen: View {
         TerminalKeyboardAccessoryBar(
             controlModifier: $controlModifier,
             isEnabled: model.canvasHost != nil,
+            markedText: markedText,
+            isScrolledBack: isScrolledBack,
             onSend: { text in
                 guard allowsInput, let host = model.canvasHost else { return }
                 host.sendCanvasInput(text)
             },
             onPageScroll: { up in
                 triggerScroll(up ? .pageUp : .pageDown)
+            },
+            onJumpToBottom: {
+                triggerScroll(.bottom)
             },
             onAttach: {
                 blurToken &+= 1

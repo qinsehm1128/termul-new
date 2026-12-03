@@ -57,6 +57,9 @@ export function PluginWebView({
   const activeRef = useRef(isActive)
   activeRef.current = isActive
   const bridgeRef = useRef<WebBridgeHandle | null>(null)
+  // True once the current document completed the handshake; a connection flap
+  // must never paint an error/loading overlay over a rendered plugin.
+  const readyRef = useRef(false)
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: explicit reload rotates the session capability even when its native owner is unchanged.
   useEffect(() => {
@@ -66,6 +69,7 @@ export function PluginWebView({
     let closed = false
     let revoked = false
     loaded.current = false
+    readyRef.current = false
     setSession(null)
     const close = (): void => {
       revoked = true
@@ -78,6 +82,7 @@ export function PluginWebView({
     }
     const fail = (next: ViewState): void => {
       if (!live) return
+      readyRef.current = false
       close()
       setSession(null)
       setState(next)
@@ -91,8 +96,29 @@ export function PluginWebView({
       }
     }
     setState('loading')
+    // A relay/Wi-Fi flap reports `disconnected` (some transports additionally
+    // surface `reconnecting`). Killing a rendered plugin on a transient drop was
+    // the "loaded but failed" bug: only a view that never reached `ready` is
+    // revoked. A published view stays mounted and the bridge's backed-off poll
+    // decides whether the loss is durable.
+    let reconnectPending = false
     const disconnect = pluginApi.onConnectionChanged((event) => {
-      if (event.state !== 'connected') fail('revoked')
+      if (!live) return
+      const state = event.state as string
+      if (state === 'connected') {
+        // Returning after a drop: silently reopen only if the view went away.
+        if (reconnectPending) {
+          reconnectPending = false
+          if (!readyRef.current) recover()
+        }
+        return
+      }
+      if (state === 'reconnecting') return
+      if (readyRef.current) {
+        reconnectPending = true
+        return
+      }
+      fail('revoked')
     })
     const changed = pluginApi.onChanged((event) => {
       if (event.pluginId && event.pluginId !== pluginId) return
@@ -146,6 +172,7 @@ export function PluginWebView({
         return
       }
       recoveries.current = [...recent, now]
+      readyRef.current = false
       setState('loading')
       close()
       setReload((value) => value + 1)
@@ -162,7 +189,9 @@ export function PluginWebView({
           api: pluginApi,
           active: activeRef.current,
           onReady: () => {
-            if (live) setState('ready')
+            if (!live) return
+            readyRef.current = true
+            setState('ready')
           },
           onError: (code) => {
             if (code.includes('EXPIRED')) {
@@ -213,16 +242,20 @@ export function PluginWebView({
   // Absolute capability URLs ignore the base; the browser transport returns a
   // same-origin relative path (/plugin-ui/…) that must resolve against this origin.
   const url = session ? new URL(session.url, window.location.origin) : null
-  // Capability fragments are not sent in HTTP requests or Referer headers.
-  if (url && session)
-    url.hash = new URLSearchParams({
-      sessionId: session.sessionId,
-      nonce: session.nonce,
-      parentOrigin: window.location.origin
-    }).toString()
   // The native iOS plugin screen owns the title, back/home and refresh chrome;
   // an embedded view renders only its surface plus a compact in-place retry.
   const embedded = isEmbeddedPluginHost()
+  // Capability fragments are not sent in HTTP requests or Referer headers.
+  if (url && session) {
+    const fragment = new URLSearchParams({
+      sessionId: session.sessionId,
+      nonce: session.nonce,
+      parentOrigin: window.location.origin
+    })
+    // Read by the shim from the fragment to expose `window.se.host` to plugins.
+    if (embedded) fragment.set('embedded', '1')
+    url.hash = fragment.toString()
+  }
   const failed = state === 'error' || state === 'revoked' || state === 'crashed'
   return (
     <section
@@ -287,6 +320,12 @@ export function PluginWebView({
           onLoad={() => {
             if (!loaded.current) {
               loaded.current = true
+              // If the iframe loaded before React's passive `[session]` effect
+              // attached the bridge, attach it immediately so `ready` is never missed.
+              if (!bridgeRef.current) attachBridge.current()
+              // The bundle finished downloading, so the shim only has to say
+              // `ready`: tighten the deadline from 30 s to 15 s.
+              bridgeRef.current?.notifyIframeLoaded()
               return
             }
             // iOS WebKit restores or reloads the same document after suspension.
@@ -294,6 +333,7 @@ export function PluginWebView({
             // third-party document cannot complete the handshake without the
             // session nonce, so the capability stays safe without a dead end.
             attachBridge.current()
+            bridgeRef.current?.notifyIframeLoaded()
           }}
           onError={() => revoke.current()}
         />

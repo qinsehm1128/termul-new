@@ -39,6 +39,13 @@ struct TerminalScreen: UIViewRepresentable {
     /// behavior (no accessory); the hosting controller is retained by the
     /// coordinator so the row cannot be deallocated while the keyboard is up.
     var inputAccessory: AnyView? = nil
+    /// Height the hosted accessory row needs. It grows while an IME
+    /// composition preview is showing and returns to the base row height when
+    /// the composition commits.
+    var inputAccessoryHeight: CGFloat = 50
+    /// Reports the live IME composition string (pinyin/candidates) so the
+    /// workbench can render it above the accessory keys. Empty when idle.
+    var onMarkedTextChanged: ((String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(onSend: onSend, onResize: onResize, onTextScaleChange: onTextScaleChange)
@@ -57,6 +64,8 @@ struct TerminalScreen: UIViewRepresentable {
         }
         view.terminalDelegate = context.coordinator
         view.inputAccessoryView = nil
+        view.onMarkedTextChanged = onMarkedTextChanged
+        context.coordinator.accessoryHeight = inputAccessoryHeight
         context.coordinator.installAccessory(inputAccessory, on: view)
         view.hostCols = hostCols
         view.lockToHostCols = lockToHostCols
@@ -91,6 +100,7 @@ struct TerminalScreen: UIViewRepresentable {
         uiView.onSendRawInput = nil
         uiView.onTextScaleChange = nil
         uiView.onDiscardPendingScrollInput = nil
+        uiView.onMarkedTextChanged = nil
         uiView.cancelPendingScroll()
         coordinator.teardown()
         coordinator.onTeardown?(TerminalCanvasOwner(coordinator))
@@ -150,8 +160,10 @@ struct TerminalScreen: UIViewRepresentable {
         uiView.onTextScaleChange = { scale, settled in
             context.coordinator.onTextScaleChange(scale, settled)
         }
+        uiView.onMarkedTextChanged = onMarkedTextChanged
         // The workbench supplies an accessory row; every other surface keeps
         // the historical nil so no keyboard strip appears unexpectedly.
+        context.coordinator.accessoryHeight = inputAccessoryHeight
         context.coordinator.installAccessory(inputAccessory, on: uiView)
         if inputAccessory == nil, uiView.inputAccessoryView != nil {
             uiView.inputAccessoryView = nil
@@ -210,6 +222,8 @@ struct TerminalScreen: UIViewRepresentable {
         /// Strong ownership: UIKit holds the accessory view weakly enough that
         /// a dropped hosting controller would blank the strip mid-typing.
         private var accessoryHost: UIHostingController<AnyView>?
+        /// Height the hosted row needs; grows while the IME preview is shown.
+        var accessoryHeight: CGFloat = 50
 
         init(
             onSend: @escaping (String) -> Void,
@@ -331,13 +345,21 @@ struct TerminalScreen: UIViewRepresentable {
                 }
                 return
             }
+            let height = max(1, accessoryHeight)
             if let host = accessoryHost {
                 host.rootView = content
+                if abs(host.view.frame.height - height) > 0.5 {
+                    host.view.frame.size.height = height
+                    host.view.invalidateIntrinsicContentSize()
+                    // The keyboard caches the accessory height; the IME
+                    // preview row grows it, so ask it to re-measure once.
+                    if view.isFirstResponder { view.reloadInputViews() }
+                }
                 return
             }
             let host = UIHostingController(rootView: content)
             host.view.backgroundColor = .clear
-            host.view.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: 50)
+            host.view.frame = CGRect(x: 0, y: 0, width: max(view.bounds.width, 1), height: height)
             host.view.autoresizingMask = [.flexibleWidth]
             accessoryHost = host
             view.inputAccessoryView = host.view
@@ -440,6 +462,11 @@ final class PhoneTerminalView: TerminalView {
 
     var onTextScaleChange: ((CGFloat, Bool) -> Void)?
     var onSendRawInput: ((String) -> Void)?
+    /// Live IME composition string, forwarded to the workbench accessory row.
+    var onMarkedTextChanged: ((String) -> Void)?
+    private var lastMarkedText: String?
+    private var lastLayoutBoundsHeight: CGFloat = 0
+    private var textInputObserver: TerminalTextInputObserver?
 
     private var lastFitKey = ""
     /// The fit the current bounds resolved to. Phone mode uses its font size
@@ -471,6 +498,7 @@ final class PhoneTerminalView: TerminalView {
         didConfigureMobileMode = true
         tapFocusesKeyboardWhenUnfocused = false
         disableMousePanGesture()
+        installTextInputObserverIfNeeded()
         installPinchIfNeeded()
         installTUIScrollIfNeeded()
         installDismissDragIfNeeded()
@@ -508,6 +536,73 @@ final class PhoneTerminalView: TerminalView {
         applyColumnFit()
         super.layoutSubviews()
         lockGridIfNeeded()
+        pinToBottomAfterHeightChangeIfNeeded()
+    }
+
+    // MARK: - IME composition
+
+    /// SwiftTerm declares `setMarkedText`/`unmarkText` and the caret rects in a
+    /// non-open extension, so the app cannot override them without editing the
+    /// vendored library. `inputDelegate` is public and SwiftTerm sends it a
+    /// `textDidChange` after every marked-text edit, so composition can be
+    /// observed without touching `ios/Vendor`.
+    private func installTextInputObserverIfNeeded() {
+        guard textInputObserver == nil else { return }
+        let observer = TerminalTextInputObserver()
+        observer.view = self
+        textInputObserver = observer
+        inputDelegate = observer
+    }
+
+    override func insertText(_ text: String) {
+        super.insertText(text)
+        publishMarkedText()
+        revealCursorAfterInput()
+    }
+
+    var markedTextSnapshot: String {
+        guard let range = markedTextRange, let value = self.text(in: range) else { return "" }
+        return value
+    }
+
+    private func publishMarkedText() {
+        let snapshot = markedTextSnapshot
+        guard snapshot != lastMarkedText else { return }
+        lastMarkedText = snapshot
+        onMarkedTextChanged?(snapshot)
+    }
+
+    /// Typing while the user is reading history must not hide the echo behind
+    /// the keyboard: every keystroke pulls the canvas back to the cursor line.
+    private func revealCursorAfterInput() {
+        guard isScrolledBackInHistory else { return }
+        scrollToLatestBottom()
+    }
+
+    /// Called by the text-input observer around composition and commit edits.
+    fileprivate func handleTextInputChanged() {
+        publishMarkedText()
+        revealCursorAfterInput()
+    }
+
+    /// The keyboard resizing the canvas changes only the row count; a viewport
+    /// that was at the bottom must stay glued to the last (prompt) row so the
+    /// input line never falls below the keyboard in phone or desktop fit.
+    private func pinToBottomAfterHeightChangeIfNeeded() {
+        let height = bounds.height
+        defer { lastLayoutBoundsHeight = height }
+        guard height > 8 else { return }
+        guard TerminalKeyboardFollowPolicy.shouldPinToBottom(
+            isScrolledBack: isScrolledBackInHistory,
+            previousHeight: lastLayoutBoundsHeight,
+            newHeight: height
+        ) else { return }
+        let target = TerminalKeyboardFollowPolicy.pinnedBottomOffset(
+            contentHeight: contentSize.height,
+            viewportHeight: bounds.height
+        )
+        guard abs(contentOffset.y - target) > 0.5 else { return }
+        setContentOffset(CGPoint(x: contentOffset.x, y: target), animated: false)
     }
 
     private func installPinchIfNeeded() {
@@ -883,4 +978,26 @@ extension PhoneTerminalView: UIGestureRecognizerDelegate {
         }
         return true
     }
+}
+
+/// Observes SwiftTerm's marked-text edits through the public `inputDelegate`
+/// hook. `setMarkedText`/`unmarkText` live in a non-open extension of
+/// `TerminalView`, so this is the only override-free way to surface IME
+/// composition without editing `ios/Vendor`.
+private final class TerminalTextInputObserver: NSObject, UITextInputDelegate {
+    weak var view: PhoneTerminalView?
+
+    func textWillChange(_ textInput: (any UITextInput)?) {}
+
+    func textDidChange(_ textInput: (any UITextInput)?) {
+        view?.handleTextInputChanged()
+    }
+
+    // Selection changes also happen for caret moves and for host output, so
+    // they must not yank the user out of scrollback.
+    func selectionWillChange(_ textInput: (any UITextInput)?) {}
+
+    func selectionDidChange(_ textInput: (any UITextInput)?) {}
+
+    func conversationContext(_ context: UIConversationContext?, didChange textInput: (any UITextInput)?) {}
 }

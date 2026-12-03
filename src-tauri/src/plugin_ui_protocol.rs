@@ -1,11 +1,16 @@
 //! GUI-only, filesystem-free serving for owner-scoped Plugin Core web sessions.
 use crate::core::PluginServiceHandle;
 use base64::Engine;
+use flate2::{write::GzEncoder, Compression};
 use se_plugin_protocol::{
     is_package_path, validate_web_close_request, PluginError, WebAssetReply, WebAssetRequest,
     WebCloseRequest, WebOpenReply, WEB_UI_CSP,
 };
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    io::Write as _,
+    sync::Mutex,
+};
 use tauri::http::{Method, Request, Response, StatusCode, Uri};
 
 /// Reserved within each session root; package bytes cannot replace the trusted bridge.
@@ -238,12 +243,54 @@ fn extra_headers(origin: UiOrigin) -> &'static [(&'static str, &'static str)] {
     }
 }
 
+/// Cache policy for the HTML entry document and the trusted shim: neither may
+/// be reused, so an upgraded shim/entry takes effect on the next load.
+const NO_STORE: &str = "no-store";
+/// Hash-addressed subresources (`assets/*.js`, fonts, images) are content-addressed
+/// by the package generation, so a one-hour private cache is safe per session.
+const STATIC_CACHE: &str = "private, max-age=3600";
+/// Gzip only pays off past this size and avoids re-encoding tiny documents.
+const GZIP_MIN_BYTES: usize = 1024;
+
+/// Request-derived transport policies. The desktop custom-scheme path keeps the
+/// old behaviour (default), while the browser/relay transport opts into HTTP
+/// caching and gzip.
+#[derive(Default, Clone, Copy)]
+struct RequestPolicies<'a> {
+    /// Whether the transport participates in HTTP caching (ETag / Cache-Control).
+    static_caching: bool,
+    /// `Accept-Encoding` contained `gzip`.
+    accept_gzip: bool,
+    /// Raw `If-None-Match` request header.
+    if_none_match: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+struct ResponseOptions<'a> {
+    cache_control: &'a str,
+    etag: Option<&'a str>,
+    content_encoding: Option<&'a str>,
+    vary_encoding: bool,
+}
+
+impl Default for ResponseOptions<'_> {
+    fn default() -> Self {
+        Self {
+            cache_control: NO_STORE,
+            etag: None,
+            content_encoding: None,
+            vary_encoding: false,
+        }
+    }
+}
+
 fn response_with(
     status: StatusCode,
     mime: &str,
     body: Vec<u8>,
     head: bool,
     origin: UiOrigin,
+    options: ResponseOptions<'_>,
 ) -> Response<Vec<u8>> {
     let length = body.len();
     let mut builder = Response::builder()
@@ -254,18 +301,80 @@ fn response_with(
         builder = builder.header(name, value);
     }
     builder = builder
-        .header("Cache-Control", "no-store")
+        .header("Cache-Control", options.cache_control)
         .header("X-Content-Type-Options", "nosniff")
         // The iframe has an opaque origin; never enable credentials or reflect arbitrary origins.
         .header("Access-Control-Allow-Origin", "*")
-        .header("Access-Control-Allow-Methods", "GET, HEAD")
-        .header("Content-Length", length.to_string());
+        .header("Access-Control-Allow-Methods", "GET, HEAD");
+    if let Some(encoding) = options.content_encoding {
+        builder = builder.header("Content-Encoding", encoding);
+    }
+    // The same bytes are served with and without gzip, so caches must key on the header.
+    if options.vary_encoding {
+        builder = builder.header("Vary", "Accept-Encoding");
+    }
+    if let Some(etag) = options.etag {
+        builder = builder.header("ETag", etag);
+    }
+    // A 304 carries no body, so it must not advertise a body length.
+    if status != StatusCode::NOT_MODIFIED {
+        builder = builder.header("Content-Length", length.to_string());
+    }
     if status == StatusCode::METHOD_NOT_ALLOWED {
         builder = builder.header("Allow", "GET, HEAD");
     }
     builder
         .body(if head { Vec::new() } else { body })
         .expect("static response headers")
+}
+
+/// Textual payloads compress well; already-compressed images and fonts must not
+/// be re-encoded (it wastes CPU and can inflate).
+fn is_compressible_mime(mime: &str) -> bool {
+    let mime = mime.to_ascii_lowercase();
+    mime.starts_with("text/")
+        || mime.contains("javascript")
+        || mime.contains("json")
+        || mime.contains("xml")
+        || mime.contains("css")
+}
+
+fn gzip_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(bytes).ok()?;
+    encoder.finish().ok()
+}
+
+fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
+    accept_encoding.is_some_and(|value| {
+        value.split(',').any(|entry| {
+            let token = entry.split(';').next().unwrap_or("").trim();
+            token.eq_ignore_ascii_case("gzip")
+        })
+    })
+}
+
+/// FNV-1a keeps the validator deterministic across processes (unlike `DefaultHasher`)
+/// and cheap for multi-megabyte packages because it only hashes the descriptor.
+fn etag_for(plugin_id: &str, generation: &str, path: &str, raw_len: usize) -> String {
+    let descriptor = format!("{plugin_id}\u{1f}{generation}\u{1f}{path}\u{1f}{raw_len}");
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in descriptor.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("\"{hash:016x}-{raw_len:x}\"")
+}
+
+/// Accepts a comma-separated `If-None-Match` list, weak validators (`W/"x"`) and `*`.
+fn etag_matches(header: &str, etag: &str) -> bool {
+    header.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        if candidate == "*" {
+            return true;
+        }
+        candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+    })
 }
 
 fn shim_url(origin: UiOrigin, session: &Session) -> String {
@@ -287,6 +396,7 @@ async fn serve<F, Fut>(
     sessions: &PluginUiSessions,
     fetch: F,
     origin: UiOrigin,
+    policies: RequestPolicies<'_>,
 ) -> Response<Vec<u8>>
 where
     F: FnOnce(WebAssetRequest) -> Fut,
@@ -300,6 +410,7 @@ where
             Vec::new(),
             head,
             origin,
+            ResponseOptions::default(),
         );
     }
     let Some(route) = route else {
@@ -309,6 +420,7 @@ where
             Vec::new(),
             head,
             origin,
+            ResponseOptions::default(),
         );
     };
     let Some(session) = sessions.find(&route) else {
@@ -318,6 +430,7 @@ where
             Vec::new(),
             head,
             origin,
+            ResponseOptions::default(),
         );
     };
     let shim = route.path == SHIM_PATH;
@@ -337,15 +450,31 @@ where
             Vec::new(),
             head,
             origin,
+            ResponseOptions::default(),
         );
     };
     if shim {
+        let shim_bytes = SHIM.as_bytes();
+        let compressed = policies
+            .accept_gzip
+            .then(|| gzip_bytes(shim_bytes))
+            .flatten();
+        let (body, encoding) = match compressed {
+            Some(compressed) => (compressed, Some("gzip")),
+            None => (shim_bytes.to_vec(), None),
+        };
         return response_with(
             StatusCode::OK,
             "text/javascript",
-            SHIM.as_bytes().to_vec(),
+            body,
             head,
             origin,
+            ResponseOptions {
+                cache_control: NO_STORE,
+                content_encoding: encoding,
+                vary_encoding: encoding.is_some(),
+                ..ResponseOptions::default()
+            },
         );
     }
     let Ok(mut bytes) = base64::engine::general_purpose::STANDARD.decode(&asset.data_base64) else {
@@ -355,11 +484,13 @@ where
             Vec::new(),
             head,
             origin,
+            ResponseOptions::default(),
         );
     };
     // The package entry is hash-verified by Core first. Append the application-owned bridge;
     // the nonce is read by the standalone shim from W4's URL fragment, never from HTML.
-    if route.path == session.entry && asset.mime == "text/html" {
+    let is_entry = route.path == session.entry && asset.mime == "text/html";
+    if is_entry {
         let script = format!(
             "\n<script src=\"{}\"></script>\n",
             shim_url(origin, &session)
@@ -371,7 +502,62 @@ where
             .unwrap_or(bytes.len());
         bytes.splice(position..position, script.bytes());
     }
-    response_with(StatusCode::OK, &asset.mime, bytes, head, origin)
+    let raw_len = bytes.len();
+    // Any HTML document stays uncached: only hash-addressed subresources may be reused.
+    let html = asset.mime.eq_ignore_ascii_case("text/html");
+    let cacheable = policies.static_caching && !html;
+    let etag = cacheable.then(|| {
+        etag_for(
+            &session.plugin_id,
+            &session.generation,
+            &route.path,
+            raw_len,
+        )
+    });
+    // `private` keeps every relay hop from sharing the plugin package; a matching
+    // validator short-circuits a same-session refresh to a body-less 304.
+    if let (Some(etag), Some(if_none_match)) = (etag.as_deref(), policies.if_none_match) {
+        if etag_matches(if_none_match, etag) {
+            return response_with(
+                StatusCode::NOT_MODIFIED,
+                &asset.mime,
+                Vec::new(),
+                head,
+                origin,
+                ResponseOptions {
+                    cache_control: STATIC_CACHE,
+                    etag: Some(etag),
+                    ..ResponseOptions::default()
+                },
+            );
+        }
+    }
+    // A multi-megabyte plugin bundle gzips ~4x, which dominates a 5G first load.
+    let compressible = is_compressible_mime(&asset.mime);
+    let gzip_capable = policies.accept_gzip && compressible && raw_len >= GZIP_MIN_BYTES;
+    let (body, encoding) = if gzip_capable {
+        match gzip_bytes(&bytes) {
+            Some(compressed) => (compressed, Some("gzip")),
+            None => (bytes, None),
+        }
+    } else {
+        (bytes, None)
+    };
+    response_with(
+        StatusCode::OK,
+        &asset.mime,
+        body,
+        head,
+        origin,
+        ResponseOptions {
+            cache_control: if cacheable { STATIC_CACHE } else { NO_STORE },
+            etag: etag.as_deref(),
+            content_encoding: encoding,
+            // Compressible payloads must be revalidated by encoding even when
+            // this particular request stayed uncompressed.
+            vary_encoding: policies.accept_gzip && compressible && raw_len >= GZIP_MIN_BYTES,
+        },
+    )
 }
 
 /// Testable HTTP policy, independent of a real webview. Every asset, including the shim,
@@ -387,7 +573,17 @@ where
 {
     let method = request.method().clone();
     let route = parse_route(&request);
-    serve(&method, route, sessions, fetch, UiOrigin::CustomScheme).await
+    // The desktop custom-scheme handler keeps its original no-store policy; the
+    // browser/relay transport opts into caching and compression explicitly.
+    serve(
+        &method,
+        route,
+        sessions,
+        fetch,
+        UiOrigin::CustomScheme,
+        RequestPolicies::default(),
+    )
+    .await
 }
 
 pub async fn respond(
@@ -401,9 +597,26 @@ pub async fn respond(
 /// Browser transport entry point. Only sessions inserted through the web
 /// `/plugins/web/open` route are known to this web-owned session set, so a
 /// desktop-only session tuple 404s here.
+// Kept as the public no-header entry point; `plugins_api` uses the header-aware
+// variant so remote clients can negotiate gzip and conditional requests.
+#[allow(dead_code)]
 pub async fn respond_web(
     method: &Method,
     uri: &Uri,
+    sessions: &PluginUiSessions,
+    service: &PluginServiceHandle,
+) -> Response<Vec<u8>> {
+    respond_web_with_headers(method, uri, None, None, sessions, service).await
+}
+
+/// Browser transport with the HTTP cache headers of the actual request. The
+/// remote client sends `Accept-Encoding: gzip` and replays a previous `ETag`
+/// through `If-None-Match`; forwarding both makes subresource reloads cheap.
+pub async fn respond_web_with_headers(
+    method: &Method,
+    uri: &Uri,
+    accept_encoding: Option<&str>,
+    if_none_match: Option<&str>,
     sessions: &PluginUiSessions,
     service: &PluginServiceHandle,
 ) -> Response<Vec<u8>> {
@@ -414,6 +627,11 @@ pub async fn respond_web(
         sessions,
         |payload| service.web_asset(payload),
         UiOrigin::Web,
+        RequestPolicies {
+            static_caching: true,
+            accept_gzip: accepts_gzip(accept_encoding),
+            if_none_match,
+        },
     )
     .await
 }
@@ -641,10 +859,37 @@ mod tests {
         F: FnOnce(WebAssetRequest) -> Fut,
         Fut: std::future::Future<Output = Result<WebAssetReply, PluginError>>,
     {
+        web_response_with(method, uri, None, None, sessions, fetch).await
+    }
+
+    async fn web_response_with<F, Fut>(
+        method: &str,
+        uri: &str,
+        accept_encoding: Option<&str>,
+        if_none_match: Option<&str>,
+        sessions: &PluginUiSessions,
+        fetch: F,
+    ) -> Response<Vec<u8>>
+    where
+        F: FnOnce(WebAssetRequest) -> Fut,
+        Fut: std::future::Future<Output = Result<WebAssetReply, PluginError>>,
+    {
         let method: Method = method.parse().unwrap();
         let uri: Uri = uri.parse().unwrap();
         let route = parse_web_route(&uri);
-        serve(&method, route, sessions, fetch, UiOrigin::Web).await
+        serve(
+            &method,
+            route,
+            sessions,
+            fetch,
+            UiOrigin::Web,
+            RequestPolicies {
+                static_caching: true,
+                accept_gzip: accepts_gzip(accept_encoding),
+                if_none_match,
+            },
+        )
+        .await
     }
 
     #[tokio::test]
@@ -730,5 +975,122 @@ mod tests {
             .status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// Repetitive bundle text is both over the gzip threshold and highly compressible.
+    fn large_js() -> Vec<u8> {
+        let mut body = String::from("// plugin bundle\n");
+        for n in 0..200 {
+            body.push_str(&format!(
+                "export const value{n} = {{ id: {n}, name: \"row-{n}\" }};\n"
+            ));
+        }
+        body.into_bytes()
+    }
+
+    async fn js_asset(_: WebAssetRequest) -> Result<WebAssetReply, PluginError> {
+        let bytes = large_js();
+        Ok(WebAssetReply {
+            mime: "application/javascript".into(),
+            size: bytes.len() as u64,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            sha256: "b".repeat(64),
+        })
+    }
+
+    /// A 2.7 MB bundle compressed over 5G dominates first load, so verify the
+    /// browser transport actually round-trips the original bytes through gzip.
+    #[tokio::test]
+    async fn plugin_protocol_web_gzips_large_scripts_and_marks_vary() {
+        use std::io::Read as _;
+
+        let sessions = sessions();
+        let path =
+            format!("{WEB_UI_PREFIX}{PLUGIN}/{GENERATION}/{SESSION}/ui/dist/assets/app.js");
+        let plain = web_response_with("GET", &path, None, None, &sessions, js_asset).await;
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert!(!plain.headers().contains_key("Content-Encoding"));
+        assert_eq!(plain.headers()["Cache-Control"], STATIC_CACHE);
+        assert_eq!(plain.body(), &large_js());
+
+        let gzip = web_response_with("GET", &path, Some("br, gzip"), None, &sessions, js_asset)
+            .await;
+        assert_eq!(gzip.status(), StatusCode::OK);
+        assert_eq!(gzip.headers()["Content-Encoding"], "gzip");
+        assert_eq!(gzip.headers()["Vary"], "Accept-Encoding");
+        assert_eq!(gzip.headers()["Cache-Control"], STATIC_CACHE);
+        assert!(gzip.body().len() < plain.body().len());
+
+        let mut decoder = flate2::read::GzDecoder::new(gzip.body().as_slice());
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, large_js());
+    }
+
+    #[tokio::test]
+    async fn plugin_protocol_web_static_assets_support_conditional_304() {
+        let sessions = sessions();
+        let path =
+            format!("{WEB_UI_PREFIX}{PLUGIN}/{GENERATION}/{SESSION}/ui/dist/assets/app.js");
+        let first = web_response_with("GET", &path, None, None, &sessions, js_asset).await;
+        let etag = first.headers()["ETag"].to_str().unwrap().to_owned();
+        assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
+        assert_eq!(first.headers()["Cache-Control"], STATIC_CACHE);
+
+        let cached = web_response_with("GET", &path, None, Some(&etag), &sessions, js_asset).await;
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert!(cached.body().is_empty());
+        assert_eq!(cached.headers()["ETag"], etag.as_str());
+        assert_eq!(cached.headers()["Cache-Control"], STATIC_CACHE);
+
+        // Weak validators and comma-separated lists are accepted.
+        let weak_list = format!("W/{etag}, \"other\"");
+        let matched = web_response_with(
+            "GET",
+            &path,
+            None,
+            Some(&weak_list),
+            &sessions,
+            js_asset,
+        )
+        .await;
+        assert_eq!(matched.status(), StatusCode::NOT_MODIFIED);
+
+        // A different subresource path (or generation) is a different validator.
+        let other = format!(
+            "{WEB_UI_PREFIX}{PLUGIN}/{GENERATION}/{SESSION}/ui/dist/assets/other.js"
+        );
+        let mismatch = web_response_with("GET", &other, None, Some(&etag), &sessions, js_asset)
+            .await;
+        assert_eq!(mismatch.status(), StatusCode::OK);
+        assert_ne!(mismatch.headers()["ETag"], etag.as_str());
+    }
+
+    /// The entry document and the trusted shim must never be reused, and the
+    /// small entry body stays uncompressed while the large shim still gzips.
+    #[tokio::test]
+    async fn plugin_protocol_web_keeps_entry_and_shim_uncacheable() {
+        let sessions = sessions();
+        let entry =
+            format!("{WEB_UI_PREFIX}{PLUGIN}/{GENERATION}/{SESSION}/ui/dist/index.html");
+        let html = web_response_with("GET", &entry, Some("gzip"), None, &sessions, asset).await;
+        assert_eq!(html.status(), StatusCode::OK);
+        assert_eq!(html.headers()["Cache-Control"], NO_STORE);
+        assert!(!html.headers().contains_key("ETag"));
+        assert!(!html.headers().contains_key("Content-Encoding"));
+
+        let shim = web_response_with(
+            "GET",
+            &format!("{WEB_UI_PREFIX}{PLUGIN}/{GENERATION}/{SESSION}/{SHIM_PATH}"),
+            Some("gzip"),
+            None,
+            &sessions,
+            asset,
+        )
+        .await;
+        assert_eq!(shim.headers()["Cache-Control"], NO_STORE);
+        assert!(!shim.headers().contains_key("ETag"));
+        assert_eq!(shim.headers()["Content-Encoding"], "gzip");
+        assert_eq!(shim.headers()["Vary"], "Accept-Encoding");
     }
 }

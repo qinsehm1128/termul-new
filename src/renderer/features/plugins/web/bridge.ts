@@ -27,7 +27,27 @@ type BridgeOptions = {
 export interface WebBridgeHandle {
   (): void
   setActive: (active: boolean) => void
+  /**
+   * Report that the iframe document finished downloading. The first load over a
+   * 5G/relay link can take tens of seconds, so this tightens the handshake
+   * deadline from the download budget to the post-load window.
+   */
+  notifyIframeLoaded: () => void
 }
+
+/** Budget for downloading a multi-megabyte bundle before the shim can say `ready`. */
+const IFRAME_DOWNLOAD_BUDGET_MS = 30_000
+/** Once the document reports `load`, the shim only needs to post `ready`. */
+const HANDSHAKE_AFTER_LOAD_MS = 15_000
+/** A single dropped heartbeat must not kill a plugin that is already rendered. */
+const MAX_CONSECUTIVE_POLL_FAILURES = 4
+const POLL_BACKOFF_MS = [500, 1000, 2000, 4000] as const
+/** Revocations the host considers authoritative; retrying them cannot help. */
+const TERMINAL_POLL_CODES = new Set([
+  'PLUGIN_UI_SESSION_EXPIRED',
+  'PLUGIN_UI_FORBIDDEN',
+  'PLUGIN_NOT_FOUND'
+])
 
 /** A per-mount capability. Disposing it prevents all late RPCs, events and replies. */
 export function createWebBridge({
@@ -46,7 +66,9 @@ export function createWebBridge({
   let tokens: number = PLUGIN_WEB_LIMITS.burst
   let lastRefill = Date.now()
   let pollTimer: ReturnType<typeof setTimeout> | undefined
+  let handshakeTimer: ReturnType<typeof setTimeout> | undefined
   let pollInFlight = false
+  let consecutivePollFailures = 0
   const pending = new Map<string, ReturnType<typeof setTimeout>>()
   const seen = new Set<string>()
   const base = {
@@ -79,37 +101,68 @@ export function createWebBridge({
     dispose()
     onError(code)
   }
+  /**
+   * Transient failures back off 500 → 1000 → 2000 → 4000 ms; returning to
+   * `pollMs` after any success keeps the heartbeat responsive once the relay
+   * recovers.
+   */
+  const pollDelay = (): number => {
+    if (consecutivePollFailures === 0) return PLUGIN_WEB_LIMITS.pollMs
+    const index = Math.min(consecutivePollFailures - 1, POLL_BACKOFF_MS.length - 1)
+    return POLL_BACKOFF_MS[index]
+  }
+  const schedulePoll = (): void => {
+    if (!active || !polling) return
+    clearTimeout(pollTimer)
+    pollTimer = setTimeout(() => {
+      void poll()
+    }, pollDelay())
+  }
+  /** Returns true once the failure budget is exhausted. */
+  const recordPollFailure = (): boolean => {
+    consecutivePollFailures += 1
+    return consecutivePollFailures >= MAX_CONSECUTIVE_POLL_FAILURES
+  }
   const poll = async (): Promise<void> => {
     if (!active || !polling || !ready || pollInFlight) return
     pollInFlight = true
+    let schedule = true
     try {
       const result = await api.readWebSession({
         sessionId: session.sessionId,
         afterSequence: sequence
       })
-      if (!active) return
-      if (!result.success) {
-        invalidate(result.code)
-        return
+      // A view that went inactive during the read must not arm the next poll.
+      if (!active) schedule = false
+      else if (!result.success) {
+        // An authoritative revocation is final; a dropped heartbeat is not, so a
+        // single 5G blip can no longer kill a plugin that is already rendered.
+        if (TERMINAL_POLL_CODES.has(result.code)) {
+          invalidate(result.code)
+          schedule = false
+        } else if (recordPollFailure()) {
+          invalidate(result.code || 'PLUGIN_UI_UNAVAILABLE')
+          schedule = false
+        }
+      } else {
+        consecutivePollFailures = 0
+        if (result.data.resyncRequired)
+          event('resyncRequired', { code: 'PLUGIN_UI_RESYNC_REQUIRED' }, result.data.sequence)
+        for (const item of result.data.events) {
+          if (item.sequence > sequence) event(item.type, item.payload, item.sequence)
+        }
+        sequence = Math.max(sequence, result.data.sequence)
       }
-      if (result.data.resyncRequired)
-        event('resyncRequired', { code: 'PLUGIN_UI_RESYNC_REQUIRED' }, result.data.sequence)
-      for (const item of result.data.events) {
-        if (item.sequence > sequence) event(item.type, item.payload, item.sequence)
-      }
-      sequence = Math.max(sequence, result.data.sequence)
     } catch {
-      invalidate('PLUGIN_UI_UNAVAILABLE')
-      return
+      if (!active) schedule = false
+      else if (recordPollFailure()) {
+        invalidate('PLUGIN_UI_UNAVAILABLE')
+        schedule = false
+      }
     } finally {
       pollInFlight = false
     }
-    // A view that went inactive while this read was in flight must not arm the
-    // next poll; resuming calls `setActive(true)`, which polls immediately.
-    if (active && polling)
-      pollTimer = setTimeout(() => {
-        void poll()
-      }, PLUGIN_WEB_LIMITS.pollMs)
+    if (schedule) schedulePoll()
   }
   const listener = (message: MessageEvent): void => {
     if (
@@ -132,6 +185,7 @@ export function createWebBridge({
       if (ready) return
       ready = true
       clearTimeout(handshakeTimer)
+      handshakeTimer = undefined
       send({
         ...base,
         type: 'welcome',
@@ -195,7 +249,24 @@ export function createWebBridge({
         errorReply(requestId, 'PLUGIN_UI_UNAVAILABLE', 'Host request failed')
       })
   }
-  const handshakeTimer = setTimeout(() => invalidate('PLUGIN_UI_HANDSHAKE_TIMEOUT'), 5000)
+  /**
+   * Arm (or re-arm) the single handshake deadline. Every callback re-checks
+   * `ready` so a stale timer can never revoke a plugin that has already
+   * rendered — the race that produced "loaded but shows failure".
+   */
+  const armHandshakeTimer = (delayMs: number): void => {
+    clearTimeout(handshakeTimer)
+    handshakeTimer = setTimeout(() => {
+      if (!active || ready) return
+      invalidate('PLUGIN_UI_HANDSHAKE_TIMEOUT')
+    }, delayMs)
+  }
+  const notifyIframeLoaded = (): void => {
+    if (!active || ready) return
+    armHandshakeTimer(HANDSHAKE_AFTER_LOAD_MS)
+  }
+  // The document has not loaded yet: allow the full download budget.
+  armHandshakeTimer(IFRAME_DOWNLOAD_BUDGET_MS)
   const stopTheme = observeTheme((theme) => event('themeChanged', theme as unknown as JsonValue))
   function dispose(): void {
     active = false
@@ -225,5 +296,5 @@ export function createWebBridge({
     clearTimeout(pollTimer)
     pollTimer = undefined
   }
-  return Object.assign(dispose, { setActive })
+  return Object.assign(dispose, { setActive, notifyIframeLoaded })
 }

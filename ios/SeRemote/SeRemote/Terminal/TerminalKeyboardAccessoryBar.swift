@@ -7,8 +7,11 @@ import UIKit
 /// not in the terminal layout, so typing never steals rows from the PTY. There
 /// is deliberately no text field: the canvas is the only input route.
 ///
-/// `+` sits at the leading edge (it replaces the floating cluster while the
-/// keyboard is up), the keys type straight into the PTY, and `Hide` is pinned
+/// A compact IME composition preview expands above the keys while pinyin or
+/// another composition is marked, so the user sees every character before it
+/// commits. `+` sits at the leading edge, the high-frequency keys (including
+/// the four arrows, kept together) follow, and a compact jump-to-bottom button
+/// appears when the user scrolled up while the keyboard is up. `Hide` is pinned
 /// at the trailing edge so the way out never scrolls.
 struct TerminalKeyboardAccessoryBar: View {
     @Environment(\.sePalette) private var palette
@@ -16,8 +19,13 @@ struct TerminalKeyboardAccessoryBar: View {
 
     @Binding var controlModifier: TerminalControlModifier
     var isEnabled = true
+    /// Live IME composition string (pinyin/candidates). Empty when idle.
+    var markedText: String = ""
+    /// True while the user has scrolled up into history.
+    var isScrolledBack: Bool = false
     var onSend: (String) -> Void
     var onPageScroll: ((Bool) -> Void)? = nil
+    var onJumpToBottom: (() -> Void)? = nil
     var onAttach: () -> Void
     var onHide: () -> Void
 
@@ -26,72 +34,24 @@ struct TerminalKeyboardAccessoryBar: View {
 
     private static let controlTapDuration: TimeInterval = 0.35
 
+    /// Base key-row height; the IME preview adds a compact row on top.
+    static let baseHeight: CGFloat = 50
+    static let markedTextHeight: CGFloat = 28
+
+    /// Height the keyboard accessory needs for the current composition.
+    static func preferredHeight(markedText: String) -> CGFloat {
+        baseHeight + (markedText.isEmpty ? 0 : markedTextHeight)
+    }
+
     var body: some View {
-        HStack(spacing: 6) {
-            TerminalKeyButton(
-                label: "+",
-                accessibilityLabel: String(localized: "Attach")
-            ) {
-                onAttach()
+        VStack(spacing: 0) {
+            if !markedText.isEmpty {
+                markedTextPreview
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(TerminalAccessoryCatalog.keys.filter { key in
-                        ["escape", "tab"].contains(key.id)
-                    }) { key in
-                        TerminalKeyButton(
-                            label: key.label,
-                            accessibilityLabel: key.accessibilityLabel
-                        ) {
-                            send(key.bytes)
-                        }
-                    }
-                    controlKey
-                    ForEach(TerminalAccessoryCatalog.keys.filter { key in
-                        ["arrowUp", "arrowDown", "arrowLeft", "arrowRight"].contains(key.id)
-                    }) { key in
-                        TerminalKeyButton(
-                            label: key.label,
-                            repeatable: true,
-                            accessibilityLabel: key.accessibilityLabel,
-                            action: { send(key.bytes) },
-                            repeatAction: { send(key.bytes) }
-                        )
-                    }
-                    ForEach(TerminalAccessoryCatalog.keys.filter { key in
-                        ["pageUp", "pageDown"].contains(key.id)
-                    }) { key in
-                        let isUp = key.id == "pageUp"
-                        TerminalKeyButton(
-                            label: key.label,
-                            repeatable: true,
-                            accessibilityLabel: key.accessibilityLabel,
-                            action: { triggerPageScroll(up: isUp, fallbackBytes: key.bytes) },
-                            repeatAction: { triggerPageScroll(up: isUp, fallbackBytes: key.bytes) }
-                        )
-                    }
-                    TerminalKeyButton(
-                        label: "⌘V",
-                        accessibilityLabel: String(localized: "Paste")
-                    ) {
-                        guard let text = UIPasteboard.general.string, !text.isEmpty else { return }
-                        send(text)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-
-            TerminalKeyButton(
-                label: String(localized: "Hide"),
-                accessibilityLabel: String(localized: "Hide keyboard")
-            ) {
-                onHide()
-            }
+            keyRow
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .frame(height: 50)
+        .frame(height: Self.preferredHeight(markedText: markedText))
         .background(palette.card)
         .overlay(alignment: .top) {
             Rectangle().fill(mode.hairline).frame(height: 1)
@@ -100,6 +60,112 @@ struct TerminalKeyboardAccessoryBar: View {
         .allowsHitTesting(isEnabled)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text("Terminal keys"))
+        .animation(.easeOut(duration: 0.12), value: markedText.isEmpty)
+    }
+
+    // MARK: - IME composition preview
+
+    /// The row UIKit never draws: while `setMarkedText` feeds pinyin we show it
+    /// here, in a monospaced accent strip, then it disappears on commit.
+    private var markedTextPreview: some View {
+        HStack(spacing: 6) {
+            Text(verbatim: markedText)
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+                .truncationMode(.head)
+                .accessibilityIdentifier("terminal-ime-composition")
+            Spacer(minLength: 0)
+            Text(verbatim: "IME")
+                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                .foregroundStyle(palette.inkSecondary)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: Self.markedTextHeight)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.accentSubtle)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text("Composing"))
+        .accessibilityValue(Text(markedText))
+    }
+
+    // MARK: - Keys
+
+    private var keyRow: some View {
+        HStack(spacing: 3) {
+            TerminalKeyButton(
+                label: "+",
+                accessibilityLabel: String(localized: "Attach")
+            ) {
+                onAttach()
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 3) {
+                    ForEach(TerminalAccessoryLayout.orderedKeyIDs, id: \.self) { id in
+                        accessoryKey(id)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            if isScrolledBack, let onJumpToBottom {
+                TerminalKeyButton(
+                    systemImage: "arrow.down.to.line",
+                    accessibilityLabel: String(localized: "Jump to bottom"),
+                    accessibilityIdentifier: "terminal-jump-bottom-accessory",
+                    action: onJumpToBottom
+                )
+            }
+
+            TerminalKeyButton(
+                systemImage: "chevron.down",
+                accessibilityLabel: String(localized: "Hide keyboard")
+            ) {
+                onHide()
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .frame(height: Self.baseHeight)
+    }
+
+    /// One entry of `TerminalAccessoryLayout.orderedKeyIDs`. Control and paste
+    /// are synthesized here; every other id is a catalog key.
+    @ViewBuilder
+    private func accessoryKey(_ id: String) -> some View {
+        if TerminalAccessoryLayout.isControl(id) {
+            controlKey
+        } else if TerminalAccessoryLayout.isPaste(id) {
+            TerminalKeyButton(
+                label: "⌘V",
+                accessibilityLabel: String(localized: "Paste")
+            ) {
+                guard let text = UIPasteboard.general.string, !text.isEmpty else { return }
+                send(text)
+            }
+        } else if let key = TerminalAccessoryCatalog.keys.first(where: { $0.id == id }) {
+            let isPageKey = key.id == "pageUp" || key.id == "pageDown"
+            TerminalKeyButton(
+                label: key.label,
+                repeatable: key.repeatable,
+                accessibilityLabel: key.accessibilityLabel,
+                action: {
+                    if isPageKey {
+                        triggerPageScroll(up: key.id == "pageUp", fallbackBytes: key.bytes)
+                    } else {
+                        send(key.bytes)
+                    }
+                },
+                repeatAction: {
+                    if isPageKey {
+                        triggerPageScroll(up: key.id == "pageUp", fallbackBytes: key.bytes)
+                    } else {
+                        send(key.bytes)
+                    }
+                }
+            )
+        }
     }
 
     private var controlKey: some View {
@@ -156,12 +222,16 @@ struct TerminalKeyboardAccessoryBar: View {
 
 /// One accessory key: a real `Button` with a capsule `ButtonStyle`.
 ///
-/// The button is 44 pt tall and at least 40 pt wide, so the target survives
-/// the 30 pt visual capsule. Repeatable keys start repeating after a short
-/// hold; the tap action still sends exactly once when the button is released
-/// before the repeat starts.
+/// The visual capsule is ~30 pt tall inside a 44 pt hit frame, so the target
+/// survives the compact capsule while meeting the platform hit height. The
+/// width is held at 30 pt so all four arrows plus paste fit the leading edge of
+/// a 390 pt iPhone without scrolling. Repeatable keys start repeating after a
+/// short hold; the tap action still sends exactly once when the button is
+/// released before the repeat starts.
 struct TerminalKeyButton: View {
-    let label: String
+    var label: String = ""
+    /// Icon-only keys (jump to bottom, hide) render a symbol instead of text.
+    var systemImage: String? = nil
     var isActive = false
     var repeatable = false
     var accessibilityLabel: String
@@ -182,9 +252,7 @@ struct TerminalKeyButton: View {
             if !didRepeat { action() }
             didRepeat = false
         } label: {
-            Text(label)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .lineLimit(1)
+            labelContent
         }
         .buttonStyle(TerminalKeyButtonStyle(
             isActive: isActive,
@@ -206,6 +274,19 @@ struct TerminalKeyButton: View {
         // A press that never reports its release (the keyboard row is removed
         // mid-hold) must not leave a 70 ms repeat loop running forever.
         .onDisappear { stopRepeat() }
+    }
+
+    @ViewBuilder
+    private var labelContent: some View {
+        if let systemImage {
+            Image(systemName: systemImage)
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(1)
+        } else {
+            Text(label)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .lineLimit(1)
+        }
     }
 
     private func startRepeat() {
@@ -233,7 +314,7 @@ struct TerminalKeyButton: View {
 /// press feedback but keeps the color change.
 struct TerminalKeyButtonStyle: ButtonStyle {
     var isActive = false
-    var horizontalPadding: CGFloat = 10
+    var horizontalPadding: CGFloat = 5
     var onPressChanged: ((Bool) -> Void)?
 
     func makeBody(configuration: Configuration) -> some View {
@@ -261,7 +342,7 @@ private struct TerminalKeySurface: View {
         configuration.label
             .foregroundStyle(isHighlighted ? palette.canvas : palette.inkSecondary)
             .padding(.horizontal, horizontalPadding)
-            .frame(minWidth: 40, minHeight: 30)
+            .frame(minWidth: 30, minHeight: 30)
             .background(
                 isHighlighted ? palette.ink : palette.card,
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -270,7 +351,7 @@ private struct TerminalKeySurface: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .stroke(isActive ? palette.accent : palette.stroke, lineWidth: 1)
             }
-            .frame(minWidth: 40, minHeight: SeSpace.hitTarget)
+            .frame(minWidth: 30, minHeight: SeSpace.hitTarget)
             .contentShape(Rectangle())
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
             .animation(

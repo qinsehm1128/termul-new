@@ -7,7 +7,7 @@
 use super::{auth::RemoteRouteClass, fs_api::IpcBody, router::classified_routes, ws::AppState};
 use crate::core::plugin::{METHOD_PROCESS_CONTROL, METHOD_PROCESS_LIST, METHOD_PROCESS_LOGS};
 use crate::core::PluginServiceHandle;
-use crate::plugin_ui_protocol::{respond_web, web_session_url, PluginUiSessions};
+use crate::plugin_ui_protocol::{respond_web_with_headers, web_session_url, PluginUiSessions};
 use axum::{
     body::Body,
     extract::{
@@ -339,9 +339,26 @@ async fn plugin_ui(
         log_failure("plugin_ui_asset", PLUGIN_CORE_UNAVAILABLE);
         return StatusCode::NOT_FOUND.into_response();
     };
-    respond_web(request.method(), request.uri(), &sessions, service)
-        .await
-        .map(Body::from)
+    // Remote clients replay `Accept-Encoding`/`If-None-Match`; forwarding them lets
+    // the protocol layer gzip multi-megabyte bundles and answer a 304 on refresh.
+    let accept_encoding = request
+        .headers()
+        .get(axum::http::header::ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok());
+    let if_none_match = request
+        .headers()
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok());
+    respond_web_with_headers(
+        request.method(),
+        request.uri(),
+        accept_encoding,
+        if_none_match,
+        &sessions,
+        service,
+    )
+    .await
+    .map(Body::from)
 }
 
 // ---------------------------------------------------------------------------

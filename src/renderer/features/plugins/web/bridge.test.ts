@@ -57,13 +57,32 @@ afterEach(() => {
 })
 
 describe('plugin opaque iframe bridge', () => {
-  it('expires a missing handshake after five seconds without forwarding requests', async () => {
-    await vi.advanceTimersByTimeAsync(5000)
+  it('allows the full 30 s download budget before declaring a handshake failure', async () => {
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(onError).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
     expect(onError).toHaveBeenCalledExactlyOnceWith('PLUGIN_UI_HANDSHAKE_TIMEOUT')
     message({ type: 'ready' })
     expect(onReady).not.toHaveBeenCalled()
     expect(readWebSession).not.toHaveBeenCalled()
     expect(requestWeb).not.toHaveBeenCalled()
+  })
+
+  it('tightens the deadline to 15 s once the iframe reports the document loaded', async () => {
+    bridge.notifyIframeLoaded()
+    await vi.advanceTimersByTimeAsync(14_999)
+    expect(onError).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(onError).toHaveBeenCalledExactlyOnceWith('PLUGIN_UI_HANDSHAKE_TIMEOUT')
+  })
+
+  it('clears the handshake timer once the iframe is ready', async () => {
+    message({ type: 'ready' })
+    await Promise.resolve()
+    expect(readWebSession).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(onError).not.toHaveBeenCalled()
+    expect(readWebSession.mock.calls.length).toBeGreaterThan(1)
   })
 
   it('rejects forged source, nonce, origin, unhandshaken calls and malformed/oversize envelopes', async () => {
@@ -201,6 +220,50 @@ describe('plugin opaque iframe bridge', () => {
     message({ type: 'request', requestId: 'late', method: 'config.get', params: {} })
     expect(post).toHaveBeenCalledTimes(sent)
     expect(requestWeb).toHaveBeenCalledTimes(32)
+  })
+
+  it('survives a single transient poll failure and restores the fast cadence', async () => {
+    message({ type: 'ready' })
+    await Promise.resolve()
+    expect(readWebSession).toHaveBeenCalledTimes(1)
+    readWebSession.mockResolvedValueOnce({
+      success: false,
+      code: 'PLUGIN_UI_UNAVAILABLE',
+      error: 'transient'
+    })
+    await vi.advanceTimersByTimeAsync(PLUGIN_WEB_LIMITS.pollMs)
+    expect(onError).not.toHaveBeenCalled()
+    readWebSession.mockResolvedValue({
+      success: true,
+      data: { sequence: 0, resyncRequired: false, events: [] }
+    })
+    // The 500 ms backoff retry succeeds, then the 250 ms heartbeat resumes.
+    await vi.advanceTimersByTimeAsync(500)
+    expect(onError).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(PLUGIN_WEB_LIMITS.pollMs)
+    expect(readWebSession).toHaveBeenCalledTimes(4)
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it('revokes only after four consecutive transient poll failures', async () => {
+    message({ type: 'ready' })
+    await Promise.resolve()
+    expect(readWebSession).toHaveBeenCalledTimes(1)
+    readWebSession.mockResolvedValue({
+      success: false,
+      code: 'PLUGIN_UI_UNAVAILABLE',
+      error: 'transient'
+    })
+    // 250 ms → failure 1, then 500 → 2, 1000 → 3, 2000 → 4.
+    await vi.advanceTimersByTimeAsync(PLUGIN_WEB_LIMITS.pollMs)
+    expect(onError).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(500)
+    expect(onError).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(onError).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(onError).toHaveBeenCalledExactlyOnceWith('PLUGIN_UI_UNAVAILABLE')
+    expect(readWebSession).toHaveBeenCalledTimes(5)
   })
 
   it('revokes on failed host poll and discards outstanding RPC completions', async () => {

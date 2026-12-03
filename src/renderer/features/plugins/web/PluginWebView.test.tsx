@@ -349,6 +349,37 @@ describe('PluginWebView lifecycle and isolation', () => {
     expect(screen.getByTitle(props.title, { selector: 'iframe' })).toBeInTheDocument()
   })
 
+  it('marks the capability fragment as embedded only inside the iOS plugin screen', async () => {
+    embedded.current = true
+    render(<PluginWebView {...props} />)
+    await waitFor(() => expect(frame()).toBeInTheDocument())
+    expect(new URLSearchParams(new URL(frame().src).hash.slice(1)).get('embedded')).toBe('1')
+    cleanup()
+    embedded.current = false
+    render(<PluginWebView {...props} />)
+    await waitFor(() => expect(frame()).toBeInTheDocument())
+    expect(new URLSearchParams(new URL(frame().src).hash.slice(1)).has('embedded')).toBe(false)
+  })
+
+  it('keeps a rendered plugin mounted through transient connection drops', async () => {
+    render(<PluginWebView {...props} />)
+    await waitFor(() => expect(frame()).toBeInTheDocument())
+    const target = frame()
+    handshake(target)
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    // A relay/Wi-Fi flap must not close the session or paint an error overlay.
+    act(() => connectionChanged({ state: 'reconnecting' } as unknown as PluginConnectionChanged))
+    expect(api.closeWebSession).not.toHaveBeenCalled()
+    expect(frame()).toBeInTheDocument()
+    act(() => connectionChanged({ state: 'disconnected' } as PluginConnectionChanged))
+    expect(api.closeWebSession).not.toHaveBeenCalled()
+    expect(frame()).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    act(() => connectionChanged({ state: 'connected' } as PluginConnectionChanged))
+    expect(api.closeWebSession).not.toHaveBeenCalled()
+    expect(frame()).toBeInTheDocument()
+  })
+
   it('offers an in-place reload when an embedded view fails to open', async () => {
     embedded.current = true
     api.openWebSession.mockResolvedValueOnce({

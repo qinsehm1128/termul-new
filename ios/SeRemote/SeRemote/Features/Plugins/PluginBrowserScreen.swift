@@ -4,9 +4,10 @@ import UIKit
 /// The desktop's remote-access web app, embedded as the 插件 tab.
 ///
 /// The `WKWebView` itself belongs to `PluginWebViewStore` and outlives this
-/// view, so the chrome is only chrome: a dynamic title, a compact "back to the
-/// plugin list" action while a plugin view is open, and an explicit reload.
-/// There is no modal close button — the native tab bar is always the way out.
+/// view, so the chrome is only chrome: a 36pt single-line bar with a dynamic
+/// title, one compact "back to the plugin list" action while a plugin view is
+/// open, and exactly one reload action. There is no modal close button — the
+/// native tab bar is always the way out.
 struct PluginBrowserScreen: View {
     let origin: URL
     let token: String?
@@ -71,48 +72,61 @@ struct PluginBrowserScreen: View {
     // MARK: - Chrome
 
     private var topBar: some View {
-        HStack(spacing: 8) {
-            Text(store.routeTitle)
-                .font(SeNocturneType.font(15, weight: .semibold))
-                .foregroundStyle(palette.ink)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-
-            Spacer(minLength: 0)
-
+        HStack(spacing: 6) {
             if store.isInsidePlugin {
                 Button {
                     store.returnToPluginsHome()
                 } label: {
-                    chromeGlyph("house")
+                    chromeGlyph("chevron.left")
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(Text("Plugins"))
+                .accessibilityLabel(Text("Back"))
             }
 
+            Text(store.routeTitle)
+                .font(SeNocturneType.font(14, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .accessibilityAddTraits(.isHeader)
+
+            Spacer(minLength: 0)
+
+            // One refresh action only: the back affordance above owns the left
+            // side, so the right side never stacks a second "home" button next
+            // to the reload glyph.
             Button {
                 store.reload()
             } label: {
-                chromeGlyph("arrow.clockwise")
+                if store.isLoading {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(palette.inkSecondary)
+                        .frame(width: 28, height: 28)
+                } else {
+                    chromeGlyph("arrow.clockwise")
+                }
             }
             .buttonStyle(.plain)
-            .disabled(bootstrap == nil)
+            .disabled(bootstrap == nil || store.isLoading)
             .opacity(bootstrap == nil ? 0.4 : 1)
             .accessibilityLabel(Text("Reload"))
         }
-        .padding(.horizontal, 12)
-        .frame(minHeight: 44)
+        .padding(.horizontal, 10)
+        .frame(minHeight: 36)
         .background(theme.barSurface)
     }
 
     private func chromeGlyph(_ systemImage: String) -> some View {
         Image(systemName: systemImage)
-            .font(.system(size: 14, weight: .medium))
+            .font(.system(size: 13, weight: .medium))
             .foregroundStyle(palette.ink)
-            .frame(width: 32, height: 32)
-            .background(theme.insetFill, in: RoundedRectangle(cornerRadius: 9))
-            .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(theme.insetStroke, lineWidth: 1) }
-            .frame(minWidth: SeSpace.hitTarget, minHeight: SeSpace.hitTarget)
+            .frame(width: 28, height: 28)
+            .background(theme.insetFill, in: RoundedRectangle(cornerRadius: 8))
+            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(theme.insetStroke, lineWidth: 1) }
+            // Expand the tappable area to the full bar height without growing
+            // the visible 28pt control.
+            .frame(width: 36, height: 36)
             .contentShape(Rectangle())
     }
 
