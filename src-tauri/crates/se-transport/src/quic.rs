@@ -30,7 +30,13 @@ pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Receive buffer reserved for unreliable datagrams.
 pub const DATAGRAM_RECEIVE_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 /// Send buffer for unreliable datagrams.
-pub const DATAGRAM_SEND_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+///
+/// quinn writes queued DATAGRAM frames into each packet *before* STREAM
+/// frames, so every queued video chunk delays control pings and input. A
+/// 2 MiB queue held ~2 s of 8 Mbps video ahead of them; 256 KiB caps that at
+/// ~250 ms. When full, quinn drops the oldest datagram and the phone recovers
+/// with a keyframe request, which beats stale frames for a live desktop.
+pub const DATAGRAM_SEND_BUFFER_SIZE: usize = 256 * 1024;
 /// Maximum concurrent bidirectional streams we allow the peer to open.
 pub const MAX_CONCURRENT_BIDI_STREAMS: u32 = 256;
 /// Maximum concurrent unidirectional streams we allow the peer to open.
