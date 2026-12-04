@@ -712,6 +712,96 @@ mod native {
         Ok(key)
     }
 
+    /// How a parsed key is injected on macOS without touching TIS/TSM.
+    #[cfg(target_os = "macos")]
+    #[derive(Debug, PartialEq)]
+    pub(super) enum MacKeyPlan {
+        Key(Key),
+        Text(char),
+        Unsupported,
+    }
+
+    /// `Key::Unicode` would make enigo query the keyboard layout (main-thread
+    /// only). Chords map to fixed ANSI virtual keycodes; plain characters
+    /// (optionally already shifted) are typed as Unicode text.
+    #[cfg(target_os = "macos")]
+    pub(super) fn macos_key_plan(key: Key, shift: bool, chord: bool) -> MacKeyPlan {
+        let Key::Unicode(c) = key else {
+            return MacKeyPlan::Key(key);
+        };
+        if !chord && !shift {
+            return MacKeyPlan::Text(c);
+        }
+        if !chord && c.is_alphabetic() {
+            // Shift+letter is just the uppercase character; layout-independent.
+            return match c.to_uppercase().next() {
+                Some(upper) => MacKeyPlan::Text(upper),
+                None => MacKeyPlan::Unsupported,
+            };
+        }
+        match ansi_keycode(c) {
+            Some(code) => MacKeyPlan::Key(Key::Other(u32::from(code))),
+            None => MacKeyPlan::Unsupported,
+        }
+    }
+
+    /// US-ANSI virtual keycodes (Carbon `kVK_ANSI_*`), shifted glyphs included.
+    #[cfg(target_os = "macos")]
+    fn ansi_keycode(c: char) -> Option<u16> {
+        let code = match c.to_ascii_lowercase() {
+            'a' => 0,
+            's' => 1,
+            'd' => 2,
+            'f' => 3,
+            'h' => 4,
+            'g' => 5,
+            'z' => 6,
+            'x' => 7,
+            'c' => 8,
+            'v' => 9,
+            'b' => 11,
+            'q' => 12,
+            'w' => 13,
+            'e' => 14,
+            'r' => 15,
+            'y' => 16,
+            't' => 17,
+            '1' | '!' => 18,
+            '2' | '@' => 19,
+            '3' | '#' => 20,
+            '4' | '$' => 21,
+            '6' | '^' => 22,
+            '5' | '%' => 23,
+            '=' | '+' => 24,
+            '9' | '(' => 25,
+            '7' | '&' => 26,
+            '-' | '_' => 27,
+            '8' | '*' => 28,
+            '0' | ')' => 29,
+            ']' | '}' => 30,
+            'o' => 31,
+            'u' => 32,
+            '[' | '{' => 33,
+            'i' => 34,
+            'p' => 35,
+            'l' => 37,
+            'j' => 38,
+            '\'' | '"' => 39,
+            'k' => 40,
+            ';' | ':' => 41,
+            '\\' | '|' => 42,
+            ',' | '<' => 43,
+            '/' | '?' => 44,
+            'n' => 45,
+            'm' => 46,
+            '.' | '>' => 47,
+            ' ' => 49,
+            '`' | '~' => 50,
+            _ => return None,
+        };
+        Some(code)
+    }
+
     fn button(value: MouseButton) -> Button {
         match value {
             MouseButton::Left => Button::Left,
@@ -824,6 +914,28 @@ mod native {
             }
             Action::Key(value, down, modifiers) => {
                 let key = parse_key(value)?;
+                // macOS: enigo resolves `Key::Unicode` through TIS/TSM keyboard
+                // layout APIs, which assert the main dispatch queue (SIGTRAP on
+                // macOS 27 from this worker thread). Never hand it a Unicode key.
+                #[cfg(target_os = "macos")]
+                let key = match macos_key_plan(
+                    key,
+                    modifiers.shift,
+                    modifiers.ctrl || modifiers.alt || modifiers.meta,
+                ) {
+                    MacKeyPlan::Key(key) => key,
+                    MacKeyPlan::Text(c) => {
+                        // Plain character: CGEvent Unicode string, layout-independent.
+                        // Only the press types; the release has nothing to undo.
+                        if !*down {
+                            return Ok(());
+                        }
+                        let mut buffer = [0; 4];
+                        let character = c.encode_utf8(&mut buffer);
+                        return send(4, &mut |e| e.text(character));
+                    }
+                    MacKeyPlan::Unsupported => return Err(failed("unsupported shortcut key")),
+                };
                 let modifiers = [
                     (modifiers.ctrl, Key::Control),
                     (modifiers.alt, Key::Alt),
@@ -907,6 +1019,38 @@ mod tests {
             origin_x: 0,
             origin_y: 0,
             is_primary: true,
+        }
+    }
+
+    // Regression: enigo's `Key::Unicode` path calls TIS/TSM off the main
+    // thread and SIGTRAPs the whole app on macOS. No plan may contain it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_key_plan_never_hands_enigo_a_unicode_key() {
+        use enigo::Key;
+        use native::{macos_key_plan, parse_key, MacKeyPlan};
+        let plan = |code: &str, shift: bool, chord: bool| {
+            macos_key_plan(parse_key(code).unwrap(), shift, chord)
+        };
+        assert_eq!(plan("a", false, false), MacKeyPlan::Text('a'));
+        assert_eq!(plan("中", false, false), MacKeyPlan::Text('中'));
+        assert_eq!(plan("a", true, false), MacKeyPlan::Text('A'));
+        assert_eq!(plan("c", false, true), MacKeyPlan::Key(Key::Other(8)));
+        assert_eq!(plan("C", true, true), MacKeyPlan::Key(Key::Other(8)));
+        assert_eq!(plan("/", true, false), MacKeyPlan::Key(Key::Other(44)));
+        assert_eq!(plan("中", false, true), MacKeyPlan::Unsupported);
+        assert_eq!(plan("Enter", false, true), MacKeyPlan::Key(Key::Return));
+        for c in (0x20u8..0x7f).map(char::from) {
+            for (shift, chord) in [(false, false), (true, false), (false, true), (true, true)] {
+                let result = macos_key_plan(Key::Unicode(c), shift, chord);
+                assert!(
+                    !matches!(result, MacKeyPlan::Key(Key::Unicode(_))),
+                    "{c:?} shift={shift} chord={chord} reached enigo as Unicode"
+                );
+                if chord {
+                    assert!(matches!(result, MacKeyPlan::Key(Key::Other(_))), "{c:?}");
+                }
+            }
         }
     }
 
