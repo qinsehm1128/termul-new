@@ -103,6 +103,9 @@ final class WorkspaceSession {
     private var quicUpgradeTask: Task<Void, Never>?
     /// Guards `recoverQuicIfDropped` against overlapping re-establish races.
     private var isRecoveringQuic = false
+    /// Last QUIC descriptor this host advertised; reused when a later
+    /// `/remote/transport` fetch times out.
+    private var lastUsableDescriptor: SeWireTransportDescriptor?
     private var bootstrapRefreshTask: Task<Void, Never>?
     // MARK: Phase 3B dual-path racing
     /// Persistent relay transport (`groupRelay`). Always kept warm and
@@ -405,7 +408,21 @@ final class WorkspaceSession {
         } else {
             descriptor = await HostTransportClient().fetch(origin: origin, credentials: credentials, timeout: 2.5)
         }
-        guard let descriptor, descriptor.isUsable else {
+        // A timed-out `/remote/transport` (lossy proxy/VPN hop) used to make the
+        // phone conclude the host has no QUIC and stay on HTTP/WS. Reuse the
+        // last descriptor this host advertised; a stale one only costs a
+        // failed handshake, which already falls back to HTTP/WS.
+        let usable: SeWireTransportDescriptor?
+        if let descriptor, descriptor.isUsable {
+            lastUsableDescriptor = descriptor
+            usable = descriptor
+        } else if let cached = lastUsableDescriptor {
+            HostLog.session.info("QUIC descriptor fetch failed; reusing last advertised descriptor")
+            usable = cached
+        } else {
+            usable = nil
+        }
+        guard let descriptor = usable else {
             HostLog.session.info("Host advertises no usable QUIC transport; using HTTP/WS")
             return
         }
