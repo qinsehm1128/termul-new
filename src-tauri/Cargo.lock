@@ -5362,7 +5362,7 @@ dependencies = [
 
 [[package]]
 name = "se-manager"
-version = "0.15.90"
+version = "0.15.91"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
