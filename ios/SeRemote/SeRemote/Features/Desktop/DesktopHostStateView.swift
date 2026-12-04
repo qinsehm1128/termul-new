@@ -304,8 +304,9 @@ private struct DesktopHostStateCard: View {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                wakeState = .failed(Self.wakeFailureCopy(error as? DesktopWakeOnLAN.Failure ?? .sendFailed))
-                HostLog.session.info("operation=desktop_wake code=\((error as? DesktopWakeOnLAN.Failure ?? .sendFailed).code)")
+                let failure = error as? DesktopWakeOnLAN.Failure ?? .sendFailed
+                wakeState = .failed(Self.wakeFailureCopy(failure))
+                HostLog.session.info("operation=desktop_wake code=\(failure.code, privacy: .public)")
             }
             wakeTask = nil
         }
