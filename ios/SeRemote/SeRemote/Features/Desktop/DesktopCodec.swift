@@ -14,6 +14,16 @@ nonisolated enum DesktopCodec: String, Sendable, Equatable {
         default: self = .jpeg
         }
     }
+
+    /// Telemetry label. Every codec must map to its own name: a binary
+    /// `h264 ? "H.264" : "JPEG"` mislabeled HEVC streams as JPEG.
+    var displayName: String {
+        switch self {
+        case .jpeg: "JPEG"
+        case .h264: "H.264"
+        case .hevc: "HEVC"
+        }
+    }
 }
 
 /// `meta.codec` and `meta.cursorHidden` are optional for old hosts; missing

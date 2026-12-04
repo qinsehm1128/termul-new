@@ -133,7 +133,7 @@ final class ConnectionTelemetry {
             parts.append(transport.rawValue)
         }
         if isStreaming {
-            let codecName = codec == .h264 ? "H.264" : "JPEG"
+            let codecName = codec.displayName
             parts.append("\(codecName) \(desktopFPS)fps")
         }
         if let rttMs {

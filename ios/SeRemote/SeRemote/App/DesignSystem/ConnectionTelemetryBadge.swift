@@ -63,7 +63,7 @@ struct ConnectionTelemetryBadge: View {
                 value: "\(telemetry.terminalFramesPerSec) fps · \(ConnectionTelemetry.formatByteRate(telemetry.terminalBytesPerSec))"
             )
             if telemetry.desktopFPS > 0 || telemetry.desktopCodec != nil {
-                let codec = telemetry.desktopCodec == .h264 ? "H.264" : "JPEG"
+                let codec = (telemetry.desktopCodec ?? .jpeg).displayName
                 metricRow(String(localized: "Desktop"), value: "\(codec) · \(telemetry.desktopFPS) fps")
             }
             if let connectMs = telemetry.connectDurationMs {

@@ -174,6 +174,9 @@ final class WorkspaceSession {
         desktopSocket.onStreamStopped = { [weak self] in
             self?.telemetry.resetDesktopStream()
         }
+        desktopSocket.rttProvider = { [weak self] in
+            self?.telemetry.rttMs
+        }
         let originString = origin.absoluteString
         revocationObserver = NotificationCenter.default.addObserver(
             forName: .hostDeviceRevoked, object: nil, queue: .main

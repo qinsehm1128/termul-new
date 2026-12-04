@@ -35,8 +35,9 @@ nonisolated final class DesktopH264Decoder {
     /// across codecs because the parameter-set layout differs.
     let codec: DesktopCodec
 
-    init(codec: DesktopCodec) {
+    init(codec: DesktopCodec, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.codec = codec
+        self.now = now
     }
 
     nonisolated struct Outcome {
@@ -89,9 +90,23 @@ nonisolated final class DesktopH264Decoder {
     private var parameterSets: [Data] = []
     private var lastSequence: UInt64?
     private var waitingForKeyframe = true
-    private var keyframeRequested = false
+    /// Uptime (seconds) of the last keyframe request while waiting for an IDR.
+    private var lastKeyframeRequestAt: TimeInterval?
     private var failures = H264FailureTracker()
     private var forceFallback = false
+    private let now: () -> TimeInterval
+
+    /// A lost IDR (dropped relay datagram, aborted uni-stream, host coalescing
+    /// the request) must not freeze the canvas until the host's 10 s periodic
+    /// keyframe: re-ask while still waiting, at most once per interval. The
+    /// host aborts an in-flight keyframe uni-stream when a newer IDR starts, so
+    /// the interval must exceed a large IDR's delivery time over the relay.
+    nonisolated static let keyframeRetryInterval: TimeInterval = 1.5
+
+    nonisolated static func shouldRequestKeyframe(lastRequestAt: TimeInterval?, now: TimeInterval) -> Bool {
+        guard let lastRequestAt else { return true }
+        return now - lastRequestAt >= keyframeRetryInterval
+    }
 
     /// New connection, display switch or explicit restart: try H.264 again.
     func reset() {
@@ -99,7 +114,7 @@ nonisolated final class DesktopH264Decoder {
         parameterSets = []
         lastSequence = nil
         waitingForKeyframe = true
-        keyframeRequested = false
+        lastKeyframeRequestAt = nil
         failures.reset()
         forceFallback = false
     }
@@ -111,7 +126,7 @@ nonisolated final class DesktopH264Decoder {
         parameterSets = []
         lastSequence = nil
         waitingForKeyframe = true
-        keyframeRequested = false
+        lastKeyframeRequestAt = nil
         failures.reset()
         forceFallback = true
     }
@@ -128,7 +143,7 @@ nonisolated final class DesktopH264Decoder {
         if packet.isKey {
             guard rebuildIfNeeded(packet.parameterSets) else { return failure() }
             waitingForKeyframe = false
-            keyframeRequested = false
+            lastKeyframeRequestAt = nil
         } else {
             // First frame must be a key. Gaps (including a coalesced backlog)
             // invalidate ancestry: drop deltas until the next key.
@@ -158,9 +173,14 @@ nonisolated final class DesktopH264Decoder {
 
     private func keyframeRequired() -> Outcome {
         waitingForKeyframe = true
-        let request = !keyframeRequested
-        keyframeRequested = true
-        return Outcome(frame: nil, requestKeyframe: request, fallbackToLowerCodec: false)
+        return Outcome(frame: nil, requestKeyframe: claimKeyframeRequest(), fallbackToLowerCodec: false)
+    }
+
+    private func claimKeyframeRequest() -> Bool {
+        let current = now()
+        guard Self.shouldRequestKeyframe(lastRequestAt: lastKeyframeRequestAt, now: current) else { return false }
+        lastKeyframeRequestAt = current
+        return true
     }
 
     private func failure() -> Outcome {
@@ -170,9 +190,7 @@ nonisolated final class DesktopH264Decoder {
             forceFallback = true
             return Outcome(frame: nil, requestKeyframe: false, fallbackToLowerCodec: true)
         }
-        let request = !keyframeRequested
-        keyframeRequested = true
-        return Outcome(frame: nil, requestKeyframe: request, fallbackToLowerCodec: false)
+        return Outcome(frame: nil, requestKeyframe: claimKeyframeRequest(), fallbackToLowerCodec: false)
     }
 
     private func rebuildIfNeeded(_ sets: [Data]) -> Bool {

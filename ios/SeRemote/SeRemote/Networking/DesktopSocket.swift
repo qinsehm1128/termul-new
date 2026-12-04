@@ -60,6 +60,9 @@ final class DesktopSocket {
     var onFrameRendered: (@MainActor (DesktopCodec) -> Void)?
     /// Fired when streaming stops/closes so telemetry resets FPS cleanly.
     var onStreamStopped: (@MainActor () -> Void)?
+    /// Latest smoothed transport RTT in ms (nil when unknown), fed to the
+    /// host's closed-loop ABR in every 500 ms stats report.
+    @ObservationIgnored var rttProvider: (@MainActor () -> Int?)?
 
     @ObservationIgnored private var http: HostHTTP?
     @ObservationIgnored private var socket: URLSessionWebSocketTask?
@@ -152,8 +155,10 @@ final class DesktopSocket {
                     guard let self, self.frameGeneration == update.generation,
                           self.selectedDisplay == update.display, self.authenticated else { return }
                     if let codec = update.fallbackFromCodec {
+                        HostLog.session.error("desktop codec \(codec.rawValue, privacy: .public) failed 3 decodes; falling back one tier")
                         self.restartWithFallback(from: codec)
                     } else if update.needsKeyframe {
+                        HostLog.session.info("desktop decoder lost ancestry (gap or missing IDR); requesting keyframe")
                         self.enqueue(["type": "keyframe"])
                     } else if let frame = update.frame {
                         self.publish(frame: frame)
@@ -236,6 +241,7 @@ final class DesktopSocket {
     func reconfigure(preset: DesktopQualityPreset) {
         qualityPreset = preset
         guard authenticated, state != .revoked, selectedDisplay != nil else { return }
+        HostLog.session.info("desktop reconfigure preset=\(preset.rawValue, privacy: .public) quic=\(self.isOnQuic, privacy: .public)")
         enqueue(preset.reconfigureMessage)
         enqueue(["type": "keyframe"])
     }
@@ -680,8 +686,10 @@ final class DesktopSocket {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard let self, self.generation == epoch, self.authenticated,
                       self.selectedDisplay != nil, self.state != .revoked else { return }
-                // No transport RTT source is wired yet; report 0.
-                let snapshot = self.frameWorker.takeStatsWindow(rttMs: 0)
+                // Real transport RTT (smoothed control ping). Reporting 0 made
+                // the host ABR treat every loss-free window as "clean" and keep
+                // raising bitrate while hundreds of ms of queueing built up.
+                let snapshot = self.frameWorker.takeStatsWindow(rttMs: max(0, self.rttProvider?() ?? 0))
                 self.enqueue(DesktopReceiveStatsBox.payload(snapshot))
             }
         }

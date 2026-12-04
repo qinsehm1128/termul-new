@@ -88,6 +88,24 @@ struct SeQuicTransportTests {
         #expect(sink.count == 1)
     }
 
+    // MARK: - Desktop keyframe retry and codec label
+
+    @Test func lostKeyframeIsReRequestedAfterRetryInterval() {
+        let interval = DesktopH264Decoder.keyframeRetryInterval
+        #expect(DesktopH264Decoder.shouldRequestKeyframe(lastRequestAt: nil, now: 100))
+        #expect(!DesktopH264Decoder.shouldRequestKeyframe(lastRequestAt: 100, now: 100 + interval / 2))
+        // Previously a single lost IDR meant no further request until the
+        // host's 10 s periodic keyframe.
+        #expect(DesktopH264Decoder.shouldRequestKeyframe(lastRequestAt: 100, now: 100 + interval))
+        #expect(interval >= 1 && interval < 10)
+    }
+
+    @Test func everyCodecHasItsOwnTelemetryLabel() {
+        #expect(DesktopCodec.hevc.displayName == "HEVC")
+        #expect(DesktopCodec.h264.displayName == "H.264")
+        #expect(DesktopCodec.jpeg.displayName == "JPEG")
+    }
+
     // MARK: - Channel headers
 
     @Test func channelHeaderRoundTripsEveryKind() throws {
