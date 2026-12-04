@@ -11,6 +11,12 @@ enum PluginBrowserPolicy {
     /// `#access_token=<token>&route=/plugins`.
     nonisolated static let pluginsRoute = "/plugins"
 
+    /// Lightweight plugin entry served by hosts from v0.15.96: only the plugin
+    /// list, the plugin view host and its bridge (~130 KB gzip instead of the
+    /// whole workspace shell). Older hosts answer 404 and the browser falls
+    /// back to the root entry.
+    nonisolated static let liteEntryPath = "/plugins-lite.html"
+
     nonisolated enum Decision: Equatable, Sendable {
         case allow
         case openExternally(URL)
@@ -31,11 +37,12 @@ enum PluginBrowserPolicy {
     /// `route` defaults to the plugin list so existing callers keep their URL.
     /// Anything that is not `/plugins` or one of its sub-routes is sanitized back
     /// to `/plugins`, which keeps a stale/hostile route from leaving the plugin
-    /// surface.
+    /// surface. `liteEntry` loads `/plugins-lite.html` instead of the full app.
     nonisolated static func bootstrapURL(
         origin: URL,
         token: String?,
-        route: String = pluginsRoute
+        route: String = pluginsRoute,
+        liteEntry: Bool = false
     ) -> URL? {
         guard let token, !token.isEmpty else { return nil }
         guard let scheme = origin.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
@@ -51,7 +58,8 @@ enum PluginBrowserPolicy {
         let fragment = "access_token=\(encodedToken(token))&route=\(encodedRoute(sanitizedRoute(route)))&embedded=1"
         // Build the string by hand: assigning `fragment` via URLComponents
         // would re-encode the already valid `%XX` escapes.
-        return URL(string: "\(base)/#\(fragment)")
+        let path = liteEntry ? liteEntryPath : "/"
+        return URL(string: "\(base)\(path)#\(fragment)")
     }
 
     /// Keep a route inside the plugin surface: `/plugins` itself or a
@@ -65,11 +73,13 @@ enum PluginBrowserPolicy {
         guard !candidate.isEmpty else { return pluginsRoute }
 
         // A hash route (`#/plugins/...`) is accepted when the path in front of
-        // it is empty: some shells only change the fragment.
+        // it is empty or an entry document: some shells only change the
+        // fragment, and the lite entry routes entirely in the hash.
         if let hashIndex = candidate.firstIndex(of: "#") {
             let hash = String(candidate[candidate.index(after: hashIndex)...])
             let pathPart = String(candidate[..<hashIndex])
-            if hash.hasPrefix(pluginsRoute), pathPart.isEmpty || pathPart == "/" {
+            if hash.hasPrefix(pluginsRoute),
+               pathPart.isEmpty || pathPart == "/" || pathPart == liteEntryPath {
                 candidate = hash
             } else {
                 candidate = pathPart
@@ -156,6 +166,13 @@ enum PluginBrowserPolicy {
         default:
             return .cancel
         }
+    }
+
+    /// An old host has no lite entry: the main-frame response for it is a 404
+    /// and the browser must reload the root entry instead.
+    nonisolated static func liteEntryMissing(url: URL?, statusCode: Int) -> Bool {
+        guard statusCode == 404, let url else { return false }
+        return url.path == liteEntryPath
     }
 
     /// Same scheme + host + effective port, with `http`/`https` default ports

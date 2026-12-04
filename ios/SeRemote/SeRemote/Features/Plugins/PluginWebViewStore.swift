@@ -86,6 +86,9 @@ final class PluginWebViewStore {
     /// Tests observe this; production only needs the task itself.
     @ObservationIgnored private(set) var isWatchdogArmed = false
     @ObservationIgnored private var watchdogTask: Task<Void, Never>?
+    /// Bootstrap into the lightweight `/plugins-lite.html` entry. Cleared for
+    /// the current credential once a host answers 404 (hosts before v0.15.96).
+    @ObservationIgnored private(set) var usesLiteEntry = true
 
     /// The route to return to after a process termination or an explicit
     /// refresh: `/plugins` until the user opens a specific plugin view.
@@ -162,6 +165,15 @@ final class PluginWebViewStore {
     /// The DOM is gone, so re-bootstrap with the same credential and the last
     /// plugin route (e.g. `qin-board`) instead of dropping the user on the list.
     func recoverAfterProcessTermination() {
+        loadBootstrap(route: currentRoute)
+    }
+
+    /// The host has no lite entry: remember that for this credential and
+    /// bootstrap the full web app on the same route.
+    func liteEntryUnavailable() {
+        guard usesLiteEntry else { return }
+        HostLog.ui.info("plugins lite entry missing on host, falling back to full web app")
+        usesLiteEntry = false
         loadBootstrap(route: currentRoute)
     }
 
@@ -288,7 +300,12 @@ final class PluginWebViewStore {
 
     private func loadBootstrap(route: String) {
         guard let key,
-              let url = PluginBrowserPolicy.bootstrapURL(origin: key.origin, token: key.token, route: route)
+              let url = PluginBrowserPolicy.bootstrapURL(
+                  origin: key.origin,
+                  token: key.token,
+                  route: route,
+                  liteEntry: usesLiteEntry
+              )
         else { return }
         currentRoute = PluginBrowserPolicy.sanitizedRoute(route)
         beginNavigation()
@@ -382,6 +399,7 @@ final class PluginWebViewStore {
         webView = nil
         coordinator = nil
         key = nil
+        usesLiteEntry = true
         currentRoute = PluginBrowserPolicy.pluginsRoute
         // Invalidate every callback that still carries the previous page's epoch.
         navigationEpoch &+= 1
@@ -469,6 +487,19 @@ private final class PluginWebViewCoordinator: NSObject, WKNavigationDelegate, WK
         case .cancel:
             return .cancel
         }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse
+    ) async -> WKNavigationResponsePolicy {
+        if navigationResponse.isForMainFrame,
+           let response = navigationResponse.response as? HTTPURLResponse,
+           PluginBrowserPolicy.liteEntryMissing(url: response.url, statusCode: response.statusCode) {
+            store?.liteEntryUnavailable()
+            return .cancel
+        }
+        return .allow
     }
 
     func webView(

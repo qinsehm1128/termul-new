@@ -94,7 +94,19 @@ pub async fn serve_embedded(headers: HeaderMap, uri: Uri) -> Response {
     }
 
     match Assets::get(path) {
-        Some(file) => embedded_response(file.metadata.mimetype(), file.data, path, accept_gzip),
+        Some(file) => {
+            let mut resp =
+                embedded_response(file.metadata.mimetype(), file.data, path, accept_gzip);
+            // Every HTML entry (`index.html`, the iOS `plugins-lite.html`) is a
+            // manifest of content-hashed chunks: never cache it immutably.
+            if path.ends_with(".html") {
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-cache, must-revalidate"),
+                );
+            }
+            resp
+        }
         None => {
             if last_segment_has_extension(path) {
                 (StatusCode::NOT_FOUND, "404 Not Found").into_response()
@@ -288,6 +300,21 @@ mod tests {
 
     fn embed_present() -> bool {
         Assets::get(INDEX_HTML).is_some()
+    }
+
+    #[tokio::test]
+    async fn serve_embedded_plugins_lite_entry_is_never_cached_immutably() {
+        let (status, ctype, cache, _) = fetch_embedded("/plugins-lite.html").await;
+        if Assets::get("plugins-lite.html").is_some() {
+            assert_eq!(status, StatusCode::OK);
+            assert!(ctype.starts_with("text/html"), "got {ctype}");
+            assert!(
+                cache.contains("no-cache") && !cache.contains("immutable"),
+                "plugins-lite.html is a chunk manifest, got Cache-Control: {cache}"
+            );
+        } else {
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "shadcn/tailwind.css";
+@import "./styles/theme-tokens.css";
 @config "../../tailwind.config.ts";
 
 /* Streamdown ships Tailwind utility classes in its dist bundles; Tailwind v4
@@ -7,120 +8,6 @@
 @source "../../node_modules/streamdown/dist/*.js";
 @source "../../node_modules/@streamdown/code/dist/*.js";
 @source "../../node_modules/@streamdown/mermaid/dist/*.js";
-
-@layer base {
-  :root {
-    /* Se Velvet Plum — velvety moonlit plum-obsidian surfaces with iris accent. */
-    --background: 253 25% 11%; /* #181523 */
-    --foreground: 253 64% 95%; /* #ece8fa */
-
-    /* Surfaces stay close together; hairline borders and typography carry hierarchy. */
-    --card: 253 24% 14%; /* #201c2e */
-    --card-foreground: 253 64% 95%;
-
-    --popover: 253 24% 16%; /* #242034 */
-    --popover-foreground: 253 64% 95%;
-
-    /* Velvet plum primary CTA; iris lavender accent for focus and highlights. */
-    --primary: 275 49% 59%; /* #9f63c9 */
-    --primary-foreground: 266 100% 99%; /* #fcf9ff */
-
-    --secondary: 253 24% 18%; /* #29243b */
-    --secondary-foreground: 253 24% 73%; /* #b0a9c9 */
-
-    --muted: 253 20% 20%;
-    --muted-foreground: 253 16% 54%; /* #7f779b */
-
-    --accent: 267 57% 78%; /* #c4a7e7 */
-    --accent-foreground: 253 35% 12%;
-
-    /* Status colors — harmonized with Velvet Plum (Rosé Pine Moon inspired) */
-    --destructive: 343 76% 68%; /* #eb6f92 */
-    --destructive-foreground: 266 100% 99%;
-    /* Confirmation / completed (soft pine jade) */
-    --success: 164 36% 67%; /* #8bc9b8 */
-    --success-foreground: 253 35% 12%;
-    /* Live connection lamp (calm foam cyan) */
-    --connection: 189 43% 73%; /* #9ccfd8 */
-    --warning: 35 88% 72%; /* #f6c177 */
-    --warning-foreground: 253 25% 11%;
-
-    --border: 253 20% 23%;
-    --input: 253 20% 24%;
-    --ring: 275 49% 59%;
-
-    --radius: 0.4375rem;
-
-    /* Custom easing & spring curves — snappy intentional feel without sluggishness. */
-    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-    --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
-    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
-    --ease-panel: cubic-bezier(0.22, 1, 0.36, 1);
-    --spring-snappy: linear(
-      0,
-      0.013 0.8%,
-      0.05 1.7%,
-      0.194 3.8%,
-      0.654 9.5%,
-      0.822 12.2%,
-      0.946 15.1%,
-      1.022 18.2%,
-      1.058 21.6%,
-      1.063 25.4%,
-      1.015 39.8%,
-      0.996 52.3%,
-      1.001 72%,
-      1
-    );
-
-    /* Transitions.dev tooltip open/close tokens (Radix maps delay via
-       TooltipProvider delayDuration — do not also set CSS transition-delay
-       on open, or tips double-wait). */
-    --tt-in-dur: 150ms;
-    --tt-out-dur: 50ms;
-    --tt-scale: 0.98;
-    --tt-delay: 80ms;
-    --tt-in-ease: ease-out;
-    --tt-out-ease: ease-out;
-
-    /* Terminal-specific */
-    --terminal-bg: 253 25% 11%;
-    --terminal-fg: 253 64% 95%;
-
-    /* Surface layers */
-    --surface-dark: 253 24% 14%;
-    --surface-darker: 253 25% 11%;
-
-    --status-bar: 253 26% 12%;
-    --status-bar-foreground: 253 22% 72%;
-
-    /* Shimmer text (transitions.dev) */
-    --shimmer-dur: 2000ms;
-    --shimmer-base: #787094;
-    --shimmer-highlight: #ece8fa;
-    --shimmer-band: 400%;
-    --shimmer-ease: linear;
-
-    /* Project colors */
-    --project-blue: 214 42% 65%;
-    --project-purple: 267 57% 75%;
-    --project-green: 164 36% 62%;
-    --project-yellow: 35 80% 70%;
-    --project-red: 343 72% 66%;
-    --project-cyan: 189 43% 68%;
-    --project-pink: 334 52% 70%;
-    --project-orange: 24 68% 66%;
-
-    --sidebar-background: 253 25% 12%;
-    --sidebar-foreground: 253 24% 74%;
-    --sidebar-primary: 275 49% 59%;
-    --sidebar-primary-foreground: 266 100% 99%;
-    --sidebar-accent: 253 24% 18%;
-    --sidebar-accent-foreground: 253 64% 95%;
-    --sidebar-border: 253 20% 22%;
-    --sidebar-ring: 275 49% 59%;
-  }
-}
 
 @layer base {
   * {

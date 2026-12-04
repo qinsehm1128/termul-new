@@ -126,6 +126,45 @@ struct PluginBrowserPolicyTests {
         #expect(url.absoluteString == "http://10.0.0.5:8090/#access_token=token&route=\(route)&embedded=1")
     }
 
+    @Test func liteEntryBootstrapLoadsThePluginOnlyDocument() throws {
+        let route = "/plugins/org.qincode.board/views/qin-board"
+        let url = try #require(PluginBrowserPolicy.bootstrapURL(
+            origin: URL(string: "http://10.0.0.5:8090/old?x=1")!,
+            token: "token",
+            route: route,
+            liteEntry: true
+        ))
+        #expect(url.absoluteString
+            == "http://10.0.0.5:8090/plugins-lite.html#access_token=token&route=\(route)&embedded=1")
+        #expect(url.path == PluginBrowserPolicy.liteEntryPath)
+    }
+
+    @Test func liteEntryRoutesAreReportedFromTheHash() {
+        #expect(PluginBrowserPolicy.sanitizedRoute("/plugins-lite.html#/plugins/a/views/b") == "/plugins/a/views/b")
+        #expect(PluginBrowserPolicy.sanitizedRoute("/plugins-lite.html#/plugins") == "/plugins")
+        #expect(PluginBrowserPolicy.sanitizedRoute("/other.html#/plugins/a") == "/plugins")
+    }
+
+    @Test func onlyAMissingLiteEntryFallsBack() {
+        let lite = URL(string: "http://10.0.0.5:8090/plugins-lite.html")
+        #expect(PluginBrowserPolicy.liteEntryMissing(url: lite, statusCode: 404))
+        #expect(!PluginBrowserPolicy.liteEntryMissing(url: lite, statusCode: 200))
+        #expect(!PluginBrowserPolicy.liteEntryMissing(url: URL(string: "http://10.0.0.5:8090/"), statusCode: 404))
+        #expect(!PluginBrowserPolicy.liteEntryMissing(url: nil, statusCode: 404))
+    }
+
+    @MainActor
+    @Test func storeFallsBackToTheRootEntryOnce() {
+        let store = PluginWebViewStore()
+        _ = store.webView(origin: origin, token: "token", loadsOnCreation: false)
+        #expect(store.usesLiteEntry)
+        store.liteEntryUnavailable()
+        #expect(!store.usesLiteEntry)
+        // A new credential probes the lite entry again.
+        _ = store.webView(origin: origin, token: "rotated", loadsOnCreation: false)
+        #expect(store.usesLiteEntry)
+    }
+
     @Test func bootstrapMarksEmbeddedMode() throws {
         let url = try #require(PluginBrowserPolicy.bootstrapURL(origin: origin, token: "token"))
         #expect(url.absoluteString.hasSuffix("&embedded=1"))

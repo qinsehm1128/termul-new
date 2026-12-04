@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
+import { isPluginExecutable, pluginViewPath } from '@/features/plugins/plugin-routes'
 import { getPluginViewIcon } from '@/features/plugins/view-icons'
 import { cn } from '@/lib/utils'
 
@@ -12,13 +13,7 @@ export function lifecyclePending(plugin: PluginInfo): boolean {
   return ['pending', 'activating', 'reloading'].includes(plugin.state)
 }
 
-export function isPluginExecutable(plugin: PluginInfo, connected: boolean): boolean {
-  return connected && plugin.state === 'active' && plugin.desiredEnabled && !!plugin.generation
-}
-
-export function pluginViewPath(pluginId: string, viewId: string): string {
-  return `/plugins/${encodeURIComponent(pluginId)}/views/${encodeURIComponent(viewId)}`
-}
+export { isPluginExecutable, pluginViewPath }
 
 export function PluginStatus({ plugin }: { plugin: PluginInfo }): React.JSX.Element {
   const { t } = useTranslation('plugins')

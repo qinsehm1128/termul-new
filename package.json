@@ -86,7 +86,7 @@
     "tauri": "tauri",
     "prepare": "husky",
     "build:frontend:tauri": "vite build --config vite.config.tauri.ts",
-    "build:web": "vite build --config vite.config.web.ts",
+    "build:web": "vite build --config vite.config.web.ts && vite build --config vite.config.plugins-lite.ts",
     "dev:web": "vite --config vite.config.web.ts",
     "landing:dev": "bun run --cwd ios/landing dev",
     "landing:build": "bun run --cwd ios/landing build",

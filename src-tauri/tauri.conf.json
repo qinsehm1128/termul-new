@@ -6,7 +6,7 @@
 	"build": {
 		"beforeDevCommand": "bunx vite --config vite.config.tauri.ts",
 		"devUrl": "http://localhost:5180/tauri-index.html",
-		"beforeBuildCommand": "bunx vite build --config vite.config.web.ts && bunx vite build --config vite.config.tauri.ts",
+		"beforeBuildCommand": "bunx vite build --config vite.config.web.ts && bunx vite build --config vite.config.plugins-lite.ts && bunx vite build --config vite.config.tauri.ts",
 		"frontendDist": "../dist-tauri"
 	},
 	"app": {

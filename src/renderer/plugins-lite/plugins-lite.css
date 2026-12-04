@@ -1,0 +1,32 @@
+/* Lightweight iOS plugin entry: only the utilities the plugin surface uses. */
+@import "tailwindcss" source(none);
+@import "shadcn/tailwind.css";
+@import "../styles/theme-tokens.css";
+@config "../../../tailwind.plugins-lite.config.ts";
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  html {
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizelegibility;
+    color-scheme: dark;
+  }
+
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    margin: 0;
+  }
+}

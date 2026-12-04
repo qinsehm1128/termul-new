@@ -18,6 +18,8 @@
     "vite.config.ts",
     "vite.config.tauri.ts",
     "vite.config.web.ts",
+    "vite.config.plugins-lite.ts",
+    "tailwind.plugins-lite.config.ts",
     "vitest.config.ts"
   ]
 }
