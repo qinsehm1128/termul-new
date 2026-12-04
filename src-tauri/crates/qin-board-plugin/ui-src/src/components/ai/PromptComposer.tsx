@@ -351,11 +351,10 @@ export function PromptComposer({
         }
       }
 
+      // A running turn no longer blocks image attachments: the payload is queued (`queue`) or
+      // injected (`urgent`) through `soft_interrupt`, which carries `images` alongside the text so
+      // the backend delivers them in order when the current turn yields.
       const mode: 'send' | 'queue' | 'urgent' = explicitMode || (busy ? 'queue' : 'send')
-      if (busy && images.length > 0) {
-        onNotice?.('当前轮次运行中，附带图片请等待完成或先点击停止后再发送')
-        return
-      }
 
       const fileBlocks = files.map((f) => `[Attached file: ${f.name}]\n\`\`\`\n${f.textContent}\n\`\`\``)
       const combinedText = [trimmed, ...fileBlocks].filter(Boolean).join('\n\n')
@@ -382,7 +381,7 @@ export function PromptComposer({
       setSlashDismissed(false)
       onSend(payload)
     },
-    [text, images, files, disabled, busy, onCompact, onClear, onSelectModel, onSelectEffort, onSend, onNotice]
+    [text, images, files, disabled, busy, onCompact, onClear, onSelectModel, onSelectEffort, onSend]
   )
 
   const onKeyDown = useCallback(

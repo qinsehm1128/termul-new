@@ -4,11 +4,79 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const CONNECT_BUDGET: Duration = Duration::from_secs(5);
 const RETRY_INTERVAL: Duration = Duration::from_millis(200);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Minimum gap between two `qin-code api-bridge` spawns. The bridge holds a
+/// single-instance lock, so repeated spawns never help; they only pile up
+/// short-lived children when the daemon is down and every reconnect path asks
+/// for a fresh bridge. Each failure grows the gap exponentially up to the cap.
+const SPAWN_BACKOFF_BASE: Duration = Duration::from_secs(1);
+const SPAWN_BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+/// Process-wide gate: when the last spawn happened and how many consecutive
+/// failures preceded it. Shared by every opener thread so a reconnect storm
+/// collapses into one spawn per backoff window instead of one per request.
+static SPAWN_GATE: Mutex<SpawnGate> = Mutex::new(SpawnGate {
+    last: None,
+    failures: 0,
+});
+
+#[derive(Default)]
+struct SpawnGate {
+    last: Option<Instant>,
+    failures: u32,
+}
+
+/// Whether the gate lets a spawn through at `now`.
+#[derive(Debug, PartialEq, Eq)]
+enum SpawnPermit {
+    /// Spawn now; `last` moves to `now`.
+    Granted,
+    /// A spawn happened recently; skip spawning and just poll the socket.
+    Throttled,
+}
+
+impl SpawnGate {
+    /// Claim the right to spawn. Every opener thread shares one gate, so when
+    /// the daemon is down and N channels all reconnect at once only the first
+    /// one spawns; the others are throttled and simply poll the socket.
+    fn claim(&mut self, now: Instant) -> SpawnPermit {
+        let wait = spawn_backoff(self.failures);
+        let due = match self.last {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= wait,
+        };
+        if !due {
+            return SpawnPermit::Throttled;
+        }
+        self.last = Some(now);
+        SpawnPermit::Granted
+    }
+
+    /// Record that a spawn (or a connect attempt that followed one) failed, so
+    /// the next spawn waits longer.
+    fn note_failed(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    /// A channel reached the bridge: the daemon is alive, so reset the backoff
+    /// so the next genuine outage reconnects at the 1s step instead of the cap.
+    fn note_connected(&mut self) {
+        self.failures = 0;
+    }
+}
+
+/// Delay before the next spawn may be attempted: `base * 2^failures`, capped.
+pub(crate) fn spawn_backoff(failures: u32) -> Duration {
+    let shift = failures.min(16);
+    SPAWN_BACKOFF_BASE
+        .saturating_mul(1u32 << shift)
+        .min(SPAWN_BACKOFF_CAP)
+}
 
 pub struct Connected {
     pub writer: UnixStream,
@@ -143,6 +211,13 @@ fn spawn_api_bridge() -> Result<(), String> {
     Ok(())
 }
 
+/// Lock the process-wide gate; a poisoned lock still holds valid state.
+fn gate() -> std::sync::MutexGuard<'static, SpawnGate> {
+    SPAWN_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn try_connect(candidates: &[PathBuf]) -> Result<UnixStream, String> {
     let mut last_error = String::from("no socket candidates");
     for path in candidates {
@@ -157,18 +232,29 @@ fn try_connect(candidates: &[PathBuf]) -> Result<UnixStream, String> {
 fn connect() -> Result<UnixStream, String> {
     let candidates = socket_candidates();
     if let Ok(stream) = try_connect(&candidates) {
+        gate().note_connected();
         return Ok(stream);
     }
-    let spawn_error = spawn_api_bridge().err();
+    // Spawn at most once per backoff window. Throttled attempts still poll the
+    // socket: a bridge started by another channel (or by qin-code itself) may
+    // come up during the budget.
+    let spawn_error = match gate().claim(Instant::now()) {
+        SpawnPermit::Granted => spawn_api_bridge().err(),
+        SpawnPermit::Throttled => None,
+    };
     let deadline = Instant::now() + CONNECT_BUDGET;
     let mut last_error = String::new();
     while Instant::now() < deadline {
         std::thread::sleep(RETRY_INTERVAL);
         match try_connect(&candidates) {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                gate().note_connected();
+                return Ok(stream);
+            }
             Err(e) => last_error = e,
         }
     }
+    gate().note_failed();
     Err(match spawn_error {
         Some(spawn) => format!("qin-code is not running: {spawn}"),
         None => format!("qin-code api socket unavailable: {last_error}"),
@@ -237,4 +323,94 @@ pub fn write_frame(writer: &mut UnixStream, frame: &Value) -> Result<(), String>
         .write_all(line.as_bytes())
         .and_then(|()| writer.flush())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_backoff_doubles_then_caps_at_30s() {
+        assert_eq!(spawn_backoff(0), Duration::from_secs(1));
+        assert_eq!(spawn_backoff(1), Duration::from_secs(2));
+        assert_eq!(spawn_backoff(2), Duration::from_secs(4));
+        assert_eq!(spawn_backoff(3), Duration::from_secs(8));
+        assert_eq!(spawn_backoff(4), Duration::from_secs(16));
+        assert_eq!(spawn_backoff(5), Duration::from_secs(30));
+        assert_eq!(spawn_backoff(6), Duration::from_secs(30));
+        assert_eq!(spawn_backoff(u32::MAX), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn gate_grants_first_spawn_then_throttles_until_backoff_elapses() {
+        let mut gate = SpawnGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.claim(t0), SpawnPermit::Granted);
+
+        // Still inside the 1s window after a spawn with no failures yet.
+        assert_eq!(
+            gate.claim(t0 + Duration::from_millis(999)),
+            SpawnPermit::Throttled
+        );
+        // At the window boundary a new spawn is allowed.
+        assert_eq!(
+            gate.claim(t0 + Duration::from_secs(1)),
+            SpawnPermit::Granted
+        );
+    }
+
+    #[test]
+    fn gate_grows_wait_after_failures_and_resets_on_success() {
+        let mut gate = SpawnGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.claim(t0), SpawnPermit::Granted);
+
+        // 1 failure → 2s wait.
+        gate.note_failed();
+        assert_eq!(
+            gate.claim(t0 + Duration::from_millis(1999)),
+            SpawnPermit::Throttled
+        );
+        assert_eq!(
+            gate.claim(t0 + Duration::from_secs(2)),
+            SpawnPermit::Granted
+        );
+
+        // 3 more failures → 16s wait (the claim above did not reset failures).
+        gate.note_failed();
+        gate.note_failed();
+        gate.note_failed();
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(
+            gate.claim(t1 + Duration::from_secs(15)),
+            SpawnPermit::Throttled
+        );
+        assert_eq!(
+            gate.claim(t1 + Duration::from_secs(16)),
+            SpawnPermit::Granted
+        );
+
+        // A channel reached the bridge: next outage starts again at the 1s step.
+        gate.note_connected();
+        let t2 = t1 + Duration::from_secs(16);
+        assert_eq!(
+            gate.claim(t2 + Duration::from_millis(999)),
+            SpawnPermit::Throttled
+        );
+        assert_eq!(
+            gate.claim(t2 + Duration::from_secs(1)),
+            SpawnPermit::Granted
+        );
+    }
+
+    #[test]
+    fn gate_never_grants_two_spawns_in_a_row_without_time_passing() {
+        // A burst of 50 simultaneous opener threads collapses to one spawn.
+        let mut gate = SpawnGate::default();
+        let now = Instant::now();
+        let granted = (0..50)
+            .filter(|_| gate.claim(now) == SpawnPermit::Granted)
+            .count();
+        assert_eq!(granted, 1);
+    }
 }

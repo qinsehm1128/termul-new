@@ -1,36 +1,63 @@
-import { Sparkles, X } from 'lucide-react'
-import React, { useState } from 'react'
 import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  HelpCircle,
+  MessageSquare,
+  MessageSquareOff,
+  Palette,
+  Power,
+  Sparkles,
+  X
+} from 'lucide-react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  clampDockedPetPosition,
+  computePetMenuPosition,
+  createPetDragController,
+  PET_STYLES,
+  petGifState,
   petGifUrl,
   petStateMeta,
   petStyleMeta,
-  type PetState,
+  type PetDisplayState,
   type PetStyleId
 } from '@qb/core/pet'
 import { cn } from '@qb/core/utils'
 
+const MENU_WIDTH = 152
+const MAIN_MENU_HEIGHT = 128
+const STYLE_MENU_HEIGHT = 184
+
 export interface CommanderPetWidgetProps {
   style: PetStyleId
-  state: PetState
+  state: PetDisplayState
   bubble?: string | null
   urgent?: boolean
   showBubble?: boolean
   /**
    * `floating`: standalone transparent host window (`?view=pet`).
-   * `docked`: compact in-plugin corner companion when host floating window is not yet active.
+   * `docked`: compact in-plugin corner companion when host floating window is unavailable or failed.
    */
   mode?: 'floating' | 'docked'
+  /** Optional initial context menu state (primarily useful for deterministic tests). */
+  initialMenuOpen?: boolean
   onActivate?: () => void
   onDismissBubble?: () => void
+  onChangeStyle?: (style: PetStyleId) => void
+  onToggleBubble?: (showBubble: boolean) => void
   onClose?: () => void
 }
 
 /**
  * Hub Commander exclusive desktop pet renderer.
- * - Renders the transparent looping GIF for the active style + state.
- * - Displays crisp P0 / completion speech bubbles above the pet.
- * - In standalone `floating` mode, dynamically notifies `se.window.setIgnoreCursorEvents`
- *   when the pointer enters/leaves the pet or bubble hitbox so transparent margins click through.
+ * - Renders the transparent looping GIF for the active style + state (with visual fallback on load error).
+ * - Displays crisp P0 / completion / disconnect speech bubbles above the pet.
+ * - Intercepts right-click everywhere with a compact Chinese context menu sized for 240×220 viewports.
+ * - Supports press-and-drag repositioning (>5px threshold prevents accidental `onActivate` on release):
+ *   - `floating` calls `window.se?.window?.startDragging?.()` (silently no-ops on older hosts).
+ *   - `docked` drags freely inside the page while clamping within the viewport.
  */
 export function CommanderPetWidget({
   style,
@@ -39,35 +66,198 @@ export function CommanderPetWidget({
   urgent = false,
   showBubble = true,
   mode = 'floating',
+  initialMenuOpen = false,
   onActivate,
   onDismissBubble,
+  onChangeStyle,
+  onToggleBubble,
   onClose
 }: CommanderPetWidgetProps) {
   const [hovered, setHovered] = useState(false)
+  const [gifFailed, setGifFailed] = useState(false)
+  const [dragging, setDragging] = useState(false)
+  const [dockedPos, setDockedPos] = useState<{ left: number; top: number } | null>(null)
+  const [menu, setMenu] = useState<{ x: number; y: number; view: 'main' | 'styles' } | null>(
+    initialMenuOpen ? { x: 8, y: 8, view: 'main' } : null
+  )
+
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+  const dragCtrlRef = useRef(createPetDragController())
+  const dragOriginRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null)
+
   const styleInfo = petStyleMeta(style)
   const stateInfo = petStateMeta(state)
-  const visibleBubble = showBubble && bubble && (urgent || state === 'celebrate' || hovered)
+  const isUnknown = state === 'unknown'
+  const gifSrc = petGifUrl(style, petGifState(state))
+  const visibleBubble = !menu && showBubble && bubble && (urgent || state === 'celebrate' || isUnknown || hovered)
 
-  const setHitboxInteractive = (interactive: boolean) => {
-    setHovered(interactive)
-    if (mode !== 'floating') return
-    const setter = window.se?.window?.setIgnoreCursorEvents
-    if (typeof setter === 'function') {
-      void setter(!interactive).catch(() => {})
+  useEffect(() => {
+    setGifFailed(false)
+  }, [gifSrc])
+
+  // Close context menu on outside click, Escape, or window blur.
+  useEffect(() => {
+    if (!menu) return
+    const close = () => setMenu(null)
+    const onPointerDown = (e: PointerEvent) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) return
+      close()
     }
-  }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        close()
+      }
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('blur', close)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('blur', close)
+    }
+  }, [menu])
+
+  // Keep a user-repositioned docked pet inside the viewport on window resize.
+  useEffect(() => {
+    if (mode !== 'docked' || !dockedPos) return
+    const onResize = () => {
+      const rect = rootRef.current?.getBoundingClientRect()
+      const width = rect?.width || 108
+      const height = rect?.height || 108
+      setDockedPos((prev) =>
+        prev
+          ? clampDockedPetPosition({
+              left: prev.left,
+              top: prev.top,
+              width,
+              height,
+              viewportWidth: window.innerWidth,
+              viewportHeight: window.innerHeight
+            })
+          : prev
+      )
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [mode, dockedPos])
+
+  // Attach global pointermove/pointerup listeners to track drag smoothly across viewport edges.
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      const step = dragCtrlRef.current.move(e.pointerId, e.clientX, e.clientY)
+      if (!step.dragging) return
+      if (step.justEnteredDrag) {
+        setDragging(true)
+        setMenu(null)
+      }
+      if (mode === 'floating') {
+        if (dragCtrlRef.current.markNativeDragTriggered()) {
+          const startDrag = window.se?.window?.startDragging
+          if (typeof startDrag === 'function') {
+            void Promise.resolve(startDrag()).catch(() => {})
+          }
+        }
+        return
+      }
+      const origin = dragOriginRef.current
+      if (!origin) return
+      setDockedPos(
+        clampDockedPetPosition({
+          left: origin.left + step.dx,
+          top: origin.top + step.dy,
+          width: origin.width,
+          height: origin.height,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight
+        })
+      )
+    }
+
+    const onPointerEnd = (e: PointerEvent) => {
+      const { wasDragging } = dragCtrlRef.current.end(e.pointerId)
+      if (wasDragging) {
+        setDragging(false)
+        dragOriginRef.current = null
+      }
+    }
+
+    window.addEventListener('pointermove', onPointerMove)
+    window.addEventListener('pointerup', onPointerEnd)
+    window.addEventListener('pointercancel', onPointerEnd)
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', onPointerEnd)
+      window.removeEventListener('pointercancel', onPointerEnd)
+    }
+  }, [mode])
+
+  const handlePetPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (e.button !== 0) return
+      if (dragCtrlRef.current.begin(e.pointerId, e.clientX, e.clientY, e.button)) {
+        if (mode === 'docked' && rootRef.current) {
+          const rect = rootRef.current.getBoundingClientRect()
+          dragOriginRef.current = {
+            left: rect.left,
+            top: rect.top,
+            width: rect.width,
+            height: rect.height
+          }
+        } else {
+          dragOriginRef.current = null
+        }
+      }
+    },
+    [mode]
+  )
+
+  const handlePetClick = useCallback(() => {
+    if (dragCtrlRef.current.shouldSuppressClick()) return
+    setMenu(null)
+    onActivate?.()
+  }, [onActivate])
+
+  const handleContextMenu = useCallback((e: React.MouseEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setMenu({ x: e.clientX, y: e.clientY, view: 'main' })
+  }, [])
+
+  const menuPos = menu
+    ? computePetMenuPosition({
+        x: menu.x,
+        y: menu.y,
+        menuWidth: MENU_WIDTH,
+        menuHeight: menu.view === 'styles' ? STYLE_MENU_HEIGHT : MAIN_MENU_HEIGHT,
+        viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 240,
+        viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 220
+      })
+    : null
 
   return (
     <div
+      ref={rootRef}
+      data-pet-mode={mode}
+      data-pet-state={state}
+      onContextMenu={handleContextMenu}
+      style={
+        mode === 'docked' && dockedPos
+          ? { left: dockedPos.left, top: dockedPos.top, right: 'auto', bottom: 'auto' }
+          : undefined
+      }
       className={cn(
-        'pointer-events-none relative flex select-none flex-col items-center justify-end',
-        mode === 'floating' ? 'h-full w-full p-2' : 'fixed bottom-4 right-4 z-30'
+        'relative flex select-none flex-col items-center justify-end bg-transparent',
+        mode === 'floating' ? 'h-full w-full p-2' : 'pointer-events-none fixed bottom-4 right-4 z-30'
       )}
     >
       {visibleBubble ? (
         <div
-          onMouseEnter={() => setHitboxInteractive(true)}
-          onMouseLeave={() => setHitboxInteractive(false)}
+          onMouseEnter={() => setHovered(true)}
+          onMouseLeave={() => setHovered(false)}
+          onContextMenu={handleContextMenu}
           onClick={onActivate}
           role="button"
           tabIndex={0}
@@ -81,10 +271,16 @@ export function CommanderPetWidget({
             'pointer-events-auto mb-1.5 flex max-w-[220px] cursor-pointer items-start gap-1.5 rounded-2xl border px-2.5 py-1.5 text-[11.5px] leading-snug shadow-xl backdrop-blur-md transition-transform hover:scale-[1.02]',
             urgent
               ? 'border-[color-mix(in_srgb,var(--qb-wait)_65%,transparent)] bg-[color-mix(in_srgb,var(--qb-wait)_18%,var(--qb-elevated))] text-foreground'
-              : 'border-border/80 bg-popover/95 text-foreground'
+              : isUnknown
+                ? 'border-border/80 bg-popover/90 text-muted-foreground'
+                : 'border-border/80 bg-popover/95 text-foreground'
           )}
         >
-          {urgent ? <Sparkles className="mt-0.5 size-3.5 shrink-0 text-[var(--qb-wait)]" /> : null}
+          {urgent ? (
+            <Sparkles className="mt-0.5 size-3.5 shrink-0 text-[var(--qb-wait)]" />
+          ) : isUnknown ? (
+            <HelpCircle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+          ) : null}
           <span className="min-w-0 flex-1 break-words">{bubble}</span>
           {onDismissBubble ? (
             <button
@@ -103,8 +299,8 @@ export function CommanderPetWidget({
       ) : null}
 
       <div
-        onMouseEnter={() => setHitboxInteractive(true)}
-        onMouseLeave={() => setHitboxInteractive(false)}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
         className="pointer-events-auto group relative flex flex-col items-center"
       >
         {mode === 'docked' && onClose ? (
@@ -115,8 +311,8 @@ export function CommanderPetWidget({
               onClose()
             }}
             className="absolute -right-1 -top-1 z-10 inline-flex size-5 items-center justify-center rounded-full border border-border bg-popover/90 text-muted-foreground opacity-0 shadow transition-opacity group-hover:opacity-100 hover:text-foreground focus-visible:opacity-100"
-            title="隐藏桌宠"
-            aria-label="隐藏桌宠"
+            title="关闭桌宠"
+            aria-label="关闭桌宠"
           >
             <X className="size-3" />
           </button>
@@ -124,26 +320,173 @@ export function CommanderPetWidget({
 
         <button
           type="button"
-          onClick={onActivate}
-          title={`${styleInfo.name} · ${stateInfo.label}（点击打开主总控）`}
+          onPointerDown={handlePetPointerDown}
+          onClick={handlePetClick}
+          onContextMenu={handleContextMenu}
+          title={`${styleInfo.name} · ${stateInfo.label}（点击打开主总控，拖拽挪位，右键菜单）`}
           aria-label={`主总控桌宠：${styleInfo.name}，当前状态：${stateInfo.label}，点击打开主总控`}
-          className="relative flex size-[96px] items-center justify-center rounded-2xl bg-transparent transition-transform hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:size-[108px]"
+          className={cn(
+            'relative flex size-[96px] touch-none items-center justify-center rounded-2xl bg-transparent transition-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:size-[108px]',
+            dragging ? 'cursor-grabbing scale-[0.98]' : 'cursor-grab hover:scale-105 active:scale-95'
+          )}
         >
-          <img
-            src={petGifUrl(style, state)}
-            alt={`${styleInfo.name} - ${stateInfo.label}`}
-            draggable={false}
-            className="h-full w-full object-contain drop-shadow-[0_6px_12px_rgba(0,0,0,0.35)]"
-            style={styleInfo.pixelated ? { imageRendering: 'pixelated' } : undefined}
-          />
+          {gifFailed ? (
+            <span
+              data-pet-fallback="true"
+              className="flex h-full w-full flex-col items-center justify-center gap-1 rounded-2xl border border-border/80 bg-popover/90 px-2 text-center text-[11px] font-medium text-foreground shadow-lg"
+            >
+              <Sparkles className="size-5 text-primary" />
+              <span className="max-w-full truncate">{styleInfo.name}</span>
+              <span className="text-[10px] text-muted-foreground">{stateInfo.label}</span>
+            </span>
+          ) : (
+            <img
+              src={gifSrc}
+              alt={`${styleInfo.name} - ${stateInfo.label}`}
+              draggable={false}
+              onError={() => {
+                console.warn('qin-board: pet gif failed to load', gifSrc)
+                setGifFailed(true)
+              }}
+              className={cn(
+                'h-full w-full object-contain drop-shadow-[0_6px_12px_rgba(0,0,0,0.35)] transition-opacity',
+                isUnknown && 'opacity-65 grayscale-[45%]'
+              )}
+              style={styleInfo.pixelated ? { imageRendering: 'pixelated' } : undefined}
+            />
+          )}
           {urgent ? (
             <span
-              className="absolute right-1.5 top-1.5 flex size-2.5 rounded-full bg-[var(--qb-wait)] ring-2 ring-background animate-ping"
+              className="absolute right-1.5 top-1.5 flex size-2.5 animate-ping rounded-full bg-[var(--qb-wait)] ring-2 ring-background"
               aria-hidden="true"
             />
+          ) : isUnknown ? (
+            <span
+              title="主控连接未知"
+              className="absolute right-1 top-1 inline-flex size-4 items-center justify-center rounded-full border border-border bg-popover/95 text-[10px] font-bold text-muted-foreground shadow"
+              aria-hidden="true"
+            >
+              ?
+            </span>
           ) : null}
         </button>
       </div>
+
+      {menu && menuPos ? (
+        <div
+          ref={menuRef}
+          role="menu"
+          aria-label="桌宠菜单"
+          data-pet-context-menu={menu.view}
+          onContextMenu={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+          }}
+          style={{ left: menuPos.left, top: menuPos.top, width: MENU_WIDTH }}
+          className="pointer-events-auto fixed z-50 overflow-hidden rounded-xl border border-border/90 bg-popover/95 p-1 text-[11.5px] text-popover-foreground shadow-2xl backdrop-blur-md"
+        >
+          {menu.view === 'main' ? (
+            <div className="flex flex-col gap-0.5">
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenu(null)
+                  onActivate?.()
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-foreground transition-colors hover:bg-secondary/80"
+              >
+                <ExternalLink className="size-3.5 shrink-0 text-primary" />
+                <span className="flex-1 truncate">打开主总控</span>
+              </button>
+
+              {onChangeStyle ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => setMenu((prev) => (prev ? { ...prev, view: 'styles' } : prev))}
+                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-foreground transition-colors hover:bg-secondary/80"
+                >
+                  <Palette className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="flex-1 truncate">切换形象</span>
+                  <ChevronRight className="size-3 shrink-0 text-muted-foreground" />
+                </button>
+              ) : null}
+
+              {onToggleBubble ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenu(null)
+                    onToggleBubble(!showBubble)
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-foreground transition-colors hover:bg-secondary/80"
+                >
+                  {showBubble ? (
+                    <MessageSquareOff className="size-3.5 shrink-0 text-muted-foreground" />
+                  ) : (
+                    <MessageSquare className="size-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="flex-1 truncate">{showBubble ? '隐藏气泡' : '显示气泡'}</span>
+                </button>
+              ) : null}
+
+              {onClose ? (
+                <>
+                  <div className="my-0.5 h-px bg-border/60" role="separator" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenu(null)
+                      onClose()
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-destructive transition-colors hover:bg-destructive/15"
+                  >
+                    <Power className="size-3.5 shrink-0" />
+                    <span className="flex-1 truncate">关闭桌宠</span>
+                  </button>
+                </>
+              ) : null}
+            </div>
+          ) : (
+            <div className="flex flex-col gap-0.5">
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => setMenu((prev) => (prev ? { ...prev, view: 'main' } : prev))}
+                className="flex w-full items-center gap-1.5 border-b border-border/60 px-2 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <ChevronLeft className="size-3 shrink-0" />
+                <span>切换形象</span>
+              </button>
+              {PET_STYLES.map((item) => {
+                const active = item.id === style
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={active}
+                    onClick={() => {
+                      setMenu(null)
+                      onChangeStyle?.(item.id)
+                    }}
+                    className={cn(
+                      'flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-secondary/80',
+                      active ? 'bg-primary/12 font-medium text-primary' : 'text-foreground'
+                    )}
+                  >
+                    <span className="truncate">{item.name}</span>
+                    {active ? <Check className="size-3 shrink-0" /> : null}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      ) : null}
     </div>
   )
 }

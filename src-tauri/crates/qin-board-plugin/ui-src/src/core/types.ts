@@ -41,6 +41,9 @@ export interface BoardSession {
   managed_headless?: boolean
   is_commander?: boolean
   permission_mode?: string | null
+  proactive_unread_count?: number
+  proactive_unread_p0?: number
+  last_proactive_tier?: string | null
 }
 
 export interface BoardReply {
@@ -336,6 +339,12 @@ export interface SeHostBridge {
     closeFloating?: (params?: Record<string, unknown>) => Promise<unknown>
     focusMain?: (params?: Record<string, unknown>) => Promise<unknown>
     setIgnoreCursorEvents?: (ignore: boolean) => Promise<unknown>
+    /**
+     * Ask the host to begin a native window drag for the current pointer gesture.
+     * Optional: hosts that predate the call simply omit it and the pet falls back
+     * to a no-op (never throws).
+     */
+    startDragging?: () => Promise<unknown>
   }
   onInvalidate: (cb: (ev: { code?: string } | null) => void) => () => void
   onResyncRequired: (cb: () => void) => () => void

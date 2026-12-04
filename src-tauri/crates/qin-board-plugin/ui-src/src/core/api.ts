@@ -40,7 +40,17 @@ export interface ApiClient {
   closeSession: (sessionId: string) => void
   history: (sessionId: string) => Promise<{ messages: any[]; images: any[] }>
   send: (sessionId: string, content: string, opts?: SendMessageOptions) => Promise<void>
-  softInterrupt: (sessionId: string, content: string, urgent?: boolean) => Promise<void>
+  /**
+   * Queue / urgent-interrupt a running turn. `images` (`[mediaType, base64]` pairs) ride along
+   * with the queued message so an image attached mid-run is delivered in order instead of being
+   * rejected with "wait for the turn to finish".
+   */
+  softInterrupt: (
+    sessionId: string,
+    content: string,
+    urgent?: boolean,
+    images?: Array<[string, string]>
+  ) => Promise<void>
   cancelSoftInterrupts: (sessionId: string) => Promise<void>
   rewind: (sessionId: string, messageIndex: number) => Promise<{ messages: any[]; images: any[] }>
   rewindUndo: (sessionId: string) => Promise<{ messages: any[]; images: any[] }>
@@ -84,6 +94,8 @@ export function createApi(transport: Transport): ApiClient {
     Array<{ id: number; resolve: () => void; reject: (e: any) => void; timer: number }>
   >()
   const attachMeta = new Map<string, { workingDir: string | null; keepHeadlessOnDetach: boolean }>()
+  /** In-flight `attach_session` per session id, so concurrent attaches collapse. */
+  const attaching = new Map<string, Promise<any>>()
   const eventSubs = new Map<string, Set<(frame: any) => void>>()
 
   const sessionChan = (sessionId: string) => `s:${sessionId}`
@@ -380,15 +392,37 @@ export function createApi(transport: Transport): ApiClient {
         keepHeadlessOnDetach: !!(oopts && oopts.keepHeadlessOnDetach === true)
       })
       const chan = sessionChan(sessionId)
-      await transport.openChan(chan)
-      const body: Record<string, unknown> = { req: 'attach_session', session_id: sessionId }
-      if (workingDir) body.working_dir = workingDir
-      if (oopts && oopts.keepHeadlessOnDetach === true) body.keep_headless_on_detach = true
-      const reply = await request(chan, body, 30000)
-      return reply.session || null
+      // A reconnect replays `chanClosed` for every open channel *and* the
+      // `connected` handler re-attaches the active session, so two paths used to
+      // race the same `attach_session`. Collapse them: whoever gets there first
+      // attaches, everyone else awaits the same result — no second attach.
+      const inFlight = attaching.get(sessionId)
+      if (inFlight) return inFlight
+      // Already attached on this socket: a resume only needs a cheap probe, not
+      // another `attach_session` (which the daemon bills as a fresh client).
+      if (transport.chanOpen(chan)) {
+        return request(chan, { req: 'get_runtime_info', session_id: sessionId }, 15000).then(
+          (reply) => reply.session || null
+        )
+      }
+      const attempt = (async () => {
+        await transport.openChan(chan)
+        const body: Record<string, unknown> = { req: 'attach_session', session_id: sessionId }
+        if (workingDir) body.working_dir = workingDir
+        if (oopts && oopts.keepHeadlessOnDetach === true) body.keep_headless_on_detach = true
+        const reply = await request(chan, body, 30000)
+        return reply.session || null
+      })()
+      attaching.set(sessionId, attempt)
+      try {
+        return await attempt
+      } finally {
+        if (attaching.get(sessionId) === attempt) attaching.delete(sessionId)
+      }
     },
     closeSession(sessionId) {
       attachMeta.delete(sessionId)
+      attaching.delete(sessionId)
       transport.closeChan(sessionChan(sessionId))
     },
     async history(sessionId) {
@@ -441,7 +475,7 @@ export function createApi(transport: Transport): ApiClient {
         (chan, id, frame) => sendFireAndAwaitAccepted(chan, id, frame, 30000)
       )
     },
-    async softInterrupt(sessionId, content, urgent = false) {
+    async softInterrupt(sessionId, content, urgent = false, images?: Array<[string, string]>) {
       await sendWithRetry(
         sessionId,
         (id) => ({
@@ -450,7 +484,8 @@ export function createApi(transport: Transport): ApiClient {
           req: 'soft_interrupt',
           session_id: sessionId,
           content,
-          urgent
+          urgent,
+          ...(images && images.length ? { images } : {})
         }),
         (chan, id, frame) =>
           new Promise((resolve, reject) => {

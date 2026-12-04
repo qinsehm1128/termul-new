@@ -2,7 +2,14 @@ import type { ConnectionState, SlashCatalogItem } from './types'
 
 const ENDPOINT_TRIES = 15
 const ENDPOINT_DELAY_MS = 1000
-const BACKOFF_CAP_MS = 10000
+/**
+ * Reconnect backoff: 1s, 2s, 4s, 8s, 16s, then 30s, with ±20% jitter so
+ * several plugin views (desktop + phones) that dropped together do not
+ * re-knock the sidecar — and through it `qin-code api-bridge` — in lockstep.
+ */
+const BACKOFF_BASE_MS = 1000
+const BACKOFF_CAP_MS = 30000
+const BACKOFF_JITTER = 0.2
 const LOCAL_READY_TIMEOUT_MS = 8000
 const REMOTE_READY_TIMEOUT_MS = 18000
 const LOCAL_CHAN_OPEN_TIMEOUT_MS = 12000
@@ -96,6 +103,8 @@ export interface Transport {
    */
   probeOrReconnect: (fastTimeoutMs?: number) => void
   openChan: (chan: string) => Promise<any>
+  /** True when `chan` completed its handshake on the current socket. */
+  chanOpen: (chan: string) => boolean
   closeChan: (chan: string) => void
   send: (chan: string, frame: Record<string, unknown>) => boolean
   listSlash: (workingDir?: string | null) => Promise<{ skills: SlashCatalogItem[]; commands: SlashCatalogItem[] }>
@@ -104,9 +113,15 @@ export interface Transport {
   dispose: () => void
 }
 
-export function backoffDelay(attempt: number): number {
+/**
+ * Delay before the n-th consecutive reconnect: 1s, 2s, 4s … capped at 30s, with
+ * ±20% jitter. `rand` is injectable so tests get a deterministic schedule.
+ */
+export function backoffDelay(attempt: number, rand: () => number = Math.random): number {
   const n = Math.max(0, attempt | 0)
-  return Math.min(1000 * 2 ** n, BACKOFF_CAP_MS)
+  const base = Math.min(BACKOFF_BASE_MS * 2 ** n, BACKOFF_CAP_MS)
+  const jitter = 1 + (rand() * 2 - 1) * BACKOFF_JITTER
+  return Math.round(Math.min(base * jitter, BACKOFF_CAP_MS * (1 + BACKOFF_JITTER)))
 }
 
 function validEndpoint(res: any): res is EndpointInfo {
@@ -145,9 +160,12 @@ async function fetchEndpoint(
 export function createTransport(deps: {
   invoke: (cmd: string, args: Record<string, unknown>) => Promise<any>
   WebSocketImpl?: typeof WebSocket
+  /** Jitter source for reconnect backoff; defaults to `Math.random`. */
+  random?: () => number
 }): Transport {
   const invoke = deps.invoke
   const WS = deps.WebSocketImpl || window.WebSocket
+  const random = deps.random || Math.random
   const listeners = {
     state: new Set<(...args: any[]) => void>(),
     frame: new Set<(...args: any[]) => void>(),
@@ -248,10 +266,12 @@ export function createTransport(deps: {
     if (state === 'disposed') return
     if (state !== 'open') {
       cancelFastProbe()
-      if (backoffTimer != null) {
-        window.clearTimeout(backoffTimer)
-        backoffTimer = null
-      }
+      // A reconnect is already scheduled with backoff: leave the timer alone.
+      // Resuming the app must not reset the schedule, otherwise every
+      // visibilitychange / online / app-resume event re-kicks the sidecar (and
+      // through it `qin-code api-bridge`) at the 1s step and a flapping link
+      // turns into a spawn storm.
+      if (backoffTimer != null) return
       void reconnectNow()
       return
     }
@@ -332,7 +352,7 @@ export function createTransport(deps: {
 
   function scheduleReconnect(my: number, reason: string) {
     if (my !== gen || state === 'disposed') return
-    const delay = backoffDelay(attempt)
+    const delay = backoffDelay(attempt, random)
     attempt += 1
     setState('backoff', { delay, attempt, error: reason })
     backoffTimer = window.setTimeout(() => {
@@ -585,6 +605,7 @@ export function createTransport(deps: {
     reconnectNow,
     probeOrReconnect,
     openChan,
+    chanOpen: (chan: string) => chans.get(chan)?.open === true,
     closeChan,
     send: (chan, frame) => rawSend({ op: 'send', chan, frame }),
     listSlash,

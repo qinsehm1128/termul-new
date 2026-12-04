@@ -73,6 +73,13 @@ body,
   color: var(--qb-ink);
 }
 
+:root[data-qb-view="pet"],
+:root[data-qb-view="pet"] body,
+:root[data-qb-view="pet"] #root {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 code,
 pre {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;

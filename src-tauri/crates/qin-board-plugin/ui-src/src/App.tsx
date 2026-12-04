@@ -13,6 +13,7 @@ import {
 import { createBookmarksPersistence, type BookmarksPersistence } from '@qb/core/bookmarks-store'
 import { createChatModel, type ChatModel, type ChatState } from '@qb/core/chat-model'
 import { removeSessionBookmark, toggleSessionBookmark } from '@qb/core/chat-nav'
+import { createCommanderMonitor, type CommanderMonitorSignal } from '@qb/core/commander-monitor'
 import { createFilesApi, type FilesApi } from '@qb/core/files'
 import {
   createNotificationDispatcher,
@@ -24,10 +25,13 @@ import {
   type NotificationPrefs
 } from '@qb/core/notifications'
 import {
+  CELEBRATE_WINDOW_MS,
   DEFAULT_PET_PREFS,
   isPetViewMode,
   normalizePetPrefs,
   resolveCommanderPetState,
+  shouldShowDockedPetFallback,
+  type FloatingWindowState,
   type PetPrefs
 } from '@qb/core/pet'
 import { createRefresher, type Refresher } from '@qb/core/refresh'
@@ -91,6 +95,8 @@ function ChatLoadingSkeleton({ onBack }: { onBack: () => void }) {
 
 const PREFS_KEY = 'qin-board.prefs'
 const BOARD_PERIOD_MS = 10000
+const PET_BOARD_PERIOD_MS = 4000
+const PET_PREFS_SYNC_MS = 5000
 const TODO_PERIOD_MS = 10000
 const BUSY_STATUS =
   /generat|stream|tool|think|running|busy|working|processing|background|compact|retry|reload|queue|spawn|block|wait|stall/i
@@ -196,21 +202,29 @@ export function App() {
   const reconcileBusyInFlightRef = useRef(false)
   const notifGateRef = useRef(createNotificationGate())
   const notifDispatcherRef = useRef<NotificationDispatcher | null>(null)
-  const commanderTurnStartedAtRef = useRef<number | null>(null)
-  const prevCommanderStateRef = useRef<{ sessionId: string; busy: boolean; waiting: boolean; startedAt: number | null } | null>(null)
-  const [petLastCompletedAt, setPetLastCompletedAt] = useState<number | null>(null)
-  const [petAlertSummary, setPetAlertSummary] = useState<string | null>(null)
-  const [petCelebrateSummary, setPetCelebrateSummary] = useState<string | null>(null)
+  const commanderMonitorRef = useRef(createCommanderMonitor())
+  const commanderObsRef = useRef<{ sessionId: string; off: () => void; passive: boolean } | null>(null)
+  const commanderAttachInFlightRef = useRef<string | null>(null)
+  const floatingRestoredRef = useRef(false)
+  const [petMonitorRev, setPetMonitorRev] = useState(0)
   const [petBubbleDismissed, setPetBubbleDismissed] = useState(false)
+  const [floatingWindowState, setFloatingWindowState] = useState<FloatingWindowState>('idle')
 
-  // Standalone floating pet view: make viewport background transparent.
+  // Standalone floating pet view: make viewport background transparent and suppress native English context menu.
   useEffect(() => {
     if (!petOnlyMode) return
+    document.documentElement.dataset.qbView = 'pet'
     document.documentElement.style.background = 'transparent'
     document.body.style.background = 'transparent'
     const rootEl = document.getElementById('root')
     if (rootEl) rootEl.style.background = 'transparent'
+    const blockNativeContextMenu = (e: MouseEvent) => {
+      e.preventDefault()
+    }
+    window.addEventListener('contextmenu', blockNativeContextMenu)
     return () => {
+      window.removeEventListener('contextmenu', blockNativeContextMenu)
+      delete document.documentElement.dataset.qbView
       document.documentElement.style.removeProperty('background')
       document.body.style.removeProperty('background')
       if (rootEl) rootEl.style.removeProperty('background')
@@ -234,6 +248,12 @@ export function App() {
         forceTest?: boolean
       }
     ) => {
+      // Floating pet window renders alerts/completions via its own pet bubble;
+      // only the main plugin view dispatches host OS/toast notifications so dual
+      // open views never duplicate the same alert.
+      if (petOnlyMode && !opts.forceTest) {
+        return Promise.resolve({ ok: false, mode: 'noop' as const })
+      }
       const focusedSameSession =
         !opts.forceTest &&
         typeof document !== 'undefined' &&
@@ -263,7 +283,23 @@ export function App() {
         kind
       })
     },
-    [se]
+    [se, petOnlyMode]
+  )
+
+  const handleMonitorSignals = useCallback(
+    (signals: CommanderMonitorSignal[]) => {
+      for (const sig of signals) {
+        if (sig.reopenBubble) setPetBubbleDismissed(false)
+        void emitCommanderNotification(sig.kind, {
+          sessionId: sig.sessionId,
+          title: sig.title,
+          message: sig.message,
+          severity: sig.severity,
+          turnElapsedMs: sig.turnElapsedMs
+        })
+      }
+    },
+    [emitCommanderNotification]
   )
 
   useEffect(() => {
@@ -289,40 +325,208 @@ export function App() {
     setChatState(chatModelRef.current.snapshot())
   }, [])
 
+  const persistPrefsNow = useCallback(
+    async (next: BoardPrefs) => {
+      prefsRef.current = next
+      setPrefs(next)
+      if (!se) return
+      if (prefsTimerRef.current != null) {
+        window.clearTimeout(prefsTimerRef.current)
+        prefsTimerRef.current = null
+      }
+      if (prefsRevRef.current == null || disposedRef.current) return
+      const writeOnce = async (expectedRevision: number) => {
+        const res = await se.storage.set({
+          requestId: makeRequestId(),
+          scope: 'profile',
+          key: PREFS_KEY,
+          value: {
+            dir: next.dir,
+            filter: next.filter,
+            todoOpen: next.todoOpen,
+            commander: next.commander,
+            commanderId: next.commanderId,
+            notifications: next.notifications,
+            pet: next.pet,
+            panelTab: next.panelTab,
+            panelWidth: next.panelWidth,
+            chatWidth: next.chatWidth
+          },
+          expectedRevision
+        })
+        if (res && Number.isSafeInteger(res.revision)) prefsRevRef.current = res.revision!
+      }
+      try {
+        await writeOnce(prefsRevRef.current)
+      } catch {
+        // Retry once after refreshing storage revision so edits from the floating pet
+        // window and main window never silently drop each other's updates.
+        try {
+          const latest = await se.storage.get({ requestId: makeRequestId(), scope: 'profile', key: PREFS_KEY })
+          if (latest && Number.isSafeInteger(latest.revision) && !disposedRef.current) {
+            prefsRevRef.current = latest.revision!
+            await writeOnce(latest.revision!)
+          }
+        } catch {
+          // ignore storage conflict on concurrent tabs
+        }
+      }
+    },
+    [se]
+  )
+
   const savePrefs = useCallback(
     (next: BoardPrefs) => {
       prefsRef.current = next
       setPrefs(next)
       if (!se) return
       if (prefsTimerRef.current != null) window.clearTimeout(prefsTimerRef.current)
-      prefsTimerRef.current = window.setTimeout(async () => {
-        if (prefsRevRef.current == null || disposedRef.current) return
-        try {
-          const res = await se.storage.set({
-            requestId: makeRequestId(),
-            scope: 'profile',
-            key: PREFS_KEY,
-            value: {
-              dir: prefsRef.current.dir,
-              filter: prefsRef.current.filter,
-              todoOpen: prefsRef.current.todoOpen,
-              commander: prefsRef.current.commander,
-              commanderId: prefsRef.current.commanderId,
-              notifications: prefsRef.current.notifications,
-              pet: prefsRef.current.pet,
-              panelTab: prefsRef.current.panelTab,
-              panelWidth: prefsRef.current.panelWidth,
-              chatWidth: prefsRef.current.chatWidth
-            },
-            expectedRevision: prefsRevRef.current
-          })
-          if (res && Number.isSafeInteger(res.revision)) prefsRevRef.current = res.revision!
-        } catch {
-          // ignore storage conflict on concurrent tabs
-        }
+      prefsTimerRef.current = window.setTimeout(() => {
+        prefsTimerRef.current = null
+        void persistPrefsNow(prefsRef.current)
       }, 350)
     },
-    [se]
+    [se, persistPrefsNow]
+  )
+
+  const syncFloatingPetWindow = useCallback(
+    async (petPrefs: PetPrefs, opts?: { notifyOnError?: boolean }) => {
+      if (petOnlyMode || !se?.window) return
+      if (petPrefs.enabled) {
+        if (typeof se.window.openFloating !== 'function') {
+          setFloatingWindowState('failed')
+          return
+        }
+        setFloatingWindowState('opening')
+        try {
+          await se.window.openFloating({
+            id: 'commander-pet',
+            entry: 'index.html?view=pet',
+            width: 240,
+            height: 220,
+            transparent: true,
+            alwaysOnTop: true,
+            // macOS stops delivering DOM mouseEnter once NSWindow.ignoresMouseEvents
+            // is true, so the 240x220 pet window must stay interactive for hover/click.
+            clickThrough: false
+          })
+          if (!disposedRef.current) setFloatingWindowState('open')
+        } catch (err) {
+          console.warn('qin-board: openFloating commander-pet failed; falling back to docked pet', err)
+          if (!disposedRef.current) {
+            setFloatingWindowState('failed')
+            if (opts?.notifyOnError) notify('桌面浮窗开启失败，已切换为看板内桌宠')
+          }
+        }
+      } else {
+        if (typeof se.window.closeFloating === 'function') {
+          try {
+            await se.window.closeFloating({ id: 'commander-pet' })
+          } catch (err) {
+            console.warn('qin-board: closeFloating commander-pet failed', err)
+          }
+        }
+        if (!disposedRef.current) setFloatingWindowState('idle')
+      }
+    },
+    [petOnlyMode, se, notify]
+  )
+
+  const teardownCommanderObserver = useCallback((closePassiveChan: boolean) => {
+    const prev = commanderObsRef.current
+    commanderObsRef.current = null
+    commanderAttachInFlightRef.current = null
+    if (!prev) return
+    try {
+      prev.off()
+    } catch {
+      // noop
+    }
+    if (
+      closePassiveChan &&
+      prev.passive &&
+      apiRef.current &&
+      activeSessionRef.current?.session_id !== prev.sessionId
+    ) {
+      apiRef.current.closeSession(prev.sessionId)
+    }
+    if (commanderMonitorRef.current.onDetach(prev.sessionId)) {
+      setPetMonitorRev((n) => n + 1)
+    }
+  }, [])
+
+  const syncCommanderObserver = useCallback(
+    (cmdRoot: BoardSession | null) => {
+      const api = apiRef.current
+      const tr = transportRef.current
+      const wantObserve =
+        !disposedRef.current &&
+        !!api &&
+        tr?.state === 'open' &&
+        !!cmdRoot &&
+        cmdRoot.live === true &&
+        isCommander(cmdRoot) &&
+        (petOnlyMode || prefsRef.current.pet.enabled || prefsRef.current.notifications.enabled)
+
+      if (!wantObserve || !cmdRoot || !api) {
+        teardownCommanderObserver(true)
+        return
+      }
+
+      const sid = cmdRoot.session_id
+      const isViewingCommander = activeSessionRef.current?.session_id === sid && pageRef.current === 'chat'
+      const cur = commanderObsRef.current
+
+      if (cur && cur.sessionId === sid) {
+        // Already subscribed; if user left chat and channel isn't open, re-attach passively.
+        cur.passive = !isViewingCommander
+        if (!isViewingCommander && !tr.chanOpen(api.sessionChan(sid)) && commanderAttachInFlightRef.current !== sid) {
+          commanderAttachInFlightRef.current = sid
+          void api
+            .openSession(sid, cmdRoot.working_dir || null, { keepHeadlessOnDetach: true })
+            .then((attached) => {
+              if (commanderAttachInFlightRef.current === sid) commanderAttachInFlightRef.current = null
+              if (disposedRef.current || commanderObsRef.current?.sessionId !== sid) return
+              if (commanderMonitorRef.current.onAttachState(sid, attached?.status)) {
+                setPetMonitorRev((n) => n + 1)
+              }
+            })
+            .catch((err) => {
+              if (commanderAttachInFlightRef.current === sid) commanderAttachInFlightRef.current = null
+              console.warn('qin-board: passive commander re-attach failed', err)
+            })
+        }
+        return
+      }
+
+      teardownCommanderObserver(true)
+      const chan = api.sessionChan(sid)
+      const off = api.onEvents(chan, (frame) => {
+        if (disposedRef.current) return
+        const { changed, signals } = commanderMonitorRef.current.applySessionFrame(sid, frame)
+        if (changed) setPetMonitorRev((n) => n + 1)
+        if (signals.length) handleMonitorSignals(signals)
+      })
+      commanderObsRef.current = { sessionId: sid, off, passive: !isViewingCommander }
+
+      if (!isViewingCommander) {
+        commanderAttachInFlightRef.current = sid
+        void api
+          .openSession(sid, cmdRoot.working_dir || null, { keepHeadlessOnDetach: true })
+          .then((attached) => {
+            if (commanderAttachInFlightRef.current === sid) commanderAttachInFlightRef.current = null
+            if (disposedRef.current || commanderObsRef.current?.sessionId !== sid) return
+            if (commanderMonitorRef.current.onAttachState(sid, attached?.status)) {
+              setPetMonitorRev((n) => n + 1)
+            }
+          })
+          .catch((err) => {
+            if (commanderAttachInFlightRef.current === sid) commanderAttachInFlightRef.current = null
+            console.warn('qin-board: passive commander attach failed', err)
+          })
+      }
+    },
+    [petOnlyMode, teardownCommanderObserver, handleMonitorSignals]
   )
 
   const refreshCatalogModels = useCallback(async () => {
@@ -389,56 +593,17 @@ export function App() {
         if (fresh) setActiveSession(fresh)
       }
 
-      // Track Hub Commander state transitions even while viewing the board or another project.
+      // Track Hub Commander state transitions even while viewing the board, another project, or floating pet.
       const cmdModel = buildModel(reply.sessions, {
         filter: 'all',
         commanderId: prefsRef.current.commanderId,
         commanderDir: prefsRef.current.commander.workingDir
       })
-      const cmdRoot = cmdModel.commander?.root || null
-      if (cmdRoot) {
-        const now = Date.now()
-        const cmdBusy = !!(cmdRoot.live && BUSY_STATUS.test(cmdRoot.state || ''))
-        const cmdWaiting = /wait|ask|permission|approval|block/i.test(cmdRoot.state || '')
-        const prev = prevCommanderStateRef.current
-        if (prev && prev.sessionId === cmdRoot.session_id) {
-          if (!prev.waiting && cmdWaiting) {
-            setPetBubbleDismissed(false)
-            setPetAlertSummary(cmdRoot.current_task || '总控等待你拍板')
-            void emitCommanderNotification('p0', {
-              sessionId: cmdRoot.session_id,
-              title: 'Hub Commander 等待拍板',
-              message: cmdRoot.current_task || '有待确认的审批或交互提问',
-              severity: 'warning'
-            })
-          }
-          if (prev.busy && !cmdBusy && !cmdWaiting) {
-            const elapsed = prev.startedAt ? now - prev.startedAt : 0
-            setPetLastCompletedAt(now)
-            setPetCelebrateSummary(cmdRoot.current_task || '总控本轮已完成')
-            setPetBubbleDismissed(false)
-            void emitCommanderNotification('turn_done', {
-              sessionId: cmdRoot.session_id,
-              title: 'Hub Commander 已完成',
-              message: cmdRoot.current_task || '总控回复已就绪',
-              turnElapsedMs: elapsed
-            })
-          }
-          prevCommanderStateRef.current = {
-            sessionId: cmdRoot.session_id,
-            busy: cmdBusy,
-            waiting: cmdWaiting,
-            startedAt: cmdBusy ? prev.startedAt || now : null
-          }
-        } else {
-          prevCommanderStateRef.current = {
-            sessionId: cmdRoot.session_id,
-            busy: cmdBusy,
-            waiting: cmdWaiting,
-            startedAt: cmdBusy ? now : null
-          }
-        }
-      }
+      const cmdCard = cmdModel.commander
+      const { changed, signals } = commanderMonitorRef.current.applyBoardCard(cmdCard)
+      if (changed) setPetMonitorRev((n) => n + 1)
+      if (signals.length) handleMonitorSignals(signals)
+      syncCommanderObserver(cmdCard?.root || null)
     } catch (error: any) {
       if (disposedRef.current) return
       if (isUpgradeError(error)) {
@@ -453,7 +618,7 @@ export function App() {
       }
       throw error
     }
-  }, [savePrefs])
+  }, [savePrefs, handleMonitorSignals, syncCommanderObserver])
 
   const reconcileActiveSessionState = useCallback(async () => {
     const api = apiRef.current
@@ -513,7 +678,14 @@ export function App() {
     }
     const cur = activeSessionRef.current
     if (cur && apiRef.current) {
-      apiRef.current.closeSession(cur.session_id)
+      const keepForObserver =
+        commanderObsRef.current?.sessionId === cur.session_id &&
+        (prefsRef.current.pet.enabled || prefsRef.current.notifications.enabled)
+      if (keepForObserver) {
+        commanderObsRef.current!.passive = true
+      } else {
+        apiRef.current.closeSession(cur.session_id)
+      }
     }
     activeSessionRef.current = null
     setActiveSession(null)
@@ -539,7 +711,14 @@ export function App() {
       }
       const prev = activeSessionRef.current
       if (prev && prev.session_id !== session.session_id) {
-        api.closeSession(prev.session_id)
+        const keepForObserver =
+          commanderObsRef.current?.sessionId === prev.session_id &&
+          (prefsRef.current.pet.enabled || prefsRef.current.notifications.enabled)
+        if (keepForObserver) {
+          commanderObsRef.current!.passive = true
+        } else {
+          api.closeSession(prev.session_id)
+        }
       }
 
       activeSessionRef.current = session
@@ -591,61 +770,11 @@ export function App() {
         if (frame && (frame.ev === 'turn_done' || frame.ev === 'interrupted')) {
           void todoRefresherRef.current?.trigger('turn')
           setFsRev((n) => n + 1)
-          if (isCommander(session) && frame.ev === 'turn_done') {
-            const now = Date.now()
-            const elapsed = commanderTurnStartedAtRef.current ? now - commanderTurnStartedAtRef.current : 0
-            commanderTurnStartedAtRef.current = null
-            setPetLastCompletedAt(now)
-            setPetCelebrateSummary('总控本轮回复已完成')
-            setPetBubbleDismissed(false)
-            void emitCommanderNotification('turn_done', {
-              sessionId: session.session_id,
-              title: 'Hub Commander 回复完成',
-              message: chatModelRef.current.state.title || '总控已给出最新进展',
-              turnElapsedMs: elapsed
-            })
-          }
         }
-        if (isCommander(session) && frame) {
-          if (frame.ev === 'message_accepted' || frame.ev === 'text_delta' || frame.ev === 'reasoning_delta') {
-            if (!commanderTurnStartedAtRef.current) commanderTurnStartedAtRef.current = Date.now()
-          } else if (frame.ev === 'permission_request' || frame.ev === 'ask_request') {
-            const msg =
-              frame.ev === 'permission_request'
-                ? `请求授权：${frame.tool_name || '敏感操作'}`
-                : frame.questions?.[0]?.question || '有交互提问等待回答'
-            setPetAlertSummary(msg)
-            setPetBubbleDismissed(false)
-            void emitCommanderNotification('p0', {
-              sessionId: session.session_id,
-              title: 'Hub Commander 等待拍板',
-              message: msg,
-              severity: 'warning'
-            })
-          } else if (frame.ev === 'bg_task_done' || frame.ev === 'background_task_completed') {
-            void emitCommanderNotification('bg_task', {
-              sessionId: session.session_id,
-              title: '总控后台任务结束',
-              message: frame.summary || frame.label || '后台任务已完成'
-            })
-          } else if (frame.ev === 'notification' && typeof frame.message === 'string') {
-            if (frame.message.includes('[proactive-p0]')) {
-              setPetAlertSummary(frame.message.replace('[proactive-p0]', '').trim().slice(0, 60))
-              setPetBubbleDismissed(false)
-              void emitCommanderNotification('p0', {
-                sessionId: session.session_id,
-                title: 'Hub Commander 紧急汇报',
-                message: frame.message.replace('[proactive-p0]', '').trim(),
-                severity: 'warning'
-              })
-            } else if (frame.message.includes('[proactive-digest]')) {
-              void emitCommanderNotification('digest', {
-                sessionId: session.session_id,
-                title: 'Hub Commander 主动摘要',
-                message: frame.message.replace('[proactive-digest]', '').trim()
-              })
-            }
-          }
+        if (isCommander(session) && frame && commanderObsRef.current?.sessionId !== session.session_id) {
+          const { changed, signals } = commanderMonitorRef.current.applySessionFrame(session.session_id, frame)
+          if (changed) setPetMonitorRev((n) => n + 1)
+          if (signals.length) handleMonitorSignals(signals)
         }
         if (frame && frame.ev === 'session_close_requested') {
           setLinkState('error')
@@ -664,6 +793,9 @@ export function App() {
         }
         if (attached && typeof attached.status === 'string') {
           chatModelRef.current.state.busy = BUSY_STATUS.test(attached.status)
+          if (isCommander(session) && commanderMonitorRef.current.onAttachState(session.session_id, attached.status)) {
+            setPetMonitorRev((n) => n + 1)
+          }
         }
         syncChatSnapshot()
 
@@ -748,6 +880,9 @@ export function App() {
           chatModelRef.current.endTurn()
         } else if (stillBusy) {
           chatModelRef.current.state.busy = true
+        }
+        if (isCommander(session) && commanderMonitorRef.current.onAttachState(session.session_id, attached.status)) {
+          setPetMonitorRev((n) => n + 1)
         }
       }
       try {
@@ -846,10 +981,13 @@ export function App() {
     setFilesApi(createFilesApi(transport))
 
     const boardRefresher = createRefresher({
-      intervalMs: BOARD_PERIOD_MS,
+      intervalMs: petOnlyMode ? PET_BOARD_PERIOD_MS : BOARD_PERIOD_MS,
       isActive: () =>
         !disposedRef.current &&
-        pageRef.current === 'board' &&
+        (petOnlyMode ||
+          pageRef.current === 'board' ||
+          prefsRef.current.pet.enabled ||
+          prefsRef.current.notifications.enabled) &&
         document.visibilityState === 'visible' &&
         transport.state === 'open',
       load: () => loadBoard()
@@ -858,6 +996,7 @@ export function App() {
       intervalMs: TODO_PERIOD_MS,
       isActive: () =>
         !disposedRef.current &&
+        !petOnlyMode &&
         pageRef.current === 'chat' &&
         document.visibilityState === 'visible' &&
         transport.state === 'open' &&
@@ -870,6 +1009,20 @@ export function App() {
     cleanups.push(
       transport.on('state', (st: ConnectionState, info: any) => {
         setConnState(st)
+        const connDetail =
+          st === 'failed'
+            ? info?.error || '看板服务未就绪'
+            : st === 'backoff'
+              ? '主控连接中断，正在重连…'
+              : st === 'disposed'
+                ? '视图连接已失效'
+                : '正在连接主控…'
+        if (commanderMonitorRef.current.onConnectionChange(st === 'open', st === 'open' ? null : connDetail)) {
+          setPetMonitorRev((n) => n + 1)
+        }
+        if (st !== 'open') {
+          teardownCommanderObserver(false)
+        }
         if (st === 'failed' && !hasBoardDataRef.current) {
           setProblem({ kind: 'down', text: info?.error || '服务未就绪' })
         }
@@ -879,10 +1032,10 @@ export function App() {
     )
     cleanups.push(
       transport.on('connected', () => {
-        void refreshCatalogModels()
+        if (!petOnlyMode) void refreshCatalogModels()
         boardRefresher.sync('connected')
         const cur = activeSessionRef.current
-        if (pageRef.current === 'chat' && cur) {
+        if (!petOnlyMode && pageRef.current === 'chat' && cur) {
           // A live subscription means the transcript is already rendered: resume
           // quietly instead of resetting the chat model, which would blank it.
           if (chatOffRef.current) void resumeSession(cur)
@@ -893,6 +1046,13 @@ export function App() {
     cleanups.push(
       transport.on('chanClosed', (chan: string, reason: string, info: any) => {
         if (info?.local) return
+        const obs = commanderObsRef.current
+        if (obs && chan === api.sessionChan(obs.sessionId)) {
+          teardownCommanderObserver(false)
+          if (transport.state === 'open') {
+            void boardRefresher.trigger('commander_chan_closed')
+          }
+        }
         const cur = activeSessionRef.current
         if (cur && chan === api.sessionChan(cur.session_id) && transport.state === 'open') {
           if (chatModelRef.current.state.items.length > 0) {
@@ -977,12 +1137,39 @@ export function App() {
             panelWidth: clampPanelWidth(v.panelWidth),
             chatWidth: v.chatWidth === 'wide' || v.chatWidth === 'full' ? v.chatWidth : 'normal'
           }
+          const prevCommanderId = prefsRef.current.commanderId
           prefsRef.current = loaded
           setPrefs(loaded)
+          if (loaded.commanderId !== prevCommanderId && transport.state === 'open') {
+            void boardRefresher.trigger('prefs')
+          }
+          if (!petOnlyMode && loaded.pet.enabled && !floatingRestoredRef.current) {
+            floatingRestoredRef.current = true
+            void syncFloatingPetWindow(loaded.pet)
+          }
+          if (petOnlyMode && !loaded.pet.enabled && typeof se.window?.closeFloating === 'function') {
+            void se.window.closeFloating({ id: 'commander-pet' }).catch(() => {})
+          }
         }
       } catch {
         prefsRevRef.current = null
       }
+    }
+
+    if (petOnlyMode) {
+      const petPrefsTimer = window.setInterval(() => {
+        if (!disposedRef.current && document.visibilityState === 'visible') {
+          void loadPrefs()
+        }
+      }, PET_PREFS_SYNC_MS)
+      const onPetFocus = () => {
+        if (!disposedRef.current) void loadPrefs()
+      }
+      window.addEventListener('focus', onPetFocus)
+      cleanups.push(() => {
+        window.clearInterval(petPrefsTimer)
+        window.removeEventListener('focus', onPetFocus)
+      })
     }
 
     ;(async () => {
@@ -1047,6 +1234,7 @@ export function App() {
       disposedRef.current = true
       boardRefresher.dispose()
       todoRefresher.dispose()
+      teardownCommanderObserver(true)
       if (chatOffRef.current) chatOffRef.current()
       if (prefsTimerRef.current != null) window.clearTimeout(prefsTimerRef.current)
       if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current)
@@ -1059,7 +1247,17 @@ export function App() {
         }
       })
     }
-  }, [se, loadBoard, loadTodosForActive, refreshCatalogModels, attachSession, resumeSession])
+  }, [
+    se,
+    petOnlyMode,
+    loadBoard,
+    loadTodosForActive,
+    refreshCatalogModels,
+    attachSession,
+    resumeSession,
+    syncFloatingPetWindow,
+    teardownCommanderObserver
+  ])
 
   const boardModel = useMemo(
     () =>
@@ -1166,7 +1364,8 @@ export function App() {
       syncChatSnapshot()
       try {
         if (isSoft) {
-          await api.softInterrupt(s.session_id, text, isUrgent)
+          // Images attached during a running turn travel with the queued / urgent interrupt.
+          await api.softInterrupt(s.session_id, text, isUrgent, payload.images)
         } else {
           await api.send(s.session_id, text, { images: payload.images })
         }
@@ -1492,33 +1691,62 @@ export function App() {
   const handleSaveNotifications = useCallback(
     (next: NotificationPrefs) => {
       savePrefs({ ...prefsRef.current, notifications: next })
+      boardRefresherRef.current?.sync('notif_prefs')
+      syncCommanderObserver(boardModel?.commander?.root || null)
     },
-    [savePrefs]
+    [savePrefs, syncCommanderObserver, boardModel]
   )
 
   const handleSavePet = useCallback(
     (next: PetPrefs) => {
-      savePrefs({ ...prefsRef.current, pet: next })
-      if (se?.window) {
-        if (next.enabled && typeof se.window.openFloating === 'function') {
-          void se.window
-            .openFloating({
-              id: 'commander-pet',
-              entry: 'index.html?view=pet',
-              width: 240,
-              height: 220,
-              transparent: true,
-              alwaysOnTop: true,
-              clickThrough: true
-            })
-            .catch(() => {})
-        } else if (!next.enabled && typeof se.window.closeFloating === 'function') {
-          void se.window.closeFloating({ id: 'commander-pet' }).catch(() => {})
+      const merged: BoardPrefs = { ...prefsRef.current, pet: next }
+      floatingRestoredRef.current = true
+      if (next.showBubble) setPetBubbleDismissed(false)
+      // Flush storage BEFORE opening/reopening the floating window so `?view=pet`
+      // immediately reads the latest style/showBubble/enabled instead of stale prefs.
+      void persistPrefsNow(merged).finally(() => {
+        if (petOnlyMode) {
+          if (!next.enabled && typeof se?.window?.closeFloating === 'function') {
+            void se.window.closeFloating({ id: 'commander-pet' }).catch(() => {})
+          }
+          return
         }
-      }
+        void syncFloatingPetWindow(next, { notifyOnError: true })
+        boardRefresherRef.current?.sync('pet_prefs')
+        syncCommanderObserver(boardModel?.commander?.root || null)
+      })
     },
-    [savePrefs, se]
+    [persistPrefsNow, petOnlyMode, se, syncFloatingPetWindow, syncCommanderObserver, boardModel]
   )
+
+  const handleChangePetStyle = useCallback(
+    (nextStyle: PetPrefs['style']) => {
+      const nextPet: PetPrefs = { ...prefsRef.current.pet, style: nextStyle }
+      if (petOnlyMode) {
+        void persistPrefsNow({ ...prefsRef.current, pet: nextPet })
+        return
+      }
+      handleSavePet(nextPet)
+    },
+    [petOnlyMode, persistPrefsNow, handleSavePet]
+  )
+
+  const handleTogglePetBubble = useCallback(
+    (nextShowBubble: boolean) => {
+      if (nextShowBubble) setPetBubbleDismissed(false)
+      const nextPet: PetPrefs = { ...prefsRef.current.pet, showBubble: nextShowBubble }
+      if (petOnlyMode) {
+        void persistPrefsNow({ ...prefsRef.current, pet: nextPet })
+        return
+      }
+      handleSavePet(nextPet)
+    },
+    [petOnlyMode, persistPrefsNow, handleSavePet]
+  )
+
+  const handleClosePet = useCallback(() => {
+    handleSavePet({ ...prefsRef.current.pet, enabled: false })
+  }, [handleSavePet])
 
   const handleTestNotification = useCallback(async () => {
     const sid = boardModel?.commander?.root.session_id || activeSessionRef.current?.session_id || 'hub-commander'
@@ -1551,33 +1779,21 @@ export function App() {
     void openCommander(cmd)
   }, [boardModel, petOnlyMode, se, openCommander])
 
-  const petStatus = useMemo(() => {
-    const cmdRoot =
-      (activeSession && isCommander(activeSession) ? activeSession : null) ||
-      boardModel?.commander?.root ||
-      null
-    const attachedToCmd = !!(activeSession && isCommander(activeSession))
-    return resolveCommanderPetState({
-      commander: cmdRoot,
-      pendingPermissions: attachedToCmd ? chatState.permissions.length : 0,
-      pendingAsks: attachedToCmd ? chatState.asks.length : 0,
-      activeBgTasks: attachedToCmd ? chatState.bgTasks.length : 0,
-      liveBusy: attachedToCmd ? chatState.busy : false,
-      lastCompletedAtMs: petLastCompletedAt,
-      alertSummary: petAlertSummary,
-      celebrateSummary: petCelebrateSummary
-    })
-  }, [
-    activeSession,
-    boardModel,
-    chatState.permissions.length,
-    chatState.asks.length,
-    chatState.bgTasks.length,
-    chatState.busy,
-    petLastCompletedAt,
-    petAlertSummary,
-    petCelebrateSummary
-  ])
+  const petSnapshot = useMemo(
+    () => commanderMonitorRef.current.snapshot(),
+    [petMonitorRev, connState]
+  )
+
+  const petStatus = useMemo(() => resolveCommanderPetState(petSnapshot), [petSnapshot])
+
+  // Auto-expire the brief `celebrate` window back to `idle` even if no new events arrive.
+  useEffect(() => {
+    const doneAt = petSnapshot.lastCompletedAtMs
+    if (petStatus.state !== 'celebrate' || typeof doneAt !== 'number') return
+    const remain = Math.max(50, CELEBRATE_WINDOW_MS - (Date.now() - doneAt) + 50)
+    const timer = window.setTimeout(() => setPetMonitorRev((n) => n + 1), remain)
+    return () => window.clearTimeout(timer)
+  }, [petStatus.state, petSnapshot.lastCompletedAtMs])
 
   // Idle-prefetch ChatView once the initial board has rendered so entering a session feels instant.
   useEffect(() => {
@@ -1587,6 +1803,33 @@ export function App() {
     }, 1200)
     return () => window.clearTimeout(timer)
   }, [boardData, petOnlyMode])
+
+  // Standalone floating desktop pet view (`index.html?view=pet`) hosted in Se's transparent always-on-top window.
+  if (petOnlyMode) {
+    const effectiveState = standaloneError ? 'unknown' : petStatus.state
+    const effectiveBubble = standaloneError
+      ? standaloneError
+      : petBubbleDismissed
+        ? null
+        : petStatus.bubble
+    return (
+      <React.Suspense fallback={null}>
+        <CommanderPetWidget
+          mode="floating"
+          style={prefs.pet.style}
+          state={effectiveState}
+          bubble={effectiveBubble}
+          urgent={!standaloneError && petStatus.urgent}
+          showBubble={prefs.pet.showBubble}
+          onActivate={handleActivatePet}
+          onDismissBubble={() => setPetBubbleDismissed(true)}
+          onChangeStyle={handleChangePetStyle}
+          onToggleBubble={handleTogglePetBubble}
+          onClose={handleClosePet}
+        />
+      </React.Suspense>
+    )
+  }
 
   if (standaloneError) {
     return (
@@ -1601,24 +1844,6 @@ export function App() {
           <span>重新加载</span>
         </button>
       </div>
-    )
-  }
-
-  // Standalone floating desktop pet view (`index.html?view=pet`) hosted in Se's transparent always-on-top window.
-  if (petOnlyMode) {
-    return (
-      <React.Suspense fallback={null}>
-        <CommanderPetWidget
-          mode="floating"
-          style={prefs.pet.style}
-          state={petStatus.state}
-          bubble={petBubbleDismissed ? null : petStatus.bubble}
-          urgent={petStatus.urgent}
-          showBubble={prefs.pet.showBubble}
-          onActivate={handleActivatePet}
-          onDismissBubble={() => setPetBubbleDismissed(true)}
-        />
-      </React.Suspense>
     )
   }
 
@@ -1832,8 +2057,15 @@ export function App() {
         </React.Suspense>
       ) : null}
 
-      {/* Docked Hub Commander Pet (desktop corner companion on board when host floating window isn't active) */}
-      {prefs.pet.enabled && page === 'board' && !compact && !embedded && !se?.window?.openFloating ? (
+      {/* Docked Hub Commander Pet (desktop corner companion when host floating API is absent or failed) */}
+      {shouldShowDockedPetFallback({
+        enabled: prefs.pet.enabled,
+        page,
+        compact,
+        embedded,
+        hasFloatingApi: typeof se?.window?.openFloating === 'function',
+        floatingState: floatingWindowState
+      }) ? (
         <React.Suspense fallback={null}>
           <CommanderPetWidget
             mode="docked"
@@ -1844,7 +2076,9 @@ export function App() {
             showBubble={prefs.pet.showBubble}
             onActivate={handleActivatePet}
             onDismissBubble={() => setPetBubbleDismissed(true)}
-            onClose={() => handleSavePet({ ...prefsRef.current.pet, enabled: false })}
+            onChangeStyle={handleChangePetStyle}
+            onToggleBubble={handleTogglePetBubble}
+            onClose={handleClosePet}
           />
         </React.Suspense>
       ) : null}

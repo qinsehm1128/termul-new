@@ -1,6 +1,12 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { CommanderPetWidget } from '../../components/CommanderPetWidget'
+import { createApi } from '../api'
+import { buildModel } from '../board-model'
+import { createCommanderMonitor } from '../commander-monitor'
 import {
   createNotificationDispatcher,
   createNotificationGate,
@@ -9,14 +15,23 @@ import {
 } from '../notifications'
 import {
   CELEBRATE_WINDOW_MS,
+  clampDockedPetPosition,
+  computePetMenuPosition,
+  createPetDragController,
   DEFAULT_PET_PREFS,
+  exceededPetDragThreshold,
   isPetViewMode,
   normalizePetPrefs,
+  PET_DRAG_THRESHOLD_PX,
   PET_STATES,
   PET_STYLES,
+  petGifState,
   petGifUrl,
-  resolveCommanderPetState
+  petStateMeta,
+  resolveCommanderPetState,
+  shouldShowDockedPetFallback
 } from '../pet'
+import type { Transport } from '../transport'
 
 describe('Hub Commander system notifications', () => {
   it('normalizes notification prefs with safe defaults and clamps minTurnSecs', () => {
@@ -300,6 +315,504 @@ describe('Hub Commander desktop pet state machine & bundled GIF assets', () => {
         const header = readFileSync(file).subarray(0, 6).toString('ascii')
         expect(header).toBe('GIF89a')
       }
+    }
+  })
+
+  it('enables transparent ?view=pet canvas CSS, docked fallback on floating failure, and renders floating widget states', () => {
+    const cssPath = path.resolve(__dirname, '../../index.css')
+    const css = readFileSync(cssPath, 'utf8')
+    expect(css).toContain(':root[data-qb-view="pet"]')
+    expect(css).toContain('background: transparent !important')
+
+    // Docked fallback activates when floating API is missing OR openFloating failed
+    expect(
+      shouldShowDockedPetFallback({
+        enabled: true,
+        page: 'board',
+        compact: false,
+        embedded: false,
+        hasFloatingApi: false,
+        floatingState: 'idle'
+      })
+    ).toBe(true)
+    expect(
+      shouldShowDockedPetFallback({
+        enabled: true,
+        page: 'board',
+        compact: false,
+        embedded: false,
+        hasFloatingApi: true,
+        floatingState: 'open'
+      })
+    ).toBe(false)
+    expect(
+      shouldShowDockedPetFallback({
+        enabled: true,
+        page: 'board',
+        compact: false,
+        embedded: false,
+        hasFloatingApi: true,
+        floatingState: 'failed'
+      })
+    ).toBe(true)
+    expect(
+      shouldShowDockedPetFallback({
+        enabled: false,
+        page: 'board',
+        compact: false,
+        embedded: false,
+        hasFloatingApi: true,
+        floatingState: 'failed'
+      })
+    ).toBe(false)
+
+    // Unknown state maps cleanly to idle GIF with explicit disconnected label
+    expect(petGifState('unknown')).toBe('idle')
+    expect(petStateMeta('unknown').label).toBe('连接未知')
+
+    // Static markup in floating mode (240x220 viewport) renders GIF + P0 / unknown bubbles cleanly
+    const alertHtml = renderToStaticMarkup(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'mini-mecha',
+        state: 'alert',
+        bubble: '请求授权：bash',
+        urgent: true,
+        showBubble: true
+      })
+    )
+    expect(alertHtml).toContain('./pets/mini-mecha/alert.gif')
+    expect(alertHtml).toContain('请求授权：bash')
+    expect(alertHtml).toContain('data-pet-mode="floating"')
+    expect(alertHtml).toContain('data-pet-state="alert"')
+
+    const unknownHtml = renderToStaticMarkup(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'mini-mecha',
+        state: 'unknown',
+        bubble: '主控状态未知（连接已断开）',
+        urgent: false,
+        showBubble: true
+      })
+    )
+    expect(unknownHtml).toContain('./pets/mini-mecha/idle.gif')
+    expect(unknownHtml).toContain('主控状态未知（连接已断开）')
+    expect(unknownHtml).toContain('data-pet-state="unknown"')
+  })
+})
+
+describe('Hub Commander passive monitor (floating & non-chat tracking, isolation, disconnect/reconnect)', () => {
+  const cmdSession = (overrides: Record<string, unknown> = {}) => ({
+    session_id: 'ses-cmd-hub',
+    kind: 'root',
+    role: 'hub-commander',
+    is_commander: true,
+    working_dir: '/Users/qs/.qin-code/hub',
+    title: 'Hub Commander',
+    state: 'idle',
+    live: true,
+    ...overrides
+  })
+
+  const otherSession = (overrides: Record<string, unknown> = {}) => ({
+    session_id: 'ses-other-project',
+    kind: 'root',
+    role: 'agent',
+    is_commander: false,
+    working_dir: '/Users/qs/project/me/termul',
+    title: 'Other Project',
+    state: 'streaming',
+    live: true,
+    ...overrides
+  })
+
+  it('tracks idle, short thinking turn, dispatching (bg + subagents), P0 alert, and celebrate without opening chat', () => {
+    const monitor = createCommanderMonitor()
+
+    // Before connection opens -> unknown
+    expect(resolveCommanderPetState(monitor.snapshot(1000)).state).toBe('unknown')
+
+    monitor.onConnectionChange(true)
+    const initialModel = buildModel([cmdSession(), otherSession()], { filter: 'all' })
+    const base = monitor.applyBoardCard(initialModel.commander, 1000)
+    expect(base.signals).toEqual([])
+    expect(resolveCommanderPetState(monitor.snapshot(1000)).state).toBe('idle')
+
+    // Short 200ms turn captured by passive live stream (would be missed by 10s snapshot polling)
+    monitor.applySessionFrame('ses-cmd-hub', { ev: 'text_delta', text: '正在分析…' }, 2000)
+    expect(resolveCommanderPetState(monitor.snapshot(2050)).state).toBe('thinking')
+
+    const done = monitor.applySessionFrame('ses-cmd-hub', { ev: 'turn_done' }, 2200)
+    expect(done.signals).toHaveLength(1)
+    expect(done.signals[0]).toMatchObject({ kind: 'turn_done', sessionId: 'ses-cmd-hub', turnElapsedMs: 200 })
+    expect(resolveCommanderPetState(monitor.snapshot(2500)).state).toBe('celebrate')
+
+    // Subsequent board poll within dedup window must NOT double-emit turn_done
+    const pollAfterDone = monitor.applyBoardCard(initialModel.commander, 3000)
+    expect(pollAfterDone.signals).toEqual([])
+
+    // After celebrate window expires -> back to idle
+    expect(resolveCommanderPetState(monitor.snapshot(2200 + CELEBRATE_WINDOW_MS + 10)).state).toBe('idle')
+
+    // Background task dispatched by commander -> busy
+    monitor.applySessionFrame(
+      'ses-cmd-hub',
+      { ev: 'background_progress', task_id: 'bg-1', label: '巡检', done: false },
+      20_000
+    )
+    expect(resolveCommanderPetState(monitor.snapshot(20_100))).toMatchObject({
+      state: 'busy',
+      urgent: false
+    })
+
+    // P0 permission request overrides busy -> alert
+    const perm = monitor.applySessionFrame(
+      'ses-cmd-hub',
+      { ev: 'permission_request', request_id: 'req-1', tool_name: 'bash' },
+      20_200
+    )
+    expect(perm.signals).toHaveLength(1)
+    expect(perm.signals[0]).toMatchObject({ kind: 'p0', sessionId: 'ses-cmd-hub' })
+    expect(resolveCommanderPetState(monitor.snapshot(20_250))).toMatchObject({
+      state: 'alert',
+      urgent: true,
+      bubble: '请求授权：bash'
+    })
+
+    // Duplicate permission_request with same id does NOT duplicate notification
+    const dupPerm = monitor.applySessionFrame(
+      'ses-cmd-hub',
+      { ev: 'permission_request', request_id: 'req-1', tool_name: 'bash' },
+      20_300
+    )
+    expect(dupPerm.signals).toEqual([])
+
+    // Resolving permission returns to busy while bg task still active
+    monitor.applySessionFrame('ses-cmd-hub', { ev: 'permission_resolved', request_id: 'req-1' }, 20_400)
+    expect(resolveCommanderPetState(monitor.snapshot(20_450)).state).toBe('busy')
+
+    // Completing bg task returns to idle
+    monitor.applySessionFrame(
+      'ses-cmd-hub',
+      { ev: 'background_progress', task_id: 'bg-1', label: '巡检', done: true },
+      20_500
+    )
+    expect(resolveCommanderPetState(monitor.snapshot(20_550)).state).toBe('idle')
+
+    // Active subagent dispatched by Hub Commander -> busy even when commander root is idle
+    const dispatchedModel = buildModel(
+      [
+        cmdSession({ state: 'idle' }),
+        {
+          session_id: 'ses-cmd-sub-1',
+          kind: 'teammate',
+          parent_session_id: 'ses-cmd-hub',
+          role: 'explorer',
+          state: 'streaming',
+          live: true
+        }
+      ],
+      { filter: 'all' }
+    )
+    monitor.applyBoardCard(dispatchedModel.commander, 21_000)
+    expect(resolveCommanderPetState(monitor.snapshot(21_050))).toMatchObject({
+      state: 'busy',
+      bubble: '总控派发中 · 1 个子代理运行中'
+    })
+  })
+
+  it('strictly ignores non-commander sessions and subagent frames', () => {
+    const monitor = createCommanderMonitor()
+    monitor.onConnectionChange(true)
+
+    // Board with ONLY non-commander active session -> commander stays null/idle
+    const nonCmdModel = buildModel([otherSession({ state: 'streaming' })], { filter: 'all' })
+    expect(nonCmdModel.commander).toBeNull()
+    monitor.applyBoardCard(nonCmdModel.commander, 1000)
+    expect(resolveCommanderPetState(monitor.snapshot(1000)).state).toBe('idle')
+
+    // Even if someone passes a non-commander session directly to resolveCommanderPetState, it is ignored
+    expect(
+      resolveCommanderPetState({
+        commander: otherSession({ state: 'waiting_permission' }),
+        pendingPermissions: 0,
+        pendingAsks: 0,
+        activeBgTasks: 0,
+        nowMs: 1000
+      }).state
+    ).toBe('idle')
+
+    // Bind real commander, then inject frames from another session & a subagent
+    const withCmd = buildModel([cmdSession({ state: 'idle' }), otherSession()], { filter: 'all' })
+    monitor.applyBoardCard(withCmd.commander, 2000)
+    const r1 = monitor.applySessionFrame('ses-other-project', { ev: 'permission_request', request_id: 'x', tool_name: 'rm' }, 2100)
+    const r2 = monitor.applySessionFrame('ses-cmd-sub-1', { ev: 'text_delta', text: 'subagent work' }, 2200)
+    const r3 = monitor.applySessionFrame('ses-other-project', { ev: 'turn_done' }, 2300)
+    expect(r1.changed).toBe(false)
+    expect(r1.signals).toEqual([])
+    expect(r2.changed).toBe(false)
+    expect(r3.signals).toEqual([])
+    expect(resolveCommanderPetState(monitor.snapshot(2400)).state).toBe('idle')
+  })
+
+  it('shows unknown on disconnect and re-baselines on reconnect without false completion or duplicate P0', () => {
+    const monitor = createCommanderMonitor()
+    monitor.onConnectionChange(true)
+
+    const streamingModel = buildModel([cmdSession({ state: 'streaming', proactive_unread_p0: 0 })], { filter: 'all' })
+    monitor.applyBoardCard(streamingModel.commander, 1000)
+    monitor.applySessionFrame('ses-cmd-hub', { ev: 'text_delta', text: 'working' }, 1100)
+    expect(resolveCommanderPetState(monitor.snapshot(1200)).state).toBe('thinking')
+
+    // Transport drops mid-turn -> immediately shows unknown, emits ZERO completion signals
+    monitor.onConnectionChange(false, '主控连接中断，正在重连…')
+    expect(resolveCommanderPetState(monitor.snapshot(2000))).toEqual({
+      state: 'unknown',
+      bubble: '主控连接中断，正在重连…',
+      urgent: false
+    })
+
+    // Transport reconnects and commander has already finished while offline ->
+    // first snapshot must re-baseline cleanly to idle WITHOUT false celebrate or turn_done notification!
+    monitor.onConnectionChange(true)
+    const idleModel = buildModel([cmdSession({ state: 'idle', proactive_unread_p0: 1 })], { filter: 'all' })
+    const resync = monitor.applyBoardCard(idleModel.commander, 5000)
+    expect(resync.signals).toEqual([])
+    // Proactive unread P0 still reflects visually as alert, and repeat polls with same count do NOT notify
+    expect(resolveCommanderPetState(monitor.snapshot(5100))).toMatchObject({
+      state: 'alert',
+      urgent: true
+    })
+    const samePoll = monitor.applyBoardCard(idleModel.commander, 9000)
+    expect(samePoll.signals).toEqual([])
+
+    // Interrupted turn clears busy cleanly without false celebrate
+    const clearedModel = buildModel([cmdSession({ state: 'idle', proactive_unread_p0: 0 })], { filter: 'all' })
+    monitor.applyBoardCard(clearedModel.commander, 10_000)
+    monitor.applySessionFrame('ses-cmd-hub', { ev: 'text_delta', text: 'start' }, 11_000)
+    expect(resolveCommanderPetState(monitor.snapshot(11_100)).state).toBe('thinking')
+    const interrupted = monitor.applySessionFrame('ses-cmd-hub', { ev: 'interrupted' }, 11_200)
+    expect(interrupted.signals).toEqual([])
+    expect(resolveCommanderPetState(monitor.snapshot(11_300)).state).toBe('idle')
+  })
+})
+
+describe('desktop pet Chinese context menu & drag-to-move threshold', () => {
+  it('positions context menu inside 240x220 floating viewport without clipping for main and style views', () => {
+    const corners: Array<[number, number]> = [
+      [0, 0],
+      [235, 10],
+      [10, 215],
+      [230, 210],
+      [120, 140]
+    ]
+    for (const menuHeight of [128, 184]) {
+      for (const [x, y] of corners) {
+        const pos = computePetMenuPosition({
+          x,
+          y,
+          menuWidth: 152,
+          menuHeight,
+          viewportWidth: 240,
+          viewportHeight: 220,
+          padding: 6
+        })
+        expect(pos.left).toBeGreaterThanOrEqual(6)
+        expect(pos.top).toBeGreaterThanOrEqual(6)
+        expect(pos.left + 152).toBeLessThanOrEqual(240 - 6)
+        expect(pos.top + menuHeight).toBeLessThanOrEqual(220 - 6)
+      }
+    }
+  })
+
+  it('renders compact Chinese context menu items for floating and docked modes', () => {
+    const htmlShow = renderToStaticMarkup(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'mini-mecha',
+        state: 'idle',
+        showBubble: true,
+        initialMenuOpen: true,
+        onActivate: () => {},
+        onChangeStyle: () => {},
+        onToggleBubble: () => {},
+        onClose: () => {}
+      })
+    )
+    expect(htmlShow).toContain('role="menu"')
+    expect(htmlShow).toContain('打开主总控')
+    expect(htmlShow).toContain('切换形象')
+    expect(htmlShow).toContain('隐藏气泡')
+    expect(htmlShow).toContain('关闭桌宠')
+    expect(htmlShow).not.toContain('Inspect')
+    expect(htmlShow).not.toContain('Reload')
+
+    const htmlHidden = renderToStaticMarkup(
+      React.createElement(CommanderPetWidget, {
+        mode: 'docked',
+        style: 'pixel-cat',
+        state: 'idle',
+        showBubble: false,
+        initialMenuOpen: true,
+        onActivate: () => {},
+        onChangeStyle: () => {},
+        onToggleBubble: () => {},
+        onClose: () => {}
+      })
+    )
+    expect(htmlHidden).toContain('显示气泡')
+    expect(htmlHidden).toContain('关闭桌宠')
+  })
+
+  it('enforces ~5px drag threshold, triggers native drag once, suppresses post-drag click, and clamps docked coordinates', () => {
+    expect(PET_DRAG_THRESHOLD_PX).toBe(5)
+    expect(exceededPetDragThreshold(10, 10, 13, 13)).toBe(false) // ~4.24px < 5px
+    expect(exceededPetDragThreshold(10, 10, 13, 14)).toBe(true) // 5px >= 5px
+    expect(exceededPetDragThreshold(10, 10, 16, 10)).toBe(true)
+
+    const ctrl = createPetDragController()
+
+    // Right-click must never start a drag
+    expect(ctrl.begin(1, 50, 50, 2)).toBe(false)
+
+    // Short left-click below threshold allows normal onActivate
+    expect(ctrl.begin(1, 50, 50, 0)).toBe(true)
+    expect(ctrl.move(1, 52, 52, 1000)).toEqual({ dragging: false, justEnteredDrag: false, dx: 2, dy: 2 })
+    expect(ctrl.end(1, 1020)).toEqual({ wasDragging: false })
+    expect(ctrl.shouldSuppressClick(1025)).toBe(false)
+
+    // Left-drag past threshold enters drag, triggers native startDragging once, and suppresses release click
+    expect(ctrl.begin(2, 50, 50, 0)).toBe(true)
+    expect(ctrl.move(2, 53, 52, 2000).dragging).toBe(false)
+    const entered = ctrl.move(2, 60, 52, 2020)
+    expect(entered).toEqual({ dragging: true, justEnteredDrag: true, dx: 10, dy: 2 })
+    expect(ctrl.markNativeDragTriggered()).toBe(true)
+    expect(ctrl.markNativeDragTriggered()).toBe(false)
+    const movedAgain = ctrl.move(2, 80, 62, 2050)
+    expect(movedAgain).toEqual({ dragging: true, justEnteredDrag: false, dx: 30, dy: 12 })
+    expect(ctrl.end(2, 2100)).toEqual({ wasDragging: true })
+    // Release click right after drag MUST be suppressed (no accidental onActivate)
+    expect(ctrl.shouldSuppressClick(2110)).toBe(true)
+    // Subsequent genuine click works normally
+    expect(ctrl.shouldSuppressClick(2120)).toBe(false)
+
+    // Docked mode clamps strictly within viewport margins
+    expect(
+      clampDockedPetPosition({
+        left: -40,
+        top: -20,
+        width: 108,
+        height: 108,
+        viewportWidth: 800,
+        viewportHeight: 600,
+        margin: 8
+      })
+    ).toEqual({ left: 8, top: 8 })
+    expect(
+      clampDockedPetPosition({
+        left: 900,
+        top: 700,
+        width: 108,
+        height: 108,
+        viewportWidth: 800,
+        viewportHeight: 600,
+        margin: 8
+      })
+    ).toEqual({ left: 684, top: 484 })
+  })
+})
+
+describe('soft_interrupt with image attachments during running turn', () => {
+  function makeStubTransport() {
+    const sent: Array<{ chan: string; frame: Record<string, unknown> }> = []
+    const frameHandlers = new Set<(...args: any[]) => void>()
+    const transport: Transport = {
+      state: 'open',
+      detail: null,
+      on(kind, fn) {
+        if (kind === 'frame') frameHandlers.add(fn)
+        return () => {
+          if (kind === 'frame') frameHandlers.delete(fn)
+        }
+      },
+      async start() {},
+      async refetch() {},
+      async reconnectNow() {},
+      probeOrReconnect() {},
+      async openChan() {
+        return {}
+      },
+      chanOpen: () => true,
+      closeChan() {},
+      send(chan, frame) {
+        sent.push({ chan, frame })
+        const reply = { ev: 'ok', reply_to: frame.id }
+        queueMicrotask(() => {
+          frameHandlers.forEach((fn) => fn(chan, reply))
+        })
+        return true
+      },
+      async listSlash() {
+        return { skills: [], commands: [] }
+      },
+      async files() {
+        return {}
+      },
+      dispose() {}
+    }
+    return { transport, sent }
+  }
+
+  it('forwards images on queued and urgent softInterrupt and omits images when empty or undefined', async () => {
+    const prevWindow = (globalThis as any).window
+    ;(globalThis as any).window = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis)
+    }
+    try {
+      const { transport, sent } = makeStubTransport()
+      const api = createApi(transport)
+
+      await api.softInterrupt('ses-1', '请看截图', false, [['image/png', 'iVBORw0KGgo=']])
+      expect(sent[0].frame).toMatchObject({
+        req: 'soft_interrupt',
+        session_id: 'ses-1',
+        content: '请看截图',
+        urgent: false,
+        images: [['image/png', 'iVBORw0KGgo=']]
+      })
+
+      await api.softInterrupt('ses-1', '紧急纠偏', true, [['image/jpeg', '/9j/4AAQ']])
+      expect(sent[1].frame).toMatchObject({
+        req: 'soft_interrupt',
+        session_id: 'ses-1',
+        content: '紧急纠偏',
+        urgent: true,
+        images: [['image/jpeg', '/9j/4AAQ']]
+      })
+
+      await api.softInterrupt('ses-1', '空数组不带字段', false, [])
+      expect(sent[2].frame).toMatchObject({
+        req: 'soft_interrupt',
+        session_id: 'ses-1',
+        content: '空数组不带字段',
+        urgent: false
+      })
+      expect('images' in sent[2].frame).toBe(false)
+
+      await api.softInterrupt('ses-1', '无图插队', false)
+      expect('images' in sent[3].frame).toBe(false)
+
+      // Confirm PromptComposer no longer blocks busy image submissions
+      const composerSrc = readFileSync(
+        path.resolve(__dirname, '../../components/ai/PromptComposer.tsx'),
+        'utf8'
+      )
+      expect(composerSrc).not.toContain('当前轮次运行中，附带图片请等待完成')
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as any).window
+      else (globalThis as any).window = prevWindow
     }
   })
 })

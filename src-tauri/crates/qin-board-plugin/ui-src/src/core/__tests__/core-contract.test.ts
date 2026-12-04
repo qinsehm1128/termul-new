@@ -17,7 +17,7 @@ import {
 } from '../board-model'
 import { createChatModel, groupChatItems, translatePhase } from '../chat-model'
 import { buildSlashSections, extractMessageBlocks, unfenceUntrusted } from '../slash'
-import { createTransport, resolveSocketUrl, type Transport } from '../transport'
+import { backoffDelay, createTransport, resolveSocketUrl, type Transport } from '../transport'
 import { stateInfo } from '../utils'
 
 // Vitest runs this suite in the `node` environment, so install the small slice of
@@ -71,7 +71,9 @@ class MockWebSocket {
 async function openTransport() {
   const transport = createTransport({
     invoke: async () => ({ ready: true, port: 4321, token: 'test-token' }),
-    WebSocketImpl: MockWebSocket as unknown as typeof WebSocket
+    WebSocketImpl: MockWebSocket as unknown as typeof WebSocket,
+    // rand() = 0.5 → no jitter, so backoff delays are exactly 1s, 2s, 4s …
+    random: () => 0.5
   })
   await transport.start()
   const sock = MockWebSocket.instances[MockWebSocket.instances.length - 1]
@@ -99,6 +101,9 @@ function makeMockTransport() {
     probeOrReconnect() {},
     async openChan() {
       return null
+    },
+    chanOpen() {
+      return false
     },
     closeChan(chan) {
       closed.push(chan)
@@ -396,21 +401,54 @@ describe('transport resume probe', () => {
     vi.useRealTimers()
   })
 
-  it('reconnects immediately from backoff without waiting for the backoff timer', async () => {
+  it('keeps the scheduled backoff when a resume probe fires while waiting', async () => {
     const { transport, sock } = await openTransport()
 
     sock.kill()
     expect(transport.state).toBe('backoff')
     expect(MockWebSocket.instances).toHaveLength(1)
 
+    // visibilitychange / online / app-resume all probe; none may skip the wait.
     transport.probeOrReconnect()
+    transport.probeOrReconnect()
+    expect(MockWebSocket.instances).toHaveLength(1)
+    expect(transport.state).toBe('backoff')
 
+    vi.advanceTimersByTime(1000)
     expect(MockWebSocket.instances).toHaveLength(2)
     expect(transport.state).not.toBe('backoff')
-    // The cancelled 1s backoff timer must not open a third socket.
+    transport.dispose()
+  })
+
+  it('skips the wait only for an explicit reconnectNow', async () => {
+    const { transport, sock } = await openTransport()
+
+    sock.kill()
+    expect(transport.state).toBe('backoff')
+
+    void transport.reconnectNow()
+    expect(MockWebSocket.instances).toHaveLength(2)
+    // The cancelled backoff timer must not open a third socket.
     vi.advanceTimersByTime(3000)
     expect(MockWebSocket.instances).toHaveLength(2)
     transport.dispose()
+  })
+
+  it('backs off 1s, 2s, 4s … capped at 30s with ±20% jitter', () => {
+    const mid = () => 0.5
+    expect(backoffDelay(0, mid)).toBe(1000)
+    expect(backoffDelay(1, mid)).toBe(2000)
+    expect(backoffDelay(2, mid)).toBe(4000)
+    expect(backoffDelay(3, mid)).toBe(8000)
+    expect(backoffDelay(4, mid)).toBe(16000)
+    expect(backoffDelay(5, mid)).toBe(30000)
+    expect(backoffDelay(9, mid)).toBe(30000)
+
+    // rand() = 0 → −20%, rand() = 1 → +20% (cap still applies above 30s).
+    expect(backoffDelay(1, () => 0)).toBe(1600)
+    expect(backoffDelay(1, () => 1)).toBe(2400)
+    expect(backoffDelay(6, () => 0)).toBe(24000)
+    expect(backoffDelay(6, () => 1)).toBe(36000)
   })
 
   it('reconnects a silent zombie `open` socket after the default fast timeout', async () => {
@@ -473,6 +511,9 @@ function makeManualTransport() {
     async openChan() {
       return null
     },
+    chanOpen() {
+      return false
+    },
     closeChan() {},
     send(chan, frame) {
       sent.push({ chan, frame })
@@ -488,6 +529,65 @@ function makeManualTransport() {
   }
   return { transport, sent, emit }
 }
+
+describe('session attach de-duplication on reconnect', () => {
+  it('collapses concurrent openSession calls into a single attach_session', async () => {
+    const { transport, sent, emit } = makeManualTransport()
+    const api = createApi(transport)
+
+    // `chanClosed` (replayed per channel) and `connected` (active session) both
+    // resume the same session at once; only one attach may reach the bridge.
+    const p1 = api.openSession('ses-dedupe', '/work')
+    const p2 = api.openSession('ses-dedupe', '/work')
+    const p3 = api.openSession('ses-dedupe', '/work')
+    await Promise.resolve()
+
+    const attaches = sent.filter((s) => s.frame.req === 'attach_session')
+    expect(attaches).toHaveLength(1)
+
+    emit('frame', 's:ses-dedupe', { ev: 'attached', reply_to: attaches[0].frame.id, session: { session_id: 'ses-dedupe' } })
+    // Every caller observes the same single attach.
+    await expect(p1).resolves.toMatchObject({ session_id: 'ses-dedupe' })
+    await expect(p2).resolves.toMatchObject({ session_id: 'ses-dedupe' })
+    await expect(p3).resolves.toMatchObject({ session_id: 'ses-dedupe' })
+    expect(sent.filter((s) => s.frame.req === 'attach_session')).toHaveLength(1)
+  })
+
+  it('does not re-run attach_session when the session channel is already open', async () => {
+    const { transport, sent, emit } = makeManualTransport()
+    // Simulate a channel that survived the reconnect handshake.
+    ;(transport as any).chanOpen = (chan: string) => chan === 's:ses-live'
+    const api = createApi(transport)
+
+    const p = api.openSession('ses-live', '/work')
+    await Promise.resolve()
+    expect(sent.some((s) => s.frame.req === 'attach_session')).toBe(false)
+    // Instead it issues the cheap liveness probe on the existing channel.
+    const probe = sent.find((s) => s.frame.req === 'get_runtime_info')
+    expect(probe?.chan).toBe('s:ses-live')
+
+    emit('frame', 's:ses-live', { ev: 'runtime_info', reply_to: probe!.frame.id, session: { session_id: 'ses-live', state: 'idle' } })
+    await expect(p).resolves.toMatchObject({ session_id: 'ses-live', state: 'idle' })
+  })
+
+  it('clears the in-flight record after settle so a later reconnect attaches again', async () => {
+    const { transport, sent, emit } = makeManualTransport()
+    const api = createApi(transport)
+
+    const first = api.openSession('ses-again', '/work')
+    await Promise.resolve()
+    const attach = sent.find((s) => s.frame.req === 'attach_session')!
+    emit('frame', 's:ses-again', { ev: 'attached', reply_to: attach.frame.id, session: { session_id: 'ses-again' } })
+    await first
+
+    const second = api.openSession('ses-again', '/work')
+    await Promise.resolve()
+    expect(sent.filter((s) => s.frame.req === 'attach_session')).toHaveLength(2)
+    const attach2 = sent.filter((s) => s.frame.req === 'attach_session')[1]
+    emit('frame', 's:ses-again', { ev: 'attached', reply_to: attach2.frame.id, session: { session_id: 'ses-again' } })
+    await expect(second).resolves.toMatchObject({ session_id: 'ses-again' })
+  })
+})
 
 describe('qin-board protocol fixes: send_message, rewind, states, and background blocks', () => {
   it('resolves api.send immediately on unsolicited message_accepted without reply_to and forwards images', async () => {
