@@ -502,12 +502,11 @@ fn plugin_window_trusted(
     }
 }
 
-fn verify_floating_caller(
-    window: &tauri::WebviewWindow,
+fn verify_floating_caller_label(
+    label: &str,
     floating: &PluginFloatingWindowState,
     plugin_id: &str,
 ) -> Result<(), PluginError> {
-    let label = window.label();
     if label == "main" || (label == FLOATING_LABEL && floating.owns(plugin_id)) {
         Ok(())
     } else {
@@ -520,6 +519,42 @@ fn verify_floating_caller(
             "Plugin window requires the main window",
         ))
     }
+}
+
+fn verify_floating_caller(
+    window: &tauri::WebviewWindow,
+    floating: &PluginFloatingWindowState,
+    plugin_id: &str,
+) -> Result<(), PluginError> {
+    verify_floating_caller_label(window.label(), floating, plugin_id)
+}
+
+fn verify_floating_web_open(
+    label: &str,
+    floating: &PluginFloatingWindowState,
+    request: &WebOpenRequest,
+) -> Result<(), PluginError> {
+    if label == "main" {
+        return Ok(());
+    }
+    if label == FLOATING_LABEL {
+        if let Some(owner) = floating.owner() {
+            if owner.plugin_id == request.id
+                && owner.view_id == request.view_id
+                && owner.generation == request.generation
+            {
+                return Ok(());
+            }
+        }
+    }
+    log::warn!(
+        target: "se_manager::core",
+        "operation=plugin_web_open rejected=untrusted_window"
+    );
+    Err(PluginError::new(
+        PLUGIN_INVALID_REQUEST,
+        "Plugin window requires the main window",
+    ))
 }
 
 /// Closes the tracked floating window (optionally only when `owner` owns it) and
@@ -641,10 +676,7 @@ pub fn plugin_window_open_floating(
         // The previous window can still be tearing down; reuse it instead of failing.
         Err(tauri::Error::WebviewLabelAlreadyExists(_)) => {
             let Some(existing) = app.get_webview_window(FLOATING_LABEL) else {
-                return IpcResult::error(
-                    "Plugin window is already open",
-                    PLUGIN_INVALID_REQUEST,
-                );
+                return IpcResult::error("Plugin window is already open", PLUGIN_INVALID_REQUEST);
             };
             let target = existing.url().ok().and_then(|base| base.join(&route).ok());
             let Some(target) = target else {
@@ -699,12 +731,8 @@ pub fn plugin_window_close_floating(
         return IpcResult::error("Invalid plugin window request", PLUGIN_INVALID_REQUEST);
     }
     let from_main = window.label() == "main";
-    if !from_main && !floating.owns(&request.plugin_id) {
-        log::warn!(
-            target: "se_manager::core",
-            "operation=plugin_window_close_floating rejected=untrusted_window"
-        );
-        return IpcResult::error("Plugin window requires the main window", PLUGIN_INVALID_REQUEST);
+    if let Err(error) = verify_floating_caller(&window, floating.inner(), &request.plugin_id) {
+        return IpcResult::error(error.message, error.code);
     }
     let closed = close_floating(
         &app,
@@ -745,8 +773,7 @@ pub fn plugin_window_focus_main(
             .as_deref()
             .is_some_and(|view| !is_safe_floating_id(view))
         || request.session_id.as_deref().is_some_and(|session| {
-            !(1..=128).contains(&session.chars().count())
-                || session.chars().any(|c| c.is_control())
+            !(1..=128).contains(&session.chars().count()) || session.chars().any(|c| c.is_control())
         })
     {
         return IpcResult::error("Invalid plugin window request", PLUGIN_INVALID_REQUEST);
@@ -796,7 +823,10 @@ pub fn plugin_window_set_ignore_cursor_events(
         return IpcResult::error(error.message, error.code);
     }
     if !floating.owns(&request.plugin_id) {
-        return IpcResult::error("Plugin window is not owned by this plugin", PLUGIN_INVALID_REQUEST);
+        return IpcResult::error(
+            "Plugin window is not owned by this plugin",
+            PLUGIN_INVALID_REQUEST,
+        );
     }
     let Some(target) = app.get_webview_window(FLOATING_LABEL) else {
         return IpcResult::error("Plugin window is not open", PLUGIN_INVALID_REQUEST);
@@ -831,14 +861,16 @@ pub fn plugin_web_open(
     let service = service.inner().clone();
     let sessions = sessions.inner().clone();
     let label = window.label().to_owned();
-    let trusted = plugin_window_trusted(&label, floating.inner());
+    let request = host_payload(payload, parse_web_open_request);
+    let trusted = match &request {
+        Ok(parsed) => verify_floating_web_open(&label, floating.inner(), parsed),
+        Err(_) => plugin_window_trusted(&label, floating.inner()),
+    };
     async move {
         host_result(
             async {
                 trusted?;
-                let session = service
-                    .web_open(host_payload(payload, parse_web_open_request)?)
-                    .await?;
+                let session = service.web_open(request?).await?;
                 sessions.insert(&session)?;
                 let url = crate::plugin_ui_protocol::session_url(&session);
                 Ok(PluginWebOpenReply { session, url })
@@ -1057,5 +1089,105 @@ mod tests {
             payload[key] = value;
             assert!(parse_floating_open(payload).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn floating_capability_manifest_is_least_privilege_and_isolated_from_main() {
+        let default_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("default.json must parse");
+        assert_eq!(
+            default_cap["windows"],
+            serde_json::json!(["main"]),
+            "default.json must stay strictly scoped to main and never include plugin-floating"
+        );
+
+        let floating_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/plugin-floating.json"))
+                .expect("plugin-floating.json must parse");
+        assert_eq!(floating_cap["identifier"], "plugin-floating");
+        assert_eq!(floating_cap["local"], serde_json::json!(true));
+        assert!(
+            floating_cap.get("remote").is_none(),
+            "plugin-floating capability must never grant remote/iframe URL origins"
+        );
+        assert_eq!(floating_cap["windows"], serde_json::json!([FLOATING_LABEL]));
+        assert_eq!(
+            floating_cap["permissions"],
+            serde_json::json!(["core:event:allow-listen", "core:event:allow-unlisten"])
+        );
+    }
+
+    #[tokio::test]
+    async fn floating_window_caller_and_web_open_boundaries_are_enforced() {
+        let state = PluginFloatingWindowState::default();
+        let owner = FloatingWindowOwner {
+            plugin_id: "org.qincode.board".to_string(),
+            view_id: "qin-board".to_string(),
+            generation: "22222222-2222-4222-8222-222222222222".to_string(),
+            id: "commander-pet".to_string(),
+        };
+
+        // Inactive floating window cannot act even for its own plugin.
+        assert!(verify_floating_caller_label(FLOATING_LABEL, &state, &owner.plugin_id).is_err());
+
+        state.set(owner.clone());
+
+        // Positive: main and the active floating owner are allowed.
+        assert!(verify_floating_caller_label("main", &state, &owner.plugin_id).is_ok());
+        assert!(verify_floating_caller_label(FLOATING_LABEL, &state, &owner.plugin_id).is_ok());
+
+        // Negative: mismatched plugin or any third window is rejected even while floating is active.
+        assert!(verify_floating_caller_label(FLOATING_LABEL, &state, "org.other.plugin").is_err());
+        for third_window in ["secondary", "", "plugin-floating-2"] {
+            assert!(
+                verify_floating_caller_label(third_window, &state, &owner.plugin_id).is_err(),
+                "third window {third_window:?} must be rejected"
+            );
+        }
+
+        // Web open boundary: floating window can ONLY open its own (plugin_id, view_id, generation).
+        let exact = WebOpenRequest {
+            id: owner.plugin_id.clone(),
+            view_id: owner.view_id.clone(),
+            generation: owner.generation.clone(),
+        };
+        assert!(verify_floating_web_open("main", &state, &exact).is_ok());
+        assert!(verify_floating_web_open(FLOATING_LABEL, &state, &exact).is_ok());
+
+        for mismatched in [
+            WebOpenRequest {
+                id: "org.other.plugin".to_string(),
+                ..exact.clone()
+            },
+            WebOpenRequest {
+                view_id: "other-view".to_string(),
+                ..exact.clone()
+            },
+            WebOpenRequest {
+                generation: "99999999-9999-4999-8999-999999999999".to_string(),
+                ..exact.clone()
+            },
+        ] {
+            assert!(verify_floating_web_open(FLOATING_LABEL, &state, &mismatched).is_err());
+        }
+        assert!(verify_floating_web_open("secondary", &state, &exact).is_err());
+
+        // Floating window is still rejected by main-only host context publishing commands.
+        let service = PluginServiceHandle::default();
+        assert_eq!(
+            publish_host_context_from_window(&service, FLOATING_LABEL, serde_json::json!({}))
+                .await
+                .code
+                .as_deref(),
+            Some(PLUGIN_INVALID_REQUEST)
+        );
+        assert_eq!(
+            heartbeat_host_context_from_window(&service, FLOATING_LABEL, serde_json::json!({}))
+                .await
+                .code
+                .as_deref(),
+            Some(PLUGIN_INVALID_REQUEST)
+        );
     }
 }
