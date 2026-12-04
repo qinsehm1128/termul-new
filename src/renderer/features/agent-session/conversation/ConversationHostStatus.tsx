@@ -1,6 +1,7 @@
 import { AlertTriangle, CheckCircle2, LoaderCircle, RefreshCw } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useConversationHostBootstrapStore } from '@/hooks/use-conversation-host-bootstrap'
+import { isEmbeddedPluginHost } from '@/lib/remote-access-credential'
 import { cn } from '@/lib/utils'
 
 const labelKeyByState = {
@@ -19,10 +20,14 @@ const iconByState = {
   error: AlertTriangle
 } as const
 
-export function ConversationHostStatus(): React.JSX.Element {
+export function ConversationHostStatus(): React.JSX.Element | null {
   const { t } = useTranslation('common')
   const status = useConversationHostBootstrapStore((state) => state.status)
   const loading = useConversationHostBootstrapStore((state) => state.loading)
+  // The iOS Plugins tab WebView mounts only EmbeddedPluginAppEffects, which
+  // never runs the host bootstrap: `loading` would stay true forever and pin
+  // "会话服务正在启动" over the plugin page.
+  if (isEmbeddedPluginHost()) return null
   const visibleState = loading || !status ? 'migrating' : status.state
   const Icon = iconByState[visibleState]
   const code = status?.code ?? 'CONVERSATION_HOST_MIGRATING'
