@@ -44,9 +44,15 @@ nonisolated final class DesktopH264Decoder {
         /// Zero-copy decoded frame; nil while waiting for a keyframe or while
         /// the failure streak is still recovering.
         let frame: DesktopRenderedFrame?
-        let requestKeyframe: Bool
+        /// Rate-limited request for the host while the stream is broken.
+        let recovery: DesktopRecoveryBackoff.Request?
         /// Three-strike fallback reached: drop down one codec tier.
         let fallbackToLowerCodec: Bool
+        /// A keyframe replaced the VT session: every LTR decoded before it is
+        /// gone, so pending acknowledgements must be dropped (RV-104).
+        var sessionRebuilt: Bool = false
+
+        var requestKeyframe: Bool { recovery == .keyframe }
     }
 
     private enum DecodeError: Error {
@@ -89,11 +95,15 @@ nonisolated final class DesktopH264Decoder {
     private var formatDescription: CMVideoFormatDescription?
     private var parameterSets: [Data] = []
     private var lastSequence: UInt64?
-    private var waitingForKeyframe = true
-    /// Uptime (seconds) of the last keyframe request while waiting for an IDR.
-    private var lastKeyframeRequestAt: TimeInterval?
     private var failures = H264FailureTracker()
     private var forceFallback = false
+    /// The previous recovery frame failed to decode: this phone never held
+    /// the long-term reference, so the next gap escalates to a keyframe.
+    private var recoveryFailed = false
+    /// Set when the caller wants LTR-based repair; the host's `meta.features`
+    /// decides, so an old host keeps today's keyframe-only behaviour.
+    var recoveryAllowed = false
+    private var backoff = DesktopRecoveryBackoff()
     private let now: () -> TimeInterval
 
     /// A lost IDR (dropped relay datagram, aborted uni-stream, host coalescing
@@ -113,10 +123,10 @@ nonisolated final class DesktopH264Decoder {
         invalidateSession()
         parameterSets = []
         lastSequence = nil
-        waitingForKeyframe = true
-        lastKeyframeRequestAt = nil
         failures.reset()
         forceFallback = false
+        recoveryFailed = false
+        backoff.clear()
     }
 
     /// Host or this client gave up on H.264: free the session and ignore further
@@ -125,72 +135,88 @@ nonisolated final class DesktopH264Decoder {
         invalidateSession()
         parameterSets = []
         lastSequence = nil
-        waitingForKeyframe = true
-        lastKeyframeRequestAt = nil
         failures.reset()
         forceFallback = true
+        recoveryFailed = false
+        backoff.clear()
     }
 
     func decode(_ packet: DesktopH264Packet) -> Outcome {
         if forceFallback {
-            return Outcome(frame: nil, requestKeyframe: false, fallbackToLowerCodec: true)
+            return Outcome(frame: nil, recovery: nil, fallbackToLowerCodec: true)
         }
         // A packet for the other codec never matches this decoder's session.
         guard packet.codec == codec else {
-            return Outcome(frame: nil, requestKeyframe: false, fallbackToLowerCodec: false)
+            return Outcome(frame: nil, recovery: nil, fallbackToLowerCodec: false)
         }
+        if backoff.recoveryExpired(now: now()) { recoveryFailed = true }
 
+        let step = DesktopH264Continuity.decide(
+            isKey: packet.isKey, recovery: packet.recovery, seq: packet.seq,
+            hasSession: session != nil, lastSequence: lastSequence,
+            recoveryAllowed: recoveryAllowed, recoveryFailed: recoveryFailed)
+        switch step {
+        case .keyframe:
+            return Outcome(frame: nil, recovery: claim(.keyframe), fallbackToLowerCodec: false)
+        case .recover(let fromSeq):
+            return Outcome(frame: nil, recovery: claim(.recover(fromSeq: fromSeq)), fallbackToLowerCodec: false)
+        case .drop:
+            return Outcome(frame: nil, recovery: nil, fallbackToLowerCodec: false)
+        case .decode:
+            break
+        }
+        let previousSession = session
         if packet.isKey {
-            guard rebuildIfNeeded(packet.parameterSets) else { return failure() }
-            waitingForKeyframe = false
-            lastKeyframeRequestAt = nil
-        } else {
-            // First frame must be a key. Gaps (including a coalesced backlog)
-            // invalidate ancestry: drop deltas until the next key.
-            guard !waitingForKeyframe, session != nil, let previous = lastSequence,
-                  previous != UInt64.max, packet.seq == previous + 1 else {
-                return keyframeRequired()
-            }
+            guard rebuildIfNeeded(packet.parameterSets) else { return failure(isRecovery: false) }
         }
-
-        guard let session, let formatDescription else { return failure() }
+        let sessionRebuilt = session !== previousSession
+        guard let session, let formatDescription else { return failure(isRecovery: packet.recovery) }
         do {
             let sampleBuffer = try decodeSample(
                 packet.sample, session: session, formatDescription: formatDescription,
                 presentationTime: CMTime(value: Int64(bitPattern: packet.seq), timescale: 30))
             lastSequence = packet.seq
             // Only a decodable IDR proves the stream matches this decoder;
-            // a delta that happens to decode must not clear the streak.
-            failures.recordSuccess(isKey: packet.isKey)
-            waitingForKeyframe = false
+            // a delta that happens to decode must not clear the streak. A
+            // decoded recovery frame proves the LTR reference is held here.
+            failures.recordSuccess(isKey: packet.isKey || packet.recovery)
+            // An IDR re-anchors the DPB just like a decoded refresh, so the
+            // next gap may try LTR repair again (RV-103).
+            if packet.isKey || packet.recovery { recoveryFailed = false }
+            backoff.clear()
             let size = CGSize(width: packet.width, height: packet.height)
             return Outcome(frame: .sampleBuffer(sampleBuffer, size: size),
-                           requestKeyframe: false, fallbackToLowerCodec: false)
+                           recovery: nil, fallbackToLowerCodec: false,
+                           sessionRebuilt: sessionRebuilt)
         } catch {
-            return failure()
+            return failure(isRecovery: packet.recovery)
         }
     }
 
-    private func keyframeRequired() -> Outcome {
-        waitingForKeyframe = true
-        return Outcome(frame: nil, requestKeyframe: claimKeyframeRequest(), fallbackToLowerCodec: false)
+    /// Rate-limits repair requests so a broken stream asks the host at most
+    /// once per `keyframeRetryInterval` (RV-003: an unanswered `recover`
+    /// escalates to `keyframe` on the next gap).
+    private func claim(_ request: DesktopRecoveryBackoff.Request) -> DesktopRecoveryBackoff.Request? {
+        switch request {
+        case .keyframe: return backoff.request(.keyframe, now: now())
+        case .recover(let fromSeq): return backoff.request(.recover(fromSeq: fromSeq), now: now())
+        }
     }
 
-    private func claimKeyframeRequest() -> Bool {
-        let current = now()
-        guard Self.shouldRequestKeyframe(lastRequestAt: lastKeyframeRequestAt, now: current) else { return false }
-        lastKeyframeRequestAt = current
-        return true
-    }
-
-    private func failure() -> Outcome {
+    private func failure(isRecovery: Bool) -> Outcome {
         invalidateSession()
-        waitingForKeyframe = true
+        if isRecovery {
+            // RV-003: the refresh referenced an LTR this phone no longer has.
+            // That is not a codec incompatibility; never spend a strike on it,
+            // and escalate the next request to a full keyframe.
+            recoveryFailed = true
+            return Outcome(frame: nil, recovery: claim(.keyframe), fallbackToLowerCodec: false)
+        }
         if failures.recordFailure() {
             forceFallback = true
-            return Outcome(frame: nil, requestKeyframe: false, fallbackToLowerCodec: true)
+            return Outcome(frame: nil, recovery: nil, fallbackToLowerCodec: true)
         }
-        return Outcome(frame: nil, requestKeyframe: claimKeyframeRequest(), fallbackToLowerCodec: false)
+        return Outcome(frame: nil, recovery: claim(.keyframe), fallbackToLowerCodec: false)
     }
 
     private func rebuildIfNeeded(_ sets: [Data]) -> Bool {

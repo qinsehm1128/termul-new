@@ -30,6 +30,9 @@ nonisolated struct DesktopInfo: Decodable, Equatable, Sendable {
     let displays: [DesktopDisplay]
     /// Optional transport codecs advertised by the host. Missing means legacy JPEG.
     let codecs: [String]?
+    /// Optional stream features the host accepts in `start.features`. Missing
+    /// means an older host that rejects unknown `start` keys.
+    let streamFeatures: [String]?
 
     var supportedCodecs: [String] { codecs ?? ["jpeg"] }
 }

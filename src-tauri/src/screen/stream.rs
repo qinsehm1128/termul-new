@@ -37,6 +37,8 @@ fn capture_error(message: impl ToString) -> ScreenError {
 /// Client-side reception report used by the closed-loop ABR controller.
 ///
 /// Fields are per-interval counters from the client (roughly once per 500 ms).
+/// `queue_ms`/`trend_ms` are the delay-based signals the new iOS sends only
+/// after negotiating `delayAbr`; a report without them takes the legacy path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClientStats {
     pub acked_seq: u32,
@@ -44,6 +46,10 @@ pub struct ClientStats {
     pub received_frames: u32,
     pub jitter_ms: u32,
     pub rtt_ms: u32,
+    /// Queuing delay estimate (one-way delay minus its recent minimum).
+    pub queue_ms: Option<u32>,
+    /// Delay trend: linear-regression slope over the last samples, ms per 4 frames.
+    pub trend_ms: Option<i32>,
 }
 
 impl ClientStats {
@@ -79,7 +85,33 @@ pub struct AbrController {
     effective_bitrate_kbps: u32,
     effective_fps: u32,
     last_loss_permille: u32,
+    // -- Delay-driven path (only when the client reports queue_ms/trend_ms) --
+    /// Consecutive overuse reports; a step-down needs two of them.
+    overuse_reports: u32,
+    /// Normal reports still required before the bitrate may ramp again.
+    hold_reports: u32,
+    /// Consecutive normal reports (ramp needs three).
+    normal_reports: u32,
+    /// Latest delay figures, surfaced for the periodic ABR log line.
+    last_queue_ms: Option<u32>,
+    last_trend_ms: Option<i32>,
+    /// True after the last report took the delay path.
+    delay_mode: bool,
 }
+
+/// Overuse: trend above this many ms (per 4 frames) is congestion.
+const DELAY_TREND_OVERUSE_MS: i32 = 12;
+/// Overuse: queued delay above this many ms is congestion.
+const DELAY_QUEUE_OVERUSE_MS: u32 = 150;
+/// Severe overload: act on a single report.
+const DELAY_QUEUE_SEVERE_MS: u32 = 400;
+/// Normal: trend at or below this and queue below this.
+const DELAY_TREND_NORMAL_MS: i32 = 4;
+const DELAY_QUEUE_NORMAL_MS: u32 = 40;
+/// Reports to hold after a back-off before the ramp may start.
+const DELAY_HOLD_REPORTS: u32 = 2;
+/// Consecutive normal reports before each +4% step.
+const DELAY_RAMP_NORMAL_REPORTS: u32 = 3;
 
 impl AbrController {
     pub fn new(target_bitrate_kbps: u32, target_fps: u32, min_fps: u32) -> Self {
@@ -95,6 +127,12 @@ impl AbrController {
             effective_bitrate_kbps: target_bitrate_kbps,
             effective_fps: target_fps.max(1),
             last_loss_permille: 0,
+            overuse_reports: 0,
+            hold_reports: 0,
+            normal_reports: 0,
+            last_queue_ms: None,
+            last_trend_ms: None,
+            delay_mode: false,
         }
     }
 
@@ -118,6 +156,13 @@ impl AbrController {
         self.last_loss_permille
     }
 
+    /// `("delay"|"legacy", queue_ms, trend_ms)` of the last report, for the
+    /// periodic ABR log line.
+    pub fn last_report(&self) -> (&'static str, Option<u32>, Option<i32>) {
+        let mode = if self.delay_mode { "delay" } else { "legacy" };
+        (mode, self.last_queue_ms, self.last_trend_ms)
+    }
+
     /// A user `reconfigure` changed the ceiling. Effective values are pulled
     /// back under the new ceiling but never reset upward for free.
     pub fn set_targets(&mut self, target_bitrate_kbps: u32, target_fps: u32) {
@@ -132,6 +177,11 @@ impl AbrController {
         self.min_fps = self.min_fps.min(fps);
         self.effective_bitrate_kbps = self.effective_bitrate_kbps.min(bitrate);
         self.effective_fps = self.effective_fps.min(fps);
+        // A new ceiling is an explicit operator action: the hold-after-backoff
+        // and the ramp confirmation restart from it.
+        self.overuse_reports = 0;
+        self.hold_reports = 0;
+        self.normal_reports = 0;
     }
 
     fn near_bitrate_floor(&self) -> bool {
@@ -174,6 +224,11 @@ impl AbrController {
     pub fn on_stats(&mut self, stats: ClientStats) {
         let loss = stats.loss_permille();
         self.last_loss_permille = loss;
+        if stats.queue_ms.is_some() || stats.trend_ms.is_some() {
+            self.on_delay_stats(stats, loss);
+            return;
+        }
+        self.delay_mode = false;
         let congested = loss > 20 || stats.rtt_ms > 180;
         if congested {
             self.step_bitrate_down();
@@ -192,13 +247,99 @@ impl AbrController {
         // Mild loss / moderate RTT: hold, do not oscillate.
     }
 
+    /// Delay-driven control (GCC-style trend + AIMD), used only when the
+    /// client reports `queueMs`/`trendMs`. The trend is the primary signal; the
+    /// queue estimate corroborates it because its baseline drifts up during a
+    /// long queue. After any back-off the bitrate holds for `DELAY_HOLD_REPORTS`
+    /// and ramps only after `DELAY_RAMP_NORMAL_REPORTS` consecutive normal
+    /// reports, which prevents a slow sawtooth against that drifting baseline.
+    fn on_delay_stats(&mut self, stats: ClientStats, loss: u32) {
+        self.delay_mode = true;
+        let queue_ms = stats.queue_ms;
+        let trend_ms = stats.trend_ms;
+        self.last_queue_ms = queue_ms;
+        self.last_trend_ms = trend_ms;
+        let severe = queue_ms.is_some_and(|queue| queue > DELAY_QUEUE_SEVERE_MS);
+        let overuse = trend_ms.is_some_and(|trend| trend > DELAY_TREND_OVERUSE_MS)
+            || queue_ms.is_some_and(|queue| queue > DELAY_QUEUE_OVERUSE_MS);
+        // Fallback: heavy loss always costs bitrate, delay signals or not.
+        let loss_backstop = loss > 100;
+
+        if severe {
+            self.effective_bitrate_kbps = ((self.effective_bitrate_kbps as u64 * 7) / 10)
+                .max(u64::from(codec::MIN_BITRATE_KBPS)) as u32;
+            if self.near_bitrate_floor() {
+                self.step_fps_down();
+            }
+            self.reset_after_backoff();
+            return;
+        }
+        if overuse || loss_backstop {
+            self.overuse_reports = self.overuse_reports.saturating_add(1);
+            self.normal_reports = 0;
+            if self.overuse_reports >= 2 || loss_backstop {
+                self.effective_bitrate_kbps = ((self.effective_bitrate_kbps as u64 * 85) / 100)
+                    .max(u64::from(codec::MIN_BITRATE_KBPS)) as u32;
+                self.reset_after_backoff();
+            }
+            return;
+        }
+        self.overuse_reports = 0;
+
+        let normal = trend_ms.is_some_and(|trend| trend <= DELAY_TREND_NORMAL_MS)
+            && queue_ms.is_some_and(|queue| queue < DELAY_QUEUE_NORMAL_MS)
+            && loss < 20;
+        if !normal {
+            // Mild delay: hold, do not oscillate.
+            self.normal_reports = 0;
+            return;
+        }
+        if self.hold_reports > 0 {
+            self.hold_reports = self.hold_reports.saturating_sub(1);
+            return;
+        }
+        self.normal_reports = self.normal_reports.saturating_add(1);
+        if self.normal_reports < DELAY_RAMP_NORMAL_REPORTS {
+            return;
+        }
+        // +4% per normal report, never above the ceiling; FPS climbs the ladder.
+        self.effective_bitrate_kbps = ((self.effective_bitrate_kbps as u64 * 104) / 100)
+            .min(u64::from(self.target_bitrate_kbps)) as u32;
+        if self.effective_fps < self.target_fps {
+            self.step_fps_up();
+        }
+    }
+
+    /// After a back-off: hold for the configured number of reports and require
+    /// a fresh run of normal reports before ramping.
+    fn reset_after_backoff(&mut self) {
+        self.overuse_reports = 0;
+        self.normal_reports = 0;
+        self.hold_reports = DELAY_HOLD_REPORTS;
+    }
+
     /// The host could not push a frame (transport or internal queue full).
     pub fn on_queue_drop(&mut self) {
         self.step_bitrate_down();
         if self.near_bitrate_floor() {
             self.step_fps_down();
         }
+        // A host-side queue drop is a backoff too: the delay path must not
+        // ramp straight back up on the next report.
+        self.hold_reports = DELAY_HOLD_REPORTS;
     }
+}
+
+/// Puts an unanswered keyframe / LTR refresh request back for the next tick
+/// of the same stream generation. A keyframe still wins over a refresh.
+fn rearm_repair(shared: &Shared, generation: u64, force_keyframe: bool, force_ltr_refresh: bool) {
+    let mut state = shared.lock();
+    if state.generation != generation {
+        return;
+    }
+    state.force_keyframe |= force_keyframe;
+    state.force_ltr_refresh = !state.force_keyframe
+        && (state.force_ltr_refresh || force_ltr_refresh);
 }
 
 /// Exact raw-pixel differ. JPEG is lossy, but baselines are compared in raw
@@ -411,6 +552,21 @@ struct State {
     /// Latest client-reported loss in permille, surfaced to the transport so
     /// FEC can be toggled without a second stats path.
     loss_permille: u32,
+    /// Pending LTR refresh request; consumed by the next capture tick.
+    force_ltr_refresh: bool,
+    /// LTR tokens issued by this session's encoder (bounded, newest last).
+    ltr_issued: VecDeque<u64>,
+    /// Tokens the client has acknowledged. Only tokens in `ltr_issued` are
+    /// accepted; cleared on IDR publish, encoder recreate, encode failure and
+    /// display switch (an IDR invalidates every earlier reference).
+    ltr_acked: Vec<u64>,
+    /// True once the client declared `ltr` in `start.features`.
+    client_ltr: bool,
+    /// True once the client declared `delayAbr` in `start.features`.
+    client_delay_abr: bool,
+    /// Mirrored from the live encoder session so the transport can report it
+    /// without reaching into the capture thread.
+    encoder_ltr_enabled: bool,
 }
 
 struct Shared {
@@ -422,9 +578,88 @@ struct Shared {
     keyframe_coalesce_window: Duration,
 }
 
+/// Most recent acknowledged LTR tokens kept (the encoder rotates LTRs).
+const MAX_LTR_TOKENS: usize = 8;
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Declares which negotiated features the client supports. Called once at
+    /// `start` with the host/client intersection.
+    fn set_client_features(&self, ltr: bool, delay_abr: bool) {
+        let mut state = self.lock();
+        state.client_ltr = ltr;
+        state.client_delay_abr = delay_abr;
+    }
+
+    /// Records a token the encoder attached to a published frame.
+    fn note_ltr_issued(&self, token: u64) {
+        let mut state = self.lock();
+        if state.ltr_issued.back() == Some(&token) {
+            return;
+        }
+        state.ltr_issued.push_back(token);
+        while state.ltr_issued.len() > MAX_LTR_TOKENS {
+            let dropped = state.ltr_issued.pop_front();
+            if let Some(dropped) = dropped {
+                state.ltr_acked.retain(|acked| *acked != dropped);
+            }
+        }
+    }
+
+    /// Applies client acknowledgements: only tokens this session issued are
+    /// accepted. Returns the number of newly acknowledged tokens.
+    fn acknowledge_ltr(&self, tokens: &[u64]) -> usize {
+        let mut state = self.lock();
+        let before = state.ltr_acked.len();
+        for token in tokens {
+            if state.ltr_issued.contains(token) && !state.ltr_acked.contains(token) {
+                state.ltr_acked.push(*token);
+            }
+        }
+        // Bound the set by the issued list (which is itself bounded).
+        let inner = &mut *state;
+        let issued = &inner.ltr_issued;
+        inner.ltr_acked.retain(|token| issued.contains(token));
+        let added = state.ltr_acked.len().saturating_sub(before);
+        if added > 0 {
+            log::info!(
+                "operation=desktop_ltr_ack added={added} acked={}",
+                state.ltr_acked.len()
+            );
+        }
+        added
+    }
+
+    /// Clears all LTR bookkeeping: an IDR, encoder recreate, encode failure or
+    /// display switch makes every earlier reference unusable.
+    fn clear_ltr(&self, reason: &str) {
+        let mut state = self.lock();
+        let cleared = state.ltr_acked.len();
+        state.ltr_issued.clear();
+        state.ltr_acked.clear();
+        if cleared > 0 {
+            log::info!("operation=desktop_ltr_cleared reason={reason} tokens={cleared}");
+        }
+    }
+
+    /// Cumulative acknowledged set to attach to the next encoded frame.
+    fn acked_ltr_tokens(&self) -> Vec<u64> {
+        self.lock().ltr_acked.clone()
+    }
+
+    /// True when the client declared `ltr` and at least one issued token has
+    /// been acknowledged, i.e. a refresh can actually be encoded as a P frame.
+    fn ltr_refresh_available(&self) -> bool {
+        let state = self.lock();
+        state.client_ltr && !state.ltr_acked.is_empty()
+    }
+
+    /// Whether `stats` may carry the delay fields (client declared `delayAbr`).
+    fn client_delay_abr(&self) -> bool {
+        self.lock().client_delay_abr
     }
 
     /// Records a client reception report for the next ABR tick.
@@ -660,6 +895,12 @@ impl StreamSession {
                 pending_stats: None,
                 queue_drops: 0,
                 loss_permille: 0,
+                force_ltr_refresh: false,
+                ltr_issued: VecDeque::new(),
+                ltr_acked: Vec::new(),
+                client_ltr: false,
+                client_delay_abr: false,
+                encoder_ltr_enabled: false,
             }),
             changed: Condvar::new(),
             capacity: config.queue_capacity.clamp(1, 4),
@@ -702,9 +943,40 @@ impl StreamSession {
     }
 
     /// Feeds one client reception report to the ABR controller. Returns the
-    /// report's loss in permille for the transport's FEC hook.
+    /// report's loss in permille for the transport's FEC hook. The delay
+    /// fields are honored only when the client negotiated `delayAbr`.
     pub fn report_stats(&self, stats: ClientStats) -> u32 {
+        let stats = if self.shared.client_delay_abr() {
+            stats
+        } else {
+            ClientStats {
+                queue_ms: None,
+                trend_ms: None,
+                ..stats
+            }
+        };
         self.shared.report_stats(stats)
+    }
+
+    /// Declares the negotiated feature set (host ∩ client) for this session.
+    pub fn set_client_features(&self, ltr: bool, delay_abr: bool) {
+        self.shared.set_client_features(ltr, delay_abr);
+    }
+
+    /// Applies client LTR acknowledgements. Only tokens this session issued
+    /// are accepted; returns how many were newly acknowledged.
+    pub fn acknowledge_ltr(&self, tokens: &[u64]) -> usize {
+        self.shared.acknowledge_ltr(tokens)
+    }
+
+    /// True when the client negotiated `delayAbr` (stats may carry delay fields).
+    pub fn client_delay_abr(&self) -> bool {
+        self.shared.client_delay_abr()
+    }
+
+    /// True when the live encoder session has LTR enabled.
+    pub fn ltr_enabled(&self) -> bool {
+        self.shared.lock().encoder_ltr_enabled
     }
 
     /// Latest client-reported loss in permille (0 when unknown/clean).
@@ -718,19 +990,45 @@ impl StreamSession {
     }
 
     pub fn request_keyframe(&self) {
+        self.request_keyframe_inner(false);
+    }
+
+    /// Host-side drop of the IDR itself: the replacement must not wait behind
+    /// the coalesce window (RV-008).
+    pub fn request_keyframe_now(&self) {
+        self.request_keyframe_inner(true);
+    }
+
+    fn request_keyframe_inner(&self, bypass_coalesce: bool) {
         let now = Instant::now();
         let mut state = self.shared.lock();
+        // A keyframe request always supersedes a pending refresh (IDR wins) and
+        // invalidates every LTR: the IDR resets the client's reference buffer.
+        let had_refresh = std::mem::take(&mut state.force_ltr_refresh);
+        if !state.force_keyframe && !state.ltr_acked.is_empty() {
+            log::info!(
+                "operation=desktop_ltr_cleared reason=keyframe tokens={}",
+                state.ltr_acked.len()
+            );
+        }
+        state.ltr_acked.clear();
+        state.ltr_issued.clear();
         // Coalesce: an IDR is already pending (start/switch/overflow), or one
         // was sent inside the coalesce window (>= 250 ms, one per frame
         // interval). Bumping the generation here would make every in-flight
         // capture stale and starve the canvas.
         let pending = state.force_keyframe;
-        let recently_sent = state.last_keyframe_sent.is_some_and(|sent| {
-            now.saturating_duration_since(sent) < self.shared.keyframe_coalesce_window
-        });
-        let recently_requested = state.last_keyframe_request.is_some_and(|request| {
-            now.saturating_duration_since(request) < Duration::from_millis(250)
-        });
+        // A refresh this request just cancelled must become an IDR now, never
+        // be coalesced away (that would leave the client with no repair).
+        let bypass_coalesce = bypass_coalesce || had_refresh;
+        let recently_sent = !bypass_coalesce
+            && state.last_keyframe_sent.is_some_and(|sent| {
+                now.saturating_duration_since(sent) < self.shared.keyframe_coalesce_window
+            });
+        let recently_requested = !bypass_coalesce
+            && state.last_keyframe_request.is_some_and(|request| {
+                now.saturating_duration_since(request) < Duration::from_millis(250)
+            });
         if pending || recently_sent || recently_requested {
             state.coalesced_keyframes = state.coalesced_keyframes.wrapping_add(1);
             let coalesced = state.coalesced_keyframes;
@@ -748,6 +1046,52 @@ impl StreamSession {
         self.shared.changed.notify_all();
     }
 
+    /// Client `recover`: asks for an LTR refresh frame. Shares the keyframe
+    /// coalesce window. Falls back to a full keyframe when the client did not
+    /// negotiate `ltr` or no issued token has been acknowledged yet. An IDR
+    /// pending on the same tick wins and clears the acknowledged set.
+    /// `bypass_coalesce` is for the host-side drop of the very key/recovery
+    /// frame that should have repaired the picture (RV-008).
+    pub fn request_recovery(&self) {
+        self.request_recovery_inner(false);
+    }
+
+    pub fn request_recovery_now(&self) {
+        self.request_recovery_inner(true);
+    }
+
+    fn request_recovery_inner(&self, bypass_coalesce: bool) {
+        if !self.shared.ltr_refresh_available() {
+            self.request_keyframe_inner(bypass_coalesce);
+            return;
+        }
+        let now = Instant::now();
+        let mut state = self.shared.lock();
+        let pending = state.force_keyframe || state.force_ltr_refresh;
+        let recently_sent = !bypass_coalesce
+            && state.last_keyframe_sent.is_some_and(|sent| {
+                now.saturating_duration_since(sent) < self.shared.keyframe_coalesce_window
+            });
+        let recently_requested = !bypass_coalesce
+            && state.last_keyframe_request.is_some_and(|request| {
+                now.saturating_duration_since(request) < Duration::from_millis(250)
+            });
+        if pending || recently_sent || recently_requested {
+            state.coalesced_keyframes = state.coalesced_keyframes.wrapping_add(1);
+            let coalesced = state.coalesced_keyframes;
+            drop(state);
+            if coalesced == 1 || coalesced % 30 == 0 {
+                log::info!("operation=desktop_recovery_coalesced count={coalesced}");
+            }
+            return;
+        }
+        state.force_ltr_refresh = true;
+        state.last_keyframe_request = Some(now);
+        state.queue.clear();
+        log::info!("operation=desktop_recovery_requested acked={}", state.ltr_acked.len());
+        self.shared.changed.notify_all();
+    }
+
     /// Clears queued frames for the old display. An in-flight old capture is
     /// discarded by generation, and the new display starts with a keyframe.
     pub fn switch_display(&self, display: impl Into<String>) -> Result<(), ScreenError> {
@@ -762,6 +1106,10 @@ impl StreamSession {
         state.display = display;
         state.generation = state.generation.wrapping_add(1);
         state.force_keyframe = true;
+        state.force_ltr_refresh = false;
+        // The new display starts with an IDR: every earlier reference is gone.
+        state.ltr_issued.clear();
+        state.ltr_acked.clear();
         state.queue.clear();
         self.shared.changed.notify_all();
         Ok(())
@@ -815,6 +1163,7 @@ impl StreamSession {
             // Resolution/fps changes are not transparent to a decoder; publish a
             // fresh IDR instead of letting deltas reference the old geometry.
             state.force_keyframe = true;
+            state.force_ltr_refresh = false;
         }
         let settings = StreamSettings {
             fps: state.fps,
@@ -909,6 +1258,7 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
     let mut published = 0u64;
     let mut errors = 0u64;
     let mut last_stats = Instant::now();
+    let mut last_abr_log = Instant::now();
     log::info!(
         "operation=desktop_capture_start display={} codec={} fps={} max_width={}",
         config.display,
@@ -917,7 +1267,7 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
         config.max_width
     );
     loop {
-        let (display, generation, force_keyframe, fps, max_width, quality, bitrate_kbps) = {
+        let (display, generation, force_keyframe, force_ltr_refresh, fps, max_width, quality, bitrate_kbps) = {
             let mut state = shared.lock();
             loop {
                 if state.stopped || !state.receiver_alive {
@@ -941,6 +1291,7 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
                 state.display.clone(),
                 state.generation,
                 std::mem::take(&mut state.force_keyframe),
+                std::mem::take(&mut state.force_ltr_refresh),
                 state.fps,
                 state.max_width,
                 state.quality,
@@ -985,6 +1336,7 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
                         seq,
                         input,
                         force_keyframe,
+                        force_ltr_refresh,
                         &mut video_state,
                         effective_bitrate_kbps,
                         effective_fps,
@@ -1014,7 +1366,25 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
             }
             Ok(did_publish)
         })();
+        // A repair request taken this tick but not answered (static desktop: no
+        // new SCK sample, the encoder dropped the frame, or the publish went
+        // stale) is re-armed for the next picture instead of being lost.
+        if matches!(&result, Ok(false)) && (force_keyframe || force_ltr_refresh) {
+            rearm_repair(shared, generation, force_keyframe, force_ltr_refresh);
+        }
         ticks = ticks.saturating_add(1);
+        if last_abr_log.elapsed() >= Duration::from_secs(10) {
+            let (mode, queue_ms, trend_ms) = abr.last_report();
+            log::info!(
+                "desktop_abr mode={mode} bitrate={} fps={} queue_ms={} trend_ms={} loss={}",
+                abr.effective_bitrate_kbps(),
+                abr.effective_fps(),
+                queue_ms.map_or(-1, |queue| queue as i64),
+                trend_ms.unwrap_or(0),
+                abr.last_loss_permille()
+            );
+            last_abr_log = Instant::now();
+        }
         if last_stats.elapsed() >= Duration::from_secs(30) {
             log::debug!(
                 "operation=desktop_capture_stats codec={} ticks={ticks} frames={published} errors={errors} \
@@ -1113,6 +1483,8 @@ struct H264State {
     encode_failures: u32,
     /// Codec the live encoder was created for; a HEVC/H.264 switch recreates it.
     configured_codec: Option<VideoCodec>,
+    /// Stream start, for the per-stream publish timestamp in the frame header.
+    started: Option<Instant>,
 }
 
 /// 64-bit fingerprint of one canvas. Hashing costs one pass with no
@@ -1144,6 +1516,18 @@ fn recover_from_encode_failure(
         return Err(capture_error("h264 encoding failed"));
     }
     Ok(())
+}
+
+/// `recover_from_encode_failure` plus the session-wide LTR reset: the encoder
+/// is dropped, so every token it issued is void (RV-004).
+fn recover_from_encode_failure_clearing_ltr(
+    shared: &Shared,
+    state: &mut H264State,
+    configured_bitrate_kbps: u32,
+) -> Result<(), ScreenError> {
+    shared.clear_ltr("encode_failure");
+    shared.lock().encoder_ltr_enabled = false;
+    recover_from_encode_failure(state, configured_bitrate_kbps)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1220,6 +1604,7 @@ fn capture_video(
     seq: u64,
     input: FrameInput<'_>,
     requested_keyframe: bool,
+    requested_ltr_refresh: bool,
     state: &mut H264State,
     bitrate_kbps: u32,
     fps: u32,
@@ -1241,10 +1626,16 @@ fn capture_video(
         return Err(capture_error("capture too small for video"));
     }
     let mut force_keyframe = requested_keyframe || state.force_keyframe;
+    // An IDR pending on the same tick wins over a refresh (RV-014): the IDR
+    // invalidates every acknowledged LTR, so the refresh is dropped here and
+    // the acknowledged set is cleared when the IDR is published.
+    let force_ltr_refresh = requested_ltr_refresh && !force_keyframe;
     // Unchanged screen: the client already holds a decodable frame. A forced
-    // keyframe (including retry after an encode failure) always re-encodes.
+    // keyframe (including retry after an encode failure) or a pending LTR
+    // refresh always re-encodes, even on a static canvas (RV-007).
     if let Some(image) = input.rgba() {
         let unchanged = !force_keyframe
+            && !force_ltr_refresh
             && state.last_frame.is_some_and(|(w, h, fingerprint)| {
                 w == width && h == height && fingerprint == frame_fingerprint(width, height, image)
             });
@@ -1265,6 +1656,8 @@ fn capture_video(
     let recreate = state.encoder.as_ref().map(H264Encoder::dimensions) != Some((even_width, even_height))
         || state.configured_codec != Some(codec);
     if recreate {
+        // A new encoder session invalidates every token the previous one issued.
+        shared.clear_ltr("encoder_recreate");
         state.encoder = None;
         force_keyframe = true;
         match H264Encoder::new_with_codec(codec, even_width, even_height, effective_bitrate_kbps, fps)
@@ -1272,9 +1665,11 @@ fn capture_video(
             Ok(encoder) => {
                 log::info!(
                     "desktop_video_encoder_ready codec={} width={even_width} height={even_height} \
-                     bitrate_kbps={effective_bitrate_kbps} fps={fps}",
-                    codec.stream_codec().as_str()
+                     bitrate_kbps={effective_bitrate_kbps} fps={fps} ltr={}",
+                    codec.stream_codec().as_str(),
+                    encoder.ltr_enabled()
                 );
+                shared.lock().encoder_ltr_enabled = encoder.ltr_enabled();
                 state.encoder = Some(encoder);
                 state.configured_codec = Some(codec);
                 // The freshly created session already carries this bitrate.
@@ -1298,11 +1693,15 @@ fn capture_video(
             }
         }
     }
+    // Cumulative acknowledged LTR set, attached to every frame (RV-006).
+    let acked = shared.acked_ltr_tokens();
     let encode_result = match (state.encoder.as_mut(), &input) {
-        (Some(encoder), FrameInput::Rgba(image)) => encoder.encode(image, force_keyframe),
+        (Some(encoder), FrameInput::Rgba(image)) => {
+            encoder.encode(image, force_keyframe, force_ltr_refresh, &acked)
+        }
         #[cfg(target_os = "macos")]
         (Some(encoder), FrameInput::Pixel(buffer)) => {
-            encoder.encode_pixel_buffer(buffer.as_ptr(), force_keyframe)
+            encoder.encode_pixel_buffer(buffer.as_ptr(), force_keyframe, force_ltr_refresh, &acked)
         }
         (None, _) => return Err(capture_error("video encoder unavailable")),
     };
@@ -1315,7 +1714,7 @@ fn capture_video(
         Err(error) => {
             log::warn!("desktop_video_encode_failed reason={}", error.reason());
             // Retry the same canvas as a smaller IDR on the next tick.
-            recover_from_encode_failure(state, bitrate_kbps)?;
+            recover_from_encode_failure_clearing_ltr(shared, state, bitrate_kbps)?;
             return Ok(false);
         }
     };
@@ -1341,6 +1740,10 @@ fn capture_video(
             },
         ),
     };
+    // Per-stream publish timestamp: milliseconds since the first encoded
+    // frame, monotonic within a session (resets on a new stream).
+    let started = *state.started.get_or_insert_with(Instant::now);
+    let ts_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let header = H264Header {
         r#type: frame_type,
         display: display.to_owned(),
@@ -1350,6 +1753,9 @@ fn capture_video(
         key: encoded.keyframe,
         ps,
         len: encoded.sample.len() as u32,
+        ltr: encoded.ltr_token,
+        recovery: encoded.recovery.then_some(true),
+        ts: Some(ts_ms),
     };
     let packet = match codec::encode_h264_frame(&H264Frame {
         header,
@@ -1359,7 +1765,7 @@ fn capture_video(
         Err(error) => {
             // Oversized or rejected framing: never a silent drop.
             log::warn!("desktop_video_packet_rejected reason={error}");
-            recover_from_encode_failure(state, bitrate_kbps)?;
+            recover_from_encode_failure_clearing_ltr(shared, state, bitrate_kbps)?;
             return Ok(false);
         }
     };
@@ -1371,11 +1777,27 @@ fn capture_video(
         H264Publish::Sent => {
             state.force_keyframe = false;
             if encoded.keyframe {
+                // An IDR retires every earlier reference: the client's DPB no
+                // longer holds the LTRs it had acknowledged (RV-004).
                 shared.lock().last_keyframe_sent = Some(Instant::now());
+                shared.clear_ltr("idr_published");
+            } else {
+                if let Some(token) = encoded.ltr_token {
+                    shared.note_ltr_issued(token);
+                }
+                if encoded.recovery {
+                    log::info!(
+                        "operation=desktop_ltr_refresh_sent seq={seq} bytes={}",
+                        encoded.sample.len()
+                    );
+                }
             }
             Ok(true)
         }
         H264Publish::DroppedNeedsKeyframe => {
+            // The dropped frame's baseline is gone: the next frame must be an
+            // IDR, so the acknowledged set is void too.
+            shared.clear_ltr("queue_overflow");
             state.force_keyframe = true;
             Ok(false)
         }
@@ -1428,6 +1850,12 @@ mod tests {
                 pending_stats: None,
                 queue_drops: 0,
                 loss_permille: 0,
+                force_ltr_refresh: false,
+                ltr_issued: VecDeque::new(),
+                ltr_acked: Vec::new(),
+                client_ltr: false,
+                client_delay_abr: false,
+                encoder_ltr_enabled: false,
             }),
             changed: Condvar::new(),
             capacity,
@@ -1674,6 +2102,7 @@ mod tests {
             0,
             FrameInput::Rgba(&RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 255]))),
             true,
+            false,
             &mut state,
             4000,
             30,
@@ -1688,6 +2117,7 @@ mod tests {
             "1",
             0,
             FrameInput::Rgba(&image),
+            false,
             false,
             &mut state,
             4000,
@@ -1802,6 +2232,7 @@ mod tests {
             0,
             FrameInput::Rgba(&image),
             true,
+            false,
             &mut state,
             4_000,
             30,
@@ -2143,5 +2574,303 @@ mod tests {
         let (_, drops) = shared_state.take_abr_inputs();
         assert_eq!(drops, 1);
         assert!(session.loss_permille() >= 20);
+    }
+
+    // -- LTR tokens and recovery requests --------------------------------------
+
+    fn ltr_session(capacity: usize) -> (Arc<Shared>, StreamSession) {
+        let shared = Arc::new(shared(capacity));
+        shared.set_client_features(true, true);
+        let session = session_over_codec(shared.clone(), StreamCodec::H264);
+        (shared, session)
+    }
+
+    #[test]
+    fn ltr_tokens_are_only_accepted_after_issue_and_are_bounded() {
+        let (shared, _session) = ltr_session(2);
+        // A token the encoder never issued is ignored.
+        assert_eq!(shared.acknowledge_ltr(&[7, 9]), 0);
+        assert!(!shared.ltr_refresh_available());
+        shared.note_ltr_issued(7);
+        shared.note_ltr_issued(9);
+        assert_eq!(shared.acknowledge_ltr(&[7, 9, 11]), 2);
+        assert!(shared.ltr_refresh_available());
+        assert_eq!(shared.acked_ltr_tokens(), vec![7, 9]);
+        // Re-acking adds nothing.
+        assert_eq!(shared.acknowledge_ltr(&[7]), 0);
+        // The issued set is bounded to the newest 8 tokens; an evicted token's
+        // acknowledgement is dropped with it.
+        for token in 10..=17u64 {
+            shared.note_ltr_issued(token);
+        }
+        assert_eq!(shared.lock().ltr_issued.len(), 8);
+        assert_eq!(shared.lock().ltr_issued.front(), Some(&10));
+        assert_eq!(shared.acked_ltr_tokens(), Vec::<u64>::new());
+        shared.acknowledge_ltr(&[10, 17]);
+        assert_eq!(shared.acked_ltr_tokens(), vec![10, 17]);
+        // Without the negotiated `ltr` feature no refresh is available.
+        shared.set_client_features(false, true);
+        assert!(!shared.ltr_refresh_available());
+    }
+
+    #[test]
+    fn ltr_tokens_are_cleared_on_idr_request_switch_and_recreate() {
+        let (shared, session) = ltr_session(2);
+        shared.note_ltr_issued(1);
+        shared.acknowledge_ltr(&[1]);
+        assert!(shared.ltr_refresh_available());
+        // A keyframe request (IDR wins) clears the acknowledged set.
+        session.request_keyframe();
+        assert!(shared.lock().force_keyframe);
+        assert!(shared.acked_ltr_tokens().is_empty());
+        assert!(shared.lock().ltr_issued.is_empty());
+        // Issued tokens survive a plain ack, but a display switch retires them.
+        shared.note_ltr_issued(2);
+        shared.acknowledge_ltr(&[2]);
+        session.switch_display("2").unwrap();
+        assert!(shared.lock().ltr_issued.is_empty());
+        assert!(shared.lock().ltr_acked.is_empty());
+        assert!(!shared.ltr_refresh_available());
+        // The explicit clear helper logs and empties both sets.
+        shared.note_ltr_issued(3);
+        shared.acknowledge_ltr(&[3]);
+        shared.clear_ltr("test");
+        assert!(shared.lock().ltr_acked.is_empty());
+    }
+
+    #[test]
+    fn recovery_request_falls_back_to_keyframe_without_ltr_and_coalesces_with_it() {
+        // No negotiated `ltr`: recover is exactly a keyframe request.
+        let shared = Arc::new(shared(2));
+        let session = session_over_codec(shared.clone(), StreamCodec::H264);
+        session.request_recovery();
+        let state = shared.lock();
+        assert!(state.force_keyframe);
+        assert!(!state.force_ltr_refresh);
+        drop(state);
+        // With `ltr` negotiated but no acknowledged token: still a keyframe.
+        let (shared, session) = ltr_session(2);
+        session.request_recovery();
+        let state = shared.lock();
+        assert!(state.force_keyframe, "no acked token -> keyframe");
+        assert!(!state.force_ltr_refresh);
+        drop(state);
+        // With an acknowledged token the request is a refresh, and a second
+        // request inside the window is coalesced, not stacked.
+        let (shared, session) = ltr_session(2);
+        shared.note_ltr_issued(5);
+        shared.acknowledge_ltr(&[5]);
+        session.request_recovery();
+        session.request_recovery();
+        let state = shared.lock();
+        assert!(!state.force_keyframe);
+        assert!(state.force_ltr_refresh);
+        assert_eq!(state.coalesced_keyframes, 1);
+        drop(state);
+        // An IDR pending on the same tick wins over the refresh and clears the
+        // acknowledged set (RV-014).
+        session.request_keyframe();
+        let state = shared.lock();
+        assert!(state.force_keyframe);
+        assert!(!state.force_ltr_refresh);
+        assert!(state.ltr_acked.is_empty());
+    }
+
+    #[test]
+    fn unanswered_repair_is_rearmed_for_the_same_generation_only() {
+        let live = Arc::new(shared(2));
+        let generation = live.lock().generation;
+        // Static desktop: the refresh taken this tick produced no frame.
+        rearm_repair(&live, generation, false, true);
+        assert!(live.lock().force_ltr_refresh);
+        // A keyframe re-armed on top wins over the refresh.
+        rearm_repair(&live, generation, true, false);
+        let state = live.lock();
+        assert!(state.force_keyframe);
+        assert!(!state.force_ltr_refresh);
+        drop(state);
+        // A request from an older generation is never resurrected.
+        let fresh = Arc::new(shared(2));
+        let stale = fresh.lock().generation.wrapping_add(1);
+        rearm_repair(&fresh, stale, true, true);
+        let state = fresh.lock();
+        assert!(!state.force_keyframe);
+        assert!(!state.force_ltr_refresh);
+    }
+
+    #[test]
+    fn recovery_now_bypasses_the_coalesce_window() {
+        let (shared, session) = ltr_session(2);
+        shared.note_ltr_issued(5);
+        shared.acknowledge_ltr(&[5]);
+        // Make the window look "recently sent/requested" so a normal request
+        // would be coalesced away.
+        {
+            let mut state = shared.lock();
+            state.last_keyframe_sent = Some(Instant::now());
+            state.last_keyframe_request = Some(Instant::now());
+        }
+        session.request_recovery();
+        assert!(!shared.lock().force_ltr_refresh, "window still blocks a normal request");
+        // The host dropped the repair frame itself: it must not wait.
+        session.request_recovery_now();
+        let state = shared.lock();
+        assert!(state.force_ltr_refresh, "bypass must accept the request");
+    }
+
+    /// RV-007: a pending refresh re-encodes an unchanged canvas; otherwise a
+    /// static desktop could never answer a `recover`.
+    #[test]
+    fn forced_ltr_refresh_reencodes_an_unchanged_canvas() {
+        let _guard = h264::lock_test_encoder();
+        if !h264::available() {
+            eprintln!("skipping: VideoToolbox unavailable on this host");
+            return;
+        }
+        let (stream, _session) = ltr_session(2);
+        let mut state = H264State::default();
+        let image = canvas();
+        // Publish the first IDR so the encoder exists and the canvas is known.
+        assert!(capture_video(
+            &stream,
+            0,
+            "1",
+            0,
+            FrameInput::Rgba(&image),
+            true,
+            false,
+            &mut state,
+            4_000,
+            30,
+            VideoCodec::H264,
+        )
+        .unwrap());
+        stream.lock().queue.clear();
+        // Same canvas, no request: nothing is encoded.
+        assert!(!capture_video(
+            &stream,
+            0,
+            "1",
+            1,
+            FrameInput::Rgba(&image),
+            false,
+            false,
+            &mut state,
+            4_000,
+            30,
+            VideoCodec::H264,
+        )
+        .unwrap());
+        assert!(stream.lock().queue.is_empty());
+        // Same canvas with a pending refresh: a frame is produced.
+        assert!(capture_video(
+            &stream,
+            0,
+            "1",
+            2,
+            FrameInput::Rgba(&image),
+            false,
+            true,
+            &mut state,
+            4_000,
+            30,
+            VideoCodec::H264,
+        )
+        .unwrap());
+        let packet = match stream.lock().queue.pop_front() {
+            Some(StreamEvent::Frame(packet)) => packet,
+            other => panic!("expected a published frame, got {other:?}"),
+        };
+        let frame = codec::decode_h264_frame(&packet).unwrap();
+        assert!(frame.header.ts.is_some(), "every video frame carries a publish ts");
+    }
+
+    // -- Delay-driven ABR (RV-010) ---------------------------------------------
+
+    fn delay_report(queue_ms: u32, trend_ms: i32) -> ClientStats {
+        ClientStats {
+            queue_ms: Some(queue_ms),
+            trend_ms: Some(trend_ms),
+            ..ClientStats::default()
+        }
+    }
+
+    #[test]
+    fn delay_abr_steps_down_only_after_two_overuse_reports() {
+        let mut abr = AbrController::new(4_000, 60, 15);
+        abr.on_stats(delay_report(200, 20));
+        assert_eq!(abr.effective_bitrate_kbps(), 4_000, "one report is not enough");
+        abr.on_stats(delay_report(200, 20));
+        assert_eq!(abr.effective_bitrate_kbps(), 3_400, "two reports: x0.85");
+        assert_eq!(abr.effective_fps(), 60);
+        assert_eq!(abr.last_report().0, "delay");
+    }
+
+    #[test]
+    fn delay_abr_severe_overload_acts_immediately() {
+        let mut abr = AbrController::new(4_000, 60, 15);
+        abr.on_stats(delay_report(450, 0));
+        assert_eq!(abr.effective_bitrate_kbps(), 2_800, "severe: x0.7 on the first report");
+    }
+
+    #[test]
+    fn delay_abr_holds_after_backoff_then_ramps_after_three_normal_reports() {
+        let mut abr = AbrController::new(4_000, 60, 15);
+        abr.on_stats(delay_report(200, 20));
+        abr.on_stats(delay_report(200, 20));
+        let backed_off = abr.effective_bitrate_kbps();
+        assert_eq!(backed_off, 3_400);
+        // Two normal reports are consumed by the post-backoff hold.
+        abr.on_stats(delay_report(10, 0));
+        abr.on_stats(delay_report(10, 0));
+        assert_eq!(abr.effective_bitrate_kbps(), backed_off, "hold after backoff");
+        // Three more normal reports are needed before the first +4%.
+        abr.on_stats(delay_report(10, 0));
+        abr.on_stats(delay_report(10, 0));
+        assert_eq!(abr.effective_bitrate_kbps(), backed_off, "no ramp before 3 normal reports");
+        abr.on_stats(delay_report(10, 0));
+        assert_eq!(abr.effective_bitrate_kbps(), 3_536, "ramp is +4%");
+        // A single normal report between two reports keeps ramping (already
+        // past the gate), never above the ceiling.
+        for _ in 0..100 {
+            abr.on_stats(delay_report(10, 0));
+        }
+        assert_eq!(abr.effective_bitrate_kbps(), 4_000, "capped at the target");
+    }
+
+    #[test]
+    fn delay_abr_loss_backstop_still_applies() {
+        let mut abr = AbrController::new(4_000, 60, 15);
+        abr.on_stats(ClientStats {
+            lost_frames: 20,
+            received_frames: 80, // 20% loss
+            queue_ms: Some(10),
+            trend_ms: Some(0),
+            ..ClientStats::default()
+        });
+        assert_eq!(abr.effective_bitrate_kbps(), 3_400, "heavy loss costs bitrate at once");
+    }
+
+    #[test]
+    fn delay_abr_without_delay_fields_takes_the_legacy_path() {
+        let mut abr = AbrController::new(4_000, 60, 15);
+        abr.on_stats(loss_report(5, 95)); // 5% loss -> legacy x0.75
+        assert_eq!(abr.effective_bitrate_kbps(), 3_000);
+        assert_eq!(abr.last_report().0, "legacy");
+    }
+
+    #[test]
+    fn session_gates_delay_stats_and_acks_on_negotiated_features() {
+        let (shared, session) = ltr_session(2);
+        assert!(session.client_delay_abr());
+        let _ = session.report_stats(delay_report(200, 20));
+        let (stats, _) = shared.take_abr_inputs();
+        assert_eq!(stats.unwrap().queue_ms, Some(200), "delayAbr negotiated: fields kept");
+        // Without `delayAbr` the delay fields are stripped before the ABR sees them.
+        session.set_client_features(true, false);
+        let _ = session.report_stats(delay_report(200, 20));
+        let (stats, _) = shared.take_abr_inputs();
+        let stats = stats.unwrap();
+        assert_eq!((stats.queue_ms, stats.trend_ms), (None, None));
     }
 }

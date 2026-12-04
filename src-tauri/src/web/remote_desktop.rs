@@ -224,7 +224,24 @@ pub async fn info(
     // `codecs` is additive: old clients ignore it, new clients only send
     // `codec`/`bitrate` when `h264` is listed. Probed once and cached.
     value["codecs"] = json!(screen::available_codecs());
+    // `streamFeatures` is additive too: it tells a new client that this host
+    // accepts `start.features`, so the very first stream can negotiate them
+    // (an old host rejects unknown `start` keys). `meta.features` remains the
+    // per-stream answer.
+    value["streamFeatures"] = json!(host_stream_features());
     Json(value).into_response()
+}
+
+/// Optional stream features this host can offer on some codec right now.
+fn host_stream_features() -> Vec<&'static str> {
+    let mut features = Vec::new();
+    if screen::ltr_supported(screen::VideoCodec::H264)
+        || screen::ltr_supported(screen::VideoCodec::Hevc)
+    {
+        features.push("ltr");
+    }
+    features.push("delayAbr");
+    features
 }
 
 #[derive(Deserialize)]
@@ -414,6 +431,10 @@ enum ClientMessage {
         codec: Option<StreamCodec>,
         /// H.264 average bitrate in kbps (500..=20000, default 4000).
         bitrate: Option<u32>,
+        /// Client-declared optional features (`"ltr"`, `"delayAbr"`). Absent
+        /// on old iOS, which then gets exactly the pre-feature behaviour.
+        #[serde(default)]
+        features: Vec<String>,
     },
     SwitchDisplay {
         display: String,
@@ -472,6 +493,22 @@ enum ClientMessage {
         jitter_ms: u32,
         #[serde(rename = "rttMs")]
         rtt_ms: u32,
+        /// Long-term-reference tokens the client decoded and now holds. Only
+        /// meaningful after `meta.features` listed `ltr`.
+        #[serde(default, rename = "ltrAcks")]
+        ltr_acks: Option<Vec<u64>>,
+        /// Queuing-delay estimate in ms; only after `delayAbr` was negotiated.
+        #[serde(default, rename = "queueMs")]
+        queue_ms: Option<u32>,
+        /// Delay trend (ms per 4 frames); only after `delayAbr` was negotiated.
+        #[serde(default, rename = "trendMs")]
+        trend_ms: Option<i32>,
+    },
+    /// Client lost picture continuity after `fromSeq` and asks for an LTR
+    /// refresh. Same permission as `stats`; the wire key is camelCase.
+    Recover {
+        #[serde(rename = "fromSeq")]
+        from_seq: u64,
     },
 }
 
@@ -506,6 +543,8 @@ struct LiveStream {
     session: StreamSession,
     receiver: StreamReceiver,
     display: String,
+    /// Negotiated `meta.features` for this stream; every later meta echoes it.
+    features: Vec<&'static str>,
 }
 impl Drop for LiveStream {
     fn drop(&mut self) {
@@ -573,15 +612,47 @@ fn cancellation_close(
     close
 }
 // A transport drop invalidates delta ancestry; recovery is mandatory and never awaits the writer.
-fn send_frame(tx: &mpsc::Sender<Message>, bytes: Vec<u8>, recover: impl FnOnce()) -> bool {
+// `recover(true)` is called when the dropped packet was itself the repair frame
+// (keyframe or LTR refresh): the follow-up must then bypass the coalesce window.
+fn send_frame(tx: &mpsc::Sender<Message>, bytes: Vec<u8>, recover: impl FnOnce(bool)) -> bool {
     match tx.try_send(Message::Binary(bytes.into())) {
         Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            recover();
+        Err(mpsc::error::TrySendError::Full(dropped)) => {
+            let was_repair = match dropped {
+                Message::Binary(bytes) => dropped_packet_is_repair(&bytes),
+                _ => false,
+            };
+            log::info!("desktop_frame_dropped reason=queue_full repair={was_repair}");
+            recover(was_repair);
             true
         }
         Err(mpsc::error::TrySendError::Closed(_)) => false,
     }
+}
+
+/// Whether a desktop binary packet is a self-contained repair frame: a JPEG
+/// keyframe, an H.264/HEVC IDR, or an LTR refresh (`recovery: true`).
+fn dropped_packet_is_repair(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let Ok(header_len) = <[u8; 4]>::try_from(&bytes[..4]) else {
+        return false;
+    };
+    let header_len = u32::from_be_bytes(header_len) as usize;
+    if header_len == 0 || header_len > screen::MAX_HEADER_BYTES {
+        return false;
+    }
+    let Some(end) = 4usize.checked_add(header_len).filter(|end| *end <= bytes.len()) else {
+        return false;
+    };
+    let Ok(header) = serde_json::from_slice::<serde_json::Value>(&bytes[4..end]) else {
+        return false;
+    };
+    let is_video = matches!(header["type"].as_str(), Some("h264" | "hevc"));
+    header["type"] == "key"
+        || (is_video && header["key"] == true)
+        || (is_video && header["recovery"] == true)
 }
 
 // Dropping a controller synchronously invalidates its native-emission token
@@ -768,7 +839,24 @@ async fn run_with_input(
                 if let Some(live) = &stream {
                     if !service.view_enabled() { close=DesktopClose::failure(AccessFailure::new("DESKTOP_DISABLED","screen.view")); break; }
                     match live.receiver.try_recv() {
-                        Ok(StreamEvent::Frame(packet)) => { if !send_frame(&tx,packet,|| { live.session.note_host_queue_drop(); record_desktop_loss_permille(live.session.loss_permille()); live.session.request_keyframe(); }) { break; } }
+                        Ok(StreamEvent::Frame(packet)) => {
+                            let ltr = live.features.contains(&"ltr");
+                            let session = &live.session;
+                            if !send_frame(&tx,packet,|was_repair| {
+                                session.note_host_queue_drop();
+                                record_desktop_loss_permille(session.loss_permille());
+                                log::info!("desktop_frame_recover reason=queue_full ltr={ltr} was_repair={was_repair}");
+                                match (was_repair, ltr) {
+                                    // The repair frame itself was lost: do not wait for the window.
+                                    (true, true) => session.request_recovery_now(),
+                                    (true, false) => session.request_keyframe_now(),
+                                    // Any other drop: ask for an LTR refresh when the client can
+                                    // decode one, otherwise for a full keyframe.
+                                    (false, true) => session.request_recovery(),
+                                    (false, false) => session.request_keyframe(),
+                                }
+                            }) { break; }
+                        }
                         Ok(StreamEvent::Error(e)) => { send_error(&tx,e.code()); stop_stream(&mut stream,&service,id,&principal,"CAPTURE_FAILED"); }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => { stop_stream(&mut stream,&service,id,&principal,"OK"); }
                         Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -857,7 +945,7 @@ async fn run_with_input(
                 }
                 let is_input=msg.input();
                 let result: DesktopResult<()> = match msg {
-                    ClientMessage::Start {display,fps,max_width,quality,codec,bitrate} => {
+                    ClientMessage::Start {display,fps,max_width,quality,codec,bitrate,features} => {
                         let requested_codec = codec.unwrap_or(StreamCodec::Jpeg);
                         let requested_bitrate = bitrate.unwrap_or(0);
                         match screen::list_displays_async().await {
@@ -895,9 +983,37 @@ async fn run_with_input(
                                                 p.device_id(),requested_codec.as_str(),codec.as_str()
                                             );
                                         }
+                                        // Feature negotiation (plan §0): the host lists a capability
+                                        // only when the client declared it AND the host can do it now.
+                                        // `ltr` needs a video codec whose encoder lists EnableLTR
+                                        // (probed per codec before this meta, no encoder needed yet).
+                                        // `delayAbr` needs nothing from the encoder.
+                                        let client_features = features;
+                                        let host_ltr = match codec {
+                                            StreamCodec::H264 => screen::ltr_supported(screen::VideoCodec::H264),
+                                            StreamCodec::Hevc => screen::ltr_supported(screen::VideoCodec::Hevc),
+                                            StreamCodec::Jpeg => false,
+                                        };
+                                        let features: Vec<&str> = [
+                                            ("ltr", host_ltr),
+                                            ("delayAbr", true),
+                                        ]
+                                        .into_iter()
+                                        .filter(|(name, capable)| {
+                                            *capable && client_features.iter().any(|f| f == name)
+                                        })
+                                        .map(|(name, _)| name)
+                                        .collect();
+                                        let ltr = features.contains(&"ltr");
+                                        let delay_abr = features.contains(&"delayAbr");
+                                        session.set_client_features(ltr, delay_abr);
+                                        log::info!(
+                                            "desktop_features device_id={} client={:?} negotiated={:?}",
+                                            p.device_id(), client_features, features
+                                        );
                                         let cursor_hidden=session.cursor_hidden();
-                                        stream=Some(LiveStream{session,receiver,display:display.clone()});
-                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":display,"fps":fps,"codec":codec.as_str(),"bitrate":bitrate_kbps,"maxWidth":max_width.unwrap_or(1920),"cursorHidden":cursor_hidden})) {break}
+                                        stream=Some(LiveStream{session,receiver,display:display.clone(),features:features.clone()});
+                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":display,"fps":fps,"codec":codec.as_str(),"bitrate":bitrate_kbps,"maxWidth":max_width.unwrap_or(1920),"cursorHidden":cursor_hidden,"features":features})) {break}
                                         if !send_json(&tx,json!({"type":"control_state","enabled":service.control_enabled(),"active":false})) {break}
                                         Ok(())
                                     }
@@ -920,7 +1036,7 @@ async fn run_with_input(
                                         service.set_viewer_display(id,display.clone());
                                         let settings=live.session.settings();
                                         if !send_json(&tx,json!({"type":"control_state","enabled":service.control_enabled() && authority.require_scope(p,"screen.control").is_ok(),"active":control_active && input.is_some()})){break}
-                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":display,"fps":settings.fps,"codec":live.session.codec().as_str(),"bitrate":settings.bitrate_kbps,"maxWidth":settings.max_width,"cursorHidden":live.session.cursor_hidden()})){break}
+                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":display,"fps":settings.fps,"codec":live.session.codec().as_str(),"bitrate":settings.bitrate_kbps,"maxWidth":settings.max_width,"cursorHidden":live.session.cursor_hidden(),"features":live.features})){break}
                                         Ok(())
                                     }
                                 }
@@ -940,7 +1056,7 @@ async fn run_with_input(
                                             "desktop_stream_reconfigure device_id={} display={} stable_code=OK fps={} max_width={} bitrate_kbps={} quality={}",
                                             p.device_id(),live.display,settings.fps,settings.max_width,settings.bitrate_kbps,settings.quality
                                         );
-                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":live.display,"fps":settings.fps,"codec":live.session.codec().as_str(),"bitrate":settings.bitrate_kbps,"maxWidth":settings.max_width,"cursorHidden":live.session.cursor_hidden()})){break}
+                                        if !send_json(&tx,json!({"type":"meta","displays":displays,"display":live.display,"fps":settings.fps,"codec":live.session.codec().as_str(),"bitrate":settings.bitrate_kbps,"maxWidth":settings.max_width,"cursorHidden":live.session.cursor_hidden(),"features":live.features})){break}
                                         Ok(())
                                     }
                                 }
@@ -1006,17 +1122,39 @@ async fn run_with_input(
                         }
                     }
                     ClientMessage::Keyframe => { if let Some(live)=&stream {live.session.request_keyframe();Ok(())} else {Err("INVALID_REQUEST")} }
-                    ClientMessage::Stats{acked_seq,lost_frames,received_frames,jitter_ms,rtt_ms} => {
+                    ClientMessage::Recover { from_seq } => {
+                        // View-only continuity repair; same permission as stats.
+                        match &stream {
+                            None => Err("INVALID_REQUEST"),
+                            Some(live) => {
+                                log::info!(
+                                    "desktop_recover device_id={} from_seq={from_seq} ltr={}",
+                                    p.device_id(),
+                                    live.features.contains(&"ltr")
+                                );
+                                live.session.request_recovery();
+                                Ok(())
+                            }
+                        }
+                    }
+                    ClientMessage::Stats{acked_seq,lost_frames,received_frames,jitter_ms,rtt_ms,ltr_acks,queue_ms,trend_ms} => {
                         // View-only telemetry: no `screen.control` required.
                         match &stream {
                             None => Ok(()),
                             Some(live) => {
+                                // Acknowledged LTR tokens only count when `ltr` was negotiated.
+                                if live.features.contains(&"ltr") {
+                                    if let Some(tokens) = ltr_acks.as_deref() {
+                                        live.session.acknowledge_ltr(tokens);
+                                    }
+                                }
                                 let permille=live.session.report_stats(screen::ClientStats {
                                     acked_seq,lost_frames,received_frames,jitter_ms,rtt_ms,
+                                    queue_ms,trend_ms,
                                 });
                                 record_desktop_loss_permille(permille);
                                 log::debug!(
-                                    "desktop_stats device_id={} loss_permille={permille} rtt_ms={rtt_ms} jitter_ms={jitter_ms}",
+                                    "desktop_stats device_id={} loss_permille={permille} rtt_ms={rtt_ms} jitter_ms={jitter_ms} queue_ms={queue_ms:?} trend_ms={trend_ms:?}",
                                     p.device_id()
                                 );
                                 Ok(())
@@ -1204,14 +1342,53 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send(Message::Binary(vec![1].into())).unwrap();
         let recovered = std::sync::atomic::AtomicBool::new(false);
-        assert!(send_frame(&tx, vec![2], || recovered.store(true, Ordering::SeqCst)));
+        let was_repair = std::sync::atomic::AtomicBool::new(true);
+        // A non-desktop packet is never classified as a repair frame.
+        assert!(send_frame(&tx, vec![2], |repair| {
+            was_repair.store(repair, Ordering::SeqCst);
+            recovered.store(true, Ordering::SeqCst)
+        }));
         assert!(recovered.load(Ordering::SeqCst));
+        assert!(!was_repair.load(Ordering::SeqCst));
         assert!(matches!(rx.try_recv(),Ok(Message::Binary(bytes)) if bytes.as_ref()==[1]));
         assert!(rx.try_recv().is_err());
         drop(rx);
-        assert!(!send_frame(&tx, vec![3], || panic!(
+        assert!(!send_frame(&tx, vec![3], |_| panic!(
             "closed transport is not pressure"
         )));
+    }
+
+    /// RV-008: the dropped packet is classified so the caller can bypass the
+    /// coalesce window when the lost frame was itself the repair.
+    #[tokio::test]
+    async fn dropped_repair_frames_are_recognized_and_bypass_the_window() {
+        fn packet(header: &str) -> Vec<u8> {
+            let mut out = (header.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(b"media");
+            out
+        }
+        let refresh = packet(r#"{"type":"h264","display":"1","seq":4,"w":2,"h":2,"key":false,"ps":[],"len":5,"recovery":true}"#);
+        let idr = packet(r#"{"type":"h264","display":"1","seq":5,"w":2,"h":2,"key":true,"ps":[4,4],"len":9}"#);
+        let delta = packet(r#"{"type":"h264","display":"1","seq":6,"w":2,"h":2,"key":false,"ps":[],"len":5}"#);
+        let jpeg_key = packet(r#"{"type":"key","display":"1","seq":7,"w":2,"h":2,"tiles":[]}"#);
+        let jpeg_tiles = packet(r#"{"type":"tiles","display":"1","seq":8,"w":2,"h":2,"tiles":[]}"#);
+        assert!(dropped_packet_is_repair(&refresh), "LTR refresh is a repair frame");
+        assert!(dropped_packet_is_repair(&idr), "IDR is a repair frame");
+        assert!(!dropped_packet_is_repair(&delta), "a delta is not");
+        assert!(dropped_packet_is_repair(&jpeg_key));
+        assert!(!dropped_packet_is_repair(&jpeg_tiles));
+        assert!(!dropped_packet_is_repair(b"xx"));
+        // The classification is what reaches the caller: a dropped refresh
+        // reports `true`, a dropped delta reports `false`.
+        for (bytes, expected) in [(refresh, true), (delta, false)] {
+            let (tx, mut rx) = mpsc::channel(1);
+            tx.try_send(Message::Binary(vec![1].into())).unwrap();
+            let seen = std::sync::atomic::AtomicBool::new(!expected);
+            assert!(send_frame(&tx, bytes, |repair| seen.store(repair, Ordering::SeqCst)));
+            assert_eq!(seen.load(Ordering::SeqCst), expected);
+            drop(rx);
+        }
     }
     #[test]
     fn binary_json_pointer_frame_decodes_cleanly_and_rejects_non_json() {

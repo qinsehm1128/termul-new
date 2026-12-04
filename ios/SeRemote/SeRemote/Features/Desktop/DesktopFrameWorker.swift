@@ -51,6 +51,11 @@ nonisolated final class DesktopReceiveStatsBox: @unchecked Sendable {
         /// RFC3550-style interarrival jitter estimate in milliseconds.
         var jitterMs: Double = 0
         var rttMs: Int = 0
+        /// Delay-driven ABR inputs (RV-005); nil until the first `ts` sample.
+        var queueMs: Int?
+        var trendMs: Int?
+        /// LTR tokens decoded since the last report, pending acknowledgement.
+        var ltrAcks: [UInt64] = []
     }
 
     private let lock = NSLock()
@@ -90,21 +95,45 @@ nonisolated final class DesktopReceiveStatsBox: @unchecked Sendable {
     }
 
     private var pendingInterval: Double?
+    /// Tokens of decoded LTR frames not yet reported to the host.
+    private var pendingLTRAcks: [UInt64] = []
+
+    /// A decoded frame carrying an `ltr` token: remember it for the next stats
+    /// report so the host knows this phone holds that reference.
+    func recordLTRAck(_ token: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if !pendingLTRAcks.contains(token) { pendingLTRAcks.append(token) }
+    }
+
+    /// Drops tokens the host can no longer use (stream restart, display switch,
+    /// reconfigure): the host must not refresh against a reference this phone
+    /// has already discarded (RV-010).
+    func clearLTRAcks() {
+        lock.lock()
+        defer { lock.unlock() }
+        pendingLTRAcks.removeAll()
+    }
 
     /// Returns the window counters and zeroes received/lost for the next window.
     func takeWindow(rttMs: Int) -> Snapshot {
         lock.lock()
         defer { lock.unlock() }
         let snapshot = Snapshot(ackedSeq: ackedSeq, receivedFrames: received,
-                                lostFrames: lost, jitterMs: jitterMs, rttMs: rttMs)
+                                lostFrames: lost, jitterMs: jitterMs, rttMs: rttMs,
+                                ltrAcks: pendingLTRAcks)
         received = 0
         lost = 0
+        pendingLTRAcks.removeAll()
         return snapshot
     }
 
-    /// Wire JSON for the `{"type":"stats",...}` ABR report.
-    static func payload(_ snapshot: Snapshot) -> [String: Any] {
-        [
+    /// Wire JSON for the `{"type":"stats",...}` ABR report. The new fields
+    /// only appear for a host that advertised them in `meta.features`;
+    /// everything else stays byte-for-byte the legacy report (old hosts reject
+    /// unknown keys).
+    static func payload(_ snapshot: Snapshot, features: Set<DesktopStreamFeature> = []) -> [String: Any] {
+        var payload: [String: Any] = [
             "type": "stats",
             "ackedSeq": snapshot.ackedSeq,
             "lostFrames": snapshot.lostFrames,
@@ -112,6 +141,14 @@ nonisolated final class DesktopReceiveStatsBox: @unchecked Sendable {
             "jitterMs": Int(snapshot.jitterMs.rounded()),
             "rttMs": snapshot.rttMs,
         ]
+        if features.contains(.ltr), !snapshot.ltrAcks.isEmpty {
+            payload["ltrAcks"] = snapshot.ltrAcks
+        }
+        if features.contains(.delayAbr), let queueMs = snapshot.queueMs, let trendMs = snapshot.trendMs {
+            payload["queueMs"] = queueMs
+            payload["trendMs"] = trendMs
+        }
+        return payload
     }
 }
 
@@ -134,15 +171,22 @@ actor DesktopFrameWorker {
         /// Codec that exhausted its three-strike budget; the socket drops down
         /// one tier (hevc -> h264 -> jpeg) and restarts the stream.
         let fallbackFromCodec: DesktopCodec?
+        /// LTR repair request while the stream is broken (already rate limited).
+        let recovery: DesktopRecoveryBackoff.Request?
+        /// `ltr` token of the decoded frame, to be acknowledged in `stats`.
+        let ltrToken: UInt64?
 
         init(generation: Int, display: String, sequence: UInt64?, frame: DesktopRenderedFrame?,
-             needsKeyframe: Bool, fallbackFromCodec: DesktopCodec? = nil) {
+             needsKeyframe: Bool, fallbackFromCodec: DesktopCodec? = nil,
+             recovery: DesktopRecoveryBackoff.Request? = nil, ltrToken: UInt64? = nil) {
             self.generation = generation
             self.display = display
             self.sequence = sequence
             self.frame = frame
             self.needsKeyframe = needsKeyframe
             self.fallbackFromCodec = fallbackFromCodec
+            self.recovery = recovery
+            self.ltrToken = ltrToken
         }
     }
 
@@ -173,7 +217,20 @@ actor DesktopFrameWorker {
     private nonisolated let continuation: AsyncStream<Job>.Continuation
     private let compositor: DesktopFrameCompositor
     private var decoders: [DesktopCodec: DesktopH264Decoder] = [:]
+    /// Whether the host advertised `ltr`; latched here so a decoder created
+    /// after the meta still gets it. Written off-actor, so locked.
+    private nonisolated let recoveryFlag = Flag()
+    private nonisolated final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        func set(_ value: Bool) { lock.withLock { self.value = value } }
+        func get() -> Bool { lock.withLock { value } }
+    }
     private nonisolated let stats = DesktopReceiveStatsBox()
+    /// Queueing-delay estimator fed at transport receive (RV-005), never from
+    /// this actor: `bufferingNewest(1)` would drop the slowest frames first and
+    /// bias the estimate low exactly when the controller should react.
+    nonisolated let delayEstimator = DesktopDelayEstimatorBox()
     private var generation = 0
     private var selectedDisplay: String?
     private var displayFence = DesktopDisplayFence()
@@ -191,14 +248,35 @@ actor DesktopFrameWorker {
     private func decoder(for codec: DesktopCodec) -> DesktopH264Decoder {
         if let existing = decoders[codec] { return existing }
         let created = DesktopH264Decoder(codec: codec)
+        created.recoveryAllowed = recoveryFlag.get()
         decoders[codec] = created
         return created
     }
 
     /// Receive-stats access for the socket's 500 ms ABR timer.
     nonisolated func takeStatsWindow(rttMs: Int) -> DesktopReceiveStatsBox.Snapshot {
-        stats.takeWindow(rttMs: rttMs)
+        var snapshot = stats.takeWindow(rttMs: rttMs)
+        if let delay = delayEstimator.snapshot() {
+            snapshot.queueMs = delay.queueMs
+            snapshot.trendMs = delay.trendMs
+        }
+        return snapshot
     }
+
+    /// Transport receive sites feed the delay estimator here, off the worker's
+    /// queue. Frames without a host `ts` (JPEG, old hosts) are ignored.
+    nonisolated func recordArrival(_ data: Data, atMs now: Double) {
+        delayEstimator.record(ts: DesktopH264Packet.publishTimestamp(of: data), arrivalMs: now)
+    }
+
+    /// Drops LTR tokens the host can no longer use (RV-010).
+    nonisolated func clearLTRAcks() { stats.clearLTRAcks() }
+
+    /// Whether the host advertised `ltr`, so a broken stream may ask for a
+    /// refresh frame instead of a full IDR. Nonisolated: the socket calls it
+    /// synchronously from MainActor; the decoders read it on this actor's next
+    /// packet (one per packet, under the lock).
+    nonisolated func setRecoveryAllowed(_ allowed: Bool) { recoveryFlag.set(allowed) }
 
     /// Nonisolated, bounded enqueue only. Decoding, JPEG work and CG snapshots
     /// happen exclusively inside run(), on this actor's executor.
@@ -226,6 +304,12 @@ actor DesktopFrameWorker {
         } else if display != previousDisplay {
             for decoder in decoders.values { decoder.reset() }
         }
+        if newStream || display != previousDisplay {
+            // Host `ts` restarts per stream and the long-term references belong
+            // to the previous one.
+            delayEstimator.reset()
+            stats.clearLTRAcks()
+        }
         if newStream || display == nil {
             displayFence.reset()
             compositor.beginStream()
@@ -245,6 +329,9 @@ actor DesktopFrameWorker {
         compositor.beginStream()
         // A new meta can also restart sequence numbers; wait for the new key.
         for decoder in decoders.values { decoder.reset() }
+        // Every meta restarts the host's `ts` and its LTR tokens (RV-005, RV-010).
+        delayEstimator.reset()
+        stats.clearLTRAcks()
         admission.set(generation: generation, ready: true)
     }
 
@@ -269,6 +356,7 @@ actor DesktopFrameWorker {
             }
             // This is the only executor hop for a frame. The receiver must also
             // compare the token: selection may change while this hop is queued.
+            if let token = update.ltrToken { stats.recordLTRAck(token) }
             await publish(update)
         }
     }
@@ -303,17 +391,20 @@ actor DesktopFrameWorker {
         if packet.codec == .h264, forceJPEG {
             return updateWithoutFrame(display: display)
         }
-        let outcome = decoder(for: packet.codec).decode(packet)
+        let activeDecoder = decoder(for: packet.codec)
+        activeDecoder.recoveryAllowed = recoveryFlag.get()
+        let outcome = activeDecoder.decode(packet)
         if let frame = outcome.frame {
+            if outcome.sessionRebuilt { stats.clearLTRAcks() }
             stats.recordCompletion(seq: packet.seq)
             return Update(generation: generation, display: display, sequence: packet.seq,
-                          frame: frame, needsKeyframe: false)
+                          frame: frame, needsKeyframe: false, ltrToken: packet.ltr)
         }
         if outcome.fallbackToLowerCodec {
             // Silent negotiation fallback: keep the last canvas visible, reset
             // ancestry (the next stream restarts seq) and ask the socket to
             // renegotiate one codec tier lower.
-            decoder(for: packet.codec).disable()
+            activeDecoder.disable()
             fallbackSent.insert(packet.codec)
             if packet.codec == .h264 {
                 forceJPEG = true
@@ -325,7 +416,8 @@ actor DesktopFrameWorker {
                           fallbackFromCodec: packet.codec)
         }
         return Update(generation: generation, display: display, sequence: nil,
-                      frame: nil, needsKeyframe: outcome.requestKeyframe)
+                      frame: nil, needsKeyframe: outcome.requestKeyframe,
+                      recovery: outcome.recovery)
     }
 
     /// Fenced, stale or repeated frame: nothing to publish to the canvas.

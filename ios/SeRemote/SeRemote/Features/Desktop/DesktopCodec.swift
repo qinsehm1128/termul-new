@@ -32,13 +32,40 @@ nonisolated enum DesktopCodec: String, Sendable, Equatable {
 nonisolated struct DesktopStreamMeta: Decodable, Sendable, Equatable {
     let codec: DesktopCodec
     let cursorHidden: Bool?
+    /// Host capabilities this phone may use, already intersected with what the
+    /// phone declared in `start`. Missing on old hosts: nothing new is allowed.
+    let features: Set<DesktopStreamFeature>
 
-    private enum CodingKeys: String, CodingKey { case codec, cursorHidden }
+    private enum CodingKeys: String, CodingKey { case codec, cursorHidden, features }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         codec = DesktopCodec(wire: try container.decodeIfPresent(String.self, forKey: .codec))
         cursorHidden = try container.decodeIfPresent(Bool.self, forKey: .cursorHidden)
+        features = Set((try container.decodeIfPresent([String].self, forKey: .features))?
+            .compactMap(DesktopStreamFeature.init(wire:)) ?? [])
+    }
+}
+
+/// Optional stream behaviours negotiated through `start.features` (phone ->
+/// host) and `meta.features` (host -> phone). Unknown names are ignored so a
+/// newer peer cannot make this client send fields the host would reject.
+nonisolated enum DesktopStreamFeature: String, Sendable, Hashable {
+    /// Long-term-reference repair: `recover` requests, `ltr` tokens and
+    /// `ltrAcks` instead of a full IDR after a gap.
+    case ltr
+    /// Delay-driven bitrate: `queueMs` / `trendMs` in every stats report.
+    case delayAbr
+
+    init?(wire: String) {
+        guard let feature = DesktopStreamFeature(rawValue: wire) else { return nil }
+        self = feature
+    }
+
+    /// Wire names of a `meta.features` array, dropping anything unknown.
+    static func set(wire names: Any?) -> Set<DesktopStreamFeature> {
+        guard let names = names as? [String] else { return [] }
+        return Set(names.compactMap { DesktopStreamFeature(rawValue: $0) })
     }
 }
 
@@ -51,11 +78,16 @@ nonisolated enum DesktopStartRequest {
     static let legacyFPS = 3
     static let defaultMaxWidth = DesktopQualityPreset.balanced.maxWidth
     static let defaultQuality = DesktopQualityPreset.balanced.quality
+    /// Everything this build can do. Sent only once the host is known to parse
+    /// `start.features` (see `DesktopSocket.startStream`): the current host
+    /// rejects unknown `start` keys and would never start the stream.
+    static let supportedFeatures: [DesktopStreamFeature] = [.ltr, .delayAbr]
 
     static func message(display: String, codecs: [String], h264Available: Bool,
                         hevcAvailable: Bool = false,
                         maxWidth: Int = defaultMaxWidth, quality: Int = defaultQuality,
-                        preset: DesktopQualityPreset = .balanced) -> [String: Any] {
+                        preset: DesktopQualityPreset = .balanced,
+                        declaresFeatures: Bool = false) -> [String: Any] {
         let negotiated: DesktopCodec?
         if codecs.contains(DesktopCodec.hevc.rawValue), hevcAvailable {
             negotiated = .hevc
@@ -64,8 +96,9 @@ nonisolated enum DesktopStartRequest {
         } else {
             negotiated = nil
         }
+        var message: [String: Any]
         if let negotiated {
-            return [
+            message = [
                 "type": "start",
                 "display": display,
                 "fps": preset.fps,
@@ -74,14 +107,19 @@ nonisolated enum DesktopStartRequest {
                 "codec": negotiated.rawValue,
                 "bitrate": preset.bitrateKbps,
             ]
+        } else {
+            message = [
+                "type": "start",
+                "display": display,
+                "fps": legacyFPS,
+                "maxWidth": maxWidth,
+                "quality": quality,
+            ]
         }
-        return [
-            "type": "start",
-            "display": display,
-            "fps": legacyFPS,
-            "maxWidth": maxWidth,
-            "quality": quality,
-        ]
+        if declaresFeatures {
+            message["features"] = supportedFeatures.map(\.rawValue)
+        }
+        return message
     }
 }
 

@@ -559,16 +559,22 @@ where
     Ok((client_id, header, Bytes::from(payload)))
 }
 
-/// Inspect one binary desktop frame packet and, when it is an IDR keyframe,
-/// return its sequence number truncated to `u32`.
+/// Inspect one binary desktop frame packet and, when it is a self-contained
+/// repair frame (an IDR keyframe or an LTR `recovery` refresh), return its
+/// sequence number truncated to `u32`.
 ///
 /// Binary desktop packets are `[u32 BE jsonLen][JSON header][media bytes]` for
 /// both codecs:
 ///
 /// * JPEG keyframe: `{"type":"key", ..., "seq": N}`
 /// * H.264 keyframe: `{"type":"h264", ..., "key": true, "seq": N}`
+/// * H.264/HEVC LTR refresh: `{"type":"h264", "key": false, "recovery": true, "seq": N}`
 ///
-/// Anything malformed, truncated, oversized or not a keyframe yields `None`.
+/// The LTR refresh is P-sized but repairs the picture on its own, so it takes
+/// the keyframe route (priority uni-stream) instead of being split into lossy
+/// datagrams.
+///
+/// Anything malformed, truncated, oversized or not a repair frame yields `None`.
 /// The function allocates nothing beyond serde's small header parse and never
 /// panics on hostile input.
 pub fn is_desktop_keyframe_packet(bytes: &[u8]) -> Option<u32> {
@@ -587,13 +593,16 @@ pub fn is_desktop_keyframe_packet(bytes: &[u8]) -> Option<u32> {
         frame_type: String,
         #[serde(default)]
         key: bool,
+        #[serde(default)]
+        recovery: bool,
         seq: u64,
     }
     let probe: KeyProbe = serde_json::from_slice(&bytes[4..end]).ok()?;
-    let is_keyframe = probe.frame_type == "key"
-        || (probe.frame_type == "h264" && probe.key)
-        || (probe.frame_type == "hevc" && probe.key);
-    is_keyframe.then_some(probe.seq as u32)
+    let video = probe.frame_type == "h264" || probe.frame_type == "hevc";
+    let is_repair = probe.frame_type == "key"
+        || (video && probe.key)
+        || (video && probe.recovery);
+    is_repair.then_some(probe.seq as u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -1256,6 +1265,54 @@ mod tests {
         // u64 seq truncates to u32 without overflow panics.
         let big_seq = packet(r#"{"type":"key","seq":4294967297}"#, b"x");
         assert_eq!(is_desktop_keyframe_packet(&big_seq), Some(1));
+    }
+
+    /// RV-003: an LTR `recovery` refresh is P-sized (`key: false`) but repairs
+    /// the picture on its own, so it must take the keyframe route (priority
+    /// uni-stream) rather than being split into lossy datagrams.
+    #[test]
+    fn is_desktop_keyframe_packet_routes_ltr_recovery_frames_like_keyframes() {
+        fn packet(header_json: &str, media: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(header_json.len() as u32).to_be_bytes());
+            out.extend_from_slice(header_json.as_bytes());
+            out.extend_from_slice(media);
+            out
+        }
+
+        // H.264 LTR refresh: key false, recovery true.
+        let h264_refresh = packet(
+            r#"{"type":"h264","display":"macos:1","seq":21,"w":1280,"h":720,"key":false,"ps":[],"len":40,"ltr":7,"recovery":true,"ts":123}"#,
+            b"avcc",
+        );
+        assert_eq!(is_desktop_keyframe_packet(&h264_refresh), Some(21));
+
+        // HEVC LTR refresh: same rule.
+        let hevc_refresh = packet(
+            r#"{"type":"hevc","display":"macos:1","seq":22,"w":1280,"h":720,"key":false,"ps":[],"len":40,"recovery":true}"#,
+            b"hvcc",
+        );
+        assert_eq!(is_desktop_keyframe_packet(&hevc_refresh), Some(22));
+
+        // `recovery: false` and `recovery` on a non-video frame are ignored.
+        let h264_delta_with_ltr = packet(
+            r#"{"type":"h264","display":"macos:1","seq":23,"w":1280,"h":720,"key":false,"ps":[],"len":40,"ltr":7,"recovery":false,"ts":124}"#,
+            b"avcc",
+        );
+        assert_eq!(is_desktop_keyframe_packet(&h264_delta_with_ltr), None);
+        let tiles_with_recovery = packet(
+            r#"{"type":"tiles","display":"macos:1","seq":24,"w":2,"h":2,"tiles":[],"recovery":true}"#,
+            b"jpeg",
+        );
+        assert_eq!(is_desktop_keyframe_packet(&tiles_with_recovery), None);
+
+        // A delta carrying only `ts`/`ltr` (delay ABR without refresh) is still
+        // a plain delta.
+        let ts_only_delta = packet(
+            r#"{"type":"h264","display":"macos:1","seq":25,"w":1280,"h":720,"key":false,"ps":[],"len":40,"ts":125}"#,
+            b"avcc",
+        );
+        assert_eq!(is_desktop_keyframe_packet(&ts_only_delta), None);
     }
 
     #[test]

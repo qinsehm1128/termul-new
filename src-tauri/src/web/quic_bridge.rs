@@ -357,7 +357,9 @@ impl VideoBacklog {
     }
 }
 
-/// `(seq, is_keyframe)` from a desktop frame's JSON header.
+/// `(seq, is_repair)` from a desktop frame's JSON header. `is_repair` covers
+/// IDR keyframes *and* LTR `recovery` refresh frames: both repair the picture
+/// on their own and must never be dropped by the backlog (RV-003).
 fn desktop_frame_header(bytes: &[u8]) -> Option<(u64, bool)> {
     if bytes.len() < 4 {
         return None;
@@ -372,6 +374,8 @@ fn desktop_frame_header(bytes: &[u8]) -> Option<(u64, bool)> {
         seq: u64,
     }
     let probe: Probe = serde_json::from_slice(&bytes[4..end]).ok()?;
+    // `is_desktop_keyframe_packet` is the single source of truth for "this frame
+    // is self-contained" (key || recovery).
     Some((probe.seq, is_desktop_keyframe_packet(bytes).is_some()))
 }
 
@@ -2819,6 +2823,20 @@ mod tests {
         }
         assert_eq!(desktop_frame_header(&packet(r#"{"type":"hevc","seq":7,"key":false}"#)), Some((7, false)));
         assert_eq!(desktop_frame_header(&packet(r#"{"type":"hevc","seq":8,"key":true}"#)), Some((8, true)));
+        // RV-003: an LTR refresh (`key:false, recovery:true`) is reported as a
+        // repair frame, so `!key && should_skip_delta()` in the pump lets it
+        // through even while the backlog is congested.
+        assert_eq!(
+            desktop_frame_header(&packet(
+                r#"{"type":"h264","seq":9,"key":false,"recovery":true,"ltr":3,"ts":10}"#
+            )),
+            Some((9, true))
+        );
+        // `recovery:false` and `ts`/`ltr` alone stay ordinary deltas.
+        assert_eq!(
+            desktop_frame_header(&packet(r#"{"type":"h264","seq":10,"key":false,"recovery":false,"ts":11}"#)),
+            Some((10, false))
+        );
         assert_eq!(desktop_frame_header(b"xx"), None);
         assert_eq!(desktop_stats_acked_seq(r#"{"type":"stats","ackedSeq":42,"lostFrames":0}"#), Some(42));
         assert_eq!(desktop_stats_acked_seq(r#"{"type":"keyframe"}"#), None);

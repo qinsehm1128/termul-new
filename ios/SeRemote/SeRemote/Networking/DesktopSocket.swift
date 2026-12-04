@@ -86,6 +86,10 @@ final class DesktopSocket {
     @ObservationIgnored private var h264Disabled = false
     @ObservationIgnored private var hevcDisabled = false
     @ObservationIgnored private var lastServerError: (code: String, capability: String?)?
+    /// What the current host allows this phone to do, set only from `meta`
+    /// and cleared on every (re)connect. Empty means an old host: no `recover`,
+    /// no new stats fields, byte-for-byte today's wire traffic (RV-006).
+    @ObservationIgnored private var streamFeatures: Set<DesktopStreamFeature> = []
     private var visible = false
     private var backgrounded = false
     private var generation = 0
@@ -157,9 +161,15 @@ final class DesktopSocket {
                     if let codec = update.fallbackFromCodec {
                         HostLog.session.error("desktop codec \(codec.rawValue, privacy: .public) failed 3 decodes; falling back one tier")
                         self.restartWithFallback(from: codec)
-                    } else if update.needsKeyframe {
-                        HostLog.session.info("desktop decoder lost ancestry (gap or missing IDR); requesting keyframe")
-                        self.enqueue(["type": "keyframe"])
+                    } else if let recovery = update.recovery {
+                        // The decoder already rate limited this (1.5 s) and
+                        // escalates an unanswered `recover` to `keyframe`.
+                        if case .recover = recovery {
+                            HostLog.session.info("desktop decoder lost ancestry; requesting LTR recovery")
+                        } else {
+                            HostLog.session.info("desktop decoder lost ancestry (gap or missing IDR); requesting keyframe")
+                        }
+                        self.enqueue(DesktopSocket.recoveryMessage(recovery))
                     } else if let frame = update.frame {
                         self.publish(frame: frame)
                         self.state = .streaming
@@ -227,6 +237,10 @@ final class DesktopSocket {
         releaseHeldInput()
         selectedDisplay = display
         publish(frame: nil)
+        // Tokens belong to the previous display's reference; drop them before
+        // the host can refresh against one (RV-010). configureFrames also resets
+        // the estimator for the new stream's host `ts` on the actor.
+        frameWorker.clearLTRAcks()
         configureFrames(display: display)
         issue = nil
         if authenticated {
@@ -242,6 +256,9 @@ final class DesktopSocket {
         qualityPreset = preset
         guard authenticated, state != .revoked, selectedDisplay != nil else { return }
         HostLog.session.info("desktop reconfigure preset=\(preset.rawValue, privacy: .public) quic=\(self.isOnQuic, privacy: .public)")
+        // The new encoder settings produce a fresh IDR; tokens from the old
+        // session must not be acknowledged against it (RV-010).
+        frameWorker.clearLTRAcks()
         enqueue(preset.reconfigureMessage)
         enqueue(["type": "keyframe"])
     }
@@ -341,6 +358,8 @@ final class DesktopSocket {
 
     private func invalidateTransport() {
         authenticated = false
+        streamFeatures = []
+        frameWorker.setRecoveryAllowed(false)
         configureFrames(display: nil, newStream: true)
         controlActive = false
         pointerCoalescer.reset()
@@ -434,6 +453,7 @@ final class DesktopSocket {
 
     private func connect(epoch: Int) async throws {
         lastServerError = nil
+        streamFeatures = []
         guard let http else { throw HostError.unexpected("Desktop transport is not configured") }
         let metadata = try await http.desktopInfo()
         guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
@@ -585,6 +605,9 @@ final class DesktopSocket {
             guard self.quicStream === stream, generation == epoch else { return }
             switch frame.type {
             case .binary:
+                // Sample at transport receive (RV-005): the worker's coalescing
+                // queue may drop this frame before it is ever decoded.
+                frameWorker.recordArrival(frame.payload, atMs: Self.nowMs())
                 frameWorker.submit(frame.payload, generation: frameGeneration)
             case .text:
                 try await handleControlJSON(frame.payload, epoch: epoch)
@@ -612,6 +635,8 @@ final class DesktopSocket {
             transport.removeObserver(datagramObserver)
         }
         datagramObserver = transport.observeDatagramFrames { [weak self] data in
+            // Timestamp here, not on MainActor: a hop can queue behind a frame.
+            self?.frameWorker.recordArrival(data, atMs: Self.nowMs())
             Task { @MainActor in
                 guard let self, self.isOnQuic, self.authenticated else { return }
                 self.frameWorker.submit(data, generation: self.frameGeneration)
@@ -643,6 +668,9 @@ final class DesktopSocket {
     /// Sends `start` plus the first keyframe request. Codec fields only appear
     /// when the host advertises the codec and this device supports its hardware
     /// decoder; otherwise the payload stays byte-for-byte the legacy JPEG request.
+    /// `features` is declared only after a `meta` proved the host parses it: the
+    /// host before v0.15.98 rejects unknown `start` keys and never starts a stream
+    /// that carries them, so the very first `start` must stay legacy-shaped.
     private func startStream(display: String) {
         let codecs = info?.supportedCodecs ?? ["jpeg"]
         let hevc = !hevcDisabled && !h264Disabled
@@ -652,10 +680,15 @@ final class DesktopSocket {
             && codecs.contains(DesktopCodec.h264.rawValue)
             && DesktopH264Decoder.isHardwareDecodeSupported(for: .h264)
         activeCodec = hevc ? .hevc : (h264 ? .h264 : .jpeg)
+        // Declare features only to a host that understands the field: one
+        // whose info advertises `streamFeatures` (so the first stream already
+        // negotiates) or whose meta echoed features. Older hosts reject unknown
+        // `start` keys, so they keep the frozen request.
+        let declaresFeatures = !streamFeatures.isEmpty || !(info?.streamFeatures ?? []).isEmpty
         enqueue(DesktopStartRequest.message(display: display, codecs: codecs,
                                             h264Available: h264, hevcAvailable: hevc,
                                             maxWidth: qualityPreset.maxWidth, quality: qualityPreset.quality,
-                                            preset: qualityPreset))
+                                            preset: qualityPreset, declaresFeatures: declaresFeatures))
         enqueue(["type": "keyframe"])
     }
 
@@ -673,12 +706,30 @@ final class DesktopSocket {
         case .jpeg:
             return
         }
+        // Same connection, new encoder session: sequence and host `ts` restart
+        // and the old long-term references are gone (RV-005, RV-010).
+        frameWorker.clearLTRAcks()
         startStream(display: display)
     }
 
+    /// Monotonic milliseconds, the clock every transport receive site stamps
+    /// arrivals with. Same base as the worker's jitter accounting.
+    nonisolated static func nowMs() -> Double { ProcessInfo.processInfo.systemUptime * 1000 }
+
+    /// Wire form of a decoder repair request. `recover` is only ever produced
+    /// when `meta.features` contained `ltr`.
+    nonisolated static func recoveryMessage(_ request: DesktopRecoveryBackoff.Request) -> [String: Any] {
+        switch request {
+        case .recover(let fromSeq): return ["type": "recover", "fromSeq": fromSeq]
+        case .keyframe: return ["type": "keyframe"]
+        }
+    }
+
     /// 500 ms closed-loop ABR report: ackedSeq, lost/received counts and jitter
-    /// over the control channel. Older hosts answer INVALID_REQUEST, which the
-    /// error handler already tolerates without touching the stream.
+    /// over the control channel. `ltrAcks` and the delay fields only go to a
+    /// host that advertised them in `meta.features`; older hosts answer
+    /// INVALID_REQUEST, which the error handler tolerates without touching
+    /// the stream.
     private func startStats(epoch: Int) {
         statsTask?.cancel()
         statsTask = Task { [weak self] in
@@ -690,7 +741,7 @@ final class DesktopSocket {
                 // the host ABR treat every loss-free window as "clean" and keep
                 // raising bitrate while hundreds of ms of queueing built up.
                 let snapshot = self.frameWorker.takeStatsWindow(rttMs: max(0, self.rttProvider?() ?? 0))
-                self.enqueue(DesktopReceiveStatsBox.payload(snapshot))
+                self.enqueue(DesktopReceiveStatsBox.payload(snapshot, features: self.streamFeatures))
             }
         }
     }
@@ -740,10 +791,16 @@ final class DesktopSocket {
     }
 
     private func receive(_ message: URLSessionWebSocketTask.Message, epoch: Int) async throws {
+        // Timestamp at the receive site, before the configuration await below
+        // can park this frame behind a display switch (RV-005).
+        let arrivalMs = Self.nowMs()
         await frameConfiguration?.value
         guard generation == epoch, authenticated else { return }
         switch message {
         case .data(let data):
+            // Feed after the fence: a meta that just reset the estimator must
+            // not receive a sample from a frame of the previous stream.
+            frameWorker.recordArrival(data, atMs: arrivalMs)
             frameWorker.submit(data, generation: frameGeneration)
         case .string(let text):
             guard let data = text.data(using: .utf8) else { return }
@@ -771,8 +828,18 @@ final class DesktopSocket {
                     hevcDisabled = true
                 }
             }
+            // The only place features are learned: the host's intersection with
+            // what this phone declared. A reconnect starts from none. Set them
+            // before the acknowledge hop so the new stream's first packets
+            // already see them (RV-105).
+            let features = DesktopStreamFeature.set(wire: object["features"])
+            streamFeatures = features
+            frameWorker.setRecoveryAllowed(features.contains(.ltr))
             if let display = object["display"] as? String {
                 await frameWorker.acknowledge(display, generation: frameGeneration)
+            }
+            if features.contains(.ltr) {
+                HostLog.session.info("desktop host features=\(features.map(\.rawValue).sorted().joined(separator: ","), privacy: .public)")
             }
         case "control_state":
             controlEnabled = object["enabled"] as? Bool ?? false
@@ -786,8 +853,10 @@ final class DesktopSocket {
         case "error":
             let code = object["code"] as? String ?? "CAPTURE_FAILED"
             let capability = object["capability"] as? String
-            lastServerError = (code, capability)
-            if code == "DEVICE_REVOKED" { publishRevocation(); return }
+            if code == "DEVICE_REVOKED" {
+                lastServerError = (code, capability)
+                publishRevocation(); return
+            }
             if let failure = HostError.accessFailure(code: code, capability: capability), let http {
                 failure.publishAccessFailure(origin: http.origin)
             }
@@ -795,6 +864,9 @@ final class DesktopSocket {
             // That only means the optional feature is unavailable; the stream
             // and control session must survive it.
             if code == "INVALID_REQUEST", capability != "screen.control" { return }
+            // Recorded only for errors that end the session, so a tolerated
+            // INVALID_REQUEST cannot later surface as the close reason (RV-007).
+            lastServerError = (code, capability)
             issue = DesktopIssue(code: code, capability: capability)
             setControlActive(false)
             if !["CONTROL_DISABLED", "INPUT_PERMISSION_REQUIRED"].contains(code), capability != "screen.control" {

@@ -53,6 +53,12 @@ pub struct EncodedH264 {
     pub pps: Vec<u8>,
     /// AVCC sample: 4-byte big-endian NAL lengths, no start codes.
     pub sample: Vec<u8>,
+    /// Long-term-reference acknowledgement token (`RequireLTRAcknowledgementToken`)
+    /// when the encoder marked this frame as an LTR; `None` otherwise.
+    pub ltr_token: Option<u64>,
+    /// True for an LTR refresh frame: encoded against an acknowledged LTR, so
+    /// it repairs the picture at P-frame size. Never set on an IDR.
+    pub recovery: bool,
 }
 
 impl EncodedH264 {
@@ -271,12 +277,30 @@ impl H264Encoder {
         }
     }
 
-    /// Encodes one frame. `force_keyframe` requests an IDR. Returns `None` when
-    /// VideoToolbox dropped the frame (for example while it reconfigures).
+    /// True when this session can emit long-term-reference frames and refreshes.
+    pub fn ltr_enabled(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.ltr_enabled()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Encodes one frame. `force_keyframe` requests an IDR. `force_ltr_refresh`
+    /// requests a P-sized repair frame against an acknowledged long-term
+    /// reference; it is ignored (the frame encodes normally) when the session
+    /// has no LTR support, and an IDR always wins over a refresh. `acked` is
+    /// the cumulative set of tokens the client has confirmed and is attached to
+    /// every frame. Returns `None` when VideoToolbox dropped the frame.
     pub fn encode(
         &mut self,
         image: &image::RgbaImage,
         force_keyframe: bool,
+        force_ltr_refresh: bool,
+        acked: &[u64],
     ) -> Result<Option<EncodedH264>, H264Error> {
         let (width, height) = image.dimensions();
         if width < self.width || height < self.height {
@@ -284,12 +308,18 @@ impl H264Encoder {
         }
         #[cfg(target_os = "macos")]
         {
-            self.inner
-                .encode(image, self.width, self.height, force_keyframe)
+            self.inner.encode(
+                image,
+                self.width,
+                self.height,
+                force_keyframe,
+                force_ltr_refresh,
+                acked,
+            )
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (image, force_keyframe);
+            let _ = (image, force_keyframe, force_ltr_refresh, acked);
             Err(H264Error::Unavailable)
         }
     }
@@ -302,11 +332,14 @@ impl H264Encoder {
         &mut self,
         buffer: *mut objc2_core_video::CVPixelBuffer,
         force_keyframe: bool,
+        force_ltr_refresh: bool,
+        acked: &[u64],
     ) -> Result<Option<EncodedH264>, H264Error> {
         if buffer.is_null() {
             return Err(H264Error::Rejected("null_pixel_buffer".into()));
         }
-        self.inner.encode_pixel_buffer(buffer, force_keyframe)
+        self.inner
+            .encode_pixel_buffer(buffer, force_keyframe, force_ltr_refresh, acked)
     }
 
     /// Non-macOS stub so cross-platform call sites compile unchanged.
@@ -315,9 +348,60 @@ impl H264Encoder {
         &mut self,
         _buffer: *mut std::ffi::c_void,
         _force_keyframe: bool,
+        _force_ltr_refresh: bool,
+        _acked: &[u64],
     ) -> Result<Option<EncodedH264>, H264Error> {
         Err(H264Error::Unavailable)
     }
+}
+
+/// Whether the encoder for `codec` supports long-term reference frames.
+///
+/// Probed once per codec through `VTCopySupportedPropertyDictionaryForEncoder`
+/// with the same low-latency specification the session will use, so the answer
+/// is known before any encoder exists (`meta.features` is computed from it).
+/// Always `false` when `SE_DESKTOP_LTR=0`, when the OS lacks the LTR symbols,
+/// or on non-macOS targets.
+pub fn ltr_supported(codec: VideoCodec) -> bool {
+    #[cfg(not(target_os = "macos"))]
+        {
+            let _ = codec;
+            false
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if ltr_disabled_by_env() {
+                return false;
+            }
+            // Probed once per codec: the answer is fixed for the process, and
+            // `info`/`start` ask on every request.
+            static CACHE: std::sync::OnceLock<std::sync::Mutex<[Option<bool>; 2]>> =
+                std::sync::OnceLock::new();
+            let cache = CACHE.get_or_init(|| std::sync::Mutex::new([None; 2]));
+            let index = match codec {
+                VideoCodec::H264 => 0usize,
+                VideoCodec::Hevc => 1usize,
+            };
+            if let Ok(guard) = cache.lock() {
+                if let Some(supported) = guard[index] {
+                    return supported;
+                }
+            }
+            let supported = macos::probe_ltr(codec);
+            if let Ok(mut guard) = cache.lock() {
+                guard[index] = Some(supported);
+            }
+            supported
+        }
+}
+
+/// `SE_DESKTOP_LTR=0` disables long-term references (the rollback switch).
+/// Read once; the process does not re-read it on a live stream.
+fn ltr_disabled_by_env() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        std::env::var("SE_DESKTOP_LTR").is_ok_and(|value| value.trim() == "0")
+    })
 }
 
 /// RGB A row copy used by [`macos`]; pure so it is testable with a synthetic
@@ -373,7 +457,7 @@ mod macos {
     use super::{EncodedH264, H264Error};
     use image::RgbaImage;
     use objc2_core_foundation::{
-        CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, Type,
+        CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
     };
     use objc2_core_media::{
         kCMSampleAttachmentKey_NotSync, CMBlockBuffer, CMFormatDescription, CMSampleBuffer,
@@ -432,7 +516,12 @@ mod macos {
         fn CFArrayGetCount(array: CFTypeRef) -> isize;
         fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> *const c_void;
         fn CFDictionaryContainsKey(dict: CFTypeRef, key: CFTypeRef) -> u8;
+        fn CFDictionaryGetValue(dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+        fn CFNumberGetValue(number: CFTypeRef, the_type: i32, value_ptr: *mut c_void) -> u8;
     }
+
+    /// `kCFNumberSInt64Type` for `CFNumberGetValue`.
+    const K_CF_NUMBER_SINT64: i32 = 4;
 
     #[link(name = "VideoToolbox", kind = "framework")]
     extern "C" {
@@ -447,9 +536,6 @@ mod macos {
         static kVTCompressionPropertyKey_ExpectedFrameRate: *const CFString;
         /// Encoder-specification key (not a session property): hardware first.
         static kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: *const CFString;
-        /// Encoder-specification hint: drop the normal VBV/rate-control delay.
-        /// Absent on very old macOS, so it is only added when non-null.
-        static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: *const CFString;
         static kVTProfileLevel_H264_High_AutoLevel: *const CFString;
         static kVTProfileLevel_H264_Main_AutoLevel: *const CFString;
         /// HEVC Main profile, automatic level. Present on every HEVC-capable
@@ -489,7 +575,95 @@ mod macos {
             complete_until_presentation_time_stamp: CMTime,
         ) -> OSStatus;
         fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
+        /// macOS 10.13+. Builds the supported-property dictionary for the
+        /// encoder that would be chosen for `codec_type`/`encoder_specification`.
+        fn VTCopySupportedPropertyDictionaryForEncoder(
+            width: i32,
+            height: i32,
+            codec_type: u32,
+            encoder_specification: CFTypeRef,
+            encoder_id_out: *mut CFTypeRef,
+            supported_properties_out: *mut CFTypeRef,
+        ) -> OSStatus;
     }
+
+    /// VideoToolbox symbol names that are newer than this binary's deployment
+    /// target. They are resolved with `dlsym(RTLD_DEFAULT, ..)` at runtime so
+    /// an older macOS simply reports "unsupported" instead of aborting in dyld
+    /// at launch (a Rust `extern static` is a strong reference).
+    mod symbols {
+        /// Encoder-specification hint: drop the normal VBV/rate-control delay
+        /// (macOS 11.3). Some encoders on older macOS reject the key.
+        pub const ENABLE_LOW_LATENCY_RATE_CONTROL: &str =
+            "kVTVideoEncoderSpecification_EnableLowLatencyRateControl";
+        /// Enable Long Term Reference frames during encoding (macOS 12.0).
+        pub const ENABLE_LTR: &str = "kVTCompressionPropertyKey_EnableLTR";
+        /// Per-frame CFArray of acknowledged LTR tokens (macOS 12.0).
+        pub const ACKNOWLEDGED_LTR_TOKENS: &str = "kVTEncodeFrameOptionKey_AcknowledgedLTRTokens";
+        /// Per-frame request for an LTR refresh frame (macOS 12.0).
+        pub const FORCE_LTR_REFRESH: &str = "kVTEncodeFrameOptionKey_ForceLTRRefresh";
+        /// Sample attachment carrying the LTR token (macOS 12.0).
+        pub const REQUIRE_LTR_ACKNOWLEDGEMENT_TOKEN: &str =
+            "kVTSampleAttachmentKey_RequireLTRAcknowledgementToken";
+    }
+
+    /// A framework `CFStringRef` constant. The symbol lives for the whole
+    /// process, so sharing the raw pointer across threads is sound.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Symbol(*const CFString);
+
+    // SAFETY: the pointer targets an immutable framework constant that never
+    // moves or is released for the lifetime of the process.
+    unsafe impl Send for Symbol {}
+    unsafe impl Sync for Symbol {}
+
+    /// Resolves a VideoToolbox `CFStringRef` symbol by name. `None` when the
+    /// running OS does not export it. The returned pointer is a framework
+    /// constant with process lifetime; it is never released.
+    fn load_symbol(name: &str) -> Option<Symbol> {
+        let cstring = std::ffi::CString::new(name).ok()?;
+        // SAFETY: `dlsym` with `RTLD_DEFAULT` only looks the symbol up; the
+        // pointer it returns is a permanent framework constant.
+        let pointer = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                cstring.as_ptr().cast::<std::ffi::c_char>(),
+            )
+        };
+        if pointer.is_null() {
+            return None;
+        }
+        // `dlsym` returns the address of the exported `CFStringRef` variable,
+        // not the string itself: read the variable to get the constant.
+        // SAFETY: the symbol is a `const CFStringRef` exported by VideoToolbox.
+        let value = unsafe { *pointer.cast::<*const CFString>() };
+        if value.is_null() {
+            return None;
+        }
+        Some(Symbol(value))
+    }
+
+    /// Each optional symbol is resolved once per process.
+    macro_rules! cached_symbol {
+        ($fn_name:ident, $constant:ident) => {
+            fn $fn_name() -> Option<Symbol> {
+                static CELL: std::sync::OnceLock<Option<Symbol>> = std::sync::OnceLock::new();
+                *CELL.get_or_init(|| load_symbol(symbols::$constant))
+            }
+        };
+    }
+
+    cached_symbol!(
+        low_latency_rate_control_key,
+        ENABLE_LOW_LATENCY_RATE_CONTROL
+    );
+    cached_symbol!(enable_ltr_key, ENABLE_LTR);
+    cached_symbol!(acknowledged_ltr_tokens_key, ACKNOWLEDGED_LTR_TOKENS);
+    cached_symbol!(force_ltr_refresh_key, FORCE_LTR_REFRESH);
+    cached_symbol!(
+        require_ltr_acknowledgement_token_key,
+        REQUIRE_LTR_ACKNOWLEDGEMENT_TOKEN
+    );
 
     type OutputCallback = unsafe extern "C" fn(
         output_callback_ref_con: *mut c_void,
@@ -549,6 +723,13 @@ mod macos {
         fps: u32,
         frame_index: i64,
         codec: super::VideoCodec,
+        /// True only when the session was created with the low-latency rate
+        /// control specification (macOS 11.3+ encoder that accepted the key).
+        /// Such sessions must not carry `DataRateLimits`: the combination makes
+        /// the encoder drop frames on large scene changes (Sunshine).
+        low_latency: bool,
+        /// True when `EnableLTR` was accepted by this session.
+        ltr_enabled: bool,
     }
 
     impl Encoder {
@@ -571,11 +752,10 @@ mod macos {
             // would also let VT pick the software encoder.
             let hardware_key: &CFString =
                 unsafe { &*kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder };
-            let low_latency_key =
-                unsafe { kVTVideoEncoderSpecification_EnableLowLatencyRateControl };
+            let low_latency_key = low_latency_rate_control_key();
             let mut keys: Vec<&CFString> = vec![hardware_key];
             let mut values: Vec<&CFBoolean> = vec![CFBoolean::new(true)];
-            if !low_latency_key.is_null() {
+            if let Some(Symbol(low_latency_key)) = low_latency_key {
                 // Best-effort hint: older macOS/encoders may not know the key.
                 keys.push(unsafe { &*low_latency_key });
                 values.push(CFBoolean::new(true));
@@ -596,6 +776,7 @@ mod macos {
                     &mut session,
                 )
             };
+            let mut low_latency = status == 0 && keys.len() > 1;
             let status = if status != 0 && keys.len() > 1 {
                 // Some encoders on older macOS reject the low-latency hint.
                 // Retry with hardware acceleration only so streaming still works.
@@ -614,7 +795,12 @@ mod macos {
                         (&mut *ctx) as *mut CallbackCtx as *mut c_void,
                         &mut session,
                     )
+                };
+                if status == 0 {
+                    // The hardware-only fallback is not a low-latency session.
+                    low_latency = false;
                 }
+                status
             } else {
                 status
             };
@@ -629,6 +815,8 @@ mod macos {
                 fps,
                 frame_index: 0,
                 codec,
+                low_latency,
+                ltr_enabled: false,
             };
             if let Err(error) = encoder.configure(bitrate_kbps) {
                 // Explicit teardown nulls the session so Drop does not release it twice.
@@ -638,7 +826,13 @@ mod macos {
             Ok(encoder)
         }
 
-        fn configure(&self, bitrate_kbps: u32) -> Result<(), H264Error> {
+        /// True when the session accepted `EnableLTR`; LTR frame options are
+        /// only meaningful on such a session.
+        pub(super) fn ltr_enabled(&self) -> bool {
+            self.ltr_enabled
+        }
+
+        fn configure(&mut self, bitrate_kbps: u32) -> Result<(), H264Error> {
             let mut failures = Vec::new();
             let mut set = |key: *const CFString, value: CFTypeRef, name: &str| {
                 if key.is_null() {
@@ -670,13 +864,16 @@ mod macos {
             );
             // Hard rate ceiling used by the low-latency rate controller. Best
             // effort: older encoders may report an error but AverageBitRate
-            // still bounds the stream.
-            let limits = data_rate_limits(bitrate_kbps);
-            set(
-                unsafe { kVTCompressionPropertyKey_DataRateLimits },
-                CFRetained::as_ptr(&limits).as_ptr() as CFTypeRef,
-                "DataRateLimits",
-            );
+            // still bounds the stream. A low-latency session must NOT set it
+            // (see `low_latency`); the hardware-only fallback keeps it.
+            if !self.low_latency {
+                let limits = data_rate_limits(bitrate_kbps);
+                set(
+                    unsafe { kVTCompressionPropertyKey_DataRateLimits },
+                    CFRetained::as_ptr(&limits).as_ptr() as CFTypeRef,
+                    "DataRateLimits",
+                );
+            }
             let fps = CFNumber::new_i32(self.fps.max(1) as i32);
             set(
                 unsafe { kVTCompressionPropertyKey_ExpectedFrameRate },
@@ -690,6 +887,27 @@ mod macos {
                 CFRetained::as_ptr(&interval).as_ptr() as CFTypeRef,
                 "MaxKeyFrameIntervalDuration",
             );
+            // Long-term references: only a low-latency session whose encoder
+            // advertises `EnableLTR` (probed per codec by `ltr_supported`, which
+            // also honors the SE_DESKTOP_LTR=0 rollback switch) gets it, so a
+            // session never carries an option its encoder rejects.
+            self.ltr_enabled = false;
+            if self.low_latency && super::ltr_supported(self.codec) {
+                if let Some(Symbol(enable_ltr)) = enable_ltr_key() {
+                    let status = unsafe {
+                        VTSessionSetProperty(
+                            self.session,
+                            enable_ltr as CFTypeRef,
+                            boolean(true),
+                        )
+                    };
+                    if status == 0 {
+                        self.ltr_enabled = true;
+                    } else {
+                        failures.push(format!("EnableLTR:{status}"));
+                    }
+                }
+            }
             match self.codec {
                 super::VideoCodec::H264 => {
                     // High profile first; Main is the documented fallback on
@@ -755,6 +973,12 @@ mod macos {
                     "VTCompressionSessionPrepareToEncodeFrames(status={status})"
                 )));
             }
+            log::info!(
+                "desktop_encoder_ltr enabled={} codec={} low_latency={}",
+                self.ltr_enabled,
+                self.codec.stream_codec().as_str(),
+                self.low_latency
+            );
             Ok(())
         }
 
@@ -778,6 +1002,10 @@ mod macos {
             }
             // Refresh the hard ceiling alongside AverageBitRate. The bitrate
             // already applied if this fails, so it is a best-effort refinement.
+            // A low-latency session never carries DataRateLimits (see `new`).
+            if self.low_latency {
+                return Ok(());
+            }
             let limits = data_rate_limits(bitrate_kbps);
             let status = unsafe {
                 VTSessionSetProperty(
@@ -798,9 +1026,11 @@ mod macos {
             width: u32,
             height: u32,
             force_keyframe: bool,
+            force_ltr_refresh: bool,
+            acked: &[u64],
         ) -> Result<Option<EncodedH264>, H264Error> {
             let pixel_buffer = copy_to_pixel_buffer(image, width, height)?;
-            self.encode_buffer(pixel_buffer.as_ptr(), width, height, force_keyframe)
+            self.encode_buffer(pixel_buffer.as_ptr(), width, height, force_keyframe, force_ltr_refresh, acked)
         }
 
         /// Zero-copy path: ScreenCaptureKit hands us a retained BGRA
@@ -810,13 +1040,15 @@ mod macos {
             &mut self,
             pixel_buffer: *mut CVPixelBuffer,
             force_keyframe: bool,
+            force_ltr_refresh: bool,
+            acked: &[u64],
         ) -> Result<Option<EncodedH264>, H264Error> {
             let width = objc2_core_video::CVPixelBufferGetWidth(unsafe { &*pixel_buffer }) as u32;
             let height = objc2_core_video::CVPixelBufferGetHeight(unsafe { &*pixel_buffer }) as u32;
             if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
                 return Err(H264Error::Rejected("invalid_pixel_buffer_dimensions".into()));
             }
-            self.encode_buffer(pixel_buffer, width, height, force_keyframe)
+            self.encode_buffer(pixel_buffer, width, height, force_keyframe, force_ltr_refresh, acked)
         }
 
         fn encode_buffer(
@@ -825,16 +1057,17 @@ mod macos {
             width: u32,
             height: u32,
             force_keyframe: bool,
+            force_ltr_refresh: bool,
+            acked: &[u64],
         ) -> Result<Option<EncodedH264>, H264Error> {
             let pts = CMTime::seconds(self.frame_index * 1_000 / i64::from(self.fps.max(1)), 1_000);
             let duration = CMTime::seconds(1_000 / i64::from(self.fps.max(1)), 1_000);
             self.frame_index = self.frame_index.wrapping_add(1);
 
-            let frame_properties = if force_keyframe {
-                Some(force_keyframe_properties())
-            } else {
-                None
-            };
+            // An IDR supersedes a pending refresh: both flags on the same frame
+            // are ambiguous, and an IDR invalidates every acknowledged LTR.
+            let requested_refresh = force_ltr_refresh && !force_keyframe && self.ltr_enabled;
+            let frame_properties = frame_properties(force_keyframe, requested_refresh, acked);
             let frame_properties_ref = frame_properties.as_ref().map_or(ptr::null(), |dict| {
                 CFRetained::as_ptr(dict).as_ptr() as CFTypeRef
             });
@@ -880,6 +1113,9 @@ mod macos {
                     Some(mut frame) => {
                         frame.width = width;
                         frame.height = height;
+                        // `recovery` is only ever a P-sized refresh; an IDR is
+                        // self-contained and already `key: true` on the wire.
+                        frame.recovery = requested_refresh && !frame.keyframe;
                         encoded = Some(frame);
                     }
                     None => {}
@@ -927,9 +1163,51 @@ mod macos {
         }
     }
 
-    fn force_keyframe_properties() -> CFRetained<CFDictionary<CFString, CFBoolean>> {
-        let key: &CFString = unsafe { &*kVTEncodeFrameOptionKey_ForceKeyFrame };
-        CFDictionary::from_slices(&[key], &[CFBoolean::new(true)])
+    /// Frame options for one encode. The acknowledged-token set is attached to
+    /// *every* frame (not just the refresh): the SDK documents it as a per-frame
+    /// option and does not promise that VT retains it across frames. Re-sending
+    /// an already-acknowledged token is harmless; forgetting it would turn a
+    /// `ForceLTRRefresh` into a full IDR. An IDR never carries LTR options.
+    fn frame_properties(
+        force_keyframe: bool,
+        force_ltr_refresh: bool,
+        acked: &[u64],
+    ) -> Option<CFRetained<CFDictionary<CFString, CFType>>> {
+        let force_key: &CFString = unsafe { &*kVTEncodeFrameOptionKey_ForceKeyFrame };
+        let force_value = CFBoolean::new(true);
+        if force_keyframe {
+            // CF types deref to CFType.
+            return Some(CFDictionary::from_slices(&[force_key], &[&*force_value]));
+        }
+        let mut keys: Vec<&CFString> = Vec::new();
+        let mut values: Vec<&CFType> = Vec::new();
+        if force_ltr_refresh {
+            if let Some(Symbol(refresh)) = force_ltr_refresh_key() {
+                keys.push(unsafe { &*refresh });
+                values.push(force_value);
+            }
+        }
+        let numbers: Vec<CFRetained<CFNumber>> = acked
+            .iter()
+            .map(|token| CFNumber::new_i64(*token as i64))
+            .collect();
+        let refs: Vec<&CFNumber> = numbers.iter().map(|number| &**number).collect();
+        // The CFArray must outlive the dictionary build below.
+        let acked_entry = match acknowledged_ltr_tokens_key() {
+            Some(Symbol(acked_key)) if !refs.is_empty() => {
+                Some((acked_key, CFArray::from_objects(refs.as_slice())))
+            }
+            _ => None,
+        };
+        if let Some((acked_key, array)) = &acked_entry {
+            keys.push(unsafe { &**acked_key });
+            let value: &CFType = array;
+            values.push(value);
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        Some(CFDictionary::from_slices(keys.as_slice(), values.as_slice()))
     }
 
     fn copy_to_pixel_buffer(
@@ -1056,6 +1334,7 @@ mod macos {
             )));
         }
         let keyframe = unsafe { is_keyframe(sample) };
+        let ltr_token = unsafe { ltr_token(sample) };
         let (vps, sps, pps) = if keyframe {
             unsafe { parameter_sets(&format, codec)? }
         } else {
@@ -1070,7 +1349,35 @@ mod macos {
             sps,
             pps,
             sample: bytes,
+            ltr_token,
+            recovery: false,
         }))
+    }
+
+    /// `kVTSampleAttachmentKey_RequireLTRAcknowledgementToken` of the first
+    /// sample attachment: a CFNumber that the receiver returns as an
+    /// acknowledgement. `None` when the OS lacks the symbol, the frame is not
+    /// an LTR, or the attachment is not a number.
+    unsafe fn ltr_token(sample: &CMSampleBuffer) -> Option<u64> {
+        let Symbol(key) = require_ltr_acknowledgement_token_key()?;
+        let attachments = unsafe { sample.sample_attachments_array(false) }?;
+        let array = CFRetained::as_ptr(&attachments).as_ptr() as CFTypeRef;
+        if array.is_null() || unsafe { CFArrayGetCount(array) } <= 0 {
+            return None;
+        }
+        let dict = unsafe { CFArrayGetValueAtIndex(array, 0) };
+        if dict.is_null() {
+            return None;
+        }
+        let value = unsafe { CFDictionaryGetValue(dict, key as CFTypeRef) };
+        if value.is_null() {
+            return None;
+        }
+        let mut token = 0i64;
+        let ok = unsafe {
+            CFNumberGetValue(value, K_CF_NUMBER_SINT64, (&mut token as *mut i64).cast())
+        };
+        (ok != 0 && token >= 0).then_some(token as u64)
     }
 
     unsafe fn is_keyframe(sample: &CMSampleBuffer) -> bool {
@@ -1225,6 +1532,62 @@ mod macos {
         drop(encoder);
         Ok(())
     }
+
+    /// True when the encoder chosen for `codec` under the low-latency
+    /// specification lists `EnableLTR` in its supported properties. Uses the
+    /// same encoder specification as `Encoder::new` so the answer matches the
+    /// session that will actually be created.
+    pub(super) fn probe_ltr(codec: super::VideoCodec) -> bool {
+        let (Some(Symbol(enable_ltr)), Some(Symbol(low_latency))) =
+            (enable_ltr_key(), low_latency_rate_control_key())
+        else {
+            return false;
+        };
+        let codec_type = match codec {
+            super::VideoCodec::H264 => K_CM_VIDEO_CODEC_TYPE_H264,
+            super::VideoCodec::Hevc => K_CM_VIDEO_CODEC_TYPE_HEVC,
+        };
+        let hardware_key: &CFString =
+            unsafe { &*kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder };
+        let low_latency_key: &CFString = unsafe { &*low_latency };
+        let specification = CFDictionary::from_slices(
+            &[hardware_key, low_latency_key],
+            &[CFBoolean::new(true), CFBoolean::new(true)],
+        );
+        let mut encoder_id: CFTypeRef = ptr::null();
+        let mut supported: CFTypeRef = ptr::null();
+        let status = unsafe {
+            VTCopySupportedPropertyDictionaryForEncoder(
+                320,
+                240,
+                codec_type,
+                CFRetained::as_ptr(&specification).as_ptr() as CFTypeRef,
+                &mut encoder_id,
+                &mut supported,
+            )
+        };
+        if status != 0 || supported.is_null() {
+            log::info!(
+                "desktop_ltr_probe_failed codec={} status={status}",
+                codec.stream_codec().as_str()
+            );
+            return false;
+        }
+        let contains = unsafe {
+            CFDictionaryContainsKey(supported, enable_ltr as CFTypeRef) != 0
+        };
+        if !encoder_id.is_null() {
+            unsafe { CFRelease(encoder_id) };
+        }
+        if contains {
+            log::info!(
+                "desktop_ltr_supported codec={}",
+                codec.stream_codec().as_str()
+            );
+        }
+        unsafe { CFRelease(supported) };
+        contains
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -1308,7 +1671,7 @@ mod tests {
         for tick in 0..frames {
             let image = synthetic(width, height, tick * 4);
             let encoded = encoder
-                .encode(&image, tick == 0)
+                .encode(&image, tick == 0, false, &[])
                 .expect("encode frame")
                 .expect("video toolbox returned a frame");
             assert_even(&encoded);
@@ -1350,6 +1713,9 @@ mod tests {
                         Vec::new()
                     },
                     len: encoded.sample.len() as u32,
+                    ltr: None,
+                    recovery: None,
+                    ts: None,
                 },
                 payload: encoded.payload(),
             };
@@ -1394,7 +1760,7 @@ mod tests {
         let mut encoder = H264Encoder::new(width, height, 4_000, 30).expect("create encoder");
         assert_eq!(encoder.dimensions(), (1918, 1080));
         let image = synthetic(width, height, 0);
-        let encoded = encoder.encode(&image, true).unwrap().unwrap();
+        let encoded = encoder.encode(&image, true, false, &[]).unwrap().unwrap();
         assert_eq!((encoded.width, encoded.height), (1918, 1080));
         assert!(encoded.keyframe);
     }
@@ -1411,7 +1777,7 @@ mod tests {
         let mut saw_delta = false;
         for tick in 0..20u32 {
             let encoded = encoder
-                .encode(&synthetic(640, 360, tick), false)
+                .encode(&synthetic(640, 360, tick), false, false, &[])
                 .unwrap()
                 .unwrap();
             if !encoded.keyframe {
@@ -1420,7 +1786,7 @@ mod tests {
         }
         assert!(saw_delta, "expected at least one delta frame");
         let forced = encoder
-            .encode(&synthetic(640, 360, 99), true)
+            .encode(&synthetic(640, 360, 99), true, false, &[])
             .unwrap()
             .unwrap();
         assert!(forced.keyframe, "forced keyframe must be an IDR");
@@ -1441,7 +1807,7 @@ mod tests {
             H264Encoder::new_with_codec(VideoCodec::Hevc, width, height, 2_000, 30)
                 .expect("create HEVC encoder");
         let encoded = encoder
-            .encode(&synthetic(width, height, 0), true)
+            .encode(&synthetic(width, height, 0), true, false, &[])
             .expect("encode HEVC keyframe")
             .expect("HEVC encoder returned a frame");
         assert_eq!(encoded.codec, VideoCodec::Hevc);
@@ -1464,6 +1830,9 @@ mod tests {
                     encoded.pps.len() as u32,
                 ],
                 len: encoded.sample.len() as u32,
+                ltr: None,
+                recovery: None,
+                ts: None,
             },
             payload: encoded.payload(),
         };
@@ -1477,7 +1846,7 @@ mod tests {
 
         // A follow-up frame must still encode after the IDR.
         let delta = encoder
-            .encode(&synthetic(width, height, 7), false)
+            .encode(&synthetic(width, height, 7), false, false, &[])
             .expect("encode HEVC delta")
             .expect("HEVC delta produced");
         assert!(!delta.sample.is_empty());
@@ -1499,7 +1868,7 @@ mod tests {
         let mut encoder = H264Encoder::new(width, height, 1_000, 30).expect("create encoder");
         let pixel_buffer = fill_pixel_buffer(width, height);
         let encoded = encoder
-            .encode_pixel_buffer(pixel_buffer.0, true)
+            .encode_pixel_buffer(pixel_buffer.0, true, false, &[])
             .expect("encode CVPixelBuffer")
             .expect("frame produced");
         assert!(encoded.keyframe);
@@ -1569,11 +1938,214 @@ mod tests {
         let mut encoder = H264Encoder::new(640, 360, 4_000, 30).expect("create encoder");
         encoder.set_bitrate(2_000).expect("live bitrate update");
         let encoded = encoder
-            .encode(&synthetic(640, 360, 1), true)
+            .encode(&synthetic(640, 360, 1), true, false, &[])
             .unwrap()
             .unwrap();
         assert!(encoded.keyframe);
         assert!(!encoded.sample.is_empty());
+    }
+
+    // -- Long-term reference (LTR) -------------------------------------------------
+
+    /// Frames with enough change that the encoder does not emit a trivially
+    /// small P frame: a moving block plus a varying gradient.
+    fn ltr_synthetic(width: u32, height: u32, tick: u32) -> RgbaImage {
+        RgbaImage::from_fn(width, height, |x, y| {
+            let moving = if (x + tick * 9) % 320 < 160 && (y + tick * 5) % 180 < 90 {
+                255u8
+            } else {
+                0u8
+            };
+            Rgba([
+                moving,
+                ((y * 3 / 2 + tick * 5) & 0xff) as u8,
+                ((x + tick) & 0xff) as u8,
+                255,
+            ])
+        })
+    }
+
+    /// Desktop-like content: a fixed detailed background (text/icons stand-in)
+    /// with one small moving window, so an IDR is expensive while a reference
+    /// frame a few ticks old still predicts almost the whole picture.
+    fn desktop_like(width: u32, height: u32, tick: u32) -> RgbaImage {
+        let (box_x, box_y) = ((tick * 12) % (width - 96), (tick * 7) % (height - 96));
+        RgbaImage::from_fn(width, height, |x, y| {
+            if x >= box_x && x < box_x + 96 && y >= box_y && y < box_y + 96 {
+                return Rgba([240, 40, 40, 255]);
+            }
+            let h = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77);
+            let h = (h ^ (h >> 13)).wrapping_mul(0xC2B2_AE35);
+            let v = (h >> 24) as u8;
+            Rgba([v, v.wrapping_add((x / 8) as u8), v ^ (y as u8), 255])
+        })
+    }
+
+    /// Plan §4: with LTR enabled the encoder returns a token; acknowledging it
+    /// on frame k and forcing `ForceLTRRefresh` on frame k+5 (with the cumulative
+    /// set attached to every frame) yields a non-IDR frame clearly smaller than
+    /// an IDR. This is the multi-frame probe RV-006 asked for.
+    #[test]
+    fn ltr_refresh_after_acknowledgement_is_a_small_non_idr_frame() {
+        let _guard = lock_test_encoder();
+        if !available() {
+            eprintln!("skipping: VideoToolbox unavailable on this host");
+            return;
+        }
+        if !ltr_supported(VideoCodec::H264) {
+            eprintln!("skipping: this host's H.264 encoder does not list EnableLTR");
+            return;
+        }
+        let (width, height) = (1280, 720);
+        let mut encoder = H264Encoder::new(width, height, 4_000, 30).expect("create encoder");
+        assert!(
+            encoder.ltr_enabled(),
+            "the session must have EnableLTR when ltr_supported is true"
+        );
+        // IDR baseline for the size comparison.
+        let idr = encoder
+            .encode(&desktop_like(width, height, 0), true, false, &[])
+            .expect("encode idr")
+            .expect("idr produced");
+        assert!(idr.keyframe);
+        let idr_bytes = idr.sample.len();
+        eprintln!("ltr probe: idr_bytes={idr_bytes}");
+
+        // Encode frames until the encoder tags one as a long-term reference.
+        let mut acked: Vec<u64> = Vec::new();
+        let mut token_frame = None;
+        let mut k = 0u32;
+        while token_frame.is_none() && k < 60 {
+            let frame = encoder
+                .encode(&desktop_like(width, height, k + 1), false, false, &acked)
+                .expect("encode delta")
+                .expect("delta produced");
+            assert!(!frame.keyframe, "only the first frame is an IDR");
+            if let Some(token) = frame.ltr_token {
+                token_frame = Some((k, token, frame.sample.len()));
+                acked.push(token);
+            }
+            k += 1;
+        }
+        let Some((token_at, token, token_bytes)) = token_frame else {
+            panic!("encoder never issued an LTR token in 60 frames although EnableLTR is listed");
+        };
+        eprintln!("ltr probe: token_frame={token_at} token_bytes={token_bytes}");
+        // Keep encoding with the cumulative set attached to every frame; five
+        // frames after the token, force a refresh.
+        let mut refresh_frame = None;
+        for step in 1..=6u32 {
+            let force = step >= 5;
+            let frame = encoder
+                .encode(
+                    &desktop_like(width, height, token_at + step + 2),
+                    false,
+                    force,
+                    &acked,
+                )
+                .expect("encode refresh")
+                .expect("refresh produced");
+            if force && refresh_frame.is_none() {
+                refresh_frame = Some(frame);
+            }
+        }
+        let refresh = refresh_frame.expect("a refresh frame was produced");
+        assert!(
+            !refresh.keyframe,
+            "ForceLTRRefresh after an acknowledged token must be a P-sized frame, not an IDR"
+        );
+        assert!(refresh.recovery, "the host marks the frame as recovery");
+        assert!(
+            refresh.sps.is_empty() && refresh.pps.is_empty(),
+            "a recovery frame carries no parameter sets"
+        );
+        let refresh_bytes = refresh.sample.len();
+        eprintln!("ltr probe: refresh_bytes={refresh_bytes} (idr={idr_bytes})");
+        assert!(
+            refresh_bytes * 2 < idr_bytes,
+            "recovery frame must be clearly smaller than an IDR: refresh={refresh_bytes} idr={idr_bytes}"
+        );
+        // The refresh itself may be tagged as a new LTR; that is fine either way.
+    }
+
+    /// Plan §4: with LTR disabled the encoder never issues a token. The
+    /// `SE_DESKTOP_LTR=0` switch is read once per process, so in-test the
+    /// disabled path is reached through `ltr_supported` (env or encoder). The
+    /// session flag must follow it exactly, and an unsupported session must
+    /// ignore `force_ltr_refresh` and never attach a token.
+    #[test]
+    fn ltr_disabled_session_emits_no_tokens() {
+        let _guard = lock_test_encoder();
+        if !available() {
+            eprintln!("skipping: VideoToolbox unavailable on this host");
+            return;
+        }
+        let supported = ltr_supported(VideoCodec::H264);
+        let mut encoder = H264Encoder::new(640, 360, 2_000, 30).expect("create encoder");
+        assert_eq!(
+            encoder.ltr_enabled(),
+            supported,
+            "EnableLTR on the session must follow ltr_supported exactly"
+        );
+        if supported {
+            eprintln!("skipping: LTR is supported on this host (SE_DESKTOP_LTR unset); disabled path covered by ltr_supported");
+            return;
+        }
+        let mut acked = Vec::new();
+        for tick in 0..20u32 {
+            let frame = encoder
+                .encode(&ltr_synthetic(640, 360, tick), tick == 0, tick == 10, &acked)
+                .expect("encode")
+                .expect("frame produced");
+            assert!(frame.ltr_token.is_none(), "no token without EnableLTR");
+            assert!(!frame.recovery, "no recovery flag without EnableLTR");
+        }
+    }
+
+    /// Plan §4 / RV-011: on a low-latency session (no DataRateLimits) lowering
+    /// AverageBitRate alone must actually shrink the output.
+    #[test]
+    fn low_latency_bitrate_drop_reduces_average_frame_size() {
+        let _guard = lock_test_encoder();
+        if !available() {
+            eprintln!("skipping: VideoToolbox unavailable on this host");
+            return;
+        }
+        let (width, height) = (1280, 720);
+        let mut encoder = H264Encoder::new(width, height, 8_000, 30).expect("create encoder");
+        let measure = |encoder: &mut H264Encoder, tick_base: u32, frames: u32| -> usize {
+            let mut total = 0usize;
+            for step in 0..frames {
+                // The low-latency rate controller may skip a frame (None):
+                // that contributes zero bytes, which is what the budget means.
+                let Some(frame) = encoder
+                    .encode(&ltr_synthetic(width, height, tick_base + step), false, false, &[])
+                    .expect("encode")
+                else {
+                    continue;
+                };
+                // Count deltas only: the first IDR would dominate the average.
+                if step > 0 || !frame.keyframe {
+                    total += frame.sample.len();
+                }
+            }
+            total
+        };
+        // Prime with an IDR, then measure at the high rate.
+        encoder
+            .encode(&ltr_synthetic(width, height, 0), true, false, &[])
+            .expect("idr")
+            .expect("idr produced");
+        let high = measure(&mut encoder, 1, 40);
+        encoder.set_bitrate(1_000).expect("live bitrate update");
+        // Let the rate controller settle at the new target before measuring.
+        let _ = measure(&mut encoder, 200, 15);
+        let low = measure(&mut encoder, 300, 40);
+        eprintln!("low_latency_bitrate_drop: high_bytes={high} low_bytes={low}");
+        assert!(
+            low * 10 < high * 7,
+            "a 8x bitrate drop must shrink the output: high={high} low={low}"
+        );
     }
 }
 

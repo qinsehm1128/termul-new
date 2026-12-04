@@ -377,6 +377,17 @@ async fn info_advertises_codecs_array() {
         codecs.iter().any(|codec| codec == "h264"),
         screen::available_codecs().contains(&"h264")
     );
+    // `streamFeatures` tells a new phone it may declare `start.features` on
+    // the very first start; `ltr` only when an encoder lists EnableLTR.
+    let features = body["streamFeatures"]
+        .as_array()
+        .expect("streamFeatures must be an array");
+    assert!(features.iter().any(|feature| feature == "delayAbr"));
+    assert_eq!(
+        features.iter().any(|feature| feature == "ltr"),
+        screen::ltr_supported(screen::VideoCodec::H264)
+            || screen::ltr_supported(screen::VideoCodec::Hevc)
+    );
     // Seams are additive: one entry per advertised display, same identities.
     let displays = body["displays"]
         .as_array()
@@ -447,6 +458,8 @@ async fn stream_start_negotiates_the_frozen_meta() {
     assert_eq!(meta["display"], display);
     // Test capture uses the `xcap`-shaped RGBA path, so the OS cursor is drawn.
     assert_eq!(meta["cursorHidden"], false);
+    // An old client declares no features, so none are negotiated.
+    assert_eq!(meta["features"], json!([]));
 
     // 2. h264 requested while the host cannot create a session: honest fallback.
     let previous = screen::force_availability_for_tests(Some(false));
@@ -475,7 +488,8 @@ async fn stream_start_negotiates_the_frozen_meta() {
         socket
             .send(WsMessage::Text(
                 json!({"type":"start","display":display,"fps":30,"maxWidth":320,
-                       "quality":60,"codec":"h264","bitrate":4000})
+                       "quality":60,"codec":"h264","bitrate":4000,
+                       "features":["ltr","delayAbr","futureThing"]})
                 .to_string()
                 .into(),
             ))
@@ -484,6 +498,14 @@ async fn stream_start_negotiates_the_frozen_meta() {
         let meta = next_meta(&mut socket).await;
         assert_eq!(meta["codec"], "h264");
         assert_eq!(meta["fps"], 30);
+        // meta.features = host capabilities intersected with the client's:
+        // unknown client names are dropped, `ltr` only when the encoder has it.
+        let mut expected = Vec::new();
+        if screen::ltr_supported(screen::VideoCodec::H264) {
+            expected.push("ltr");
+        }
+        expected.push("delayAbr");
+        assert_eq!(meta["features"], json!(expected));
         // Fake capture never uses ScreenCaptureKit, so no cursor suppression.
         assert_eq!(meta["cursorHidden"], false);
         let packet = next_binary(&mut socket).await;
@@ -859,6 +881,39 @@ fn display_rebind_flushes_queue_and_preserves_the_control_token() {
 // P2 host upgrades: client stats telemetry
 // ---------------------------------------------------------------------------
 
+/// `recover` carries camelCase `fromSeq`, is view-only, and the new optional
+/// `start`/`stats` fields default when absent (old clients) and parse when sent.
+#[test]
+fn ltr_and_delay_fields_parse_and_default() {
+    let msg = serde_json::from_str::<ClientMessage>(r#"{"type":"recover","fromSeq":17}"#)
+        .expect("recover parses");
+    assert!(matches!(msg, ClientMessage::Recover { from_seq: 17 }));
+    assert!(!msg.input());
+    assert!(serde_json::from_str::<ClientMessage>(r#"{"type":"recover","from_seq":17}"#).is_err());
+
+    let old = serde_json::from_str::<ClientMessage>(r#"{"type":"start","display":"1"}"#)
+        .expect("legacy start parses");
+    assert!(matches!(old, ClientMessage::Start { ref features, .. } if features.is_empty()));
+    let new = serde_json::from_str::<ClientMessage>(
+        r#"{"type":"start","display":"1","features":["ltr","delayAbr"]}"#,
+    )
+    .expect("start with features parses");
+    assert!(matches!(new, ClientMessage::Start { ref features, .. } if features == &["ltr", "delayAbr"]));
+
+    let stats = serde_json::from_str::<ClientMessage>(
+        r#"{"type":"stats","ackedSeq":1,"lostFrames":0,"receivedFrames":1,"jitterMs":1,"rttMs":1,"ltrAcks":[5,6],"queueMs":30,"trendMs":-2}"#,
+    )
+    .expect("extended stats parse");
+    match stats {
+        ClientMessage::Stats { ltr_acks, queue_ms, trend_ms, .. } => {
+            assert_eq!(ltr_acks, Some(vec![5, 6]));
+            assert_eq!(queue_ms, Some(30));
+            assert_eq!(trend_ms, Some(-2));
+        }
+        other => panic!("expected stats, got {other:?}"),
+    }
+}
+
 /// The shared stats contract is camelCase, complete and view-only.
 #[test]
 fn stats_message_parses_camel_case_and_never_requires_control() {
@@ -873,6 +928,7 @@ fn stats_message_parses_camel_case_and_never_requires_control() {
             received_frames,
             jitter_ms,
             rtt_ms,
+            ..
         } => assert_eq!(
             (*acked_seq, *lost_frames, *received_frames, *jitter_ms, *rtt_ms),
             (42, 3, 97, 12, 80)

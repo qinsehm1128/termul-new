@@ -66,6 +66,44 @@ struct DesktopH264Tests {
         #expect(!packet.isKey)
         #expect(packet.parameterSets.isEmpty)
         #expect(packet.seq == 7)
+        // Old hosts omit the LTR/delay header fields.
+        #expect(packet.ltr == nil && !packet.recovery && packet.ts == nil)
+    }
+
+    /// Plan 3.1: `ltr`, `recovery` and `ts` are optional header fields.
+    @Test func optionalLTRAndTimestampHeaderFieldsParse() throws {
+        let sample = avcc([0x41, 0x9a])
+        var json = header(key: false, ps: [], len: sample.count, seq: 7)
+        json["ltr"] = 42
+        json["recovery"] = true
+        json["ts"] = 1234
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let framed = Data([UInt8(data.count >> 24), UInt8(data.count >> 16), UInt8(data.count >> 8), UInt8(data.count)])
+            + data + sample
+        let packet = try DesktopH264Packet.decode(framed)
+        #expect(packet.ltr == 42)
+        #expect(packet.recovery)
+        #expect(packet.ts == 1234)
+        #expect(DesktopH264Packet.publishTimestamp(of: framed) == 1234)
+        // The peek must reject nothing that decode rejects and return nil for
+        // frames without `ts` (JPEG, old hosts) rather than throwing.
+        let plain = wire(header(key: false, ps: [], len: sample.count, seq: 7), parameterSets: [], sample: sample)
+        #expect(DesktopH264Packet.publishTimestamp(of: plain) == nil)
+        #expect(DesktopH264Packet.publishTimestamp(of: Data()) == nil)
+        #expect(DesktopH264Packet.publishTimestamp(of: Data([0, 0, 0, 0])) == nil)
+    }
+
+    /// A recovery frame is a non-IDR (`key` false, no parameter sets) flagged
+    /// `recovery: true`; it must still parse with an empty `ps` list.
+    @Test func recoveryFrameIsANonKeyframeWithoutParameterSets() throws {
+        let sample = avcc([0x41, 0x9a])
+        var json = header(key: false, ps: [], len: sample.count, seq: 20)
+        json["recovery"] = true
+        let data = try JSONSerialization.data(withJSONObject: json)
+        let framed = Data([UInt8(data.count >> 24), UInt8(data.count >> 16), UInt8(data.count >> 8), UInt8(data.count)])
+            + data + sample
+        let packet = try DesktopH264Packet.decode(framed)
+        #expect(!packet.isKey && packet.recovery && packet.ltr == nil)
     }
 
     @Test func rejectsLengthMismatch() {

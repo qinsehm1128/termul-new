@@ -255,6 +255,12 @@ pub enum H264FrameType {
 /// H.264: `ps` is `[spsLen, ppsLen]` on keyframes and empty on deltas.
 /// HEVC: `ps` is `[vpsLen, spsLen, ppsLen]` on keyframes and empty on deltas.
 /// `len` is always the AVCC (4-byte NAL length) sample length.
+///
+/// LTR extension (negotiated through `meta.features`): `ltr` carries the
+/// long-term-reference acknowledgement token of this frame, `recovery` marks
+/// an LTR refresh frame (never an IDR), and `ts` is the host publish time in
+/// milliseconds since stream start. All three are omitted from the wire when
+/// absent, so a client that never negotiated them sees the frozen P1 header.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct H264Header {
@@ -266,6 +272,16 @@ pub struct H264Header {
     pub key: bool,
     pub ps: Vec<u32>,
     pub len: u32,
+    /// LTR acknowledgement token (present only on frames the encoder marked as
+    /// long-term references).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ltr: Option<u64>,
+    /// True for an LTR refresh frame: a P-sized repair frame, never an IDR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<bool>,
+    /// Host publish timestamp, milliseconds since the stream started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<u64>,
 }
 
 /// One parameter-set video packet. H.264 keyframes carry raw SPS+PPS; HEVC
@@ -690,6 +706,9 @@ mod tests {
                 key,
                 ps,
                 len: sample.len() as u32,
+                ltr: None,
+                recovery: None,
+                ts: None,
             },
             payload,
         }
@@ -738,6 +757,51 @@ mod tests {
         assert_eq!(header["ps"], serde_json::json!([4, 4]));
         // AVCC sample = 4-byte NAL length + 5-byte IDR NAL.
         assert_eq!(header["len"], 9);
+    }
+
+    /// LTR extension: `ltr`/`recovery`/`ts` round-trip when set and are absent
+    /// from the wire when `None`, so the frozen P1 header bytes are unchanged.
+    #[test]
+    fn h264_ltr_fields_roundtrip_and_are_omitted_when_absent() {
+        let frozen = encode_h264_frame(&h264_frame(false)).unwrap();
+        let frozen_header = header_json(&frozen);
+        assert!(frozen_header.get("ltr").is_none());
+        assert!(frozen_header.get("recovery").is_none());
+        assert!(frozen_header.get("ts").is_none());
+
+        let mut refresh = h264_frame(false);
+        refresh.header.ltr = Some(0x0102_0304_0506_0708);
+        refresh.header.recovery = Some(true);
+        refresh.header.ts = Some(12_345);
+        let packet = encode_h264_frame(&refresh).unwrap();
+        assert_eq!(decode_h264_frame(&packet).unwrap(), refresh);
+        let header = header_json(&packet);
+        assert_eq!(header["ltr"], 0x0102_0304_0506_0708u64);
+        assert_eq!(header["recovery"], true);
+        assert_eq!(header["ts"], 12_345);
+        // The explicit wire shape: camel-free, short keys, no extra fields.
+        let mut keys = header.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["display", "h", "key", "len", "ltr", "ps", "recovery", "seq", "ts", "type", "w"]
+        );
+
+        // A header carrying only `ts` (delay ABR without LTR) still parses.
+        let mut ts_only = h264_frame(true);
+        ts_only.header.ts = Some(1);
+        assert_eq!(decode_h264_frame(&encode_h264_frame(&ts_only).unwrap()).unwrap(), ts_only);
+        // `deny_unknown_fields` still holds with the extension present.
+        let json = br#"{"type":"h264","display":"1","seq":1,"w":2,"h":2,"key":false,"ps":[],"len":5,"ltr":7,"recovery":true,"ts":9,"extra":1}"#;
+        let mut packet = (json.len() as u32).to_be_bytes().to_vec();
+        packet.extend_from_slice(json);
+        packet.extend_from_slice(&avcc(&[&[0x41, 0x01, 0x02, 0x03, 0x04]]));
+        assert!(decode_h264_frame(&packet).is_err());
+    }
+
+    fn header_json(packet: &[u8]) -> serde_json::Value {
+        let header_len = u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize;
+        serde_json::from_slice(&packet[4..4 + header_len]).unwrap()
     }
 
     #[test]
@@ -867,6 +931,9 @@ mod tests {
                 key,
                 ps,
                 len: sample.len() as u32,
+                ltr: None,
+                recovery: None,
+                ts: None,
             },
             payload,
         }

@@ -23,6 +23,13 @@ nonisolated struct DesktopH264Packet: Sendable {
     /// by the NAL. (AVCC layout for H.264, the same 4-byte-prefix layout HEVC
     /// decoders consume with `nalUnitHeaderLength: 4`.)
     let sample: Data
+    /// Long-term-reference acknowledgement token carried by a frame that
+    /// requires one; absent on old hosts and on frames that need no ack.
+    let ltr: UInt64?
+    /// True for an LTR refresh frame (a non-IDR that re-anchors the stream).
+    let recovery: Bool
+    /// Host publish time in ms since this stream started; absent on old hosts.
+    let ts: UInt64?
 
     private nonisolated struct Header: Decodable {
         let type: String
@@ -33,6 +40,9 @@ nonisolated struct DesktopH264Packet: Sendable {
         let key: Bool
         let ps: [Int]
         let len: Int
+        let ltr: UInt64?
+        let recovery: Bool?
+        let ts: UInt64?
     }
 
     static func decode(_ data: Data) throws -> DesktopH264Packet {
@@ -101,7 +111,23 @@ nonisolated struct DesktopH264Packet: Sendable {
         return DesktopH264Packet(display: header.display, seq: header.seq,
                                  width: header.w, height: header.h,
                                  isKey: header.key, codec: codec, parameterSets: parameterSets,
-                                 sample: sample)
+                                 sample: sample, ltr: header.ltr, recovery: header.recovery ?? false,
+                                 ts: header.ts)
+    }
+
+    /// Host publish timestamp (`ts`) of a video packet, read from its JSON
+    /// header alone. Used at transport receive to sample queueing delay before
+    /// the frame worker's coalescing queue can drop the frame; JPEG packets and
+    /// old hosts carry no `ts` and return nil. Never validates or copies the
+    /// sample payload.
+    static func publishTimestamp(of data: Data) -> UInt64? {
+        guard data.count >= 4, data.count <= DesktopPacket.maxPacketBytes else { return nil }
+        let headerLength = [UInt8](data.prefix(4)).reduce(0) { ($0 << 8) | Int($1) }
+        guard headerLength > 0, headerLength <= DesktopPacket.maxHeaderBytes,
+              headerLength <= data.count - 4 else { return nil }
+        let headerData = Data(data.dropFirst(4).prefix(headerLength))
+        guard let header = try? JSONDecoder().decode(Header.self, from: headerData) else { return nil }
+        return header.ts
     }
 
     /// VideoToolbox consumes AVCC input: each NAL must be fully inside `len`.
