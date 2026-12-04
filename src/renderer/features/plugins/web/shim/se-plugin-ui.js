@@ -318,7 +318,10 @@
             closeFloating: (params = {}) => request('window.closeFloating', params),
             focusMain: (params = {}) => request('window.focusMain', params),
             setIgnoreCursorEvents: (ignore) =>
-              request('window.setIgnoreCursorEvents', { ignore: Boolean(ignore) })
+              request('window.setIgnoreCursorEvents', { ignore: Boolean(ignore) }),
+            startDragging: () => request('window.startDragging', {}),
+            getPosition: () => request('window.getPosition', {}),
+            setPosition: (params = {}) => request('window.setPosition', params)
           })
         }
       : {})

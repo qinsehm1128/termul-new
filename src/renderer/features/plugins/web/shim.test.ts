@@ -27,6 +27,9 @@ interface ShimApi {
     closeFloating(params?: object): Promise<unknown>
     focusMain(params?: object): Promise<unknown>
     setIgnoreCursorEvents(ignore: unknown): Promise<unknown>
+    startDragging(): Promise<unknown>
+    getPosition(): Promise<unknown>
+    setPosition(params?: Record<string, unknown>): Promise<unknown>
   }
 }
 let dom: JSDOM
@@ -278,11 +281,14 @@ describe('classic se-plugin-ui shim in jsdom with fake parent', () => {
     const calls: [string, () => Promise<unknown>][] = [
       [
         'window.openFloating',
-        () => windowApi.openFloating(realm({ entry: 'index.html?view=pet' }))
+        () => windowApi.openFloating(realm({ entry: 'index.html?view=pet', x: 100, y: 120 }))
       ],
       ['window.closeFloating', () => windowApi.closeFloating(realm({ id: 'pet' }))],
       ['window.focusMain', () => windowApi.focusMain(realm({}))],
-      ['window.setIgnoreCursorEvents', () => windowApi.setIgnoreCursorEvents(1)]
+      ['window.setIgnoreCursorEvents', () => windowApi.setIgnoreCursorEvents(1)],
+      ['window.startDragging', () => windowApi.startDragging()],
+      ['window.getPosition', () => windowApi.getPosition()],
+      ['window.setPosition', () => windowApi.setPosition(realm({ x: 320, y: 180 }))]
     ]
     for (const [method, call] of calls) {
       const result = call()
@@ -291,6 +297,9 @@ describe('classic se-plugin-ui shim in jsdom with fake parent', () => {
       expect(request.method).toBe(method)
       if (method === 'window.setIgnoreCursorEvents')
         expect(request.params).toEqual({ ignore: true })
+      if (method === 'window.startDragging' || method === 'window.getPosition')
+        expect(request.params).toEqual({})
+      if (method === 'window.setPosition') expect(request.params).toEqual({ x: 320, y: 180 })
       receive({ type: 'response', requestId: request.requestId, ok: true, result: null })
       await expect(result).resolves.toBeNull()
     }

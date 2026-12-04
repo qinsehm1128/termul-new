@@ -32,7 +32,10 @@ export const WEB_SHIM_API_METHODS = [
   'se.window.openFloating',
   'se.window.closeFloating',
   'se.window.focusMain',
-  'se.window.setIgnoreCursorEvents'
+  'se.window.setIgnoreCursorEvents',
+  'se.window.startDragging',
+  'se.window.getPosition',
+  'se.window.setPosition'
 ] as const
 export const PLUGIN_WEB_JSON_MAX_BYTES = 256 * 1024
 export const PLUGIN_WEB_PAYLOAD_MAX_BYTES = 256 * 1024
@@ -90,7 +93,10 @@ export const WEB_METHODS = [
   'window.openFloating',
   'window.closeFloating',
   'window.focusMain',
-  'window.setIgnoreCursorEvents'
+  'window.setIgnoreCursorEvents',
+  'window.startDragging',
+  'window.getPosition',
+  'window.setPosition'
 ] as const
 export type WebMethod = (typeof WEB_METHODS)[number]
 export type JsonValue =

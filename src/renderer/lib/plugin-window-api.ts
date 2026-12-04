@@ -29,6 +29,8 @@ export interface PluginFloatingWindowRequest {
   entry?: string
   width?: number
   height?: number
+  x?: number
+  y?: number
   transparent?: boolean
   alwaysOnTop?: boolean
   clickThrough?: boolean
@@ -48,6 +50,20 @@ export interface PluginMainWindowFocusRequest {
 export interface PluginSetIgnoreCursorEventsRequest {
   pluginId: string
   ignore: boolean
+}
+
+export interface PluginStartDraggingRequest {
+  pluginId: string
+}
+
+export interface PluginWindowPositionRequest {
+  pluginId: string
+}
+
+export interface PluginSetWindowPositionRequest {
+  pluginId: string
+  x: number
+  y: number
 }
 
 export interface PluginFocusMainEvent {
@@ -97,6 +113,24 @@ export function setPluginWindowIgnoreCursorEvents(
   request: PluginSetIgnoreCursorEventsRequest
 ): Promise<PluginFloatingWindowResult> {
   return invokeWindowCommand('plugin_window_set_ignore_cursor_events', request)
+}
+
+export function startDraggingPluginFloatingWindow(
+  request: PluginStartDraggingRequest
+): Promise<PluginFloatingWindowResult> {
+  return invokeWindowCommand('plugin_window_start_dragging', request)
+}
+
+export function getPluginFloatingWindowPosition(
+  request: PluginWindowPositionRequest
+): Promise<PluginFloatingWindowResult> {
+  return invokeWindowCommand('plugin_window_get_position', request)
+}
+
+export function setPluginFloatingWindowPosition(
+  request: PluginSetWindowPositionRequest
+): Promise<PluginFloatingWindowResult> {
+  return invokeWindowCommand('plugin_window_set_position', request)
 }
 
 function isFocusMainEvent(value: unknown): value is PluginFocusMainEvent {

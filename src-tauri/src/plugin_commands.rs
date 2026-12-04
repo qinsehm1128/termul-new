@@ -386,6 +386,94 @@ fn floating_route_url(request: &FloatingWindowOpen) -> String {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LogicalWorkArea {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+fn clamp_position_in_work_area(
+    x: f64,
+    y: f64,
+    win_width: f64,
+    win_height: f64,
+    area: LogicalWorkArea,
+) -> (f64, f64) {
+    let max_x = area.x + (area.width - win_width).max(0.0);
+    let max_y = area.y + (area.height - win_height).max(0.0);
+    (x.clamp(area.x, max_x), y.clamp(area.y, max_y))
+}
+
+fn resolve_floating_position(
+    requested: Option<(f64, f64)>,
+    win_width: f64,
+    win_height: f64,
+    areas: &[LogicalWorkArea],
+) -> Option<(f64, f64)> {
+    let primary = *areas.first()?;
+    match requested {
+        Some((req_x, req_y)) if req_x.is_finite() && req_y.is_finite() => {
+            let center_x = req_x + win_width / 2.0;
+            let center_y = req_y + win_height / 2.0;
+            let target = areas
+                .iter()
+                .copied()
+                .find(|area| {
+                    center_x >= area.x
+                        && center_x <= area.x + area.width
+                        && center_y >= area.y
+                        && center_y <= area.y + area.height
+                })
+                .unwrap_or(primary);
+            Some(clamp_position_in_work_area(
+                req_x, req_y, win_width, win_height, target,
+            ))
+        }
+        _ => {
+            let default_x = primary.x + primary.width - win_width - FLOATING_MARGIN;
+            let default_y = primary.y + primary.height - win_height - FLOATING_MARGIN;
+            Some(clamp_position_in_work_area(
+                default_x, default_y, win_width, win_height, primary,
+            ))
+        }
+    }
+}
+
+fn monitor_work_area(monitor: &tauri::Monitor) -> Option<LogicalWorkArea> {
+    let scale = monitor.scale_factor();
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let area = monitor.work_area();
+    Some(LogicalWorkArea {
+        x: area.position.x as f64 / scale,
+        y: area.position.y as f64 / scale,
+        width: area.size.width as f64 / scale,
+        height: area.size.height as f64 / scale,
+    })
+}
+
+fn collect_monitor_work_areas(app: &tauri::AppHandle) -> Vec<LogicalWorkArea> {
+    let mut areas = Vec::new();
+    if let Ok(Some(primary)) = app.primary_monitor() {
+        if let Some(area) = monitor_work_area(&primary) {
+            areas.push(area);
+        }
+    }
+    if let Ok(monitors) = app.available_monitors() {
+        for monitor in monitors {
+            if let Some(area) = monitor_work_area(&monitor) {
+                if !areas.iter().any(|existing| existing == &area) {
+                    areas.push(area);
+                }
+            }
+        }
+    }
+    areas
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FloatingWindowOpen {
     pub plugin_id: String,
@@ -395,6 +483,8 @@ pub struct FloatingWindowOpen {
     pub entry: String,
     pub width: f64,
     pub height: f64,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
     pub transparent: bool,
     pub always_on_top: bool,
     pub click_through: bool,
@@ -414,6 +504,10 @@ struct FloatingWindowOpenRequest {
     width: Option<f64>,
     #[serde(default)]
     height: Option<f64>,
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
     #[serde(default)]
     transparent: bool,
     #[serde(default)]
@@ -442,6 +536,11 @@ fn parse_floating_open(payload: serde_json::Value) -> Result<FloatingWindowOpen,
         .entry
         .unwrap_or_else(|| FLOATING_DEFAULT_ENTRY.to_string());
     validate_floating_entry(&entry)?;
+    let (x, y) = match (request.x, request.y) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => (Some(x), Some(y)),
+        (None, None) => (None, None),
+        _ => return Err(invalid()),
+    };
     Ok(FloatingWindowOpen {
         plugin_id: request.plugin_id,
         view_id: request.view_id,
@@ -450,6 +549,8 @@ fn parse_floating_open(payload: serde_json::Value) -> Result<FloatingWindowOpen,
         entry,
         width: clamp_floating_size(request.width, FLOATING_DEFAULT_WIDTH),
         height: clamp_floating_size(request.height, FLOATING_DEFAULT_HEIGHT),
+        x,
+        y,
         transparent: request.transparent,
         always_on_top: request.always_on_top,
         click_through: request.click_through,
@@ -482,6 +583,19 @@ pub struct FloatingFocusReply {
 #[serde(rename_all = "camelCase")]
 pub struct FloatingIgnoreCursorReply {
     pub ignored: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatingDragReply {
+    pub dragging: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatingPositionReply {
+    pub x: f64,
+    pub y: f64,
 }
 
 fn plugin_window_trusted(
@@ -650,18 +764,12 @@ pub fn plugin_window_open_floating(
     .skip_taskbar(true)
     .resizable(false)
     .inner_size(request.width, request.height);
-    if let Ok(Some(monitor)) = app.primary_monitor() {
-        let area = monitor.work_area();
-        let scale = monitor.scale_factor();
-        if scale > 0.0 {
-            let x = area.position.x as f64 / scale + area.size.width as f64 / scale
-                - request.width
-                - FLOATING_MARGIN;
-            let y = area.position.y as f64 / scale + area.size.height as f64 / scale
-                - request.height
-                - FLOATING_MARGIN;
-            builder = builder.position(x.max(0.0), y.max(0.0));
-        }
+    let areas = collect_monitor_work_areas(&app);
+    let requested_pos = request.x.zip(request.y);
+    let clamped_pos =
+        resolve_floating_position(requested_pos, request.width, request.height, &areas);
+    if let Some((x, y)) = clamped_pos {
+        builder = builder.position(x, y);
     }
     match builder.build() {
         Ok(window) => {
@@ -693,6 +801,10 @@ pub fn plugin_window_open_floating(
                 request.width,
                 request.height,
             )));
+            if let Some((x, y)) = clamped_pos {
+                let _ = existing
+                    .set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
+            }
             let _ = existing.set_ignore_cursor_events(request.click_through);
             finish_floating_open(floating.inner(), request)
         }
@@ -839,6 +951,178 @@ pub fn plugin_window_set_ignore_cursor_events(
             format!("Unable to update cursor events: {error}"),
             PLUGIN_INVALID_REQUEST,
         ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FloatingWindowOwnerOnlyRequest {
+    plugin_id: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FloatingWindowSetPositionRequest {
+    plugin_id: String,
+    x: f64,
+    y: f64,
+}
+
+fn parse_floating_owner_only(payload: serde_json::Value) -> Result<String, PluginError> {
+    let request: FloatingWindowOwnerOnlyRequest =
+        serde_json::from_value(payload).map_err(|_| floating_invalid())?;
+    if !is_plugin_id(&request.plugin_id) {
+        return Err(floating_invalid());
+    }
+    Ok(request.plugin_id)
+}
+
+fn parse_floating_set_position(
+    payload: serde_json::Value,
+) -> Result<(String, f64, f64), PluginError> {
+    let request: FloatingWindowSetPositionRequest =
+        serde_json::from_value(payload).map_err(|_| floating_invalid())?;
+    if !is_plugin_id(&request.plugin_id) || !request.x.is_finite() || !request.y.is_finite() {
+        return Err(floating_invalid());
+    }
+    Ok((request.plugin_id, request.x, request.y))
+}
+
+fn verify_owned_floating_action(
+    label: &str,
+    floating: &PluginFloatingWindowState,
+    plugin_id: &str,
+) -> Result<(), PluginError> {
+    verify_floating_caller_label(label, floating, plugin_id)?;
+    if !floating.owns(plugin_id) {
+        return Err(PluginError::new(
+            PLUGIN_INVALID_REQUEST,
+            "Plugin window is not owned by this plugin",
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn plugin_window_start_dragging(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    floating: tauri::State<'_, PluginFloatingWindowState>,
+    payload: serde_json::Value,
+) -> IpcResult<FloatingDragReply> {
+    let plugin_id = match parse_floating_owner_only(payload) {
+        Ok(plugin_id) => plugin_id,
+        Err(error) => return IpcResult::error(error.message, error.code),
+    };
+    if let Err(error) = verify_owned_floating_action(window.label(), floating.inner(), &plugin_id) {
+        return IpcResult::error(error.message, error.code);
+    }
+    let Some(target) = app.get_webview_window(FLOATING_LABEL) else {
+        return IpcResult::error("Plugin window is not open", PLUGIN_INVALID_REQUEST);
+    };
+    match target.start_dragging() {
+        Ok(()) => {
+            log::debug!(
+                target: "se_manager::core",
+                "operation=plugin_window_start_dragging plugin_id={plugin_id} result=STARTED"
+            );
+            IpcResult::success(FloatingDragReply { dragging: true })
+        }
+        Err(error) => {
+            log::warn!(
+                target: "se_manager::core",
+                "operation=plugin_window_start_dragging plugin_id={plugin_id} result=FAILED error={error}"
+            );
+            IpcResult::error(
+                format!("Unable to drag plugin window: {error}"),
+                PLUGIN_INVALID_REQUEST,
+            )
+        }
+    }
+}
+
+#[tauri::command]
+pub fn plugin_window_get_position(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    floating: tauri::State<'_, PluginFloatingWindowState>,
+    payload: serde_json::Value,
+) -> IpcResult<FloatingPositionReply> {
+    let plugin_id = match parse_floating_owner_only(payload) {
+        Ok(plugin_id) => plugin_id,
+        Err(error) => return IpcResult::error(error.message, error.code),
+    };
+    if let Err(error) = verify_owned_floating_action(window.label(), floating.inner(), &plugin_id) {
+        return IpcResult::error(error.message, error.code);
+    }
+    let Some(target) = app.get_webview_window(FLOATING_LABEL) else {
+        return IpcResult::error("Plugin window is not open", PLUGIN_INVALID_REQUEST);
+    };
+    let scale = target
+        .scale_factor()
+        .ok()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(1.0);
+    match target.outer_position() {
+        Ok(pos) => IpcResult::success(FloatingPositionReply {
+            x: (pos.x as f64 / scale).round(),
+            y: (pos.y as f64 / scale).round(),
+        }),
+        Err(error) => {
+            log::warn!(
+                target: "se_manager::core",
+                "operation=plugin_window_get_position plugin_id={plugin_id} result=FAILED error={error}"
+            );
+            IpcResult::error(
+                format!("Unable to read plugin window position: {error}"),
+                PLUGIN_INVALID_REQUEST,
+            )
+        }
+    }
+}
+
+#[tauri::command]
+pub fn plugin_window_set_position(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    floating: tauri::State<'_, PluginFloatingWindowState>,
+    payload: serde_json::Value,
+) -> IpcResult<FloatingPositionReply> {
+    let (plugin_id, req_x, req_y) = match parse_floating_set_position(payload) {
+        Ok(parsed) => parsed,
+        Err(error) => return IpcResult::error(error.message, error.code),
+    };
+    if let Err(error) = verify_owned_floating_action(window.label(), floating.inner(), &plugin_id) {
+        return IpcResult::error(error.message, error.code);
+    }
+    let Some(target) = app.get_webview_window(FLOATING_LABEL) else {
+        return IpcResult::error("Plugin window is not open", PLUGIN_INVALID_REQUEST);
+    };
+    let scale = target
+        .scale_factor()
+        .ok()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(1.0);
+    let (win_w, win_h) = target
+        .outer_size()
+        .ok()
+        .map(|size| (size.width as f64 / scale, size.height as f64 / scale))
+        .unwrap_or((FLOATING_DEFAULT_WIDTH, FLOATING_DEFAULT_HEIGHT));
+    let areas = collect_monitor_work_areas(&app);
+    let (x, y) = resolve_floating_position(Some((req_x, req_y)), win_w, win_h, &areas)
+        .unwrap_or((req_x.max(0.0), req_y.max(0.0)));
+    match target.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y))) {
+        Ok(()) => IpcResult::success(FloatingPositionReply { x, y }),
+        Err(error) => {
+            log::warn!(
+                target: "se_manager::core",
+                "operation=plugin_window_set_position plugin_id={plugin_id} result=FAILED error={error}"
+            );
+            IpcResult::error(
+                format!("Unable to move plugin window: {error}"),
+                PLUGIN_INVALID_REQUEST,
+            )
+        }
     }
 }
 
@@ -1188,6 +1472,125 @@ mod tests {
                 .code
                 .as_deref(),
             Some(PLUGIN_INVALID_REQUEST)
+        );
+    }
+
+    #[test]
+    fn floating_drag_and_position_requests_enforce_strict_payloads_and_ownership() {
+        // Positive request parsing
+        assert_eq!(
+            parse_floating_owner_only(serde_json::json!({"pluginId": "org.qincode.board"}))
+                .unwrap(),
+            "org.qincode.board"
+        );
+        assert_eq!(
+            parse_floating_set_position(serde_json::json!({
+                "pluginId": "org.qincode.board",
+                "x": 120.5,
+                "y": 340.0
+            }))
+            .unwrap(),
+            ("org.qincode.board".to_string(), 120.5, 340.0)
+        );
+
+        // Negative request parsing: invalid pluginId, extra fields, missing or non-finite coords
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"pluginId": "Bad.Upper"}),
+            serde_json::json!({"pluginId": "org.qincode.board", "extra": 1}),
+        ] {
+            assert!(parse_floating_owner_only(bad).is_err());
+        }
+        for bad_pos in [
+            serde_json::json!({"pluginId": "org.qincode.board", "x": 100.0}),
+            serde_json::json!({"pluginId": "org.qincode.board", "y": 100.0}),
+            serde_json::json!({"pluginId": "org.qincode.board", "x": "100", "y": 20.0}),
+            serde_json::json!({"pluginId": "org.qincode.board", "x": 10.0, "y": 20.0, "extra": true}),
+            serde_json::json!({"pluginId": "Bad.Upper", "x": 10.0, "y": 20.0}),
+        ] {
+            assert!(parse_floating_set_position(bad_pos).is_err());
+        }
+
+        // openFloating rejects half-specified coordinates and accepts paired finite coords
+        let mut half_pos = floating_base();
+        half_pos["x"] = serde_json::json!(120.0);
+        assert!(parse_floating_open(half_pos).is_err());
+        let mut full_pos = floating_base();
+        full_pos["x"] = serde_json::json!(120.0);
+        full_pos["y"] = serde_json::json!(80.0);
+        let parsed = parse_floating_open(full_pos).unwrap();
+        assert_eq!((parsed.x, parsed.y), (Some(120.0), Some(80.0)));
+
+        // Ownership & caller boundary for start_dragging / get_position / set_position
+        let state = PluginFloatingWindowState::default();
+        assert!(verify_owned_floating_action(FLOATING_LABEL, &state, "org.qincode.board").is_err());
+        assert!(verify_owned_floating_action("main", &state, "org.qincode.board").is_err());
+
+        state.set(FloatingWindowOwner {
+            plugin_id: "org.qincode.board".to_string(),
+            view_id: "qin-board".to_string(),
+            generation: "22222222-2222-4222-8222-222222222222".to_string(),
+            id: "commander-pet".to_string(),
+        });
+
+        // Positive: owning plugin from floating window or main
+        assert!(verify_owned_floating_action(FLOATING_LABEL, &state, "org.qincode.board").is_ok());
+        assert!(verify_owned_floating_action("main", &state, "org.qincode.board").is_ok());
+        // Negative: different plugin even from main or floating, or any third window
+        assert!(verify_owned_floating_action("main", &state, "org.other.plugin").is_err());
+        assert!(verify_owned_floating_action(FLOATING_LABEL, &state, "org.other.plugin").is_err());
+        for third_window in ["secondary", "", "plugin-floating-2"] {
+            assert!(
+                verify_owned_floating_action(third_window, &state, "org.qincode.board").is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn floating_position_is_clamped_safely_within_visible_monitor_work_areas() {
+        let primary = LogicalWorkArea {
+            x: 0.0,
+            y: 25.0,
+            width: 1440.0,
+            height: 875.0,
+        };
+        let secondary = LogicalWorkArea {
+            x: 1440.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let areas = [primary, secondary];
+
+        // Default position sits at primary bottom-right with margin
+        assert_eq!(
+            resolve_floating_position(None, 240.0, 220.0, &areas),
+            Some((1176.0, 656.0))
+        );
+        // Valid in-bounds position on secondary monitor is preserved
+        assert_eq!(
+            resolve_floating_position(Some((1600.0, 200.0)), 240.0, 220.0, &areas),
+            Some((1600.0, 200.0))
+        );
+        // Negative / off-screen / under-menubar coordinates clamp onto primary visible work area
+        assert_eq!(
+            resolve_floating_position(Some((-500.0, -300.0)), 240.0, 220.0, &areas),
+            Some((0.0, 25.0))
+        );
+        // Far off-screen coordinates (e.g., unplugged monitor) clamp back onto primary work area
+        assert_eq!(
+            resolve_floating_position(Some((9999.0, 9999.0)), 240.0, 220.0, &[primary]),
+            Some((1200.0, 680.0))
+        );
+        // Non-finite inputs fall back safely to default bottom-right
+        assert_eq!(
+            resolve_floating_position(Some((f64::NAN, 100.0)), 240.0, 220.0, &[primary]),
+            Some((1176.0, 656.0))
+        );
+        // Empty monitor list yields None safely without panic
+        assert_eq!(
+            resolve_floating_position(Some((10.0, 10.0)), 240.0, 220.0, &[]),
+            None
         );
     }
 }
