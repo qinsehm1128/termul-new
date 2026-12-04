@@ -20,11 +20,6 @@ struct AttachmentPickerModelTests {
         #expect(plain.targetBadge == String(localized: "Current terminal"))
     }
 
-    @Test func theResolverIsTheSingleTargetRule() {
-        #expect(DesktopShotTargetResolver.attachment(terminalID: "t", agentReady: true) == .agentChat(id: "t"))
-        #expect(DesktopShotTargetResolver.attachment(terminalID: "t", agentReady: false) == .terminal(id: "t"))
-    }
-
     @Test func switchingTargetNeverPicksAnUnreadyAgent() {
         let ready = Self.model(agentReady: true)
         ready.sendToTerminal()
@@ -98,11 +93,12 @@ struct AttachmentPickerModelTests {
         #expect(!model.isUploading)
     }
 
-    @Test func aTextFileStagesThroughTheGenericPath() async {
+    @Test(arguments: [false, true])
+    func aTextFileStagesThroughTheGenericPath(agentReady: Bool) async {
         var imageAttempts = 0
         var uploads: [(upload: StagedFileUpload, target: DesktopShotTarget)] = []
         let model = Self.model(
-            agentReady: false,
+            agentReady: agentReady,
             deliver: { _, _ in imageAttempts += 1 },
             deliverFile: { upload, target in uploads.append((upload, target)) }
         )
@@ -115,7 +111,8 @@ struct AttachmentPickerModelTests {
         #expect(uploads.first?.upload.mimeType == "text/plain")
         #expect(uploads.first?.upload.fileName == "notes.txt")
         #expect(uploads.first?.upload.data == bytes)
-        #expect(uploads.first?.target == .terminal(id: "term-1"))
+        let expectedTarget: DesktopShotTarget = agentReady ? .agentChat(id: "term-1") : .terminal(id: "term-1")
+        #expect(uploads.first?.target == expectedTarget)
         #expect(model.errorMessage == nil)
         #expect(model.isClosed)
     }

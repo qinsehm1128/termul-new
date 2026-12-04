@@ -7,10 +7,14 @@ struct PairingSheetView: View {
     let onConnect: (RemoteLink) -> Void
 
     private enum Mode: String, CaseIterable, Identifiable {
-        case scan, paste
+        case scan, paste, manual
         var id: String { rawValue }
         var title: String {
-            self == .scan ? String(localized: "Scan QR code") : String(localized: "Paste link")
+            switch self {
+            case .scan: String(localized: "Scan QR code")
+            case .paste: String(localized: "Paste link")
+            case .manual: String(localized: "Enter manually")
+            }
         }
     }
 
@@ -24,6 +28,7 @@ struct PairingSheetView: View {
     @State private var scannedValue: String?
     @State private var failureCount = 0
     @FocusState private var urlFocused: Bool
+    @FocusState private var hostFocused: Bool
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -36,11 +41,15 @@ struct PairingSheetView: View {
                         selection: Binding(get: { method.rawValue }, set: { method = Mode(rawValue: $0) ?? .scan }),
                         identifier: "pairing.method"
                     )
-                    SeInfoTip(text: String(localized: "Open SeRemote on the Mac, then Remote Access, and scan the code. You confirm the connection on the host. Credentials stay in this phone's keychain; the first connection is read-only and writes are approved one by one."))
+                    SeInfoTip(text: String(localized: "Authorize on the Mac first, then scan. The host reconnects automatically on the same network. Credentials stay in this phone's keychain; the first connection is read-only and writes are approved one by one."))
                 }
                 .padding(.top, 14)
 
-                if method == .scan { scanContent } else { pasteContent }
+                switch method {
+                case .scan: scanContent
+                case .paste: pasteContent
+                case .manual: manualContent
+                }
 
                 if let error = draft.errorMessage {
                     SeErrorBanner(message: error)
@@ -48,10 +57,10 @@ struct PairingSheetView: View {
                         .accessibilityIdentifier("pairing.error")
                 }
 
-                SeSolidButton(title: method == .scan ? String(localized: "Start scanning") : String(localized: "Connect"), icon: method == .scan ? .scan : .arrowRight) {
+                SeSolidButton(title: submitTitle, icon: method == .scan ? .scan : .arrowRight) {
                     method == .scan ? (showScanner = true) : submit()
                 }
-                .disabled(method == .paste && !draft.canSubmit)
+                .disabled(submitDisabled)
                 .accessibilityIdentifier(method == .scan ? "pairing.scan" : "pairing.connect")
                 .padding(.top, 18)
             }
@@ -63,7 +72,10 @@ struct PairingSheetView: View {
         .foregroundStyle(palette.ink)
         .scrollDismissesKeyboard(.interactively)
         .presentationCornerRadius(SeNocturneRadius.sheet)
-        .onChange(of: method) { _, newMode in urlFocused = newMode == .paste }
+        .onChange(of: method) { _, newMode in
+            urlFocused = newMode == .paste
+            hostFocused = newMode == .manual
+        }
         .seHaptic(.error, trigger: failureCount)
         .fullScreenCover(isPresented: $showScanner, onDismiss: acceptScan) {
             ScannerView { raw in
@@ -112,6 +124,91 @@ struct PairingSheetView: View {
         .padding(.top, 14)
     }
 
+    private var submitTitle: String {
+        switch method {
+        case .scan: String(localized: "Start scanning")
+        case .paste, .manual: String(localized: "Connect")
+        }
+    }
+
+    private var submitDisabled: Bool {
+        switch method {
+        case .scan: false
+        case .paste: !draft.canSubmit
+        case .manual: !draft.canSubmitManual
+        }
+    }
+
+    private var manualContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Authorize, scan, then reconnect automatically. Manual entry uses the same secure handshake as the QR code.")
+                .font(SeNocturneType.font(11))
+                .foregroundStyle(palette.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            manualField(label: String(localized: "Host"), placeholder: "studio-m4.local", text: $draft.host, focused: $hostFocused, keyboard: .URL, identifier: "pairing.host")
+            manualField(label: String(localized: "Port"), placeholder: "7422", text: $draft.port, focused: nil, keyboard: .numberPad, identifier: "pairing.port")
+            manualField(label: String(localized: "Pairing key"), placeholder: "trm_••••••••", text: $draft.pairKey, focused: nil, keyboard: .default, identifier: "pairing.key", secure: true)
+        }
+        .padding(.top, 14)
+    }
+
+    private func manualField(
+        label: String,
+        placeholder: String,
+        text: Binding<String>,
+        focused: FocusState<Bool>.Binding?,
+        keyboard: UIKeyboardType,
+        identifier: String,
+        secure: Bool = false
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label.uppercased())
+                .font(SeNocturneType.font(9, mono: true))
+                .tracking(0.8)
+                .foregroundStyle(palette.inkTertiary)
+            field(placeholder: placeholder, text: text, focused: focused, keyboard: keyboard, secure: secure)
+                .accessibilityLabel(Text(label))
+                .accessibilityIdentifier(identifier)
+        }
+    }
+
+    @ViewBuilder
+    private func field(
+        placeholder: String,
+        text: Binding<String>,
+        focused: FocusState<Bool>.Binding?,
+        keyboard: UIKeyboardType,
+        secure: Bool
+    ) -> some View {
+        let base = Group {
+            if secure {
+                SecureField(placeholder, text: text)
+            } else {
+                TextField(placeholder, text: text)
+            }
+        }
+        .font(SeNocturneType.font(12, mono: true))
+        .foregroundStyle(palette.ink)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .keyboardType(keyboard)
+        .privacySensitive(secure)
+        .submitLabel(.go)
+        .onSubmit { submit() }
+        .padding(.horizontal, 12)
+        .frame(height: 46)
+        .background(mode.insetFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(mode.insetStroke, lineWidth: 1)
+        }
+        if let focused {
+            base.focused(focused)
+        } else {
+            base
+        }
+    }
+
     private func acceptScan() {
         guard let raw = scannedValue else { return }
         scannedValue = nil
@@ -121,11 +218,18 @@ struct PairingSheetView: View {
     }
 
     private func submit() {
-        guard let link = draft.parse() else {
+        let link: RemoteLink?
+        switch method {
+        case .scan: return
+        case .paste: link = draft.parse()
+        case .manual: link = draft.parseManual()
+        }
+        guard let link else {
             failureCount += 1
             return
         }
         urlFocused = false
+        hostFocused = false
         onConnect(link)
     }
 }

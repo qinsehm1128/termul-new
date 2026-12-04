@@ -223,8 +223,8 @@ struct TerminalWorkbenchModelTests {
 
     // MARK: - Overlay invariants
 
-    @Test("Presenting the panel and its sheets never resizes the PTY")
-    func panelNeverResizes() async {
+    @Test("Presenting and dismissing workbench sheets never touches the PTY")
+    func sheetsNeverTouchPTY() async {
         let fixture = makeFixture()
         await fixture.model.open(workspaceRequest("t1"))
         fixture.log.clear()
@@ -234,14 +234,15 @@ struct TerminalWorkbenchModelTests {
         #expect(!fixture.model.panelExpanded)
         #expect(fixture.model.sheetAction == .more)
 
-        fixture.model.present(.desktop)
-        #expect(fixture.model.sheetAction == .desktop)
+        fixture.model.dismissSheet()
+        #expect(fixture.model.sheetAction == nil)
 
         fixture.model.present(.agent)
         #expect(fixture.model.sheetAction == .agent)
 
-        #expect(fixture.workspace.resizes.isEmpty)
-        #expect(!fixture.log.events.contains { $0.hasSuffix(".resize") })
+        fixture.model.dismissSheet()
+        #expect(fixture.model.sheetAction == nil)
+        #expect(fixture.log.events.isEmpty)
     }
 
     @Test("Files and attach leave through the shell; the model presents nothing")

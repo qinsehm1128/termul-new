@@ -55,6 +55,10 @@ pub enum DatagramKind {
     PathAck = 0x14,
     /// Desktop frame striped-XOR FEC parity packet.
     DesktopFrameFec = 0x15,
+    /// Desktop Opus audio packet; uses its own header.
+    DesktopAudio = 0x16,
+    /// Desktop cursor position; uses its own fixed layout.
+    DesktopCursor = 0x17,
 }
 
 impl DatagramKind {
@@ -72,6 +76,8 @@ impl DatagramKind {
             0x13 => Self::PathProbe,
             0x14 => Self::PathAck,
             0x15 => Self::DesktopFrameFec,
+            0x16 => Self::DesktopAudio,
+            0x17 => Self::DesktopCursor,
             _ => return None,
         })
     }
@@ -124,6 +130,9 @@ pub enum DatagramError {
     /// `decode_path_probe` / `decode_path_ack`.
     #[error("kind 0x{0:02x} is a path probe/ack, not a chunk datagram")]
     PathNotAChunk(u8),
+    /// The two Desktop media datagrams do not use chunk framing.
+    #[error("kind 0x{0:02x} is a desktop media packet, not a chunk datagram")]
+    MediaNotAChunk(u8),
 }
 
 /// Result alias for datagram operations.
@@ -166,6 +175,9 @@ pub fn chunk_payload(
     payload: &[u8],
     max_datagram_size: usize,
 ) -> DatagramResult<Vec<Bytes>> {
+    if matches!(kind, DatagramKind::DesktopAudio | DatagramKind::DesktopCursor) {
+        return Err(DatagramError::MediaNotAChunk(kind.code()));
+    }
     if max_datagram_size < DATAGRAM_HEADER_LEN + 1 {
         return Err(DatagramError::HeaderTooLarge(max_datagram_size));
     }
@@ -212,6 +224,9 @@ pub fn decode_datagram(bytes: &[u8]) -> DatagramResult<DatagramRef<'_>> {
         // layouts; the chunk decoder must never treat them as video chunks.
         return Err(DatagramError::PathNotAChunk(bytes[0]));
     }
+    if matches!(kind, DatagramKind::DesktopAudio | DatagramKind::DesktopCursor) {
+        return Err(DatagramError::MediaNotAChunk(kind.code()));
+    }
     let seq = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
     let chunk_index = u16::from_be_bytes([bytes[5], bytes[6]]);
     let chunk_total = u16::from_be_bytes([bytes[7], bytes[8]]);
@@ -242,6 +257,110 @@ pub fn encode_datagram(kind: DatagramKind, seq: u32, payload: &[u8]) -> Bytes {
     buf.put_u16(1);
     buf.extend_from_slice(payload);
     buf.freeze()
+}
+
+/// Fixed header size of an unchunked Desktop Opus packet.
+pub const DESKTOP_AUDIO_HEADER_LEN: usize = 18;
+/// Maximum Opus payload size, not including its datagram header.
+pub const MAX_DESKTOP_OPUS_BYTES: usize = 500;
+/// Fixed wire size of a Desktop cursor datagram.
+pub const DESKTOP_CURSOR_LEN: usize = 15;
+
+/// A decoded Desktop Opus packet with a borrowed payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopAudioRef<'a> {
+    pub epoch: u32,
+    pub seq: u32,
+    pub sample_time: u64,
+    pub discontinuity: bool,
+    pub opus: &'a [u8],
+}
+
+/// Encode unchunked Desktop Opus. Empty and oversized packets are invalid.
+pub fn encode_desktop_audio(
+    epoch: u32,
+    seq: u32,
+    sample_time: u64,
+    discontinuity: bool,
+    opus: &[u8],
+) -> Option<Bytes> {
+    if opus.is_empty() || opus.len() > MAX_DESKTOP_OPUS_BYTES {
+        return None;
+    }
+    let mut buf = BytesMut::with_capacity(DESKTOP_AUDIO_HEADER_LEN + opus.len());
+    buf.put_u8(DatagramKind::DesktopAudio.code());
+    buf.put_u32(epoch);
+    buf.put_u32(seq);
+    buf.put_u64(sample_time);
+    buf.put_u8(u8::from(discontinuity));
+    buf.extend_from_slice(opus);
+    Some(buf.freeze())
+}
+
+/// Decode an unchunked Desktop Opus packet. Only bit 0 is defined in flags.
+pub fn decode_desktop_audio(bytes: &[u8]) -> Option<DesktopAudioRef<'_>> {
+    let opus = bytes.get(DESKTOP_AUDIO_HEADER_LEN..)?;
+    if bytes[0] != DatagramKind::DesktopAudio.code()
+        || bytes[17] > 1
+        || opus.is_empty()
+        || opus.len() > MAX_DESKTOP_OPUS_BYTES
+    {
+        return None;
+    }
+    Some(DesktopAudioRef {
+        epoch: u32::from_be_bytes(bytes[1..5].try_into().ok()?),
+        seq: u32::from_be_bytes(bytes[5..9].try_into().ok()?),
+        sample_time: u64::from_be_bytes(bytes[9..17].try_into().ok()?),
+        discontinuity: bytes[17] != 0,
+        opus,
+    })
+}
+
+/// A quantized cursor state (coordinates are in 0..=65535).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopCursor {
+    pub epoch: u32,
+    pub seq: u32,
+    pub u: u16,
+    pub v: u16,
+    pub visible: bool,
+    /// Index into the v1 shape list, from arrow (0) to resizeVertical (7).
+    pub shape: u8,
+}
+
+/// Encode a fixed-size Desktop cursor packet. Unknown shape indices are invalid.
+pub fn encode_desktop_cursor(cursor: DesktopCursor) -> Option<Bytes> {
+    if cursor.shape > 7 {
+        return None;
+    }
+    let mut buf = BytesMut::with_capacity(DESKTOP_CURSOR_LEN);
+    buf.put_u8(DatagramKind::DesktopCursor.code());
+    buf.put_u32(cursor.epoch);
+    buf.put_u32(cursor.seq);
+    buf.put_u16(cursor.u);
+    buf.put_u16(cursor.v);
+    buf.put_u8(u8::from(cursor.visible));
+    buf.put_u8(cursor.shape);
+    Some(buf.freeze())
+}
+
+/// Decode a fixed-size Desktop cursor packet without allocating.
+pub fn decode_desktop_cursor(bytes: &[u8]) -> Option<DesktopCursor> {
+    if bytes.len() != DESKTOP_CURSOR_LEN
+        || bytes[0] != DatagramKind::DesktopCursor.code()
+        || bytes[13] > 1
+        || bytes[14] > 7
+    {
+        return None;
+    }
+    Some(DesktopCursor {
+        epoch: u32::from_be_bytes(bytes[1..5].try_into().ok()?),
+        seq: u32::from_be_bytes(bytes[5..9].try_into().ok()?),
+        u: u16::from_be_bytes(bytes[9..11].try_into().ok()?),
+        v: u16::from_be_bytes(bytes[11..13].try_into().ok()?),
+        visible: bytes[13] != 0,
+        shape: bytes[14],
+    })
 }
 
 /// Fixed length of a `0x13` path probe: `[0x13][nonce: u64][candidate_idx: u16]`.

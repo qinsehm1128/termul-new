@@ -40,8 +40,7 @@ import { CliResumeDefaultsSettings } from '@/components/settings/CliResumeDefaul
 import { CoreRuntimeSettings } from '@/components/settings/CoreRuntimeSettings'
 import { DataMigrationSettings } from '@/components/settings/DataMigrationSettings'
 import { MacosPermissionsSettings } from '@/components/settings/MacosPermissionsSettings'
-import { RemoteAccessSettings } from '@/components/settings/RemoteAccessSettings'
-import { RemoteDesktopSettings } from '@/components/settings/RemoteDesktopSettings'
+import { RemoteAccessCenter } from '@/components/settings/RemoteAccessCenter'
 import {
   type SettingsCategory,
   SettingsDivider,
@@ -62,6 +61,7 @@ import { scheduleAllDirtyAutoSaves } from '@/lib/editor-auto-save'
 import { requestConfirm } from '@/lib/in-app-confirm'
 import { logFrontendError } from '@/lib/log-api'
 import { isMac } from '@/lib/platform'
+import { normalizeRemoteAccessSection } from '@/lib/remote-access-navigation'
 import { isSettingsCategoryAvailable } from '@/lib/settings-categories'
 import type { SettingsSearchEntry } from '@/lib/settings-search'
 import { isTauriContext } from '@/lib/tauri-runtime'
@@ -453,7 +453,9 @@ const TERMINAL_RENDERER_TRANSLATION_KEYS = {
 export default function AppPreferences(): React.JSX.Element {
   const navigate = useNavigate()
   const location = useLocation()
-  const initialSectionId = new URLSearchParams(location.search).get('section') ?? undefined
+  const query = new URLSearchParams(location.search)
+  const initialSectionId = query.get('section') ?? undefined
+  const remoteSection = normalizeRemoteAccessSection(query.get('remoteSection'))
   const { t: tSettings } = useTranslation('settings')
   const { t: tShell } = useTranslation('shell')
   const { t: tCommon } = useTranslation('common')
@@ -2051,7 +2053,6 @@ export default function AppPreferences(): React.JSX.Element {
 
           <SettingsDivider label="Remote & diagnostics" />
 
-          {/* Keyboard Shortcuts Section */}
           <SettingsSection id="remote-access">
             <div className="flex flex-col gap-6 border-b border-border/70 pb-6 lg:flex-row lg:items-start">
               <div className="w-full pt-1 lg:w-1/3">
@@ -2061,15 +2062,12 @@ export default function AppPreferences(): React.JSX.Element {
                     {tSettings('categories.remoteAccess')}
                   </h2>
                 </div>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  {tSettings('remoteAccess.description')}
-                </p>
               </div>
               <div className="w-full lg:w-2/3">
-                <RemoteAccessSettings />
-                <div className="mt-6 border-t border-border pt-6">
-                  <RemoteDesktopSettings />
-                </div>
+                <RemoteAccessCenter
+                  section={remoteSection}
+                  requestKey={initialSectionId === 'remote-access' ? location.key : undefined}
+                />
               </div>
             </div>
           </SettingsSection>

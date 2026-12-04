@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use super::super::desktop::DesktopOptIns;
 use crate::acp::atomic_file;
 
 /// Default loopback port for named Cloudflare tunnels so the operator can
@@ -97,6 +98,8 @@ pub struct TunnelConfig {
     pub desktop_view_enabled: bool,
     #[serde(default)]
     pub desktop_control_enabled: bool,
+    #[serde(default)]
+    pub(crate) desktop_opt_ins: DesktopOptIns,
 }
 
 fn default_desktop_view_enabled() -> bool {
@@ -128,6 +131,7 @@ impl Default for TunnelConfig {
             se_relay_deployed_version: None,
             desktop_view_enabled: true,
             desktop_control_enabled: false,
+            desktop_opt_ins: DesktopOptIns::default(),
         }
     }
 }
@@ -507,10 +511,11 @@ impl TunnelConfigStore {
             .map_err(|e| format!("failed to write tunnel config: {e}"))
     }
 
-    pub fn set_desktop_settings(
+    pub(in crate::remote) fn set_desktop_settings(
         &self,
         view_enabled: bool,
         control_enabled: bool,
+        opt_ins: DesktopOptIns,
     ) -> Result<(), String> {
         let _guard = self
             .config_update
@@ -519,6 +524,7 @@ impl TunnelConfigStore {
         let mut config = self.load()?;
         config.desktop_view_enabled = view_enabled;
         config.desktop_control_enabled = control_enabled;
+        config.desktop_opt_ins = opt_ins;
         self.save(&config)
     }
 
@@ -865,6 +871,7 @@ mod tests {
             serde_json::from_str(r#"{"provider":"cloudflareQuick"}"#).unwrap();
         assert!(config.desktop_view_enabled);
         assert!(!config.desktop_control_enabled);
+        assert_eq!(config.desktop_opt_ins, DesktopOptIns::default());
         assert!(TunnelConfig::default().desktop_view_enabled);
         assert!(!TunnelConfig::default().desktop_control_enabled);
     }
@@ -876,12 +883,17 @@ mod tests {
         let mut config = TunnelConfig::default();
         config.cloudflare_named_hostname = Some("desktop.example.test".into());
         store.save(&config).unwrap();
-        store.set_desktop_settings(false, true).unwrap();
+        let opt_ins = DesktopOptIns {
+            allow_wake_on_lan: true,
+            ..Default::default()
+        };
+        store.set_desktop_settings(false, true, opt_ins).unwrap();
         let reloaded = TunnelConfigStore::for_path(dir.path().join("config.json"))
             .load()
             .unwrap();
         assert!(!reloaded.desktop_view_enabled);
         assert!(reloaded.desktop_control_enabled);
+        assert_eq!(reloaded.desktop_opt_ins, opt_ins);
         assert_eq!(
             reloaded.cloudflare_named_hostname,
             config.cloudflare_named_hostname

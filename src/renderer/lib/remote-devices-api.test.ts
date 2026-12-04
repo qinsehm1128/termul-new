@@ -1,4 +1,4 @@
-import { REMOTE_DEVICE_SCOPES } from '@shared/remote-devices'
+import { REMOTE_DEVICE_SCOPES, type RemoteDevice } from '@shared/remote-devices'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   _resetRemoteAccessCredentialForTests,
@@ -11,7 +11,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }))
 vi.mock('./tauri-runtime', () => ({ isTauriContext: mocks.isTauri }))
 vi.mock('./log-api', () => ({ logFrontendError: mocks.log }))
 
-const device = {
+const device: RemoteDevice = {
   id: 'phone/one',
   name: '手机',
   platform: 'ios',
@@ -23,13 +23,24 @@ const device = {
   projectId: 'p1',
   connectionCount: 2
 }
+const observedDevice: RemoteDevice = {
+  ...device,
+  id: 'known-path',
+  pathObservation: {
+    kind: 'relay',
+    rttUs: 12_340,
+    sampleSource: 'relayProbe',
+    observedAtMs: 1794210020000,
+    active: true
+  }
+}
 const cases = [
   {
     command: 'remote_devices_list',
     path: '/remote/devices',
     method: 'GET',
     run: () => remoteDevicesApi.list(),
-    result: { devices: [device], revision: 7 }
+    result: { devices: [device, observedDevice], revision: 7 }
   },
   {
     command: 'remote_device_rename',
@@ -138,7 +149,7 @@ describe('remote device facade parity', () => {
     })
   }
   it('never grants manage as a device scope', () => {
-    expect(REMOTE_DEVICE_SCOPES).toHaveLength(8)
+    expect(REMOTE_DEVICE_SCOPES).toHaveLength(9)
     expect(REMOTE_DEVICE_SCOPES).not.toContain('manage')
   })
   it.each([true, false])('redacts errors and logs failures (Tauri=%s)', async (tauri) => {

@@ -84,9 +84,11 @@ final class WorkspaceSession {
     /// PTY geometry is owned by park/resume, so a hidden surface never claims it.
     var terminalSurfaceVisible = false
     private(set) var isBackgrounded = false
-    /// Whether the host serves the remote desktop. `nil` until probed: unknown
-    /// hides nothing, `false` hides every desktop entry.
+    /// Whether the host serves remote desktop. `nil` until probed; the tab
+    /// remains available even on unsupported hosts.
     private(set) var desktopSupported: Bool?
+    private(set) var desktopSupportProbeFailed = false
+    @ObservationIgnored private var remoteControlVisible = false
     /// Pending composer drafts keyed by terminal id. The draft survives a
     /// panel that is not mounted, replacing the one-shot notification route.
     @ObservationIgnored private var agentDrafts: [String: String] = [:]
@@ -879,7 +881,8 @@ final class WorkspaceSession {
         bootstrapRefreshTask = nil
         acp.stop()
         terminalSocket.stop()
-        desktopSocket.close()
+        // Desktop owns its own transport recovery. Retrying the workspace
+        // must not tear down an otherwise usable desktop channel.
         telemetry.setTransport(.offline)
     }
 
@@ -930,7 +933,7 @@ final class WorkspaceSession {
         bootstrapRefreshTask = nil
         acp.stop()
         terminalSocket.stop()
-        desktopSocket.close()
+        disconnectRemoteControl()
         telemetry.setTransport(.offline)
         stopDualPath()
         // Full teardown: release the shared transport and every channel.
@@ -991,17 +994,48 @@ final class WorkspaceSession {
         await liveAgents.refresh()
     }
 
+    /// Only the presented session page calls with `true`. A healthy desktop's
+    /// `open()` is idempotent; hiding closes frame admission, not the channel.
+    func setRemoteControlVisible(_ visible: Bool) async {
+        guard !Task.isCancelled else { return }
+        remoteControlVisible = visible && phase == .connected && !isBackgrounded
+        desktopSocket.setVisible(remoteControlVisible)
+        if remoteControlVisible { await desktopSocket.open() }
+    }
+
+    /// An explicit Retry in the desktop UI restarts only its channel.
+    func retryRemoteControl() async {
+        guard remoteControlVisible, phase == .connected, !isBackgrounded else { return }
+        desktopSocket.close()
+        await setRemoteControlVisible(true)
+    }
+
+    func disconnectRemoteControl() {
+        remoteControlVisible = false
+        desktopSocket.close()
+    }
+
     /// Re-probe on connect and on foreground so a host upgrade or downgrade is
     /// picked up without reopening the workspace. Failure keeps the last answer.
     func refreshDesktopSupport() async {
         guard phase == .connected else { return }
-        guard let info = try? await http.desktopInfo() else { return }
-        desktopSupported = info.supported
+        let epoch = startEpoch
+        desktopSupportProbeFailed = false
+        let info = try? await http.desktopInfo()
+        guard !Task.isCancelled, epoch == startEpoch, phase == .connected else { return }
+        if let info {
+            desktopSupported = info.supported
+        } else if desktopSupported == nil {
+            desktopSupportProbeFailed = true
+            HostLog.session.error("Remote Control support probe failed")
+        }
     }
 
     func handleScene(isBackground: Bool) {
         isBackgrounded = isBackground
         guard phase != .revoked else { return }
+        // Only the presented desktop page may resume streaming on return.
+        if isBackground { remoteControlVisible = false }
         acp.handleLifecycle(isBackground: isBackground)
         desktopSocket.handleLifecycle(isBackground: isBackground)
         if !isBackground {
@@ -1357,13 +1391,55 @@ final class WorkspaceSession {
 
     /// Deliver a staged path to the agent composer. The draft stays queued
     /// until a panel takes it, so a closed panel cannot lose the text.
+    ///
+    /// Appends (newline-joined) instead of overwriting, so a path staged from
+    /// the screenshot picker joins one already queued from the files panel
+    /// instead of silently replacing it (RV-008).
     func offerAgentDraft(_ text: String, terminalID: String) {
-        guard !text.isEmpty else { return }
-        agentDrafts[terminalID] = text
+        let incoming = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !incoming.isEmpty else { return }
+        agentDrafts[terminalID] = Self.appendDraft(agentDrafts[terminalID], incoming)
+    }
+
+    /// Pure append rule shared with the panel consumer and its tests.
+    nonisolated static func appendDraft(_ existing: String?, _ incoming: String) -> String {
+        guard let existing, !existing.isEmpty else { return incoming }
+        return existing + "\n" + incoming
     }
 
     func takeAgentDraft(terminalID: String) -> String? {
         agentDrafts.removeValue(forKey: terminalID)
+    }
+
+    // MARK: - ACP conversation image drafts (T8 / RV-007)
+
+    /// Pending composer images keyed by conversation id. Nothing here is ever
+    /// sent automatically: the user still presses Send in `ChatView`.
+    @ObservationIgnored private var conversationImageDrafts: [String: ChatImageAttachment] = [:]
+    /// Tracked counter bumped on every queue and take, so a composer that is
+    /// already mounted refreshes when a draft is queued for it (the dictionary
+    /// itself is ignored by Observation).
+    private(set) var conversationImageDraftRevision = 0
+
+    /// Queue one screenshot for a conversation's composer. Replaces any image
+    /// already staged for that conversation (one image per draft), never
+    /// dispatches it.
+    func offerConversationImageDraft(_ image: ChatImageAttachment, conversationID: String) {
+        guard !conversationID.isEmpty, !image.data.isEmpty else { return }
+        conversationImageDrafts[conversationID] = image
+        conversationImageDraftRevision &+= 1
+    }
+
+    /// Take the queued image when the conversation's composer is mounted.
+    func takeConversationImageDraft(conversationID: String) -> ChatImageAttachment? {
+        guard let image = conversationImageDrafts.removeValue(forKey: conversationID) else { return nil }
+        conversationImageDraftRevision &+= 1
+        return image
+    }
+
+    /// True when the conversation has a queued image the composer should show.
+    func hasConversationImageDraft(conversationID: String) -> Bool {
+        conversationImageDrafts[conversationID] != nil
     }
 
     /// Spawn a conversation/project-scoped PTY on the host and reveal it.

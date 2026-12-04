@@ -45,14 +45,9 @@ struct MobileUIUXPolishTests {
         #expect(!TerminalsHubScreen.isLoading(state: .failed("boom"), summaryCount: 0))
     }
 
-    // MARK: - Settings back target
-
-    @Test("Settings back returns to the last real tab, never to Settings itself")
-    func settingsBackReturnsToLastTab() {
-        #expect(ConnectedShellScreen.settingsBackTarget(from: .tools) == .tools)
-        #expect(ConnectedShellScreen.settingsBackTarget(from: .conversations) == .conversations)
-        #expect(ConnectedShellScreen.settingsBackTarget(from: .terminals) == .terminals)
-        // A remembered Settings (never stored in practice) falls back safely.
-        #expect(ConnectedShellScreen.settingsBackTarget(from: .settings) == .terminals)
+    @Test("Settings is modal and cannot become a native TabView selection")
+    func settingsIsOutsideTheTabSelectionDomain() {
+        #expect(SidebarDestination(rawValue: "settings") == nil)
+        #expect(SidebarDestination.allCases == SidebarDestination.primary)
     }
 }

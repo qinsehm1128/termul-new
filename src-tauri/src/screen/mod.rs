@@ -6,11 +6,17 @@
 #![allow(dead_code, unused_imports)] // Consumed by the separately delivered host adapters.
 
 mod codec;
+pub(crate) mod audio;
+pub(crate) mod cursor;
 mod h264;
+pub(crate) mod host_state;
+pub(crate) mod image_clipboard;
 mod input;
+pub(crate) mod macos_actions;
 pub mod sck;
 mod stream;
 mod topology;
+pub(crate) mod virtual_display;
 
 pub use codec::*;
 pub use h264::*;

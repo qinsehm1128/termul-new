@@ -6,18 +6,17 @@ struct ConnectedOfflineScreen: View {
     let session: WorkspaceSession
     let store: ConnectionStore
     let link: RemoteLink
-    @Environment(AppSettings.self) private var settings
+    let onOpenSettings: () -> Void
     @Environment(\.sePalette) private var palette
     @State private var transcripts: [String: CachedTranscript] = [:]
     @State private var selectedID: String?
     @State private var showsTranscript = false
-    @State private var showsSettings = false
 
     var body: some View {
         OfflineView(host: link.title, lastSeen: "",
                     cached: OfflinePresentation.sessions(conversations: session.conversations.conversations, transcripts: transcripts),
                     onBack: { store.disconnect() }, onReconnect: { Task { await session.retry() } },
-                    onOpenSettings: { showsSettings = true },
+                    onOpenSettings: onOpenSettings,
                     onOpenCached: { item in selectedID = item.id; showsTranscript = true })
         .task {
             var loaded: [String: CachedTranscript] = [:]
@@ -27,9 +26,6 @@ struct ConnectedOfflineScreen: View {
                 }
             }
             transcripts = loaded
-        }
-        .sheet(isPresented: $showsSettings) {
-            SettingsScreen(settings: settings, store: store, onBack: { showsSettings = false })
         }
         .sheet(isPresented: $showsTranscript) {
             NavigationStack {

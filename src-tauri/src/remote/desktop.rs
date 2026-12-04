@@ -2,11 +2,13 @@
 //! Remote transports may inspect consent, but only local commands may change it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use super::desktop_disconnect_policy::DisconnectPolicy;
 use super::tunnel::config::TunnelConfigStore;
 use crate::screen;
 
@@ -19,18 +21,70 @@ pub struct DesktopPermissions {
     pub accessibility: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DesktopOptIns {
+    pub allow_remote_unlock: bool,
+    pub allow_wake_on_lan: bool,
+    pub disconnect_lock_allowed: bool,
+    pub allow_audio: bool,
+    pub allow_virtual_display: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DesktopSettingsUpdate {
+    pub view_enabled: Option<bool>,
+    pub control_enabled: Option<bool>,
+    pub allow_remote_unlock: Option<bool>,
+    pub allow_wake_on_lan: Option<bool>,
+    pub disconnect_lock_allowed: Option<bool>,
+    pub allow_audio: Option<bool>,
+    pub allow_virtual_display: Option<bool>,
+}
+
+impl DesktopSettingsUpdate {
+    fn enables_opt_in(&self) -> bool {
+        [
+            self.allow_remote_unlock,
+            self.allow_wake_on_lan,
+            self.disconnect_lock_allowed,
+            self.allow_audio,
+            self.allow_virtual_display,
+        ]
+        .contains(&Some(true))
+    }
+
+    fn apply_opt_ins(&self, current: DesktopOptIns) -> DesktopOptIns {
+        DesktopOptIns {
+            allow_remote_unlock: self.allow_remote_unlock.unwrap_or(current.allow_remote_unlock),
+            allow_wake_on_lan: self.allow_wake_on_lan.unwrap_or(current.allow_wake_on_lan),
+            disconnect_lock_allowed: self
+                .disconnect_lock_allowed
+                .unwrap_or(current.disconnect_lock_allowed),
+            allow_audio: self.allow_audio.unwrap_or(current.allow_audio),
+            allow_virtual_display: self
+                .allow_virtual_display
+                .unwrap_or(current.allow_virtual_display),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopSettings {
     pub supported: bool,
     pub view_enabled: bool,
     pub control_enabled: bool,
+    #[serde(flatten)]
+    pub opt_ins: DesktopOptIns,
     pub permissions: DesktopPermissions,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopState {
+    pub revision: u64,
     pub viewers: usize,
     pub controllers: usize,
     pub display: Option<String>,
@@ -40,8 +94,56 @@ pub struct DesktopState {
 struct State {
     view_enabled: bool,
     control_enabled: bool,
+    opt_ins: DesktopOptIns,
+    disconnect_lock_grant: Arc<AtomicBool>,
+    audio_grant: MediaConsent,
+    virtual_display_grant: MediaConsent,
+    revision: u64,
     viewers: BTreeMap<u64, String>,
     controllers: BTreeSet<u64>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DisconnectLockProof {
+    grant: Arc<AtomicBool>,
+    native: bool,
+}
+
+impl DisconnectLockProof {
+    pub(crate) fn is_current(&self) -> bool {
+        self.grant.load(Ordering::SeqCst)
+            && (!self.native || crate::host_admission::HostAdmission::global().is_open())
+    }
+}
+
+/// An opt-out permanently invalidates every clone of the current grant. A
+/// later opt-in creates a new generation, never revives a queued request.
+#[derive(Clone)]
+pub(crate) struct MediaConsent {
+    current: Arc<Mutex<bool>>,
+    native: bool,
+}
+
+impl MediaConsent {
+    fn new(native: bool) -> Self {
+        Self { current: Arc::new(Mutex::new(true)), native }
+    }
+
+    fn invalidate(&mut self) {
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *self = Self::new(self.native);
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.while_current(|| ()).is_some()
+    }
+
+    /// Linearize a non-blocking transport send against opt-out. Callers must
+    /// not take the desktop service lock or do native work in `send`.
+    pub(crate) fn while_current<T>(&self, send: impl FnOnce() -> T) -> Option<T> {
+        let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        (*current && (!self.native || crate::host_admission::HostAdmission::global().is_open())).then(send)
+    }
 }
 
 pub struct DesktopService {
@@ -63,7 +165,16 @@ impl DesktopService {
         sink: impl Fn(DesktopState) + Send + Sync + 'static,
     ) -> Result<Arc<Self>, String> {
         let config = store.load()?;
-        let service = Self::new(Some(store), config.desktop_view_enabled, false, true, sink);
+        screen::host_state::observe_power();
+        let disconnect_policy_path = store.parent_dir().join("desktop-disconnect-policy.json");
+        let service = Self::new(
+            Some(store),
+            config.desktop_view_enabled,
+            false,
+            config.desktop_opt_ins,
+            true,
+            sink,
+        );
         screen::kill_switch();
         if config.desktop_view_enabled && config.desktop_control_enabled {
             match screen::rearm() {
@@ -76,7 +187,7 @@ impl DesktopService {
                     audit("desktop_control_enable", "OK");
                 }
                 Err(error) => {
-                    service.persist(config.desktop_view_enabled, false)?;
+                    service.persist(config.desktop_view_enabled, false, config.desktop_opt_ins)?;
                     audit("desktop_control_enable", error.code());
                 }
             }
@@ -84,6 +195,10 @@ impl DesktopService {
         GLOBAL
             .set(service.clone())
             .map_err(|_| "desktop service already initialized".to_string())?;
+        // Corrupt or unavailable device preferences disable the policy, not desktop service.
+        if let Err(code) = DisconnectPolicy::global().configure_store(disconnect_policy_path) {
+            audit("desktop_disconnect_lock_store", code);
+        }
         service.emit_state();
         Self::start_replay(&service);
         Ok(service)
@@ -112,6 +227,7 @@ impl DesktopService {
         store: Option<Arc<TunnelConfigStore>>,
         view_enabled: bool,
         control_enabled: bool,
+        opt_ins: DesktopOptIns,
         native: bool,
         sink: impl Fn(DesktopState) + Send + Sync + 'static,
     ) -> Arc<Self> {
@@ -121,6 +237,11 @@ impl DesktopService {
             state: Mutex::new(State {
                 view_enabled,
                 control_enabled,
+                opt_ins,
+                disconnect_lock_grant: Arc::new(AtomicBool::new(true)),
+                audio_grant: MediaConsent::new(native),
+                virtual_display_grant: MediaConsent::new(native),
+                revision: 0,
                 viewers: BTreeMap::new(),
                 controllers: BTreeSet::new(),
             }),
@@ -134,7 +255,14 @@ impl DesktopService {
 
     #[cfg(test)]
     pub(crate) fn for_tests(view_enabled: bool, control_enabled: bool) -> Arc<Self> {
-        Self::new(None, view_enabled, control_enabled, false, |_| {})
+        Self::new(
+            None,
+            view_enabled,
+            control_enabled,
+            DesktopOptIns::default(),
+            false,
+            |_| {},
+        )
     }
 
     fn snapshot(&self, state: &State) -> DesktopSettings {
@@ -142,6 +270,7 @@ impl DesktopService {
             supported: screen::supported(),
             view_enabled: state.view_enabled,
             control_enabled: state.control_enabled,
+            opt_ins: state.opt_ins,
             permissions: if self.native {
                 permissions()
             } else {
@@ -171,80 +300,172 @@ impl DesktopService {
             .control_enabled
     }
 
+    /// Local consent only; callers still need to enforce scope and feature availability.
+    pub fn opt_ins(&self) -> DesktopOptIns {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).opt_ins
+    }
+
+    pub(crate) fn audio_consent(&self) -> Option<MediaConsent> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.view_enabled && state.opt_ins.allow_audio && state.audio_grant.is_current())
+            .then(|| state.audio_grant.clone())
+    }
+
+    pub(crate) fn virtual_display_consent(&self) -> Option<MediaConsent> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.view_enabled && state.control_enabled && state.opt_ins.allow_virtual_display
+            && state.virtual_display_grant.is_current()).then(|| state.virtual_display_grant.clone())
+    }
+
+    /// Capture on controller admission, not when the connection drops. The
+    /// proof is invalidated permanently by a local opt-out, control stop or shutdown.
+    pub(crate) fn disconnect_lock_proof(&self) -> Option<DisconnectLockProof> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.view_enabled || !state.control_enabled || !state.opt_ins.disconnect_lock_allowed {
+            return None;
+        }
+        let proof = DisconnectLockProof {
+            grant: state.disconnect_lock_grant.clone(),
+            native: self.native,
+        };
+        proof.is_current().then_some(proof)
+    }
+
+    /// Called by host lifecycle before draining existing connections.
+    pub(crate) fn stop_host_media() {
+        if let Some(service) = GLOBAL.get() {
+            {
+                let mut state = service.state.lock().unwrap_or_else(|e| e.into_inner());
+                service.invalidate_disconnect_locks(&mut state);
+                state.audio_grant.invalidate();
+                state.virtual_display_grant.invalidate();
+                let _ = service.stop.send(());
+            }
+            screen::virtual_display::registry().release_all();
+        }
+    }
+
     pub fn subscribe_stop(&self) -> broadcast::Receiver<()> {
         self.stop.subscribe()
     }
 
-    fn persist(&self, view: bool, control: bool) -> Result<(), String> {
+    fn persist(&self, view: bool, control: bool, opt_ins: DesktopOptIns) -> Result<(), String> {
         match &self.store {
-            Some(store) => store.set_desktop_settings(view, control),
+            Some(store) => store.set_desktop_settings(view, control, opt_ins),
             None => Ok(()),
         }
     }
 
+    fn invalidate_disconnect_locks(&self, state: &mut State) {
+        state.disconnect_lock_grant.store(false, Ordering::SeqCst);
+        state.disconnect_lock_grant = Arc::new(AtomicBool::new(true));
+        if self.native {
+            DisconnectPolicy::global().cancel_pending();
+        }
+    }
+
     fn kill(&self, state: &mut State, stop_streams: bool) {
+        self.invalidate_disconnect_locks(state);
+        state.virtual_display_grant.invalidate();
         state.control_enabled = false;
         state.controllers.clear();
         if self.native {
             screen::kill_switch();
         }
         if stop_streams {
+            state.audio_grant.invalidate();
             state.viewers.clear();
             let _ = self.stop.send(());
         }
     }
 
-    pub fn set_settings(
+    #[cfg(test)]
+    pub(crate) fn set_settings(
         &self,
         view_enabled: bool,
         control_enabled: bool,
     ) -> Result<DesktopSettings, String> {
+        self.update_settings(DesktopSettingsUpdate {
+            view_enabled: Some(view_enabled),
+            control_enabled: Some(control_enabled),
+            ..Default::default()
+        })
+    }
+
+    pub fn update_settings(&self, update: DesktopSettingsUpdate) -> Result<DesktopSettings, String> {
+        const OPERATION: &str = "desktop_settings_update";
+        audit(OPERATION, "BEGIN");
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let opt_ins = update.apply_opt_ins(state.opt_ins);
+        let update_screen = update.view_enabled.is_some() || update.control_enabled.is_some();
+        if !update_screen && opt_ins == state.opt_ins {
+            audit(OPERATION, "OK");
+            return Ok(self.snapshot(&state));
+        }
+        // Explicit local opt-outs take effect even if persistence subsequently fails.
+        if state.opt_ins.allow_audio && !opt_ins.allow_audio {
+            state.audio_grant.invalidate();
+            state.opt_ins.allow_audio = false;
+        }
+        if state.opt_ins.allow_virtual_display && !opt_ins.allow_virtual_display {
+            state.virtual_display_grant.invalidate();
+            state.opt_ins.allow_virtual_display = false;
+        }
+        if state.opt_ins.disconnect_lock_allowed && !opt_ins.disconnect_lock_allowed {
+            self.invalidate_disconnect_locks(&mut state);
+            state.opt_ins.disconnect_lock_allowed = false;
+        }
+        if self.native && update.enables_opt_in() && !desktop_opt_ins_supported() {
+            audit(OPERATION, "SCREEN_UNSUPPORTED");
+            return Err("SCREEN_UNSUPPORTED".into());
+        }
+        let view_enabled = update.view_enabled.unwrap_or(state.view_enabled);
         // Input cannot remain armed with screen sharing disabled.
-        let control_enabled = view_enabled && control_enabled;
-        let was_control = state.control_enabled;
-        state.view_enabled = view_enabled;
-        if !control_enabled {
-            self.kill(&mut state, !view_enabled);
-        } else if !was_control && self.native {
-            if let Err(error) = screen::rearm() {
-                self.emit(&state);
-                audit("desktop_control_enable", error.code());
-                return Err(error.to_string());
+        let control_enabled = view_enabled && update.control_enabled.unwrap_or(state.control_enabled);
+        if update_screen {
+            state.view_enabled = view_enabled;
+            if !control_enabled {
+                self.kill(&mut state, !view_enabled);
+            } else if !state.control_enabled && self.native {
+                if let Err(error) = screen::rearm() {
+                    self.emit(&mut state);
+                    audit("desktop_control_enable", error.code());
+                    audit(OPERATION, error.code());
+                    return Err(error.to_string());
+                }
             }
         }
-        if let Err(error) = self.persist(view_enabled, control_enabled) {
+        if let Err(error) = self.persist(view_enabled, control_enabled, opt_ins) {
             // Failed writes must never leave newly-enabled input live.
-            self.kill(&mut state, !view_enabled);
-            self.emit(&state);
+            if update_screen {
+                self.kill(&mut state, !view_enabled);
+                self.emit(&mut state);
+            }
+            audit(OPERATION, "PERSIST_FAILED");
+            return Err(error);
+        }
+        state.control_enabled = control_enabled;
+        state.opt_ins = opt_ins;
+        self.emit(&mut state);
+        if update_screen {
             audit(
                 if control_enabled {
                     "desktop_control_enable"
                 } else {
                     "desktop_control_disable"
                 },
-                "PERSIST_FAILED",
+                "OK",
             );
-            return Err(error);
         }
-        state.control_enabled = control_enabled;
-        self.emit(&state);
-        audit(
-            if control_enabled {
-                "desktop_control_enable"
-            } else {
-                "desktop_control_disable"
-            },
-            "OK",
-        );
+        audit(OPERATION, "OK");
         Ok(self.snapshot(&state))
     }
 
     pub fn emergency_stop(&self) -> Result<(), String> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.kill(&mut state, true);
-        let result = self.persist(state.view_enabled, false);
-        self.emit(&state);
+        let result = self.persist(state.view_enabled, false, state.opt_ins);
+        self.emit(&mut state);
         audit(
             "desktop_emergency_stop",
             if result.is_ok() {
@@ -257,10 +478,11 @@ impl DesktopService {
     }
 
     pub fn emit_state(&self) {
-        self.emit(&self.state.lock().unwrap_or_else(|e| e.into_inner()));
+        self.emit(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
-    fn emit(&self, state: &State) {
+    fn emit(&self, state: &mut State) {
+        state.revision = state.revision.saturating_add(1);
         #[cfg(desktop)]
         self.activity.send_if_modified(|active| {
             let next = !state.viewers.is_empty() || !state.controllers.is_empty();
@@ -269,6 +491,7 @@ impl DesktopService {
             changed
         });
         (self.sink)(DesktopState {
+            revision: state.revision,
             viewers: state.viewers.len(),
             controllers: state.controllers.len(),
             display: state.viewers.values().next().cloned(),
@@ -280,7 +503,7 @@ impl DesktopService {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.view_enabled {
             state.viewers.insert(id, display);
-            self.emit(&state);
+            self.emit(&mut state);
         }
     }
 
@@ -288,28 +511,28 @@ impl DesktopService {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.viewers.remove(&id);
         state.controllers.remove(&id);
-        self.emit(&state);
+        self.emit(&mut state);
     }
 
     pub fn set_viewer_display(&self, id: u64, display: String) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(current) = state.viewers.get_mut(&id) {
             *current = display;
-            self.emit(&state);
+            self.emit(&mut state);
         }
     }
 
     pub fn controller_stopped(&self, id: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.controllers.remove(&id);
-        self.emit(&state);
+        self.emit(&mut state);
     }
 
     pub fn controller_active(&self, id: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.control_enabled && state.viewers.contains_key(&id) {
             state.controllers.insert(id);
-            self.emit(&state);
+            self.emit(&mut state);
         }
     }
 }
@@ -617,6 +840,18 @@ mod emergency_shortcut {
     }
 }
 
+fn desktop_opt_ins_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // An active console can opt into a virtual display even without a physical display.
+        crate::macos_permissions::desktop_session_active()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 fn audit(operation: &str, code: &str) {
     log::info!(target: "se_manager::remote::desktop", "operation={operation} device_id=local display=none stable_code={code}");
 }
@@ -653,9 +888,14 @@ mod tests {
     fn observed() -> (Arc<DesktopService>, Arc<Mutex<Vec<DesktopState>>>) {
         let events = Arc::new(Mutex::new(Vec::new()));
         let output = events.clone();
-        let service = DesktopService::new(None, true, false, false, move |state| {
-            output.lock().unwrap().push(state);
-        });
+        let service = DesktopService::new(
+            None,
+            true,
+            false,
+            DesktopOptIns::default(),
+            false,
+            move |state| output.lock().unwrap().push(state),
+        );
         (service, events)
     }
 
@@ -663,7 +903,7 @@ mod tests {
     async fn periodic_replay_restores_current_state_without_new_activity() {
         let (service, events) = observed();
         service.viewer_started(7, "Display 1".into());
-        let expected = events.lock().unwrap().last().unwrap().clone();
+        let mut expected = events.lock().unwrap().last().unwrap().clone();
         events.lock().unwrap().clear();
         DesktopService::start_replay(&service);
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -676,6 +916,7 @@ mod tests {
         })
         .await
         .unwrap();
+        expected.revision += 1;
         assert_eq!(events.lock().unwrap().last(), Some(&expected));
         service.viewer_stopped(7);
         events.lock().unwrap().clear();
@@ -692,6 +933,100 @@ mod tests {
         assert!(value["supported"].is_boolean());
         assert!(value["permissions"]["screenRecording"].is_boolean());
         assert!(value["permissions"]["accessibility"].is_boolean());
+        for key in [
+            "allowRemoteUnlock",
+            "allowWakeOnLan",
+            "disconnectLockAllowed",
+            "allowAudio",
+            "allowVirtualDisplay",
+        ] {
+            assert_eq!(value[key], false, "{key} must default to false");
+        }
+    }
+
+    #[test]
+    fn desktop_settings_update_is_strict_and_incremental() {
+        let service = DesktopService::for_tests(true, true);
+        let patch = serde_json::from_str(r#"{
+            "allowRemoteUnlock":true,"allowWakeOnLan":true,"disconnectLockAllowed":true,
+            "allowAudio":true,"allowVirtualDisplay":true
+        }"#)
+        .unwrap();
+        service.update_settings(patch).unwrap();
+        let patch = serde_json::from_str(r#"{"allowAudio":false}"#).unwrap();
+        let value = serde_json::to_value(service.update_settings(patch).unwrap()).unwrap();
+        assert_eq!(value["allowAudio"], false);
+        assert_eq!(value["allowRemoteUnlock"], true);
+        assert_eq!(value["allowWakeOnLan"], true);
+        assert_eq!(value["disconnectLockAllowed"], true);
+        assert_eq!(value["allowVirtualDisplay"], true);
+        assert_eq!(value["viewEnabled"], true);
+        assert_eq!(value["controlEnabled"], true);
+        for malformed in [
+            r#"{"allowAudio":"true"}"#,
+            r#"{"allowAudiio":true}"#,
+            r#"{"allowAudio":true,"allowAudio":false}"#,
+        ] {
+            assert!(serde_json::from_str::<DesktopSettingsUpdate>(malformed).is_err());
+        }
+    }
+
+    #[test]
+    fn desktop_settings_commands_reject_non_operator_webviews() {
+        assert_eq!(require_settings_operator("main"), Ok(()));
+        for label in ["plugin-floating", "browser-tab-fixture"] {
+            assert_eq!(require_settings_operator(label), Err("FORBIDDEN".into()));
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn desktop_settings_opt_in_rejects_unsupported_hosts() {
+        let service = DesktopService::new(
+            None,
+            true,
+            false,
+            DesktopOptIns::default(),
+            true,
+            |_| {},
+        );
+        let patch = serde_json::from_str(r#"{"allowVirtualDisplay":true}"#).unwrap();
+        assert_eq!(
+            service.update_settings(patch),
+            Err("SCREEN_UNSUPPORTED".into())
+        );
+        assert_eq!(service.opt_ins(), DesktopOptIns::default());
+    }
+
+    #[test]
+    fn disconnect_lock_proof_does_not_revive_after_opt_out_or_control_stop() {
+        let service = DesktopService::for_tests(true, true);
+        let update_policy = |allowed| {
+            service
+                .update_settings(DesktopSettingsUpdate {
+                    disconnect_lock_allowed: Some(allowed),
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+        assert!(service.disconnect_lock_proof().is_none());
+        update_policy(true);
+        let old = service.disconnect_lock_proof().unwrap();
+        assert!(old.is_current());
+        update_policy(false);
+        assert!(service.disconnect_lock_proof().is_none());
+        update_policy(true);
+        assert!(!old.is_current());
+        let old = service.disconnect_lock_proof().unwrap();
+        assert!(old.is_current());
+        service.set_settings(true, false).unwrap();
+        assert!(service.disconnect_lock_proof().is_none());
+        service.set_settings(true, true).unwrap();
+        assert!(!old.is_current());
+        let old = service.disconnect_lock_proof().unwrap();
+        service.emergency_stop().unwrap();
+        assert!(!old.is_current());
+        assert!(service.disconnect_lock_proof().is_none());
     }
 
     #[test]
@@ -711,6 +1046,7 @@ mod tests {
         assert_eq!(
             state,
             DesktopState {
+                revision: 4,
                 viewers: 0,
                 controllers: 0,
                 display: None,
@@ -780,7 +1116,14 @@ mod tests {
     fn service_updates_and_emergency_stop_persist_in_existing_store() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(TunnelConfigStore::new(dir.path().to_path_buf()));
-        let service = DesktopService::new(Some(store.clone()), true, false, false, |_| {});
+        let service = DesktopService::new(
+            Some(store.clone()),
+            true,
+            false,
+            DesktopOptIns::default(),
+            false,
+            |_| {},
+        );
         service.set_settings(true, true).unwrap();
         assert!(store.load().unwrap().desktop_control_enabled);
         service.emergency_stop().unwrap();
@@ -792,13 +1135,81 @@ mod tests {
     }
 
     #[test]
+    fn desktop_settings_reopen_preserves_opt_ins_without_exposing_pairing_token() {
+        const SENTINEL: &str = "DO_NOT_EXPOSE_PAIRING_TOKEN";
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(TunnelConfigStore::new(dir.path().to_path_buf()));
+        store.set_pairing_token(Some(SENTINEL)).unwrap();
+        let service = DesktopService::new(
+            Some(store.clone()),
+            true,
+            false,
+            DesktopOptIns::default(),
+            false,
+            |_| {},
+        );
+        let patch = serde_json::from_str(r#"{"allowWakeOnLan":true,"allowAudio":true}"#).unwrap();
+        let response = service.update_settings(patch).unwrap();
+        assert!(!serde_json::to_string(&response).unwrap().contains(SENTINEL));
+
+        let legacy = serde_json::from_str(r#"{"viewEnabled":true,"controlEnabled":true}"#).unwrap();
+        service.update_settings(legacy).unwrap();
+        service.emergency_stop().unwrap();
+        let reopened = TunnelConfigStore::new(dir.path().to_path_buf());
+        let config = reopened.load().unwrap();
+        let service = DesktopService::new(
+            None,
+            config.desktop_view_enabled,
+            config.desktop_control_enabled,
+            config.desktop_opt_ins,
+            false,
+            |_| {},
+        );
+        assert!(!service.control_enabled());
+        assert_eq!(service.opt_ins(), response.opt_ins);
+        assert!(service.opt_ins().allow_wake_on_lan);
+        assert!(service.opt_ins().allow_audio);
+        assert!(!service.opt_ins().allow_virtual_display);
+        assert!(!serde_json::to_string(&service.settings()).unwrap().contains(SENTINEL));
+        assert_eq!(reopened.pairing_token().unwrap().as_deref(), Some(SENTINEL));
+    }
+
+    #[test]
+    fn failed_save_still_revokes_live_audio_and_virtual_display_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("not-a-directory");
+        std::fs::write(&blocked, "blocked").unwrap();
+        let service = DesktopService::new(Some(Arc::new(TunnelConfigStore::new(blocked))), true, true,
+            DesktopOptIns { allow_audio: true, allow_virtual_display: true, ..Default::default() }, false, |_| {});
+        let audio = service.audio_consent().unwrap();
+        let display = service.virtual_display_consent().unwrap();
+        assert!(service.update_settings(DesktopSettingsUpdate {
+            allow_audio: Some(false), allow_virtual_display: Some(false), ..Default::default()
+        }).is_err());
+        assert!(!audio.is_current() && !display.is_current());
+        assert!(service.audio_consent().is_none() && service.virtual_display_consent().is_none());
+    }
+
+    #[test]
     fn persistence_failure_still_revokes_and_broadcasts_stop() {
         let dir = tempfile::tempdir().unwrap();
         let blocked = dir.path().join("not-a-directory");
         std::fs::write(&blocked, "blocked").unwrap();
         let store = Arc::new(TunnelConfigStore::new(blocked));
-        let service = DesktopService::new(Some(store), true, true, false, |_| {});
+        let service = DesktopService::new(
+            Some(store),
+            true,
+            true,
+            DesktopOptIns::default(),
+            false,
+            |_| {},
+        );
         let mut stop = service.subscribe_stop();
+        let patch = serde_json::from_str(r#"{"allowAudio":true}"#).unwrap();
+        assert!(service.update_settings(patch).is_err());
+        assert!(!service.opt_ins().allow_audio);
+        assert!(service.control_enabled());
+        assert_eq!(stop.try_recv(), Err(broadcast::error::TryRecvError::Empty));
         assert!(service.emergency_stop().is_err());
         assert!(!service.control_enabled());
         assert_eq!(stop.try_recv(), Ok(()));
@@ -807,17 +1218,41 @@ mod tests {
     }
 }
 
+fn require_settings_operator(webview_label: &str) -> Result<(), String> {
+    if webview_label == "main" {
+        return Ok(());
+    }
+    audit("desktop_settings_operator", "FORBIDDEN");
+    Err("FORBIDDEN".into())
+}
+
 #[tauri::command]
-pub fn get_remote_desktop_settings() -> DesktopSettings {
-    DesktopService::global().settings()
+pub fn get_remote_desktop_settings(webview: tauri::Webview) -> Result<DesktopSettings, String> {
+    require_settings_operator(webview.label())?;
+    Ok(DesktopService::global().settings())
 }
 
 #[tauri::command]
 pub fn set_remote_desktop_settings(
-    view_enabled: bool,
-    control_enabled: bool,
+    webview: tauri::Webview,
+    view_enabled: Option<bool>,
+    control_enabled: Option<bool>,
+    allow_remote_unlock: Option<bool>,
+    allow_wake_on_lan: Option<bool>,
+    disconnect_lock_allowed: Option<bool>,
+    allow_audio: Option<bool>,
+    allow_virtual_display: Option<bool>,
 ) -> Result<DesktopSettings, String> {
-    DesktopService::global().set_settings(view_enabled, control_enabled)
+    require_settings_operator(webview.label())?;
+    DesktopService::global().update_settings(DesktopSettingsUpdate {
+        view_enabled,
+        control_enabled,
+        allow_remote_unlock,
+        allow_wake_on_lan,
+        disconnect_lock_allowed,
+        allow_audio,
+        allow_virtual_display,
+    })
 }
 
 #[tauri::command]

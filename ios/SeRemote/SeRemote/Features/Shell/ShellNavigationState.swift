@@ -26,6 +26,26 @@ struct ShellNavigationState: Equatable {
         workbench && destination == .terminals
     }
 
+    /// Back returns to the Mac list, while switching tabs preserves the page.
+    var remoteShowsSession = false
+
+    func remoteSessionVisible(allowed: Bool, supported: Bool?, phase: SessionPhase, obscured: Bool) -> Bool {
+        destination == .remoteControl && remoteShowsSession && allowed
+            && supported == true && phase == .connected && !obscured
+    }
+
+    /// Only Remote Control owns in-tab failure/reconnect presentation. Other
+    /// tabs keep the established shell's existing full-screen offline policy.
+    func showsConnectedShell(established: Bool, phase: SessionPhase, recovering: Bool) -> Bool {
+        guard established else { return false }
+        switch phase {
+        case .connected: return true
+        case .connecting: return recovering || destination == .remoteControl
+        case .failed: return destination == .remoteControl
+        case .idle, .revoked: return false
+        }
+    }
+
     /// Landing after a successful connect: reopen the last terminal, or show T1
     /// when there is none. A terminal that no longer exists is resolved by the
     /// caller and lands on T1 with a notice.
@@ -42,11 +62,11 @@ struct ShellNavigationState: Equatable {
 
     /// Show a terminal. The request is kept for the mounted surface; the canvas
     /// is never remounted by this call.
-    mutating func open(_ request: TerminalOpenRequest) {
+    mutating func open(_ request: TerminalOpenRequest, selectingDestination: Bool = true) {
         openRequest = request
         workbench = true
         landing = false
-        destination = .terminals
+        if selectingDestination { destination = .terminals }
     }
 
     /// Leave the workbench for T1. Only the presentation changes: the request

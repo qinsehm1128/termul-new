@@ -3,10 +3,12 @@ import {
   _resetRemoteAccessCredentialForTests,
   clearRemoteAccessCredential,
   getRemoteAccessCredential,
+  getRemoteAccessCredentialRevision,
   isEmbeddedPluginHost,
   remoteAccessHeaders,
   revokeRemoteAccessCredential,
-  setRemoteAccessCredential
+  setRemoteAccessCredential,
+  subscribeRemoteAccessCredentialChanges
 } from './remote-access-credential'
 
 const STORAGE_KEY = 'se.remote.access_token'
@@ -72,6 +74,23 @@ describe('remote access credential fragment', () => {
     revokeRemoteAccessCredential()
     expect(getRemoteAccessCredential()).toBe('')
     expect(window.sessionStorage.getItem(STORAGE_KEY)).toBeNull()
+  })
+
+  it('notifies about credential changes without passing the bearer to listeners', () => {
+    const initial = getRemoteAccessCredentialRevision()
+    const notify = vi.fn()
+    const unsubscribe = subscribeRemoteAccessCredentialChanges(notify)
+    setRemoteAccessCredential('DEVICE')
+    expect(getRemoteAccessCredentialRevision()).toBe(initial + 1)
+    expect(notify).toHaveBeenCalledExactlyOnceWith()
+    setRemoteAccessCredential('DEVICE')
+    expect(notify).toHaveBeenCalledTimes(1)
+    clearRemoteAccessCredential()
+    expect(getRemoteAccessCredentialRevision()).toBe(initial + 2)
+    expect(notify).toHaveBeenCalledTimes(2)
+    unsubscribe()
+    setRemoteAccessCredential('REPLACEMENT')
+    expect(notify).toHaveBeenCalledTimes(2)
   })
 
   it('stays empty when no fragment and no stored credential exist', () => {

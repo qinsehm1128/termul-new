@@ -19,6 +19,26 @@ const EMBEDDED_STORAGE_KEY = 'se.remote.embedded_plugin_host'
 
 let remoteAccessCredential: string | null = null
 let hashListenerInstalled = false
+let credentialRevision = 0
+const credentialListeners = new Set<() => void>()
+
+export function getRemoteAccessCredentialRevision(): number {
+  return credentialRevision
+}
+
+export function subscribeRemoteAccessCredentialChanges(listener: () => void): () => void {
+  credentialListeners.add(listener)
+  return () => credentialListeners.delete(listener)
+}
+
+function replaceCredential(credential: string | null): void {
+  const previous = remoteAccessCredential
+  remoteAccessCredential = credential
+  writeStoredCredential(credential)
+  if (credential === previous) return
+  credentialRevision += 1
+  for (const listener of credentialListeners) listener()
+}
 
 const LANDING_ROUTE = /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/
 
@@ -137,8 +157,7 @@ function adoptUrlCredential(): string | null {
     '',
     `${window.location.pathname}${window.location.search}${route ? `#${route}` : ''}`
   )
-  remoteAccessCredential = credential || null
-  writeStoredCredential(remoteAccessCredential)
+  replaceCredential(credential || null)
   return credential
 }
 
@@ -164,8 +183,7 @@ export function getRemoteAccessCredential(): string {
 /** Install a redeemed device token before importing any authenticated transport. */
 export function setRemoteAccessCredential(credential: string): void {
   ensureHashListener()
-  remoteAccessCredential = credential || null
-  writeStoredCredential(remoteAccessCredential)
+  replaceCredential(credential || null)
 }
 
 /** Add the in-memory bearer credential without logging it. */
@@ -178,8 +196,7 @@ export function remoteAccessHeaders(initial?: HeadersInit): Headers {
 
 /** Drop the credential from memory and from the WebView session store. */
 export function clearRemoteAccessCredential(): void {
-  remoteAccessCredential = null
-  writeStoredCredential(null)
+  replaceCredential(null)
 }
 
 /** @internal test helper */

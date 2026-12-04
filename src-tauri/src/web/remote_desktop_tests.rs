@@ -346,6 +346,126 @@ async fn connect_stream(addr: SocketAddr, token: &str) -> TestSocket {
     socket
 }
 
+async fn next_json(socket: &mut TestSocket) -> Value {
+    loop {
+        if let WsMessage::Text(text) = next_message(socket).await {
+            return serde_json::from_str(&text).unwrap();
+        }
+    }
+}
+
+async fn write_json(socket: &mut TestSocket, value: Value) {
+    socket.send(WsMessage::Text(value.to_string().into())).await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_ws_caps_intersection_actions_and_connection_reset() {
+    let (authority, paired) = paired_control_authority(&["screen.view"]).await;
+    let (addr, server) = serve_stream_app(authority, DesktopService::for_tests(true, false)).await;
+    let mut socket = connect_stream(addr, &paired.device_token).await;
+    const ID: &str = "10000000-0000-4000-8000-000000000001";
+    let visibility = json!({"type":"set_visibility","visible":false});
+    write_json(&mut socket, visibility.clone()).await;
+    assert_eq!(next_json(&mut socket).await, json!({"type":"error","code":"INVALID_REQUEST"}));
+    let caps = json!({"pathStats":true,"visibilityPause":true,"hostState":true,
+        "audioCodecs":["opus"],"cursorModes":["separateV1"],"unlock":true,"dictation":true,"ignored":42});
+    write_json(&mut socket, json!({"type":"desktop_capabilities","requestId":ID,"version":2,"capabilities":caps})).await;
+    assert_eq!(next_json(&mut socket).await["code"], "INVALID_REQUEST");
+    write_json(&mut socket, json!({"type":"desktop_capabilities","requestId":ID,"version":1,"capabilities":caps})).await;
+    assert_eq!(next_json(&mut socket).await, json!({"type":"desktop_capabilities_ok","requestId":ID,"version":1,
+        "capabilities":{"cursorModes":[],"systemKeys":[],"audioCodecs":[],"virtualDisplayModes":[],
+        "hostState":true,"dictation":false,"unlock":false,"wakeOnLan":false,"clipboardImage":false,
+        "disconnectLock":false,"pathStats":true,"visibilityPause":true}}));
+    let host = next_json(&mut socket).await;
+    assert_eq!(host["type"], "host_state");
+    assert!(host["revision"].is_u64());
+    let path = next_json(&mut socket).await;
+    assert_eq!(path["type"], "path_stats");
+    assert_eq!(path["kind"], "unknown");
+    assert!(path["observedAtMs"].is_u64());
+    assert!(path.get("rttUs").is_none());
+
+    write_json(&mut socket, json!({"type":"desktop_unlock","requestId":ID,"lockRevision":1,"password":"sensitive-fixture"})).await;
+    assert_eq!(next_json(&mut socket).await, json!({"type":"desktop_action_result","requestId":ID,
+        "action":"desktop_unlock","ok":false,"code":"UNLOCK_OS_DENIED"}));
+    write_json(&mut socket, json!({"type":"copy_image_to_clipboard","requestId":ID,"pngBase64":"nope"})).await;
+    assert_eq!(next_json(&mut socket).await["code"], "INVALID_REQUEST");
+    socket.close(None).await.unwrap();
+
+    let mut new_connection = connect_stream(addr, &paired.device_token).await;
+    write_json(&mut new_connection, visibility).await;
+    assert_eq!(next_json(&mut new_connection).await["code"], "INVALID_REQUEST");
+    server.abort();
+}
+
+#[tokio::test]
+async fn v1_virtual_display_view_only_never_gets_a_native_lease() {
+    let (authority, paired) = paired_control_authority(&["screen.view"]).await;
+    let service = DesktopService::for_tests(true, true);
+    service.update_settings(DesktopSettingsUpdate {
+        allow_virtual_display: Some(true), ..Default::default()
+    }).unwrap();
+    let (addr, server) = serve_stream_app(authority, service).await;
+    let mut socket = connect_stream(addr, &paired.device_token).await;
+    const ID: &str = "10000000-0000-4000-8000-000000000001";
+    write_json(&mut socket, json!({"type":"desktop_capabilities","requestId":ID,"version":1,
+        "capabilities":{"virtualDisplayModes":["fitPhone"]}})).await;
+    assert_eq!(next_json(&mut socket).await["capabilities"]["virtualDisplayModes"], json!([]));
+    write_json(&mut socket, json!({"type":"set_virtual_display","requestId":ID,
+        "mode":"fitPhone","moveWindows":true})).await;
+    assert_eq!(next_json(&mut socket).await, json!({"type":"virtual_display_state","requestId":ID,
+        "status":"unavailable","code":"FORBIDDEN"}));
+    socket.close(None).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn unnegotiated_websocket_matches_v01598_golden_transcript() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (authority, paired) = paired_control_authority(&["screen.view"]).await;
+    let (addr, server) = serve_stream_app(authority, DesktopService::for_tests(true, false)).await;
+    let mut request = format!("ws://{addr}/remote/desktop/stream").into_client_request().unwrap();
+    request.headers_mut().insert("origin", "https://desktop.test".parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    write_json(&mut socket, json!({"id":"auth","type":"authenticate","payload":{"token":paired.device_token}})).await;
+    assert_eq!(next_message(&mut socket).await,
+        WsMessage::Text(r#"{"id":"auth","type":"response","success":true,"payload":{}}"#.into()));
+    let id = "10000000-0000-4000-8000-000000000001";
+    // v0.15.98 rejected these at serde's unknown-variant boundary, i.e. no capability or v1 event.
+    for mut value in [
+        json!({"type":"set_visibility","visible":false}),
+        json!({"type":"desktop_unlock","lockRevision":1}),
+        json!({"type":"set_audio","enabled":true}),
+        json!({"type":"set_virtual_display","mode":"off","moveWindows":false}),
+        json!({"type":"system_key","key":"spotlight"}),
+        json!({"type":"dictation_text","text":"test"}),
+        json!({"type":"set_disconnect_policy","mode":"none"}),
+        json!({"type":"copy_image_to_clipboard","pngBase64":""}),
+    ] {
+        if value["type"] != "set_visibility" { value["requestId"] = json!(id); }
+        if value["type"] == "desktop_unlock" { value["password"] = json!("REDACTION_SENTINEL_UNLOCK"); }
+        write_json(&mut socket, value).await;
+        assert_eq!(next_message(&mut socket).await, WsMessage::Text(r#"{"code":"INVALID_REQUEST","type":"error"}"#.into()));
+    }
+    if let Some(display) = first_display().await {
+        let displays = screen::list_displays_async().await.unwrap();
+        set_test_capture(fake_capture());
+        write_json(&mut socket, json!({"type":"start","display":display,"maxWidth":320})).await;
+        assert_eq!(next_json(&mut socket).await, json!({"type":"meta","displays":displays,"display":display,
+            "fps":3,"codec":"jpeg","bitrate":4000,"maxWidth":320,"cursorHidden":false,"features":[]}));
+        assert_eq!(next_json(&mut socket).await, json!({"type":"control_state","enabled":false,"active":false}));
+        let binary = next_binary(&mut socket).await;
+        assert_eq!(screen::decode_frame(&binary).unwrap().header.r#type, screen::FrameType::Key);
+    } else {
+        eprintln!("legacy golden: no display, verifying auth, unknown actions and close only");
+    }
+    write_json(&mut socket, json!({"type":"stop"})).await;
+    assert_eq!(next_json(&mut socket).await, json!({"type":"error","code":"DESKTOP_STOPPED","capability":"screen.view"}));
+    assert!(matches!(next_message(&mut socket).await, WsMessage::Close(Some(frame))
+        if u16::from(frame.code) == 1000 && frame.reason == "DESKTOP_STOPPED"));
+    server.abort();
+}
+
 fn fake_capture(
 ) -> Box<dyn FnMut(&str, u32) -> Result<image::RgbaImage, screen::ScreenError> + Send> {
     Box::new(|_, _| {
@@ -368,6 +488,10 @@ async fn info_advertises_codecs_array() {
     let app = desktop_app(authority, DesktopService::for_tests(true, false));
     let (status, body) = request_info(app, &paired.device_token).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["desktopCapsVersion"], 1);
+    assert!(body["hostState"]["revision"].is_u64());
+    assert!(body.get("wakeTarget").is_none(), "external callers cannot receive interface details");
+    assert!(body.get("allowWakeOnLan").is_none(), "local consent settings are not sent to paired clients");
     let codecs = body["codecs"].as_array().expect("codecs must be an array");
     assert!(
         codecs.iter().any(|codec| codec == "jpeg"),
@@ -843,17 +967,42 @@ async fn switch_display_preserves_control_and_sends_extended_meta() {
         serve_stream_app(authority, DesktopService::for_tests(true, true)).await;
     set_test_capture(fake_capture());
     let mut socket = connect_stream(addr, &paired.device_token).await;
-    start_stream(&mut socket, &display, 320).await;
+    let legacy_meta = start_stream(&mut socket, &display, 320).await;
+    assert!(legacy_meta.get("cursorEpoch").is_none());
+    let cursor_epoch = if cfg!(target_os = "macos") {
+        write_json(&mut socket, json!({"type":"desktop_capabilities","version":1,
+            "requestId":"10000000-0000-4000-8000-000000000001",
+            "capabilities":{"cursorModes":["positionReliableV1"]}})).await;
+        // The initial legacy control_state may still be queued. No cursor
+        // update from this epoch is allowed before the refreshed meta.
+        let mut started = false;
+        loop {
+            let text = next_json(&mut socket).await;
+            match text["type"].as_str() {
+                Some("desktop_capabilities_ok") => started = true,
+                Some("cursor_state") => panic!("cursor update preceded its metadata"),
+                Some("meta") => {
+                    assert!(started);
+                    break Some(text["cursorEpoch"].as_u64().unwrap());
+                }
+                Some("control_state") => {}
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+    } else { None };
 
-    socket
-        .send(WsMessage::Text(
-            json!({"type":"switch_display","display":display})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    let meta = next_meta(&mut socket).await;
+    write_json(&mut socket, json!({"type":"switch_display","display":display})).await;
+    let meta = loop {
+        let text = next_json(&mut socket).await;
+        if text["type"] == "meta" { break text; }
+        if text["type"] == "cursor_state" {
+            assert_eq!(text["epoch"].as_u64(), cursor_epoch, "new epoch preceded its metadata");
+        }
+    };
+    if let Some(previous) = cursor_epoch {
+        let next = meta["cursorEpoch"].as_u64().unwrap();
+        assert_ne!(next, previous);
+    }
     assert_eq!(meta["display"], display);
     assert_eq!(meta["fps"], 3);
     assert_eq!(meta["maxWidth"], 320);
@@ -868,7 +1017,7 @@ async fn switch_display_preserves_control_and_sends_extended_meta() {
 fn display_rebind_flushes_queue_and_preserves_the_control_token() {
     let (controller, probe) = InputController::for_tests(None);
     let mut input = Some(controller);
-    rebind_controller(&mut input, "next-display");
+    rebind_controller(&mut input);
     assert!(input.is_some(), "control must not be dropped on a switch");
     assert_eq!(probe.queued(), 0, "old-display work is discarded");
     assert!(
@@ -887,7 +1036,7 @@ fn display_rebind_flushes_queue_and_preserves_the_control_token() {
 fn ltr_and_delay_fields_parse_and_default() {
     let msg = serde_json::from_str::<ClientMessage>(r#"{"type":"recover","fromSeq":17}"#)
         .expect("recover parses");
-    assert!(matches!(msg, ClientMessage::Recover { from_seq: 17 }));
+    assert!(matches!(msg, ClientMessage::Recover { _from_seq: 17 }));
     assert!(!msg.input());
     assert!(serde_json::from_str::<ClientMessage>(r#"{"type":"recover","from_seq":17}"#).is_err());
 
@@ -910,7 +1059,7 @@ fn ltr_and_delay_fields_parse_and_default() {
             assert_eq!(queue_ms, Some(30));
             assert_eq!(trend_ms, Some(-2));
         }
-        other => panic!("expected stats, got {other:?}"),
+        _ => panic!("expected stats"),
     }
 }
 
@@ -933,7 +1082,7 @@ fn stats_message_parses_camel_case_and_never_requires_control() {
             (*acked_seq, *lost_frames, *received_frames, *jitter_ms, *rtt_ms),
             (42, 3, 97, 12, 80)
         ),
-        other => panic!("expected stats, got {other:?}"),
+        _ => panic!("expected stats"),
     }
     // Telemetry only: `screen.view` is sufficient, `screen.control` is not.
     assert!(!msg.input());

@@ -186,6 +186,201 @@ enum DesktopInteractionPolicy {
     }
 }
 
+// MARK: - Session toolbar (T4)
+
+/// The 64 pt bottom toolbar's content model: fixed order, pure fold rules.
+nonisolated enum DesktopSessionToolbar {
+    nonisolated enum Item: String, CaseIterable, Identifiable, Sendable {
+        case sleep
+        case spotlight
+        case allWindows
+        case systemKeys
+        case screenshot
+        case dictation
+        case keyboard
+        case display
+        case more
+
+        var id: String { rawValue }
+
+        /// Left-to-right order from the prototype; `allCases` is this order.
+        static let order: [Item] = [.sleep, .spotlight, .allWindows, .systemKeys, .screenshot,
+                                    .dictation, .keyboard, .display, .more]
+
+        /// Fold priority when space is short: the first entry folds first.
+        /// Screenshot and More are never folded; Keyboard and System keys stay
+        /// as long as anything does.
+        static let foldOrder: [Item] = [.display, .dictation, .spotlight, .allWindows, .sleep]
+
+        var systemImage: String {
+            switch self {
+            case .sleep: "moon.zzz"
+            case .spotlight: "magnifyingglass"
+            case .allWindows: "rectangle.grid.2x2"
+            case .systemKeys: "command.square"
+            case .screenshot: "camera.viewfinder"
+            case .dictation: "waveform"
+            case .keyboard: "keyboard"
+            case .display: "display.2"
+            case .more: "ellipsis"
+            }
+        }
+
+        /// Whether the host must have negotiated a capability for this item.
+        var requiresNegotiation: Bool {
+            switch self {
+            case .sleep, .spotlight, .allWindows, .dictation: true
+            default: false
+            }
+        }
+    }
+
+    /// Minimum width one toolbar item needs (20 pt icon over a 9 pt caption,
+    /// ≥44 pt hit target). The prototype's `.tool` is `min-width:54px` with
+    /// `flex:1`, so 48 pt is the floor that still keeps every caption legible.
+    static let itemWidth: CGFloat = 48
+    static let horizontalPadding: CGFloat = 12
+    static let itemGap: CGFloat = 2
+    static let minimumItems: Int = 3
+
+    /// How many items fit inline at `width`.
+    static func capacity(width: CGFloat) -> Int {
+        let usable = max(0, width - horizontalPadding * 2)
+        return max(minimumItems, Int(usable / (itemWidth + itemGap)))
+    }
+
+    /// Which items to show inline for a toolbar `width` wide and the given
+    /// availability. Folded items live in More. `available` filters actions the
+    /// host did not negotiate (those go to More as disabled rows, never inline).
+    nonisolated struct Layout: Equatable, Sendable {
+        let visible: [Item]
+        let folded: [Item]
+    }
+
+    static func layout(width: CGFloat, available: (Item) -> Bool = { _ in true }) -> Layout {
+        let capacity = Self.capacity(width: width)
+        var inline = Item.order.filter { available($0) || !$0.requiresNegotiation }
+        // Screenshot and More are pinned; everything else folds by priority.
+        let pinned: Set<Item> = [.screenshot, .more]
+        var folded: [Item] = []
+        for candidate in Item.foldOrder {
+            guard inline.count > capacity, inline.contains(candidate), !pinned.contains(candidate) else { continue }
+            inline.removeAll { $0 == candidate }
+            folded.append(candidate)
+        }
+        // Last resort: keyboard/system keys fold too rather than overflow.
+        for candidate in [Item.keyboard, .systemKeys] {
+            guard inline.count > capacity else { break }
+            inline.removeAll { $0 == candidate }
+            folded.append(candidate)
+        }
+        return Layout(visible: inline, folded: folded)
+    }
+
+    /// Everything that is not inline ends up in the More sheet (folded plus
+    /// unavailable), in toolbar order so the sheet mirrors the bar.
+    static func moreItems(for layout: Layout, available: (Item) -> Bool) -> [Item] {
+        var items = Item.order.filter { !layout.visible.contains($0) }
+        items.removeAll { $0 == .more }
+        // Items filtered out because the host did not negotiate are still
+        // listed (disabled) so the user can see why they are unavailable.
+        for item in Item.order where !items.contains(item) && item != .more && !available(item) {
+            items.append(item)
+        }
+        return items.sorted { lhs, rhs in
+            let l = Item.order.firstIndex(of: lhs) ?? 0
+            let r = Item.order.firstIndex(of: rhs) ?? 0
+            return l < r
+        }
+    }
+}
+
+/// Local modifier latch for the shortcut bar (⌘ ⌥ ⌃ ⇧): a single tap latches,
+/// a second tap on the same key unlatches. A latched modifier is applied to the
+/// next key event and **stays latched** (the bar shows it selected) until the
+/// user taps it again; the host never receives a bare modifier down, so no
+/// modifier can remain stuck on the host if the app is killed.
+nonisolated struct DesktopModifierLatch: Equatable, Sendable {
+    private(set) var shift = false
+    private(set) var control = false
+    private(set) var alt = false
+    private(set) var meta = false
+
+    var modifiers: DesktopModifiers {
+        DesktopModifiers(shift: shift, control: control, alt: alt, meta: meta)
+    }
+
+    var isEmpty: Bool { !shift && !control && !alt && !meta }
+
+    /// Toggle one modifier. Returns the new state.
+    @discardableResult
+    mutating func toggle(_ kind: DesktopModifierKind) -> Bool {
+        let next: Bool
+        switch kind {
+        case .shift: next = !shift; shift = next
+        case .control: next = !control; control = next
+        case .alt: next = !alt; alt = next
+        case .meta: next = !meta; meta = next
+        }
+        return next
+    }
+
+    func isActive(_ kind: DesktopModifierKind) -> Bool {
+        switch kind {
+        case .shift: shift
+        case .control: control
+        case .alt: alt
+        case .meta: meta
+        }
+    }
+
+    mutating func clear() { shift = false; control = false; alt = false; meta = false }
+}
+
+/// Paired key synthesis for Esc / Tab / arrows: every key is sent as a
+/// down/up pair carrying the latched modifiers, so a key can never be left
+/// held on the host. Enter is deliberately not in this set (dictation and
+/// text never send Return).
+nonisolated enum DesktopPairedKey {
+    nonisolated enum Key: String, CaseIterable, Sendable {
+        case escape = "Escape"
+        case tab = "Tab"
+        case left = "ArrowLeft"
+        case right = "ArrowRight"
+        case up = "ArrowUp"
+        case down = "ArrowDown"
+
+        var label: String {
+            switch self {
+            case .escape: "Esc"
+            case .tab: "Tab"
+            case .left: "←"
+            case .right: "→"
+            case .up: "↑"
+            case .down: "↓"
+            }
+        }
+
+        var accessibilityLabel: String {
+            switch self {
+            case .escape: "Escape"
+            case .tab: "Tab"
+            case .left: "Left Arrow"
+            case .right: "Right Arrow"
+            case .up: "Up Arrow"
+            case .down: "Down Arrow"
+            }
+        }
+    }
+
+    static func messages(for key: Key, modifiers: DesktopModifiers) -> [DesktopInputMessage] {
+        [
+            .key(code: key.rawValue, down: true, modifiers: modifiers),
+            .key(code: key.rawValue, down: false, modifiers: modifiers),
+        ]
+    }
+}
+
 /// Landscape auto-fullscreen policy. The user's explicit "Exit Fullscreen" in
 /// the current orientation parks the automation until they leave landscape.
 nonisolated struct DesktopFullscreenAutomationState: Equatable, Sendable {
@@ -399,5 +594,182 @@ nonisolated enum DesktopFloatingBallLayout {
     static func isTrailing(_ center: CGPoint, in size: CGSize) -> Bool {
         guard size.width > 0 else { return true }
         return center.x >= size.width / 2
+    }
+}
+
+// MARK: - Trackpad gesture sequencing (T5 / T7)
+
+/// Deterministic state machine behind the inset trackpad. The canvas feeds it
+/// raw touch events; it decides what the host receives so the gesture rules
+/// are unit-testable without UIKit:
+///
+/// - **Drag lock**: a long press that completes arms a lock exactly once (one
+///   haptic, accent ring, "tap to drop"). While locked, any finger movement is
+///   a drag (pointer moves only; the left button is already held). Lifting the
+///   finger keeps the lock ("lift and continue"); putting a second finger down
+///   after the long press drags instead of scrolling; a tap releases.
+/// - **Scroll**: two fingers landing together scroll (never a drag, never a
+///   click). The lock being armed takes nothing away from that.
+/// - **Three-finger swipe**: dominant axis ≥ 1.5× the other and ≥ 24 pt past
+///   the start fires one system key per gesture (left/right/up), never
+///   continuing into scroll.
+nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
+    nonisolated enum Event: Equatable, Sendable {
+        /// Fingers moved. `delta` is the translation since the last event of
+        /// the active finger set; `location` is the first finger's position.
+        case moved(fingers: Int, location: CGPoint, delta: CGSize)
+        /// A long press completed while `fingers` were down.
+        case longPressCompleted(fingers: Int, location: CGPoint)
+        /// All fingers lifted.
+        case lifted
+        /// A single-finger tap (no drag, no long press).
+        case tapped(location: CGPoint)
+    }
+
+    nonisolated enum Output: Equatable, Sendable {
+        /// Lock engaged: the caller sends `left down` once, fires one haptic
+        /// and shows the ring/hint.
+        case lockEngaged
+        /// Lock released by a tap: the caller sends `left up`.
+        case lockReleased
+        /// Relative pointer movement in **points of the rendered image**.
+        case pointerDelta(CGSize)
+        /// Two-finger scroll in trackpad points (already sign-flipped).
+        case scroll(CGSize)
+        /// Three-finger swipe resolved to a system action.
+        case systemKey(DesktopCapabilities.SystemKey)
+        /// A single tap with no lock and no drag.
+        case click
+        /// Two fingers landed together and tapped (right click).
+        case rightClick
+    }
+
+    /// The long-press duration the canvas configures; the sequencer only
+    /// reacts to the completion event so the timing stays in one place.
+    static let longPressDuration: TimeInterval = 0.5
+    /// Three-finger swipe threshold in points and the dominant-axis ratio.
+    static let swipeThreshold: CGFloat = 24
+    static let swipeDominance: CGFloat = 1.5
+
+    private(set) var locked = false
+    /// True once the long press fired during the current touch sequence.
+    private(set) var longPressArmed = false
+    /// Number of fingers currently down.
+    private(set) var fingers = 0
+    /// Whether the current sequence started with two fingers landing together.
+    private(set) var scrolling = false
+    private var threeFingerStart: CGPoint?
+    private var threeFingerFired = false
+    private var moved: CGFloat = 0
+    private var tapStart: CGPoint?
+
+    /// Whether a drag (pointer movement with the button held) is active.
+    var isDragging: Bool { locked && fingers > 0 }
+
+    /// Called when control is revoked, the view disappears or the display
+    /// changes: nothing may remain held. Returns the messages the caller must
+    /// still send (the `left up`) in order; after this the sequencer is idle.
+    mutating func revoke() -> [DesktopInputMessage] {
+        let release = releaseLock()
+        resetSequence()
+        return release
+    }
+
+    /// Release a held lock (display switch, suspend, explicit drop).
+    mutating func releaseLock() -> [DesktopInputMessage] {
+        guard locked else { return [] }
+        locked = false
+        return [.button(button: DesktopMouseButton.left.wire, down: false)]
+    }
+
+    mutating func resetSequence() {
+        longPressArmed = false
+        fingers = 0
+        scrolling = false
+        threeFingerStart = nil
+        threeFingerFired = false
+        moved = 0
+        tapStart = nil
+    }
+
+    /// Feed one event. The returned outputs are in the order they must reach
+    /// the host; an empty array means the event was consumed locally.
+    mutating func handle(_ event: Event) -> [Output] {
+        switch event {
+        case let .moved(count, location, delta):
+            return movedEvent(fingers: count, location: location, delta: delta)
+        case let .longPressCompleted(count, location):
+            // Only a single-finger press arms the lock; two fingers together
+            // are a scroll and must never become a drag.
+            guard count == 1, !scrolling else { return [] }
+            if locked {
+                // Pressing again while locked does not re-engage; keep dragging.
+                return []
+            }
+            longPressArmed = true
+            fingers = max(fingers, 1)
+            tapStart = location
+            locked = true
+            return [.lockEngaged]
+        case .lifted:
+            defer { resetSequence() }
+            if locked {
+                // Lift and continue: the button stays held for the next finger.
+                return []
+            }
+            if longPressArmed { return [] }
+            return []
+        case let .tapped(location):
+            if locked {
+                locked = false
+                resetSequence()
+                return [.lockReleased]
+            }
+            tapStart = nil
+            _ = location
+            return [.click]
+        }
+    }
+
+    private mutating func movedEvent(fingers count: Int, location: CGPoint, delta: CGSize) -> [Output] {
+        let first = self.fingers == 0
+        self.fingers = count
+        if first {
+            tapStart = location
+            moved = 0
+            scrolling = count == 2
+            threeFingerStart = count == 3 ? location : nil
+            threeFingerFired = false
+        }
+        guard delta.width.isFinite, delta.height.isFinite else { return [] }
+        moved += hypot(delta.width, delta.height)
+        if count >= 3 {
+            guard let start = threeFingerStart, !threeFingerFired else { return [] }
+            let dx = location.x - start.x
+            let dy = location.y - start.y
+            let ax = abs(dx), ay = abs(dy)
+            guard max(ax, ay) >= Self.swipeThreshold else { return [] }
+            // Dominant axis must be 1.5× the other; a diagonal is ambiguous.
+            guard max(ax, ay) >= Self.swipeDominance * max(1, min(ax, ay)) else { return [] }
+            threeFingerFired = true
+            if ax >= ay {
+                // Swipe right → move right through Spaces (⌃→), left → ⌃←.
+                return [.systemKey(dx >= 0 ? .spaceRight : .spaceLeft)]
+            }
+            // Swipe up → Mission Control (⌃↑). Down is not a system action.
+            return dy <= 0 ? [.systemKey(.allWindows)] : []
+        }
+        // Drag Lock wins: once the button is held, every finger drags. A second
+        // finger landing after the long press must never turn into a scroll.
+        if locked {
+            return [.pointerDelta(delta)]
+        }
+        if scrolling || count == 2 {
+            return [.scroll(CGSize(width: -delta.width, height: -delta.height))]
+        }
+        if longPressArmed {
+            return []
+        }
+        return [.pointerDelta(delta)]
     }
 }

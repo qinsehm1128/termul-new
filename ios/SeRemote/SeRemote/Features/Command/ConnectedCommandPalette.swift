@@ -5,7 +5,7 @@ import SwiftUI
 ///
 /// The palette never guesses at a workspace surface and never opens a file
 /// preview: files live in the terminal's file panel, quick terminals in the
-/// terminal landing, and the desktop in the terminal panel and screen page.
+/// terminal landing, and the desktop in the Remote Control tab only.
 /// Opening a conversation or a project is the shell's decision, so the palette
 /// asks through closures the shell wires to T1's grouping or T2's workbench.
 struct ConnectedCommandPalette: View {

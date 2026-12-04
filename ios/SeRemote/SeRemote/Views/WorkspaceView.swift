@@ -5,6 +5,8 @@ struct WorkspaceView: View {
     @Bindable var settings: AppSettings
     let link: RemoteLink
     @State private var session: WorkspaceSession
+    @State private var navigation = ShellNavigationState()
+    @State private var showsSettings = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hasConnected = false
@@ -30,17 +32,35 @@ struct WorkspaceView: View {
     /// canvas behind a full-screen "Connecting…" spinner for a link that
     /// already worked is the bug this guards against.
     private var shellIsPresentable: Bool {
-        session.hasEstablishedConnection
-            && (session.phase == .connected
-                || (session.isRecovering && session.phase == .connecting))
+        navigation.showsConnectedShell(
+            established: session.hasEstablishedConnection,
+            phase: session.phase,
+            recovering: session.isRecovering
+        )
     }
+
+    private var remoteControlAllowed: Bool { link.allows("screen.view") }
+
+    private var remoteControlVisible: Bool {
+        navigation.remoteSessionVisible(
+            allowed: remoteControlAllowed && store.activeLink?.sessionIdentity == link.sessionIdentity,
+            supported: session.desktopSupported,
+            phase: session.phase,
+            obscured: !hasConnected || session.isBackgrounded || showsSettings
+        )
+    }
+
+    private func onOpenSettings() { showsSettings = true }
 
     var body: some View {
         ZStack {
             // Once connected, keep the navigation tree alive even during a
             // foreground reconnect. In particular, never remount the PTY view.
             if hasConnected {
-                ConnectedShellScreen(session: session, store: store, link: link)
+                ConnectedShellScreen(
+                    session: session, store: store, link: link,
+                    navigation: $navigation, onOpenSettings: onOpenSettings
+                )
                     .environment(settings)
                     .environment(store)
                     .opacity(shellIsPresentable ? 1 : 0)
@@ -58,12 +78,12 @@ struct WorkspaceView: View {
                         .transition(SeTransition.entrance(reduceMotion: reduceMotion))
                 }
             case .failed(let message):
-                if hasConnected {
-                    ConnectedOfflineScreen(session: session, store: store, link: link)
+                if hasConnected && !shellIsPresentable {
+                    ConnectedOfflineScreen(session: session, store: store, link: link, onOpenSettings: onOpenSettings)
                         .environment(settings)
                         .environment(store)
                         .transition(SeTransition.entrance(reduceMotion: reduceMotion))
-                } else {
+                } else if !hasConnected {
                     failedState(message)
                         .transition(SeTransition.entrance(reduceMotion: reduceMotion))
                 }
@@ -73,6 +93,28 @@ struct WorkspaceView: View {
             }
         }
         .background(SeTheme.canvas.ignoresSafeArea())
+        .sheet(isPresented: $showsSettings) {
+            SettingsView(settings: settings, store: store, session: session)
+        }
+        .onChange(of: link.quicDescriptor?.normalizedPin, initial: true) { _, pin in
+            session.desktopSocket.setPairedUnlockPin(pin)
+        }
+        .task(id: remoteControlVisible) {
+            await session.setRemoteControlVisible(remoteControlVisible)
+        }
+        .onChange(of: remoteControlAllowed) { _, allowed in
+            // A lost screen.view grant is revocation, not a navigation pause.
+            if !allowed {
+                navigation.remoteShowsSession = false
+                session.disconnectRemoteControl()
+            }
+        }
+        .onChange(of: store.activeLink?.sessionIdentity) { _, identity in
+            if identity != link.sessionIdentity { navigation.remoteShowsSession = false }
+        }
+        .onChange(of: store.remoteControlHostIntent) { _, _ in
+            consumeRemoteControlHostIntent()
+        }
         .seAnimation(.context, value: session.phase)
         .seAnimation(.context, value: hasConnected)
         .seHaptic(.success, trigger: successFeedback)
@@ -97,6 +139,7 @@ struct WorkspaceView: View {
             }
         }
         .onAppear {
+            consumeRemoteControlHostIntent()
             // Unlike .task, this handshake is not cancelled by an animated
             // insertion's transient disappearance. Real teardown cancels it.
             if startTask == nil {
@@ -126,6 +169,12 @@ struct WorkspaceView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(session.conversations.errorMessage ?? session.projects.errorMessage ?? session.files.errorMessage ?? "")
+        }
+    }
+
+    private func consumeRemoteControlHostIntent() {
+        if store.takeRemoteControlHostIntent(for: link) {
+            navigation.select(.remoteControl)
         }
     }
 

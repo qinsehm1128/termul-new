@@ -66,8 +66,23 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     /// Zero-copy video surface; mirrors `frameLayer`'s frame and gravity.
     private let displayLayer = AVSampleBufferDisplayLayer()
     private let cursorLayer = CAShapeLayer()
+    /// T6 loupe: magnifies the real remote pointer; hidden unless enabled and fresh.
+    private let loupeLayer = CALayer()
+    private var loupeCropFrame: AnyObject?
+    private var loupeCropSource: CGRect?
+    /// T15 overlay cursor (separateV1): shape + position from `0x17`.
+    private let overlayCursorLayer = CAShapeLayer()
     private var viewports: [String: DesktopLocalViewport] = [:]
     private var pointers: [String: CGPoint] = [:]
+    /// Shared pointer controller so the inset trackpad and this canvas move the
+    /// same host pointer; nil in fullscreen (its own canvas owns the pointer).
+    var pointerController: DesktopPointerController?
+    var onLoupeToggle: (() -> Void)?
+    private var loupeEnabled = true
+    private var separateCursor = false
+    private var cursorSample: DesktopCursorTracker.Sample?
+    private var cursorSampledAt: TimeInterval?
+    private var enqueuedPixelBuffer: CVPixelBuffer?
     private var displayID: String?
     private var imageSize = CGSize.zero
     private var cursorHidden = false
@@ -101,8 +116,11 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         set { if let displayID { viewports[displayID] = newValue } }
     }
     private var pointer: CGPoint {
-        get { displayID.flatMap { pointers[$0] } ?? CGPoint(x: 0.5, y: 0.5) }
-        set { if let displayID { pointers[displayID] = newValue } }
+        get { displayID.flatMap { pointers[$0] } ?? pointerController?.pointer(for: displayID) ?? CGPoint(x: 0.5, y: 0.5) }
+        set {
+            if let displayID { pointers[displayID] = newValue }
+            pointerController?.set(newValue, for: displayID)
+        }
     }
 
     override init(frame: CGRect) {
@@ -125,6 +143,26 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         cursorLayer.shadowOpacity = 0.8
         cursorLayer.shadowRadius = 2
         layer.addSublayer(cursorLayer)
+        // T6 loupe sits above the local cursor hint; T15 overlay above that.
+        loupeLayer.cornerRadius = DesktopPointerLoupe.diameter / 2
+        loupeLayer.masksToBounds = true
+        loupeLayer.contentsGravity = .resize
+        loupeLayer.borderWidth = 1.5
+        loupeLayer.borderColor = UIColor.white.withAlphaComponent(0.4).cgColor
+        loupeLayer.shadowColor = UIColor.black.cgColor
+        loupeLayer.shadowOpacity = 0.4
+        loupeLayer.shadowRadius = 12
+        loupeLayer.shadowOffset = CGSize(width: 0, height: 4)
+        loupeLayer.isHidden = true
+        layer.addSublayer(loupeLayer)
+        overlayCursorLayer.fillColor = UIColor.white.cgColor
+        overlayCursorLayer.strokeColor = UIColor.black.withAlphaComponent(0.9).cgColor
+        overlayCursorLayer.lineWidth = 1
+        overlayCursorLayer.shadowColor = UIColor.black.cgColor
+        overlayCursorLayer.shadowOpacity = 0.85
+        overlayCursorLayer.shadowRadius = 1
+        overlayCursorLayer.isHidden = true
+        layer.addSublayer(overlayCursorLayer)
         isAccessibilityElement = true
         accessibilityLabel = String(localized: "Remote desktop canvas")
         accessibilityHint = String(localized: "Use the toolbar to enable control or show gesture help.")
@@ -133,6 +171,12 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         let double = UITapGestureRecognizer(target: self, action: #selector(doubleTap(_:)))
         double.numberOfTapsRequired = 2
         single.require(toFail: double)
+        // T6: a two-finger double-tap toggles the pointer loupe without touching
+        // the host. It wins over quick-zoom (same finger count and taps), so the
+        // quick zoom becomes the fallback once the loupe is deliberately off.
+        let loupeToggle = UITapGestureRecognizer(target: self, action: #selector(loupeDoubleTap))
+        loupeToggle.numberOfTouchesRequired = 2
+        loupeToggle.numberOfTapsRequired = 2
         let right = UITapGestureRecognizer(target: self, action: #selector(rightTap(_:)))
         right.numberOfTouchesRequired = 2
         let keyboard = UITapGestureRecognizer(target: self, action: #selector(keyboardTap))
@@ -143,6 +187,7 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         let quickZoom = UITapGestureRecognizer(target: self, action: #selector(quickZoomTap(_:)))
         quickZoom.numberOfTouchesRequired = 2
         quickZoom.numberOfTapsRequired = 2
+        quickZoom.require(toFail: loupeToggle)
         right.require(toFail: quickZoom)
         let pan = UIPanGestureRecognizer(target: self, action: #selector(pan(_:)))
         pan.maximumNumberOfTouches = 1
@@ -157,7 +202,7 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         drag.minimumPressDuration = 0.15
         pan.require(toFail: drag)
         long.require(toFail: drag)
-        for recognizer in [single, double, right, keyboard, quickZoom, pan, scroll, pinch, long, drag] {
+        for recognizer in [single, double, right, keyboard, quickZoom, loupeToggle, pan, scroll, pinch, long, drag] {
             recognizer.delegate = self
             addGestureRecognizer(recognizer)
         }
@@ -232,6 +277,11 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         // selected display's preview (or nil) when switching displays.
         render(frame)
         imageSize = frameSize
+        // Feed the shared pointer controller so a relative move from the inset
+        // trackpad scales exactly like one on the feed.
+        if displayID != nil, bounds.width > 0, bounds.height > 0 {
+            pointerController?.updateRenderedImageSize(viewport.imageRect(in: bounds, imageSize: frameSize == .zero ? imageSize : frameSize).size)
+        }
         accessibilityValue = acceptsInput ? String(localized: "Controlling") : String(localized: "View only")
         accessibilityCustomActions = acceptsInput ? [
             UIAccessibilityCustomAction(name: String(localized: "Left click"), target: self, selector: #selector(accessibleClick)),
@@ -260,6 +310,7 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             let key = UnsafeMutableRawPointer(Unmanaged.passUnretained(pixelBuffer).toOpaque())
             if enqueuedBufferKey != key {
                 enqueuedBufferKey = key
+                enqueuedPixelBuffer = pixelBuffer
                 displayLayer.enqueue(sampleBuffer)
             }
             frameLayer.contents = nil
@@ -291,6 +342,7 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             displayLayer.isHidden = true
         }
         enqueuedBufferKey = nil
+        enqueuedPixelBuffer = nil
         videoDisplayed = false
     }
 
@@ -319,7 +371,134 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         displayLayer.frame = rect
         cursorLayer.position = CGPoint(x: rect.minX + pointer.x * rect.width, y: rect.minY + pointer.y * rect.height)
         updateCursor(in: rect)
+        updateOverlays()
         CATransaction.commit()
+        pointerController?.updateRenderedImageSize(rect.size)
+    }
+
+    // MARK: - T6 loupe + T15 overlay cursor
+
+    /// Called from `updateUIView`; re-renders both overlays against the current
+    /// image rect. Pure reads of the latest sample; stale (>500 ms) hides both.
+    func updateOverlays(sample: DesktopCursorTracker.Sample?,
+                        sampledAt: TimeInterval?,
+                        separateCursor: Bool,
+                        loupeEnabled: Bool) {
+        cursorSample = sample
+        cursorSampledAt = sampledAt
+        self.separateCursor = separateCursor
+        self.loupeEnabled = loupeEnabled
+        updateOverlays()
+    }
+
+    private func updateOverlays() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let rect = viewport.imageRect(in: bounds, imageSize: imageSize)
+        guard let sample = cursorSample, let sampledAt = cursorSampledAt else {
+            hideLoupe()
+            overlayCursorLayer.isHidden = true
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let stale = !(now >= sampledAt) || now - sampledAt > DesktopCursorTracker.staleAfter
+        let x = rect.minX + CGFloat(sample.u) * rect.width
+        let y = rect.minY + CGFloat(sample.v) * rect.height
+        let onScreen = rect.width > 0 && rect.height > 0 && rect.insetBy(dx: -1, dy: -1).contains(CGPoint(x: x, y: y))
+
+        // T15: one overlay cursor only while the host captures without one.
+        if separateCursor, !stale, sample.visible, onScreen, imageSize != .zero {
+            overlayCursorLayer.isHidden = false
+            overlayCursorLayer.path = Self.overlayCursorPath(for: sample.shape).cgPath
+            overlayCursorLayer.position = CGPoint(x: x, y: y)
+            // The embedded hint must not double up with the overlay.
+            cursorLayer.isHidden = true
+        } else {
+            overlayCursorLayer.isHidden = true
+            if !separateCursor { updateCursor(in: rect) }
+        }
+
+        // T6: refresh the crop only when the frame or source pixels change.
+        guard loupeEnabled, !stale, sample.visible, onScreen, imageSize != .zero,
+              let frame = videoDisplayed ? enqueuedPixelBuffer : frameLayer.contents as AnyObject? else {
+            hideLoupe()
+            return
+        }
+        let point = CGPoint(x: x, y: y)
+        let source = DesktopShotGeometry.pixelSnapped(DesktopPointerLoupe.sourceRect(
+            pointer: point, imageRect: rect, imageSize: imageSize,
+            magnification: DesktopPointerLoupe.magnificationDefault
+        ))
+        if loupeCropFrame !== frame || loupeCropSource != source {
+            // Retain the source object to prevent address reuse (including
+            // recycled video buffers) from matching an older crop.
+            loupeCropFrame = frame
+            loupeCropSource = source
+            loupeLayer.contents = currentImage.flatMap { DesktopShotCropper.crop($0, to: source) }
+        }
+        loupeLayer.bounds = CGRect(x: 0, y: 0, width: DesktopPointerLoupe.diameter, height: DesktopPointerLoupe.diameter)
+        loupeLayer.position = DesktopPointerLoupe.clampedCenter(for: point, in: bounds)
+        loupeLayer.isHidden = loupeLayer.contents == nil
+    }
+
+    private func hideLoupe() {
+        loupeLayer.isHidden = true
+        loupeLayer.contents = nil
+        loupeCropFrame = nil
+        loupeCropSource = nil
+    }
+
+    /// The composited JPEG, or a copy of the current video frame on a cache miss.
+    private var currentImage: CGImage? {
+        if videoDisplayed, let pixelBuffer = enqueuedPixelBuffer {
+            return DesktopH264Decoder.cgImage(from: pixelBuffer)
+        }
+        if let contents = frameLayer.contents, CFGetTypeID(contents as CFTypeRef) == CGImage.typeID {
+            return (contents as! CGImage)
+        }
+        return nil
+    }
+
+    private static func overlayCursorPath(for shape: SeDesktopCursorPacket.Shape) -> UIBezierPath {
+        switch shape {
+        case .iBeam:
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: 0, y: -9)); path.addLine(to: CGPoint(x: 0, y: 9))
+            path.move(to: CGPoint(x: -4, y: -9)); path.addLine(to: CGPoint(x: 4, y: -9))
+            path.move(to: CGPoint(x: -4, y: 9)); path.addLine(to: CGPoint(x: 4, y: 9))
+            return path
+        case .crosshair:
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: 0, y: -9)); path.addLine(to: CGPoint(x: 0, y: 9))
+            path.move(to: CGPoint(x: -9, y: 0)); path.addLine(to: CGPoint(x: 9, y: 0))
+            return path
+        case .pointingHand, .openHand, .closedHand:
+            return UIBezierPath(roundedRect: CGRect(x: -7, y: -9, width: 14, height: 18), cornerRadius: 6)
+        case .resizeHorizontal:
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: -9, y: 0)); path.addLine(to: CGPoint(x: 9, y: 0))
+            path.move(to: CGPoint(x: -9, y: 0)); path.addLine(to: CGPoint(x: -5, y: -4))
+            path.move(to: CGPoint(x: -9, y: 0)); path.addLine(to: CGPoint(x: -5, y: 4))
+            path.move(to: CGPoint(x: 9, y: 0)); path.addLine(to: CGPoint(x: 5, y: -4))
+            path.move(to: CGPoint(x: 9, y: 0)); path.addLine(to: CGPoint(x: 5, y: 4))
+            return path
+        case .resizeVertical:
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: 0, y: -9)); path.addLine(to: CGPoint(x: 0, y: 9))
+            path.move(to: CGPoint(x: 0, y: -9)); path.addLine(to: CGPoint(x: -4, y: -5))
+            path.move(to: CGPoint(x: 0, y: -9)); path.addLine(to: CGPoint(x: 4, y: -5))
+            path.move(to: CGPoint(x: 0, y: 9)); path.addLine(to: CGPoint(x: -4, y: 5))
+            path.move(to: CGPoint(x: 0, y: 9)); path.addLine(to: CGPoint(x: 4, y: 5))
+            return path
+        case .arrow:
+            return UIBezierPath(cgPath: arrowCursorPath())
+        }
+    }
+
+    @objc private func loupeDoubleTap() {
+        guard allowsNavigation else { return }
+        onLoupeToggle?()
     }
 
     /// `cursorHidden == true`: the host does not draw a cursor, so a crisp

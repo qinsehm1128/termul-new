@@ -1,13 +1,11 @@
 import SwiftUI
 import UIKit
 
-/// 快照 segment of the 屏幕 page: a manual, read-only host observation. It never
-/// watches, claims or mutates a PTY. Text is gated on a correlated `appliedSeq`;
-/// when the host cannot prove the snapshot matches a ready observer, the text
-/// stays hidden.
+/// A read-only text snapshot of the selected terminal. It never watches, claims
+/// or mutates a PTY. Text is gated on a correlated `appliedSeq`; when the host
+/// cannot prove the snapshot matches a ready observer, the text stays hidden.
 ///
-/// Page chrome (nav bar, 快照 / 桌面 switch) belongs to `ScreenFeatureView`; this
-/// view only owns the scrolling snapshot content and the terminal selection.
+/// The navigation bar belongs to `ScreenFeatureView`.
 struct ScreenTextFeatureView: View {
     @Environment(\.sePalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -116,7 +114,7 @@ struct ScreenTextFeatureView: View {
                     .font(SeNocturneType.font(11, weight: .medium))
                     .foregroundStyle(palette.inkSecondary)
                 SeInfoTip(
-                    text: String(localized: "Snapshot is read-only text. Desktop is a live view and needs the host's Screen Recording permission."),
+                    text: String(localized: "Snapshot is read-only text."),
                     size: 24
                 )
                 Spacer(minLength: 0)

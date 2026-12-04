@@ -173,9 +173,11 @@ struct AgentChatPanel: View {
     private func consumeDraft() {
         guard let draft = session.takeAgentDraft(terminalID: terminalID) else { return }
         if let store = hookStore ?? ownStore {
-            store.draft = draft
+            // Append, never overwrite: a draft the user is already typing (or one
+            // staged earlier from the files panel) must survive (RV-008).
+            store.draft = WorkspaceSession.appendDraft(store.draft, draft)
         } else {
-            pendingDraft = draft
+            pendingDraft = WorkspaceSession.appendDraft(pendingDraft, draft)
         }
     }
 }

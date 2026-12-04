@@ -300,7 +300,6 @@ struct WorkspaceHubView: View {
         case ToolDestination.git.rawValue: String(localized: "Changes")
         case ToolDestination.scheduledTasks.rawValue: String(localized: "Scheduled")
         case ToolDestination.search.rawValue: String(localized: "Search")
-        case ToolDestination.screenText.rawValue: String(localized: "Screen")
         default: tool.title
         }
     }
@@ -382,7 +381,7 @@ struct WorkspaceHubView: View {
             WorkspaceTool(id: "git", title: "Git", detail: "2 changed files", note: "Read only", icon: .git, metricIsLoaded: true),
             WorkspaceTool(id: "scheduledTasks", title: "Scheduled tasks", detail: "4 tasks", note: "Host schedules", icon: .clock, metricIsLoaded: true),
             WorkspaceTool(id: "search", title: "Search", detail: "Sessions & files", note: "Read only", icon: .search),
-            WorkspaceTool(id: "screenText", title: "Host screen text", detail: "Terminal snapshot", note: "", icon: .textview)
+            WorkspaceTool(id: "screenText", title: ToolDestination.screenText.title, detail: "Terminal snapshot", note: "", icon: .textview)
         ],
         projects: [
             WorkspaceProject(id: "p1", name: "Termul", branch: "main", detail: "2 changed files", hasChanges: true),

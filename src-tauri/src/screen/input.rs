@@ -193,7 +193,6 @@ fn access() -> Result<(), ScreenError> {
     Ok(())
 }
 
-#[derive(Clone)]
 enum Action {
     Pointer(f64, f64),
     Button(MouseButton, bool),
@@ -201,6 +200,10 @@ enum Action {
     Scroll(i32, i32),
     Key(String, bool, Modifiers),
     Text(String),
+    #[cfg(target_os = "macos")]
+    SystemKey(super::macos_actions::SystemKey),
+    #[cfg(target_os = "macos")]
+    Dictation(String, super::macos_actions::Focus),
 }
 
 /// Per-controller revocation barrier, independent of the host consent generation.
@@ -240,6 +243,7 @@ struct Request {
     action: Action,
     start: Instant,
     token: Arc<ControllerToken>,
+    reply: Option<tokio::sync::oneshot::Sender<Result<(), ScreenError>>>,
 }
 
 impl Request {
@@ -251,6 +255,10 @@ impl Request {
             Action::Scroll(..) => "desktop_input_scroll",
             Action::Key(..) => "desktop_input_key",
             Action::Text(..) => "desktop_input_text",
+            #[cfg(target_os = "macos")]
+            Action::SystemKey(..) => "desktop_system_key",
+            #[cfg(target_os = "macos")]
+            Action::Dictation(..) => "desktop_dictation_text",
         }
     }
 }
@@ -393,11 +401,21 @@ impl InputController {
     }
 
     fn enqueue(&self, display: &str, action: Action) -> Result<(), ScreenError> {
+        self.enqueue_with_reply(display, action, None)
+    }
+
+    fn enqueue_with_reply(
+        &self,
+        display: &str,
+        action: Action,
+        reply: Option<tokio::sync::oneshot::Sender<Result<(), ScreenError>>>,
+    ) -> Result<(), ScreenError> {
         let request = Request {
             display: display.to_owned(),
             action,
             start: Instant::now(),
             token: Arc::clone(&self.token),
+            reply,
         };
         let operation = request.operation();
         let start = request.start;
@@ -456,6 +474,23 @@ impl InputController {
             return Err(failed("unknown key"));
         }
         self.enqueue(display, Action::Key(key.to_owned(), down, modifiers))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_action(
+        &self,
+        display: &str,
+        key: Option<super::macos_actions::SystemKey>,
+        text: String,
+        reply: tokio::sync::oneshot::Sender<Result<(), ScreenError>>,
+    ) -> Result<(), &'static str> {
+        let action = if let Some(key) = key {
+            Action::SystemKey(key)
+        } else {
+            let focus = super::macos_actions::Focus::current().ok_or("SYSTEM_ACTION_DENIED")?;
+            Action::Dictation(text, focus)
+        };
+        self.enqueue_with_reply(display, action, Some(reply)).map_err(|e| e.code())
     }
 
     pub fn text(&self, display: &str, text: &str) -> Result<(), ScreenError> {
@@ -532,6 +567,7 @@ impl InputController {
                 display: "old-display".into(),
                 action: Action::Text("queued text".repeat(100)),
                 start: Instant::now(),
+                reply: None,
                 token: token.clone(),
             })
             .unwrap();
@@ -827,7 +863,7 @@ mod native {
         generation: u64,
         request: &Request,
         cost: usize,
-        call: impl FnOnce() -> enigo::InputResult<()>,
+        call: impl FnOnce() -> Result<(), ScreenError>,
     ) -> Result<(), ScreenError> {
         loop {
             let mut gate = global().lock().map_err(|_| failed("input gate poisoned"))?;
@@ -845,7 +881,7 @@ mod native {
             let delay = gate.limiter.delay(Instant::now(), cost);
             if delay.is_zero() {
                 let result = match request.token.emit(call) {
-                    Ok(result) => result.map_err(|_| failed("native desktop input failed")),
+                    Ok(result) => result,
                     Err(error) => {
                         // Principal revocation is controller-local, not a reason
                         // for the worker to disarm every other controller.
@@ -881,7 +917,9 @@ mod native {
         request: &Request,
     ) -> Result<(), ScreenError> {
         let mut send = |cost, call: &mut dyn FnMut(&mut Enigo) -> enigo::InputResult<()>| {
-            emit(queue, snapshot, generation, request, cost, || call(enigo))
+            emit(queue, snapshot, generation, request, cost, || {
+                call(enigo).map_err(|_| failed("native desktop input failed"))
+            })
         };
         match &request.action {
             Action::Pointer(u, v) => {
@@ -958,6 +996,26 @@ mod native {
                 }
                 Ok(())
             }
+            #[cfg(target_os = "macos")]
+            Action::SystemKey(key) => emit(queue, snapshot, generation, request, 2, || {
+                super::super::macos_actions::perform(*key).then_some(())
+                    .ok_or_else(|| failed("system action refused"))
+            }),
+            #[cfg(target_os = "macos")]
+            Action::Dictation(text, focus) => {
+                // Enigo uses one Unicode event per short batch on macOS. Keep
+                // batches below its 20-character native limit (max 16 UTF-16
+                // units here) and recheck focus before each actual emission.
+                let mut start = 0;
+                for end in text.char_indices().map(|(i, _)| i).skip(8).step_by(8).chain(std::iter::once(text.len())) {
+                    emit(queue, snapshot, generation, request, 4, || {
+                        if !focus.still_current() { return Err(failed("dictation focus changed")); }
+                        enigo.text(&text[start..end]).map_err(|_| failed("native desktop input failed"))
+                    })?;
+                    start = end;
+                }
+                Ok(())
+            }
             Action::Text(text) => {
                 for c in text.chars() {
                     let mut buffer = [0; 4];
@@ -994,10 +1052,14 @@ mod native {
             queue.stop();
             return;
         }
-        while let Some(request) = queue.next() {
+        while let Some(mut request) = queue.next() {
             let result = execute(&mut enigo, &queue, &snapshot, generation, &request);
             audit(request.operation(), request.start, &result);
-            if result.is_err() {
+            if let Some(reply) = request.reply.take() {
+                // Expected OS/focus denial is an action result, not a global
+                // kill switch. The next action still runs all admission checks.
+                let _ = reply.send(result);
+            } else if result.is_err() {
                 revoke_generation(generation, &queue);
                 return;
             }
@@ -1231,6 +1293,7 @@ mod tests {
                 display: "retina".into(),
                 action: Action::Pointer(0.5, 0.5),
                 start: Instant::now(),
+                reply: None,
                 token: Arc::new(ControllerToken::new(None)),
             })
             .unwrap();
@@ -1245,6 +1308,7 @@ mod tests {
                 display: "retina".into(),
                 action: Action::Click(MouseButton::Left, 1),
                 start: Instant::now(),
+                reply: None,
                 token: Arc::new(ControllerToken::new(None)),
             })
             .is_err());
@@ -1338,6 +1402,7 @@ mod tests {
                 display: "retina".into(),
                 action,
                 start: Instant::now(),
+                reply: None,
                 token: Arc::new(ControllerToken::new(None)),
             })
         };

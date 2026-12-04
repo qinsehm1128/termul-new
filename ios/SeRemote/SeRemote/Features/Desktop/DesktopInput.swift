@@ -1,5 +1,48 @@
 import CoreGraphics
 import Foundation
+import Observation
+
+/// The one pointer position per display, shared by the canvas (direct touch,
+/// on-feed trackpad) and the inset trackpad so both drive the same host
+/// pointer. Also remembers the rendered image size so a relative delta from
+/// the inset trackpad moves the pointer exactly as far as the same delta on
+/// the feed would.
+@MainActor
+@Observable
+final class DesktopPointerController {
+    private var pointers: [String: CGPoint] = [:]
+    /// Size of the rendered desktop image on screen (the canvas updates it).
+    private(set) var renderedImageSize: CGSize = .zero
+
+    func pointer(for display: String?) -> CGPoint {
+        guard let display, let point = pointers[display] else { return CGPoint(x: 0.5, y: 0.5) }
+        return point
+    }
+
+    func set(_ point: CGPoint, for display: String?) {
+        guard let display else { return }
+        pointers[display] = CGPoint(x: min(1, max(0, point.x.isFinite ? point.x : 0.5)),
+                                    y: min(1, max(0, point.y.isFinite ? point.y : 0.5)))
+    }
+
+    func updateRenderedImageSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite else { return }
+        renderedImageSize = size
+    }
+
+    /// Relative move in on-screen points. Falls back to a 1:1 mapping against
+    /// a 1000 pt-wide surface when no frame has been rendered yet.
+    @discardableResult
+    func move(delta: CGSize, for display: String?) -> CGPoint {
+        let size = renderedImageSize.width > 0 ? renderedImageSize : CGSize(width: 1000, height: 1000)
+        let next = DesktopInteractionPolicy.relativePointer(pointer(for: display), delta: delta, renderedSize: size)
+        set(next, for: display)
+        return next
+    }
+
+    func removeDisplay(_ display: String) { pointers.removeValue(forKey: display) }
+    func reset() { pointers.removeAll() }
+}
 
 nonisolated struct DesktopModifiers: Equatable, Sendable {
     var shift = false

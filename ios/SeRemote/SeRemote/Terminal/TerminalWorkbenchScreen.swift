@@ -5,7 +5,7 @@ import SwiftUI
 /// The canvas is the only long-lived subtree; the chrome floats above it and
 /// the panel is an overlay, so nothing here resizes or remounts the PTY.
 /// `.files` and `.attach` leave through `onExternalAction` for the shell to
-/// present; `.desktop`, `.agent` and `.more` are presented here.
+/// present; `.agent` and `.more` are presented here.
 struct TerminalWorkbenchScreen: View {
     @Bindable var session: WorkspaceSession
     @Bindable var model: TerminalWorkbenchModel
@@ -519,18 +519,6 @@ struct TerminalWorkbenchScreen: View {
     @ViewBuilder
     private func sheet(for action: TerminalPanelAction) -> some View {
         switch action {
-        case .desktop:
-            if let terminalID = model.activeID {
-                DesktopQuickSheet(
-                    hostName: model.agentName ?? String(localized: "Desktop"),
-                    sender: desktopSender,
-                    target: DesktopShotTargetResolver.terminalWorkbench(
-                        terminalID: terminalID,
-                        conversationShowing: model.agentReady,
-                        conversationReady: model.agentReady
-                    )
-                )
-            }
         case .agent:
             if let terminalID = model.activeID {
                 AgentChatPanel(
@@ -573,23 +561,6 @@ struct TerminalWorkbenchScreen: View {
         case .files, .attach:
             EmptyView()
         }
-    }
-
-    private var desktopSender: DesktopShotSender {
-        DesktopShotSender(
-            http: session.http,
-            chat: nil,
-            terminals: nil,
-            conversation: nil,
-            writeTerminal: { text in
-                model.canvasHost?.sendCanvasInput(text)
-                model.dismissSheet()
-            },
-            draftAgentChat: { terminalID, text in
-                session.offerAgentDraft(text, terminalID: terminalID)
-                model.dismissSheet()
-            }
-        )
     }
 
     // MARK: - Tools
@@ -707,7 +678,7 @@ struct TerminalWorkbenchScreen: View {
 
 // MARK: - More sheet
 
-/// 新建终端 / 屏幕文本 / 更改 / 搜索 / 定时任务 / 对话, then a reload and a
+/// 新建终端 / 文字快照 / 更改 / 搜索 / 定时任务 / 对话, then a reload and a
 /// destructive close. The close row states its consequence: a project shell now
 /// really ends on the host, while a quick terminal keeps its shortcut.
 private struct TerminalMoreSheet: View {
@@ -739,7 +710,7 @@ private struct TerminalMoreSheet: View {
                 SeRowItem(icon: .plus, title: String(localized: "New Terminal"), action: onNewTerminal) {
                     EmptyView()
                 }
-                SeRowItem(icon: .textview, title: String(localized: "Screen Text"), action: onScreenText) {
+                SeRowItem(icon: .textview, title: String(localized: "Text snapshot"), action: onScreenText) {
                     EmptyView()
                 }
                 SeRowItem(icon: .git, title: String(localized: "Changes"), action: onChanges) {

@@ -18,6 +18,13 @@ struct NocturneWorkspacePresentationTests {
         }
     }
 
+    @Test func textSnapshotTileDescribesTerminalText() {
+        let tile = NocturneWorkspacePresentation.tool(.screenText, snapshot: NocturneWorkspaceSnapshot())
+        #expect(tile.title == String(localized: "Text snapshot"))
+        #expect(tile.detail == String(localized: "Read a terminal text snapshot."))
+        #expect(tile.icon == .textview)
+    }
+
     @Test func noToolInventsAViewOnlyState() {
         let snapshot = NocturneWorkspaceSnapshot()
         let viewOnly = String(localized: "View only")

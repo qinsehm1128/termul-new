@@ -589,9 +589,6 @@ struct TerminalWorkbenchChrome<Canvas: View>: View {
             actionTile(title: String(localized: "Files"), icon: .folder, label: "Files") {
                 model.present(.files)
             }
-            actionTile(title: String(localized: "Desktop"), icon: .desktop, label: "Desktop") {
-                model.present(.desktop)
-            }
             actionTile(title: String(localized: "More"), icon: .more, label: "More") {
                 model.present(.more)
             }

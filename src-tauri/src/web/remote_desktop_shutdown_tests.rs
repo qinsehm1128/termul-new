@@ -48,6 +48,7 @@ async fn injected_stream(
             ticket,
             service,
             controller,
+            None,
         )
         .await;
     })
@@ -428,7 +429,7 @@ async fn pump_recheck_preserves_authorized_controller_then_flushes_control_only_
     ] {
         let frame = rx.try_recv().unwrap();
         assert!(
-            matches!(frame, Message::Text(text) if serde_json::from_str::<Value>(&text).unwrap() == expected)
+            matches!(frame, Outbound::Plain(Message::Text(text)) if serde_json::from_str::<Value>(&text).unwrap() == expected)
         );
     }
     // No repeated revoke errors on later pump ticks after the controller is gone.

@@ -260,6 +260,7 @@ struct DuoAndInspectorLayoutTests {
         }
         #expect(Set(SidebarDestination.allCases.map(\.systemImage)).count == SidebarDestination.allCases.count)
         #expect(SidebarDestination.tools.systemImage != "folder")
+        #expect(SidebarDestination.remoteControl.systemImage == "desktopcomputer")
     }
 
     @Test("Keyboard-immune shell size prevents software keyboard from flipping portrait rail collapse")

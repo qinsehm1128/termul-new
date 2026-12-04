@@ -58,6 +58,10 @@ nonisolated enum SeWire {
         case pathProbe = 0x13
         /// Reply to `pathProbe` (`SePathAck`, 15 bytes).
         case pathAck = 0x14
+        /// T14: one unchunked Opus packet (18-byte header, ≤500 B payload).
+        case desktopAudio = 0x16
+        /// T15: fixed 15-byte quantized cursor sample (independent cursor stream).
+        case desktopCursor = 0x17
     }
 
     nonisolated enum CodecError: Error, Equatable, Sendable {
@@ -558,6 +562,138 @@ nonisolated struct SePathAck: Equatable, Sendable {
     }
 
     var rtt: Duration { .microseconds(Int64(rttUs)) }
+}
+
+// MARK: - Desktop media datagrams (T14 audio, T15 cursor)
+
+/// Decoded `0x16`/`0x17` media datagram handed to `observeMediaDatagrams`.
+nonisolated enum SeDesktopMediaDatagram: Equatable, Sendable {
+    case audio(SeDesktopAudioPacket)
+    case cursor(SeDesktopCursorPacket)
+}
+
+/// `0x16` Opus packet, never chunked:
+/// `[0x16][epoch: u32 BE][seq: u32 BE][sampleTime: u64 BE][flags: u8][opus]`.
+/// Byte-compatible with the host's `se_transport::encode_desktop_audio`.
+nonisolated struct SeDesktopAudioPacket: Equatable, Sendable {
+    static let encodedLength = 18
+    /// Mirrors `se_transport::MAX_DESKTOP_OPUS_BYTES`.
+    static let maxOpusBytes = 500
+
+    let epoch: UInt32
+    let seq: UInt32
+    /// Host sample clock in frames (48 kHz); monotonically increasing per epoch.
+    let sampleTime: UInt64
+    /// Bit 0 = discontinuity (encoder was reset; the decoder should reset PLC).
+    let discontinuity: Bool
+    let opus: Data
+
+    var flags: UInt8 { discontinuity ? 1 : 0 }
+
+    init(epoch: UInt32, seq: UInt32, sampleTime: UInt64, discontinuity: Bool, opus: Data) {
+        self.epoch = epoch
+        self.seq = seq
+        self.sampleTime = sampleTime
+        self.discontinuity = discontinuity
+        self.opus = opus
+    }
+
+    func encode() -> Data {
+        var out = Data(capacity: Self.encodedLength + opus.count)
+        out.append(SeWire.DatagramKind.desktopAudio.rawValue)
+        out.append(contentsOf: epoch.bigEndianBytes)
+        out.append(contentsOf: seq.bigEndianBytes)
+        out.append(contentsOf: sampleTime.bigEndianBytes)
+        out.append(flags)
+        out.append(opus)
+        return out
+    }
+
+    /// Strict: kind `0x16`, at least the 18-byte header, `flags <= 1`,
+    /// 1...500 payload bytes. Anything else is rejected, never partially parsed.
+    static func decode(_ data: Data) -> SeDesktopAudioPacket? {
+        guard data.count > encodedLength, data.first == SeWire.DatagramKind.desktopAudio.rawValue else { return nil }
+        let bytes = [UInt8](data.prefix(encodedLength))
+        let flags = bytes[17]
+        guard flags <= 1 else { return nil }
+        let opus = Data(data[(data.startIndex + encodedLength)...])
+        guard !opus.isEmpty, opus.count <= maxOpusBytes else { return nil }
+        return SeDesktopAudioPacket(
+            epoch: UInt32(bytes[1]) << 24 | UInt32(bytes[2]) << 16 | UInt32(bytes[3]) << 8 | UInt32(bytes[4]),
+            seq: UInt32(bytes[5]) << 24 | UInt32(bytes[6]) << 16 | UInt32(bytes[7]) << 8 | UInt32(bytes[8]),
+            sampleTime: UInt64(bytes[9]) << 56 | UInt64(bytes[10]) << 48 | UInt64(bytes[11]) << 40
+                | UInt64(bytes[12]) << 32 | UInt64(bytes[13]) << 24 | UInt64(bytes[14]) << 16
+                | UInt64(bytes[15]) << 8 | UInt64(bytes[16]),
+            discontinuity: flags & 0x01 != 0,
+            opus: opus
+        )
+    }
+}
+
+/// `0x17` fixed 15-byte cursor sample:
+/// `[0x17][epoch: u32 BE][seq: u32 BE][u: u16 BE][v: u16 BE][visible: u8][shape: u8]`.
+/// `u`/`v` are normalized 0...1 quantized to 0...65535. Byte-compatible with
+/// the host's `se_transport::encode_desktop_cursor`.
+nonisolated struct SeDesktopCursorPacket: Equatable, Sendable {
+    static let encodedLength = 15
+    static let shapeCount = 8
+
+    /// Host shape order: arrow, iBeam, crosshair, pointingHand, openHand,
+    /// closedHand, resizeHorizontal, resizeVertical.
+    nonisolated enum Shape: UInt8, CaseIterable, Sendable {
+        case arrow = 0
+        case iBeam = 1
+        case crosshair = 2
+        case pointingHand = 3
+        case openHand = 4
+        case closedHand = 5
+        case resizeHorizontal = 6
+        case resizeVertical = 7
+    }
+
+    let epoch: UInt32
+    let seq: UInt32
+    /// Normalized pointer position in 0...1.
+    let u: Double
+    let v: Double
+    let visible: Bool
+    let shape: Shape
+
+    init(epoch: UInt32, seq: UInt32, u: Double, v: Double, visible: Bool, shape: Shape) {
+        self.epoch = epoch
+        self.seq = seq
+        self.u = min(1, max(0, u.isFinite ? u : 0))
+        self.v = min(1, max(0, v.isFinite ? v : 0))
+        self.visible = visible
+        self.shape = shape
+    }
+
+    func encode() -> Data {
+        var out = Data(capacity: Self.encodedLength)
+        out.append(SeWire.DatagramKind.desktopCursor.rawValue)
+        out.append(contentsOf: epoch.bigEndianBytes)
+        out.append(contentsOf: seq.bigEndianBytes)
+        out.append(contentsOf: UInt16((u * 65_535).rounded()).bigEndianBytes)
+        out.append(contentsOf: UInt16((v * 65_535).rounded()).bigEndianBytes)
+        out.append(visible ? 1 : 0)
+        out.append(shape.rawValue)
+        return out
+    }
+
+    /// Strict: exactly 15 bytes, kind `0x17`, `visible <= 1`, `shape <= 7`.
+    static func decode(_ data: Data) -> SeDesktopCursorPacket? {
+        guard data.count == encodedLength, data.first == SeWire.DatagramKind.desktopCursor.rawValue else { return nil }
+        let bytes = [UInt8](data)
+        guard bytes[13] <= 1, let shape = Shape(rawValue: bytes[14]) else { return nil }
+        return SeDesktopCursorPacket(
+            epoch: UInt32(bytes[1]) << 24 | UInt32(bytes[2]) << 16 | UInt32(bytes[3]) << 8 | UInt32(bytes[4]),
+            seq: UInt32(bytes[5]) << 24 | UInt32(bytes[6]) << 16 | UInt32(bytes[7]) << 8 | UInt32(bytes[8]),
+            u: Double(UInt16(bytes[9]) << 8 | UInt16(bytes[10])) / 65_535,
+            v: Double(UInt16(bytes[11]) << 8 | UInt16(bytes[12])) / 65_535,
+            visible: bytes[13] != 0,
+            shape: shape
+        )
+    }
 }
 
 // MARK: - Dual-path control JSON

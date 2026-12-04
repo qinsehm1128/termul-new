@@ -1,8 +1,18 @@
 import SwiftUI
 import UIKit
 
+/// The single remote-control session (prototype 01/02). Layout, top to bottom
+/// in portrait: 56 pt chrome (host, one ghost control) → feed (18 pt corner
+/// radius, black field) → mono caption with real path / RTT / decoded size /
+/// quality → inset trackpad → collapsible keyboard → 64 pt toolbar. From 900 pt
+/// on, the feed and the trackpad sit side by side; the toolbar stays full width.
+///
+/// Everything rides the one `DesktopSocket` the session owns: fullscreen,
+/// display switch, quality and clipboard never open a second connection.
 struct DesktopFeatureView: View {
     let session: WorkspaceSession
+    let isSelected: Bool
+    let onBack: () -> Void
     @Environment(AppSettings.self) private var settings
     @Environment(\.remoteDeviceLink) private var deviceLink
     @Environment(\.sePalette) private var palette
@@ -10,6 +20,8 @@ struct DesktopFeatureView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     @State private var interactionMode: DesktopInteractionMode = .trackpad
     @State private var hasCustomInteractionMode = false
     @State private var didApplyDefaultInteractionMode = false
@@ -19,18 +31,38 @@ struct DesktopFeatureView: View {
     @AppStorage("se.desktop.canvasFill") private var canvasFill = false
     @AppStorage("se.desktop.shortcutBar") private var shortcutBarEnabled = true
     @AppStorage("se.desktop.inertialScroll") private var inertialScrollEnabled = true
+    @AppStorage("se.desktop.loupeEnabled") private var loupeEnabled = true
+    @AppStorage("se.desktop.showKeyboardOnOpen") private var showKeyboardOnOpen = false
+    @AppStorage("se.desktop.dictationButtonVisible") private var dictationButtonVisible = true
     @State private var helpVisible = false
+    @State private var moreVisible = false
+    @State private var sleepConfirmVisible = false
+    @State private var dictationVisible = false
+    @State private var audioEnabled = false
     @State private var screenshotBusy = false
     @State private var screenshotError: String?
+    @State private var shotFlowImage: UIImage?
     @State private var share: DesktopScreenshotShare?
     @State private var isVisible = false
     @State private var previousIdleTimerDisabled = false
+    @State private var didApplyKeyboardOnOpen = false
     // Fullscreen / landscape automation
     @State private var fullscreenPresented = false
     @State private var fullscreenAutomation = DesktopFullscreenAutomationState()
     @State private var fullscreenOptOut = false
-    // Drag Lock
-    @State private var dragLock = DesktopDragLockState()
+    // Drag Lock (held by the inset trackpad)
+    @State private var trackpadLocked = false
+    // Loupe visibility: the setting is the default; a double-tap toggles for
+    // this session without rewriting the preference.
+    @State private var loupeSessionOverride: Bool?
+
+    @State private var pointer = DesktopPointerController()
+    @State private var dictation = DesktopDictationController()
+    @State private var audio = DesktopAudioPlaybackEngine()
+    @State private var freshness = (
+        wallTimeMs: UInt64(Date().timeIntervalSince1970 * 1000),
+        uptime: ProcessInfo.processInfo.systemUptime
+    )
 
     private var socket: DesktopSocket { session.desktopSocket }
     private var keyboardMode: DesktopKeyboardMode {
@@ -57,7 +89,7 @@ struct DesktopFeatureView: View {
     }
     private var allowsView: Bool { deviceLink?.allows("screen.view") ?? true }
     private var allowsControl: Bool { deviceLink?.allows("screen.control") ?? true }
-    private var streaming: Bool { socket.state == .streaming && scenePhase == .active }
+    private var streaming: Bool { isSelected && socket.state == .streaming && scenePhase == .active }
     private var hostAllowsControl: Bool {
         socket.controlEnabled && (socket.info?.permissions.accessibility ?? false)
     }
@@ -66,51 +98,77 @@ struct DesktopFeatureView: View {
         DesktopInteractionPolicy.canControl(deviceAllowed: allowsView && allowsControl,
             hostAllowed: hostAllowsControl, active: socket.controlActive, streaming: streaming)
     }
+    private var hostBlocksInput: Bool { socket.hostState?.blocksFrames == true }
+    private var updatesFreshness: Bool {
+        isSelected && isVisible && socket.isVisible && scenePhase == .active && !fullscreenPresented
+    }
+    private var showsShortcutBar: Bool { shortcutBarEnabled && canToggleShortcutBar }
+    private var canToggleShortcutBar: Bool { acceptsInput && !hostBlocksInput && !keyboardVisible }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            statusBar
-            controls
-            canvas
-                .overlay(alignment: .topLeading) {
-                    DesktopKeyboardBridge(
-                        visible: phoneKeyboardVisibleBinding,
-                        enabled: acceptsInput,
-                        onInput: send,
-                        onSwitchToComputerKeyboard: { switchKeyboardMode(to: .computer) }
-                    )
-                    .frame(width: 1, height: 1)
-                    .opacity(0.01)
-                    .accessibilityHidden(!(keyboardVisible && keyboardMode == .phone))
-                }
-                .overlay(alignment: .bottom) {
-                    if acceptsInput, shortcutBarEnabled, !keyboardVisible {
-                        DesktopShortcutBar(onInput: send)
-                            .padding(.bottom, 6)
-                    }
-                }
-            if keyboardVisible && keyboardMode == .computer && acceptsInput {
-                DesktopVirtualKeyboardView(
-                    enabled: acceptsInput,
-                    onInput: send,
-                    onSwitchToPhoneKeyboard: { switchKeyboardMode(to: .phone) },
-                    onHide: { keyboardVisible = false }
-                )
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+    // MARK: Toolbar availability (every system action is capability-gated)
+
+    private var allowsSystemKey: (DesktopCapabilities.SystemKey) -> Bool {
+        { socket.capabilities?.allowsSystemKey($0) ?? false }
+    }
+    private var toolbarAvailable: (DesktopSessionToolbar.Item) -> Bool {
+        { item in
+            switch item {
+            case .sleep: allowsSystemKey(.sleep) && acceptsInput && !hostBlocksInput
+            case .spotlight: allowsSystemKey(.spotlight) && acceptsInput && !hostBlocksInput
+            case .allWindows: allowsSystemKey(.allWindows) && acceptsInput && !hostBlocksInput
+            case .dictation:
+                (socket.capabilities?.dictation ?? false) && acceptsInput && !hostBlocksInput && dictationButtonVisible
+            case .systemKeys: canToggleShortcutBar
+            case .keyboard: canEnableControl
+            case .screenshot: canTakeScreenshot
+            case .display: socket.displays.count >= 2 || socket.capabilities?.virtualDisplayModes.isEmpty == false
+            case .more: true
             }
-            guidance
+        }
+    }
+    private var canTakeScreenshot: Bool {
+        allowsView && socket.selectedDisplay != nil && socket.state != .revoked
+            && socket.info?.supported != false && socket.info?.viewEnabled != false
+            && socket.info?.permissions.screenRecording != false && !hostBlocksInput
+    }
+
+    private var sessionLayout: some View {
+        GeometryReader { proxy in
+            let sideBySide = proxy.size.width >= 900 && !isLandscape
+            VStack(spacing: 0) {
+                sessionChrome
+                ScrollView {
+                    VStack(spacing: 10) {
+                        if sideBySide {
+                            HStack(alignment: .top, spacing: 12) {
+                                feedBlock
+                                    .frame(maxWidth: .infinity)
+                                controlsBlock
+                                    .frame(width: max(300, proxy.size.width * 0.38))
+                            }
+                            .padding(.horizontal, 16)
+                        } else {
+                            feedBlock
+                            controlsBlock
+                                .padding(.horizontal, 16)
+                        }
+                    }
+                    .padding(.top, 10)
+                    .padding(.bottom, 8)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                keyboardDock
+                DesktopSessionToolbarView(
+                    layout: toolbarLayout(width: proxy.size.width),
+                    available: toolbarAvailable,
+                    isOn: { $0 == .keyboard && keyboardVisible || $0 == .systemKeys && showsShortcutBar },
+                    onTap: handleToolbar
+                )
+            }
         }
         .foregroundStyle(palette.ink)
         .tint(palette.accent)
-        .background(theme.sheetSurface)
-        .navigationTitle(Text("Desktop"))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(theme.barSurface, for: .navigationBar)
-        .task {
-            guard allowsView else { return }
-            await socket.open()
-        }
+        .background(palette.canvas.ignoresSafeArea())
         .onAppear {
             if !didApplyDefaultInteractionMode {
                 interactionMode = ShellPresentation.defaultDesktopInteractionMode(
@@ -121,6 +179,10 @@ struct DesktopFeatureView: View {
             previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
             isVisible = true
             updateIdleTimer()
+            if showKeyboardOnOpen, !didApplyKeyboardOnOpen {
+                didApplyKeyboardOnOpen = true
+                keyboardVisible = true
+            }
         }
         .onChange(of: horizontalSizeClass) { _, newClass in
             guard !hasCustomInteractionMode else { return }
@@ -133,17 +195,20 @@ struct DesktopFeatureView: View {
             keyboardVisible = false
             updateIdleTimer()
             if share == nil { cleanupScreenshot() }
-            // Presenting the fullscreen cover also fires the presenter's
-            // `onDisappear`. Tear down only if this view really left the
-            // hierarchy (tab switch / navigation) and did not come back.
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(150))
-                guard !isVisible else { return }
-                releaseDragLock()
-                socket.setControlActive(false)
-                socket.close()
-            }
+            // Presenting the fullscreen cover also makes its presenter
+            // disappear. Socket visibility belongs to the selected shell tab.
+            if !fullscreenPresented { relinquishControl() }
         }
+        .onChange(of: isSelected) { _, selected in
+            guard !selected else { return }
+            fullscreenPresented = false
+            relinquishControl()
+            updateIdleTimer()
+        }
+    }
+
+    private var sessionLifecycle: some View {
+        sessionLayout
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { relinquishControl() }
             updateIdleTimer()
@@ -151,16 +216,46 @@ struct DesktopFeatureView: View {
         .onChange(of: acceptsInput) { _, enabled in
             if !enabled {
                 keyboardVisible = false
-                releaseDragLock()
+                trackpadLocked = false
             }
         }
         .onChange(of: canEnableControl) { _, allowed in
             if !allowed { relinquishControl() }
         }
-        .onChange(of: allowsView) { _, allowed in
-            if !allowed { relinquishControl(); socket.close() }
-            else { Task { await socket.open() } }
+    }
+
+    private var sessionMedia: some View {
+        sessionLifecycle
+        .onAppear {
+            // T14: Opus packets arrive on the transport queue; the engine owns
+            // its own actor. The handler is detached on disappear.
+            let engine = audio
+            socket.setAudioPacketHandler { packet in
+                engine.ingest(packet, nowMs: DesktopSocket.nowMs())
+            }
         }
+        .onDisappear { socket.setAudioPacketHandler(nil) }
+        .onChange(of: socket.audioEpoch) { _, epoch in
+            Task { await audio.setEpoch(epoch) }
+        }
+        .onChange(of: socket.isVisible) { _, visible in
+            // Hidden, backgrounded or revoked: silence. Resume re-arms only if
+            // the host still has audio enabled for this stream.
+            Task { await audio.setEpoch(visible && scenePhase == .active ? socket.audioEpoch : nil) }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            Task { await audio.setEpoch(phase == .active ? socket.audioEpoch : nil) }
+        }
+        .onChange(of: hostBlocksInput) { _, blocked in
+            if blocked {
+                trackpadLocked = false
+                Task { await audio.setEpoch(nil) }
+            }
+        }
+    }
+
+    private var sessionAutomation: some View {
+        sessionMedia
         .onChange(of: isLandscape) { _, landscape in
             evaluateFullscreenAutomation(isLandscape: landscape)
         }
@@ -177,6 +272,26 @@ struct DesktopFeatureView: View {
                 socket.clearClipboardNotice()
             }
         }
+        .onChange(of: socket.lastActionResult) { _, result in
+            guard let result, !result.ok else { return }
+            if result.action == "set_audio", audioEnabled {
+                // Host refused or stopped audio: mirror its state locally.
+                audioEnabled = false
+            }
+        }
+    }
+
+    var body: some View {
+        sessionAutomation
+        .task(id: updatesFreshness) {
+            guard updatesFreshness else { return }
+            // Caption and cursor samples can expire while no frames arrive.
+            while !Task.isCancelled {
+                freshness = (UInt64(Date().timeIntervalSince1970 * 1000), ProcessInfo.processInfo.systemUptime)
+                do { try await Task.sleep(for: .milliseconds(250)) }
+                catch { return }
+            }
+        }
         .fullScreenCover(isPresented: $fullscreenPresented) {
             DesktopFullscreenOverlay(
                 session: session,
@@ -187,7 +302,6 @@ struct DesktopFeatureView: View {
                 canvasFill: $canvasFill,
                 shortcutBarEnabled: $shortcutBarEnabled,
                 inertialScrollEnabled: $inertialScrollEnabled,
-                dragLock: $dragLock,
                 allowsView: allowsView,
                 allowsControl: allowsControl,
                 acceptsInput: acceptsInput,
@@ -197,320 +311,187 @@ struct DesktopFeatureView: View {
             )
         }
         .sheet(isPresented: $helpVisible) { helpSheet }
+        .sheet(isPresented: $moreVisible) { moreSheet }
+        .sheet(isPresented: $dictationVisible) { dictationSheet }
         .sheet(item: $share, onDismiss: cleanupScreenshot) { item in
             DesktopShareSheet(url: item.url)
         }
+        .sheet(isPresented: Binding(get: { shotFlowImage != nil }, set: { if !$0 { shotFlowImage = nil } })) {
+            if let image = shotFlowImage {
+                DesktopShotFlow(session: session, socket: socket, image: image) {
+                    shotFlowImage = nil
+                }
+                .environment(settings)
+            }
+        }
+        .alert(String(localized: "让这台 Mac 进入睡眠？"), isPresented: $sleepConfirmVisible) {
+            Button(String(localized: "睡眠"), role: .destructive) {
+                _ = socket.sendSystemKey(.sleep)
+            }
+            Button(String(localized: "取消"), role: .cancel) {}
+        } message: {
+            Text(String(localized: "睡眠后此连接会暂停，直到 Mac 被唤醒。"))
+        }
     }
 
-    // MARK: - Canvas
+    // MARK: - Chrome (56 pt: back / product + host / one ghost control)
 
-    private var canvas: some View {
-        ZStack {
-            Rectangle().fill(theme.isNight ? Color.black : theme.insetFill)
-            DesktopCanvasView(
+    private var hostTitle: String { deviceLink?.title ?? String(localized: "Remote Desktop") }
+
+    private var sessionChrome: some View {
+        HStack(spacing: 0) {
+            Button(action: onBack) {
+                Image(systemName: "chevron.backward")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(SePressable(scale: 0.94))
+            .accessibilityLabel(String(localized: "My Macs"))
+            .accessibilityIdentifier("desktop.backToMacs")
+            .frame(width: 56)
+            VStack(spacing: 1) {
+                Text("Termul")
+                    .font(SeNocturneType.font(10, weight: .medium))
+                    .foregroundStyle(palette.inkTertiary)
+                    .kerning(0.4)
+                Text(hostTitle)
+                    .font(SeNocturneType.font(15, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .frame(maxWidth: .infinity)
+            // The one ghost control: gesture help.
+            Button { helpVisible = true } label: {
+                Image(systemName: "questionmark.circle")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(SePressable(scale: 0.94))
+            .accessibilityLabel(String(localized: "Desktop gesture help"))
+            .accessibilityIdentifier("desktop.help")
+            .frame(width: 56)
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 56)
+        .overlay(alignment: .bottom) { Rectangle().fill(theme.hairline).frame(height: 0.5) }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("desktop.chrome")
+    }
+
+    // MARK: - Feed (18 pt rounded rectangle on black)
+
+    private var feedBlock: some View {
+        let sample = cursorSample
+        return VStack(spacing: 8) {
+            DesktopFeedSurface(
                 frame: socket.frame,
                 displayID: socket.selectedDisplay,
                 cursorHidden: socket.cursorHidden,
+                separateCursor: socket.capabilities?.separateCursor == true,
+                cursorSample: sample,
+                cursorSampledAt: sample?.acceptedAt,
+                loupeEnabled: loupeSessionOverride ?? loupeEnabled,
                 displays: socket.displays,
                 mode: interactionMode,
                 acceptsInput: acceptsInput,
                 contentMode: contentMode,
-                dragLocked: dragLock.isLocked,
+                dragLocked: trackpadLocked,
                 inertialScrolling: inertialScrollEnabled,
+                pointer: pointer,
                 onInput: send,
                 onKeyboard: { keyboardVisible.toggle() },
+                onLoupeToggle: { loupeSessionOverride = !(loupeSessionOverride ?? loupeEnabled) },
                 onAutoSwitchDisplay: autoSwitchDisplay,
-                onNeedsKeyframe: { socket.requestKeyframe() }
+                onNeedsKeyframe: { if socket.isVisible { socket.requestKeyframe() } }
             )
-            if socket.frame == nil { emptyState }
-            if socket.frame != nil && socket.state == .reconnecting {
-                VStack {
-                    Label("Reconnecting… Last frame", systemImage: "arrow.clockwise")
-                        .font(SeNocturneType.font(12))
+            .aspectRatio(16 / 10, contentMode: .fit)
+            .frame(maxWidth: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(palette.stroke, lineWidth: 1)
+            )
+            .overlay {
+                if socket.frame == nil { emptyState }
+                if socket.state == .reconnecting { reconnectingBadge }
+                if let state = socket.hostState, state.blocksFrames {
+                    DesktopHostStateView(state: state, session: session, socket: socket)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if socket.frame != nil && !acceptsInput && socket.hostState?.blocksFrames != true {
+                    Text("View only")
+                        .font(SeNocturneType.font(11, mono: true))
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(theme.sheetSurface.opacity(0.92), in: Capsule())
                         .padding(10)
-                        .background(theme.sheetSurface.opacity(0.95), in: Capsule())
-                        .padding(12)
-                    Spacer()
-                }
-                .allowsHitTesting(false)
-            }
-            if let notice = socket.clipboardNotice {
-                clipboardPill(notice)
-                    .allowsHitTesting(false)
-            }
-        }
-        .clipped()
-        .overlay(alignment: .bottomLeading) {
-            if socket.frame != nil && !acceptsInput {
-                Text("View only")
-                    .font(SeNocturneType.font(11, mono: true))
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(theme.sheetSurface.opacity(0.92), in: Capsule())
-                    .padding(10)
-                    .allowsHitTesting(false)
-            }
-        }
-    }
-
-    private func clipboardPill(_ text: String) -> some View {
-        VStack {
-            Spacer()
-            Label(text, systemImage: "doc.on.doc")
-                .font(SeNocturneType.font(11, mono: true))
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(theme.sheetSurface.opacity(0.94), in: Capsule())
-                .overlay(Capsule().strokeBorder(theme.insetStroke, lineWidth: 1))
-                .padding(.bottom, shortcutBarEnabled && acceptsInput && !keyboardVisible ? 58 : 12)
-                .transition(.opacity)
-        }
-    }
-
-    // MARK: - Portrait bars
-
-    private var statusBar: some View {
-        HStack(spacing: 8) {
-            Circle().fill(streaming ? palette.ink : palette.inkTertiary).frame(width: 6, height: 6)
-                .accessibilityHidden(true)
-            Text(statusTitle).font(SeNocturneType.font(11, mono: true))
-                .accessibilityIdentifier("desktop.connectionStatus")
-            if settings.showNetworkTelemetry {
-                DesktopTelemetryBadge(
-                    telemetry: session.telemetry,
-                    codec: socket.activeCodec,
-                    isStreaming: socket.state == .streaming
-                )
-            }
-            Spacer(minLength: 8)
-            if socket.displays.count >= 2 {
-                displayMenu
-            }
-            iconButton("questionmark.circle", label: String(localized: "Desktop gesture help")) { helpVisible = true }
-            iconButton("arrow.up.left.and.arrow.down.right", label: String(localized: "Fullscreen")) {
-                presentFullscreen()
-            }
-            .accessibilityIdentifier("desktop.fullscreen")
-        }
-        .padding(.horizontal, 14)
-        .background(theme.barSurface)
-        .accessibilityElement(children: .contain)
-    }
-
-    private var displayMenu: some View {
-        Menu {
-            ForEach(socket.displays, id: \.id) { display in
-                Button {
-                    // Keeps the active control session: the host carries the controller.
-                    releaseDragLock()
-                    socket.selectDisplay(display.id)
-                } label: {
-                    if display.id == socket.selectedDisplay {
-                        Label(display.name, systemImage: "checkmark")
-                    } else { Text(display.name) }
+                        .allowsHitTesting(false)
                 }
             }
-        } label: {
-            Label(selectedDisplayName, systemImage: "display.2")
-                .font(SeNocturneType.font(12))
-                .lineLimit(1)
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .accessibilityLabel(Text("Select display"))
-        .accessibilityValue(selectedDisplayName)
-        .accessibilityIdentifier("desktop.displayPicker")
-    }
-
-    private var controls: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                controlToggle
-                Spacer(minLength: 0)
-                qualityMenu
-                modePicker
-                clipboardMenu
-                keyboardButton
-                screenshotButton
-            }
-            VStack(spacing: 4) {
-                HStack { controlToggle; Spacer(); modePicker; qualityMenu }
-                HStack { Spacer(); clipboardMenu; keyboardButton; screenshotButton }
-            }
-        }
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .background(theme.barSurface)
-    }
-
-    private var controlToggle: some View {
-        Toggle(isOn: Binding(get: { socket.controlActive }, set: { desired in
-            keyboardVisible = false
-            if !desired { releaseDragLock() }
-            socket.setControlActive(desired && canEnableControl)
-        })) {
-            Text("Control").font(SeNocturneType.font(13))
-        }
-        .toggleStyle(.switch)
-        .fixedSize()
-        .frame(minHeight: 44)
-        .disabled(!canEnableControl && !socket.controlActive)
-        .accessibilityLabel(Text("Control remote desktop"))
-        .accessibilityHint(Text("Requires host permission and this device’s screen control permission."))
-        .help(guidanceMessage ?? String(localized: "Requires host permission and this device’s screen control permission."))
-        .accessibilityIdentifier("desktop.controlToggle")
-    }
-
-    private var qualityMenu: some View {
-        Menu {
-            Picker("Quality", selection: $qualityPresetRaw) {
-                ForEach(DesktopQualityPreset.allCases) { preset in
-                    Label(preset.title, systemImage: preset.systemImage).tag(preset.rawValue)
+            .overlay(alignment: .bottom) {
+                if let notice = socket.clipboardNotice {
+                    Label(notice, systemImage: "doc.on.doc")
+                        .font(SeNocturneType.font(11, mono: true))
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(theme.sheetSurface.opacity(0.94), in: Capsule())
+                        .overlay(Capsule().strokeBorder(theme.insetStroke, lineWidth: 1))
+                        .padding(.bottom, 10)
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
                 }
             }
-        } label: {
-            Label(qualityPreset.title, systemImage: qualityPreset.systemImage)
-                .font(SeNocturneType.font(12))
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
+            .overlay(alignment: .bottom) {
+                if showsShortcutBar {
+                    DesktopShortcutBar(onInput: send)
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, socket.clipboardNotice == nil ? 8 : 44)
+                }
+            }
+            .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: socket.clipboardNotice)
+            caption
         }
-        .accessibilityLabel(Text("Quality"))
-        .accessibilityValue(Text(qualityPreset.accessibilityLabel))
-        .accessibilityIdentifier("desktop.qualityPicker")
     }
 
-    private var clipboardMenu: some View {
-        Menu {
-            Button {
-                socket.sendClipboard(UIPasteboard.general.string ?? "")
-            } label: {
-                Label("同步剪贴板", systemImage: "arrow.up.doc.on.clipboard")
-            }
-            Button {
-                socket.requestClipboard()
-            } label: {
-                Label("拉取电脑剪贴板", systemImage: "arrow.down.doc.on.clipboard")
-            }
-            Button {
-                canvasFill.toggle()
-            } label: {
-                Label(contentMode == .fit ? "铺满" : "适配", systemImage: contentMode == .fit ? "arrow.expand" : "arrow.contract")
-            }
-            Toggle(isOn: $shortcutBarEnabled) {
-                Label("快捷键浮条", systemImage: "command.square")
-            }
-            Toggle(isOn: $inertialScrollEnabled) {
-                Label("惯性滚动", systemImage: "wand.and.stars")
-            }
-        } label: {
-            Image(systemName: "doc.on.doc")
-                .font(.system(size: 15, weight: .medium))
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .disabled(!canEnableControl && !socket.controlActive)
-        .accessibilityLabel(Text("Clipboard and display options"))
-        .accessibilityIdentifier("desktop.clipboardMenu")
-    }
-
-    private var modePicker: some View {
-        let selection = Binding<DesktopInteractionMode>(
-            get: { interactionMode },
-            set: { newValue in
-                hasCustomInteractionMode = true
-                interactionMode = newValue
-            }
+    private var caption: some View {
+        let parts = DesktopSessionCaption.Parts(
+            path: DesktopSessionCaption.pathLabel(for: socket.pathStats,
+                                                 nowMs: freshness.wallTimeMs),
+            rttMs: DesktopSessionCaption.rttMs(pathSample: socket.pathStats, transportRttMs: session.telemetry.rttMs),
+            width: Int(socket.frameSize.width),
+            height: Int(socket.frameSize.height),
+            quality: socket.state == .streaming ? qualityPreset.title : nil
         )
-        return Menu {
-            Picker("Interaction mode", selection: selection) {
-                ForEach(DesktopInteractionMode.allCases) { mode in Text(mode.title).tag(mode) }
-            }
-        } label: {
-            Label(interactionMode.title, systemImage: interactionMode == .trackpad ? "hand.draw" : "hand.tap")
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(streaming ? palette.live : palette.inkTertiary)
+                .frame(width: 6, height: 6)
+                .accessibilityHidden(true)
+            Text(DesktopSessionCaption.text(parts))
+                .font(SeNocturneType.font(11, mono: true))
+                .foregroundStyle(palette.inkTertiary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .accessibilityIdentifier("desktop.caption")
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var reconnectingBadge: some View {
+        VStack {
+            Label("Reconnecting… Last frame", systemImage: "arrow.clockwise")
                 .font(SeNocturneType.font(12))
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
+                .padding(10)
+                .background(theme.sheetSurface.opacity(0.95), in: Capsule())
+                .padding(12)
+            Spacer()
         }
-        .accessibilityLabel(Text("Interaction mode"))
-        .accessibilityValue(interactionMode.title)
-        .accessibilityIdentifier("desktop.modePicker")
-        .onChange(of: interactionMode) { _, _ in keyboardVisible = false }
-    }
-
-    private var keyboardButton: some View {
-        iconButton(keyboardVisible ? "keyboard.chevron.compact.down" : keyboardMode.iconName,
-                   label: keyboardVisible ? String(localized: "Hide keyboard") : keyboardMode.shortTitle) {
-            withAnimation(.easeOut(duration: 0.18)) {
-                if !keyboardVisible, canEnableControl, !socket.controlActive {
-                    socket.setControlActive(true)
-                }
-                if acceptsInput || (canEnableControl && socket.controlActive) {
-                    keyboardVisible.toggle()
-                }
-            }
-        }
-        .disabled(!canEnableControl && !keyboardVisible)
-        .contextMenu {
-            Button {
-                switchKeyboardMode(to: .computer)
-            } label: {
-                Label(DesktopKeyboardMode.computer.shortTitle, systemImage: DesktopKeyboardMode.computer.iconName)
-            }
-            Button {
-                switchKeyboardMode(to: .phone)
-            } label: {
-                Label(DesktopKeyboardMode.phone.shortTitle, systemImage: DesktopKeyboardMode.phone.iconName)
-            }
-        }
-        .accessibilityIdentifier("desktop.keyboard")
-    }
-
-    private func switchKeyboardMode(to mode: DesktopKeyboardMode) {
-        withAnimation(.easeOut(duration: 0.18)) {
-            keyboardModeRaw = mode.rawValue
-            if canEnableControl, !socket.controlActive {
-                socket.setControlActive(true)
-            }
-            if canEnableControl { keyboardVisible = true }
-        }
-    }
-
-    private var screenshotButton: some View {
-        iconButton(screenshotBusy ? "hourglass" : "square.and.arrow.up", label: String(localized: "Share desktop screenshot")) {
-            Task { await takeScreenshot() }
-        }
-        .disabled(screenshotBusy || !allowsView || socket.selectedDisplay == nil || socket.state == .revoked || socket.info?.supported == false || socket.info?.viewEnabled == false || socket.info?.permissions.screenRecording == false)
-        .accessibilityIdentifier("desktop.screenshot")
-    }
-
-    private func iconButton(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 17, weight: .medium))
-                .frame(width: 44, height: 44)
-                .background(theme.insetFill, in: RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(theme.insetStroke, lineWidth: 1))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(SePressable())
-        .accessibilityLabel(label)
-    }
-
-    @ViewBuilder private var guidance: some View {
-        if let message = guidanceMessage {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "info.circle").accessibilityHidden(true)
-                Text(message).font(SeNocturneType.font(12)).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                if allowsView && socket.state != .connecting && socket.state != .revoked &&
-                    (socket.state != .streaming || socket.info?.permissions.accessibility == false) {
-                    Button("Retry") { Task { socket.close(); await socket.open() } }
-                        .frame(minWidth: 44, minHeight: 44)
-                        .accessibilityLabel(Text("Reconnect remote desktop"))
-                }
-            }
-            .foregroundStyle(palette.inkSecondary)
-            .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(theme.insetFill)
-            .accessibilityIdentifier("desktop.guidance")
-        }
+        .allowsHitTesting(false)
     }
 
     private var emptyState: some View {
@@ -526,6 +507,402 @@ struct DesktopFeatureView: View {
         .padding(28)
         .allowsHitTesting(false)
     }
+
+    // MARK: - Controls (trackpad + guidance)
+
+    private var controlsBlock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("触控板")
+                    .font(SeNocturneType.font(12))
+                    .foregroundStyle(palette.inkTertiary)
+                Spacer()
+                if socket.displays.count >= 2 {
+                    displayMenu
+                }
+            }
+            .padding(.horizontal, 4)
+            DesktopTrackpadView(
+                displayID: socket.selectedDisplay,
+                enabled: acceptsInput && !hostBlocksInput,
+                systemKeysAvailable: socket.capabilities?.systemKeys.isEmpty == false,
+                locked: $trackpadLocked,
+                onOutput: handleTrackpadOutput
+            )
+            DesktopModifierBar(enabled: acceptsInput && !hostBlocksInput, onInput: send)
+            guidance
+        }
+    }
+
+    private var displayMenu: some View {
+        Menu {
+            ForEach(socket.displays, id: \.id) { display in
+                Button {
+                    // Keeps the active control session: the host carries the controller.
+                    trackpadLocked = false
+                    socket.selectDisplay(display.id)
+                } label: {
+                    if display.id == socket.selectedDisplay {
+                        Label(display.name, systemImage: "checkmark")
+                    } else { Text(display.name) }
+                }
+            }
+        } label: {
+            Label(selectedDisplayName, systemImage: "display.2")
+                .font(SeNocturneType.font(11, mono: true))
+                .lineLimit(1)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(Text("Select display"))
+        .accessibilityValue(selectedDisplayName)
+        .accessibilityIdentifier("desktop.displayPicker")
+    }
+
+    @ViewBuilder private var guidance: some View {
+        if let message = guidanceMessage {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "info.circle").accessibilityHidden(true)
+                Text(message).font(SeNocturneType.font(12)).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if allowsView && socket.state != .connecting && socket.state != .revoked &&
+                    (socket.state != .streaming || socket.info?.permissions.accessibility == false) {
+                    Button("Retry") { Task { await session.retryRemoteControl() } }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityLabel(Text("Reconnect remote desktop"))
+                }
+            }
+            .foregroundStyle(palette.inkSecondary)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(theme.insetFill, in: RoundedRectangle(cornerRadius: SeNocturneRadius.control))
+            .accessibilityIdentifier("desktop.guidance")
+        }
+    }
+
+    @ViewBuilder private var keyboardDock: some View {
+        if keyboardVisible && keyboardMode == .computer && acceptsInput {
+            DesktopVirtualKeyboardView(
+                enabled: acceptsInput,
+                onInput: send,
+                onSwitchToPhoneKeyboard: { switchKeyboardMode(to: .phone) },
+                onHide: { keyboardVisible = false }
+            )
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    // MARK: - Toolbar
+
+    private func toolbarLayout(width: CGFloat) -> DesktopSessionToolbar.Layout {
+        DesktopSessionToolbar.layout(width: width, available: toolbarAvailable)
+    }
+
+    private func handleToolbar(_ item: DesktopSessionToolbar.Item) {
+        switch item {
+        case .sleep:
+            // Destructive: ask first, the host refuses without consent anyway.
+            sleepConfirmVisible = true
+        case .spotlight:
+            _ = socket.sendSystemKey(.spotlight)
+        case .allWindows:
+            _ = socket.sendSystemKey(.allWindows)
+        case .systemKeys:
+            // Toggles the shortcut bar; a second tap hides it.
+            shortcutBarEnabled.toggle()
+        case .screenshot:
+            Task { await takeScreenshot() }
+        case .dictation:
+            dictationVisible = true
+        case .keyboard:
+            toggleKeyboard()
+        case .display:
+            moreVisible = true
+        case .more:
+            moreVisible = true
+        }
+    }
+
+    private func toggleKeyboard() {
+        withAnimation(.easeOut(duration: 0.18)) {
+            if !keyboardVisible, canEnableControl, !socket.controlActive {
+                socket.setControlActive(true)
+            }
+            if acceptsInput || (canEnableControl && socket.controlActive) {
+                keyboardVisible.toggle()
+            }
+        }
+    }
+
+    private func switchKeyboardMode(to mode: DesktopKeyboardMode) {
+        withAnimation(.easeOut(duration: 0.18)) {
+            keyboardModeRaw = mode.rawValue
+            if canEnableControl, !socket.controlActive {
+                socket.setControlActive(true)
+            }
+            if canEnableControl { keyboardVisible = true }
+        }
+    }
+
+    // MARK: - More sheet
+
+    private var moreSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    DesktopMoreSectionTitle(String(localized: "更多"))
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(DesktopSessionToolbar.moreItems(for: toolbarLayout(width: 10_000),
+                                                                 available: toolbarAvailable)) { item in
+                            moreRow(item)
+                        }
+                    }
+                    Divider().overlay(theme.hairline)
+                    DesktopMoreSectionTitle(String(localized: "显示"))
+                    qualityMenuRows
+                    Picker(String(localized: "画面"), selection: $canvasFill) {
+                        ForEach(DesktopCanvasContentMode.allCases) { mode in
+                            Text(mode.title).tag(mode == .fill)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityLabel(Text("Fit or fill"))
+                    DesktopVirtualDisplayControls(
+                        socket: socket,
+                        viewportSize: UIScreen.main.bounds.size,
+                        enabled: acceptsInput && !hostBlocksInput
+                    )
+                    Divider().overlay(theme.hairline)
+                    DesktopMoreSectionTitle(String(localized: "声音"))
+                    Toggle(isOn: Binding(
+                        get: { audioEnabled || (socket.audioState?.enabled ?? false) },
+                        set: { desired in
+                            audioEnabled = desired
+                            if !desired { Task { await audio.setEpoch(nil) } }
+                            _ = socket.sendAudio(enabled: desired)
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("播放 Mac 的系统声音")
+                                .font(SeNocturneType.font(13))
+                            Text(socket.capabilities?.audio == true
+                                 ? String(localized: "只在当前连接为数据报链路时可用。")
+                                 : String(localized: "此连接不支持音频。"))
+                                .font(SeNocturneType.font(11))
+                                .foregroundStyle(palette.inkTertiary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .disabled(socket.capabilities?.audio != true)
+                    .accessibilityIdentifier("desktop.audioToggle")
+                    Divider().overlay(theme.hairline)
+                    DesktopMoreSectionTitle(String(localized: "剪贴板"))
+                    moreAction(String(localized: "同步剪贴板到电脑"), systemImage: "arrow.up.doc.on.clipboard",
+                               id: "pushClipboard") {
+                        socket.sendClipboard(UIPasteboard.general.string ?? "")
+                    }
+                    .disabled(!canEnableControl && !socket.controlActive)
+                    moreAction(String(localized: "拉取电脑剪贴板"), systemImage: "arrow.down.doc.on.clipboard",
+                               id: "pullClipboard") {
+                        socket.requestClipboard()
+                    }
+                    .disabled(!canEnableControl && !socket.controlActive)
+                    Divider().overlay(theme.hairline)
+                    DesktopMoreSectionTitle(String(localized: "控制"))
+                    Toggle(isOn: $shortcutBarEnabled) {
+                        Text("快捷键浮条").font(SeNocturneType.font(13))
+                    }
+                    .toggleStyle(.switch)
+                    Toggle(isOn: $inertialScrollEnabled) {
+                        Text("惯性滚动").font(SeNocturneType.font(13))
+                    }
+                    .toggleStyle(.switch)
+                    Toggle(isOn: Binding(
+                        get: { loupeSessionOverride ?? loupeEnabled },
+                        set: { loupeSessionOverride = $0; loupeEnabled = $0 }
+                    )) {
+                        Text("指针放大镜").font(SeNocturneType.font(13))
+                    }
+                    .toggleStyle(.switch)
+                    .accessibilityIdentifier("desktop.loupeToggle")
+                    Picker(String(localized: "交互方式"), selection: $interactionMode) {
+                        ForEach(DesktopInteractionMode.allCases) { mode in Text(mode.title).tag(mode) }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: interactionMode) { _, _ in keyboardVisible = false }
+                    Divider().overlay(theme.hairline)
+                    DesktopMoreSectionTitle(String(localized: "会话"))
+                    moreAction(String(localized: "断开"), systemImage: "xmark.circle", id: "disconnect", role: .destructive) {
+                        session.disconnectRemoteControl()
+                        onBack()
+                    }
+                }
+                .padding(20)
+                .padding(.bottom, 24)
+            }
+            .background(theme.sheetSurface)
+            .navigationTitle(Text("更多"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button { moreVisible = false } label: {
+                        Text("完成").frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityIdentifier("desktop.more.done")
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    @ViewBuilder private var qualityMenuRows: some View {
+        Picker(String(localized: "画质"), selection: $qualityPresetRaw) {
+            ForEach(DesktopQualityPreset.allCases) { preset in
+                Label(preset.title, systemImage: preset.systemImage).tag(preset.rawValue)
+            }
+        }
+        .accessibilityLabel(Text("Quality"))
+        .accessibilityIdentifier("desktop.qualityPicker")
+    }
+
+    @ViewBuilder private func moreRow(_ item: DesktopSessionToolbar.Item) -> some View {
+        let enabled = toolbarAvailable(item)
+        Button {
+            moreVisible = false
+            // Present on the next runloop so the sheet dismissal is not fighting
+            // the fullscreen cover / alert it may trigger.
+            Task { @MainActor in
+                handleToolbar(item)
+            }
+        } label: {
+            HStack {
+                Image(systemName: item.systemImage)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(enabled ? palette.ink : palette.inkTertiary)
+                    .frame(width: 24)
+                Text(moreTitle(item))
+                    .font(SeNocturneType.font(13))
+                    .foregroundStyle(enabled ? palette.ink : palette.inkTertiary)
+                Spacer()
+                if item == .screenshot {
+                    Circle().fill(palette.accent).frame(width: 6, height: 6)
+                }
+            }
+            .frame(minHeight: SeSpace.hitTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityIdentifier("desktop.more.\(item.rawValue)")
+    }
+
+    private func moreTitle(_ item: DesktopSessionToolbar.Item) -> String {
+        switch item {
+        case .sleep: String(localized: "睡眠")
+        case .spotlight: String(localized: "Spotlight")
+        case .allWindows: String(localized: "所有窗口")
+        case .systemKeys: String(localized: "系统键")
+        case .screenshot: String(localized: "截图")
+        case .dictation: String(localized: "听写")
+        case .keyboard: String(localized: "键盘")
+        case .display: String(localized: "显示器")
+        case .more: String(localized: "更多")
+        }
+    }
+
+    private func moreAction(_ title: String, systemImage: String, id: String,
+                            role: ButtonRole? = nil, action: @escaping () -> Void) -> some View {
+        Button(role: role, action: { moreVisible = false; Task { @MainActor in action() } }) {
+            HStack {
+                Image(systemName: systemImage)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .frame(width: 24)
+                Text(title).font(SeNocturneType.font(13))
+                Spacer()
+            }
+            .frame(minHeight: SeSpace.hitTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("desktop.more.\(id)")
+    }
+
+    // MARK: - Dictation sheet
+
+    private var dictationSheet: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                switch dictation.phase {
+                case .idle, .requestingPermission, .listening:
+                    DesktopDictationListeningView(controller: dictation, enabled: acceptsInput && !hostBlocksInput)
+                case .reviewing:
+                    ScrollView {
+                        Text(dictation.transcript)
+                            .font(SeNocturneType.font(15))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                            .background(theme.insetFill, in: RoundedRectangle(cornerRadius: SeNocturneRadius.control))
+                    }
+                    Button {
+                        Task { await dictation.start() }
+                    } label: {
+                        Label("重新听写", systemImage: "arrow.counterclockwise")
+                            .frame(minHeight: SeSpace.hitTarget)
+                    }
+                    .buttonStyle(.bordered)
+                    Button {
+                        _ = dictation.send { socket.sendDictation($0) }
+                        dictationVisible = false
+                    } label: {
+                        Text("发送到 Mac")
+                            .font(SeNocturneType.font(15, weight: .semibold))
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!acceptsInput || hostBlocksInput)
+                    .accessibilityIdentifier("desktop.dictation.send")
+                case let .denied(microphone, speech):
+                    ContentUnavailableView {
+                        Label("无法使用听写", systemImage: "mic.slash")
+                    } description: {
+                        Text(!microphone
+                             ? String(localized: "需要在系统设置中允许麦克风。")
+                             : String(localized: "需要在系统设置中允许语音识别。"))
+                    }
+                case let .unavailable(message):
+                    ContentUnavailableView {
+                        Label("无法使用听写", systemImage: "waveform.slash")
+                    } description: {
+                        Text(message)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .background(theme.sheetSurface)
+            .navigationTitle(Text("听写"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        dictation.cancel()
+                        dictationVisible = false
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityIdentifier("desktop.dictation.cancel")
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .task {
+            if dictation.phase == .idle { await dictation.start() }
+        }
+        .onDisappear { dictation.cancel() }
+    }
+
+    // MARK: - Status / guidance copy
 
     private var statusTitle: String {
         guard allowsView else { return String(localized: "Screen viewing not permitted") }
@@ -577,11 +954,12 @@ struct DesktopFeatureView: View {
                     Text("Desktop gestures").font(SeNocturneType.font(24, weight: .semibold)).accessibilityAddTraits(.isHeader)
                     Text("Trackpad: drag anywhere to move the cursor. Direct touch: tap the target on screen.")
                     Text("Tap: left click. Double tap: double click. Two-finger tap or long press: right click.")
-                    Text("Tap, then hold and drag: drag with the left mouse button. Two-finger swipe: scroll. Three-finger tap: keyboard.")
-                    Text("Two-finger double tap: toggle 1x / 2.2x zoom. Pinch to zoom locally. In view-only mode, drag to pan the enlarged desktop. Each display remembers its zoom and position.")
-                    Text("Drag Lock keeps the left button held so one finger can move windows or select text; tap it again to release.")
-                    Text("Control must be allowed on the host and for this device. The toggle only starts or stops this session’s control; it never changes host permissions.")
-                    Text("Screenshots open the system share sheet. Save to Files or share from there; no photo library access is requested.")
+                    Text("Long press on the trackpad locks a drag (one haptic); a second finger then drags, lifting keeps the lock, a tap drops it.")
+                    Text("Two fingers on the trackpad scroll. Three fingers left/right switch Spaces, three fingers up opens Mission Control.")
+                    Text("Tap ⌘ ⌥ ⌃ ⇧ on the strip to latch them for the next key; tap again to unlatch. Esc / Tab / arrows are sent as paired presses, so no key or modifier is ever left held on the Mac.")
+                    Text("Two-finger double tap on the feed: toggle 1x / 2.2x zoom. Pinch to zoom locally. Double tap on the feed toggles the pointer loupe.")
+                    Text("Control must be allowed on the host and for this device. The toolbar only starts or stops this session’s control; it never changes host permissions.")
+                    Text("Screenshots open a target picker: send to a terminal window, an agent session, the Mac clipboard or the system share sheet. Nothing is sent until you choose.")
                 }
                 .font(SeNocturneType.font(15))
                 .foregroundStyle(palette.ink)
@@ -598,23 +976,35 @@ struct DesktopFeatureView: View {
         }
     }
 
-    // MARK: - Fullscreen
+    // MARK: - Cursor samples (loupe + overlay share one source)
 
-    private func presentFullscreen() {
-        fullscreenOptOut = false
-        fullscreenPresented = true
+    private var cursorSample: DesktopCursorTracker.Sample? {
+        if let datagram = socket.cursorDatagram {
+            return freshness.uptime - datagram.acceptedAt <= DesktopCursorTracker.staleAfter ? datagram : nil
+        }
+        guard let reliable = socket.cursorState, reliable.visible,
+              let acceptedAt = socket.cursorStateUpdatedAt,
+              freshness.uptime - acceptedAt <= DesktopCursorTracker.staleAfter else { return nil }
+        return DesktopCursorTracker.Sample(
+            epoch: UInt32(truncatingIfNeeded: reliable.epoch), seq: UInt32(truncatingIfNeeded: reliable.seq),
+            u: reliable.u, v: reliable.v, visible: reliable.visible,
+            shape: DesktopCursorShapeName.shape(fromWire: reliable.shape),
+            acceptedAt: acceptedAt
+        )
     }
+
+    // MARK: - Fullscreen
 
     private func exitFullscreen() {
         fullscreenPresented = false
         // Explicit exit in this landscape orientation parks auto-fullscreen.
         fullscreenOptOut = isLandscape
         _ = fullscreenAutomation.evaluate(isLandscape: isLandscape, isFullscreen: false, userExitedFullscreen: fullscreenOptOut)
-        releaseDragLock()
+        trackpadLocked = false
     }
 
     private func evaluateFullscreenAutomation(isLandscape landscape: Bool) {
-        guard isVisible, allowsView, socket.state != .revoked else { return }
+        guard isVisible, isSelected, allowsView, socket.state != .revoked else { return }
         if fullscreenAutomation.evaluate(isLandscape: landscape, isFullscreen: fullscreenPresented,
                                          userExitedFullscreen: fullscreenOptOut) {
             fullscreenPresented = true
@@ -627,7 +1017,8 @@ struct DesktopFeatureView: View {
     /// 120 ms monitor-edge push: switch displays without dropping control.
     private func autoSwitchDisplay(_ display: String, _ landing: CGPoint) {
         guard display != socket.selectedDisplay else { return }
-        releaseDragLock()
+        trackpadLocked = false
+        pointer.set(landing, for: display)
         socket.selectDisplay(display)
     }
 
@@ -636,49 +1027,67 @@ struct DesktopFeatureView: View {
         socket.send(message)
     }
 
-    private func toggleDragLock() {
-        guard acceptsInput else { return }
-        for message in dragLock.toggle() { socket.send(message) }
-        UIImpactFeedbackGenerator(style: dragLock.isLocked ? .medium : .light).impactOccurred()
-    }
-
-    private func releaseDragLock() {
-        for message in dragLock.releaseForHandoff() { socket.send(message) }
+    private func handleTrackpadOutput(_ output: DesktopTrackpadSequencer.Output) {
+        guard acceptsInput, let display = socket.selectedDisplay else { return }
+        switch output {
+        case .lockEngaged:
+            send(.button(button: DesktopMouseButton.left.wire, down: true))
+        case .lockReleased:
+            send(.button(button: DesktopMouseButton.left.wire, down: false))
+        case .pointerDelta(let delta):
+            let point = pointer.move(delta: delta, for: display)
+            send(.pointer(display: display, u: Double(point.x), v: Double(point.y)))
+        case .scroll(let delta):
+            send(.scroll(display: display, dx: Double(delta.width), dy: Double(delta.height)))
+        case .systemKey(let key):
+            _ = socket.sendSystemKey(key)
+        case .click:
+            let point = pointer.pointer(for: display)
+            send(.pointer(display: display, u: Double(point.x), v: Double(point.y)))
+            send(.click(display: display, button: DesktopMouseButton.left.wire, count: 1))
+        case .rightClick:
+            let point = pointer.pointer(for: display)
+            send(.pointer(display: display, u: Double(point.x), v: Double(point.y)))
+            send(.click(display: display, button: DesktopMouseButton.right.wire, count: 1))
+        }
     }
 
     private func relinquishControl() {
         keyboardVisible = false
-        releaseDragLock()
+        trackpadLocked = false
         socket.setControlActive(false)
     }
 
     private func updateIdleTimer() {
-        let keepAwake = (isVisible || fullscreenPresented) && scenePhase == .active
+        let keepAwake = isSelected && (isVisible || fullscreenPresented) && scenePhase == .active
         UIApplication.shared.isIdleTimerDisabled = keepAwake ? true : previousIdleTimerDisabled
     }
 
-    @State private var screenshotURL: URL?
+    // MARK: - Screenshot → C3's target picker
+
     @MainActor private func takeScreenshot() async {
-        guard allowsView, let display = socket.selectedDisplay, !screenshotBusy else { return }
+        guard canTakeScreenshot, let display = socket.selectedDisplay, !screenshotBusy else { return }
         screenshotBusy = true
         screenshotError = nil
         defer { screenshotBusy = false }
         do {
             let data = try await session.http.desktopScreenshot(display: display, format: "png", quality: 80)
             guard isVisible, allowsView, scenePhase == .active, socket.state != .revoked else { return }
-            cleanupScreenshot()
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("desktop-\(UUID().uuidString).png")
-            try data.write(to: url, options: [.atomic, .completeFileProtection])
-            screenshotURL = url
-            share = DesktopScreenshotShare(url: url)
+            guard let image = UIImage(data: data) else {
+                screenshotError = String(localized: "Could not share the screenshot. Check host screen recording permission and connection, then try again.")
+                return
+            }
+            // Freeze the latest frame and hand it to C3's flow; the picker owns
+            // every target decision (terminal / agent / clipboard / share).
+            shotFlowImage = image
         } catch {
             screenshotError = String(localized: "Could not share the screenshot. Check host screen recording permission and connection, then try again.")
         }
     }
 
     private func cleanupScreenshot() {
-        if let screenshotURL { try? FileManager.default.removeItem(at: screenshotURL) }
-        screenshotURL = nil
+        if let share { try? FileManager.default.removeItem(at: share.url) }
+        share = nil
     }
 }
 
@@ -695,7 +1104,6 @@ private struct DesktopFullscreenOverlay: View {
     @Binding var canvasFill: Bool
     @Binding var shortcutBarEnabled: Bool
     @Binding var inertialScrollEnabled: Bool
-    @Binding var dragLock: DesktopDragLockState
     let allowsView: Bool
     let allowsControl: Bool
     let acceptsInput: Bool
@@ -704,7 +1112,6 @@ private struct DesktopFullscreenOverlay: View {
     let onExit: () -> Void
 
     @Environment(\.sePalette) private var palette
-    @Environment(\.seThemeMode) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var ballCenter: CGPoint?
@@ -729,15 +1136,12 @@ private struct DesktopFullscreenOverlay: View {
                     mode: interactionMode,
                     acceptsInput: acceptsInput,
                     contentMode: contentMode,
-                    dragLocked: dragLock.isLocked,
+                    dragLocked: false,
                     inertialScrolling: inertialScrollEnabled,
                     onInput: onSend,
                     onKeyboard: { keyboardVisible.toggle() },
-                    onAutoSwitchDisplay: { display, _ in
-                        for message in dragLock.releaseForHandoff() { onSend(message) }
-                        socket.selectDisplay(display)
-                    },
-                    onNeedsKeyframe: { socket.requestKeyframe() }
+                    onAutoSwitchDisplay: { display, _ in socket.selectDisplay(display) },
+                    onNeedsKeyframe: { if socket.isVisible { socket.requestKeyframe() } }
                 )
                 .ignoresSafeArea()
                 if socket.frame == nil {
@@ -856,14 +1260,7 @@ private struct DesktopFullscreenOverlay: View {
     private var displaySwitcher: some View {
         Menu {
             ForEach(socket.displays, id: \.id) { display in
-                Button {
-                    for message in dragLock.releaseForHandoff() { onSend(message) }
-                    socket.selectDisplay(display.id)
-                } label: {
-                    if display.id == socket.selectedDisplay {
-                        Label(display.name, systemImage: "checkmark")
-                    } else { Text(display.name) }
-                }
+                Button(display.name) { socket.selectDisplay(display.id) }
             }
         } label: {
             HStack(spacing: 4) {
@@ -951,19 +1348,10 @@ private struct DesktopFullscreenOverlay: View {
             stripButton(icon: "computermouse", label: interactionMode.title, active: false, id: "mode") {
                 interactionMode = interactionMode == .trackpad ? .direct : .trackpad
             }
-            stripButton(icon: dragLock.isLocked ? "lock.fill" : "lock.open",
-                        label: "拖拽锁", active: dragLock.isLocked, id: "dragLock") {
-                for message in dragLock.toggle() { onSend(message) }
-                UIImpactFeedbackGenerator(style: dragLock.isLocked ? .medium : .light).impactOccurred()
-            }
             if socket.displays.count >= 2 {
                 Menu {
                     ForEach(socket.displays, id: \.id) { display in
-                        Button(display.name) {
-                            // Keeps the active control session: the host carries the controller.
-                            for message in dragLock.releaseForHandoff() { onSend(message) }
-                            socket.selectDisplay(display.id)
-                        }
+                        Button(display.name) { socket.selectDisplay(display.id) }
                     }
                 } label: {
                     stripLabel(icon: "display.2", label: displayShortName, active: false)

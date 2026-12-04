@@ -350,6 +350,7 @@
     "seRelayUdpBlocked": "UDP blocked (check firewall/security group)",
     "seRelayTcpReady": "TCP fallback ready",
     "seRelayTcpBlocked": "TCP unreachable",
+    "credentialDestinationChanged": "The connection target changed, so any token or key entered for the previous one was cleared. Review and re-enter it.",
     "namedHostname": "Public hostname",
     "namedHostnameHint": "The hostname already routed to this named tunnel, for example se.example.com.",
     "namedLocalPort": "Local bind port",

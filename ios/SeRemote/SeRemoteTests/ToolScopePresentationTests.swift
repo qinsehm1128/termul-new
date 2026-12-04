@@ -60,14 +60,14 @@ struct ToolScopePresentationTests {
         #expect(ToolDestination.hubCases == ToolDestination.allCases)
         #expect(ToolDestination.allCases.map(\.rawValue) == ["git", "scheduledTasks", "search", "screenText", "plugins"])
         #expect(ToolDestination.hubCases.map(\.title) == [
-            L("Git"), L("Scheduled tasks"), L("Search"), L("Host screen text"), L("Plugins"),
+            L("Git"), L("Scheduled tasks"), L("Search"), L("Text snapshot"), L("Plugins"),
         ])
         #expect(ToolDestination.hubCases.map(\.icon) == [.git, .clock, .search, .textview, .plugins])
     }
 
     @Test func everyDestinationTalksAboutTheScopeNotAWorkspaceTab() {
         // The hub no longer has a quick-terminal or desktop destination: those
-        // live in the terminal landing and the screen page respectively.
+        // live in the terminal landing and Remote Control tab respectively.
         for destination in ToolDestination.allCases {
             #expect(destination.rawValue != "quickTerminals")
             #expect(destination.rawValue != "desktop")

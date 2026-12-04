@@ -56,6 +56,41 @@ final class DesktopSocket {
     private(set) var qualityPreset: DesktopQualityPreset = .balanced
     /// Transient clipboard notice, e.g. "已同步剪贴板"; cleared by the view after a beat.
     private(set) var clipboardNotice: String?
+    /// Outcome of the latest gated action (`system_key`, `dictation_text`,
+    /// `desktop_unlock`, ...), published for the view to surface a refusal.
+    private(set) var lastActionResult: DesktopCapabilities.ActionResult?
+    /// Whether the owner is currently showing this stream (RV-003). Gates frame
+    /// admission, stats reports and input, never the transport itself.
+    private(set) var isVisible = false
+    /// Capabilities the host echoed back in `desktop_capabilities_ok`; nil until
+    /// agreed, and nil again on every (re)connect. Only a non-nil set ever sees
+    /// a caps-gated message; an old host stays byte-for-byte legacy.
+    private(set) var capabilities: DesktopCapabilities.Model?
+    /// Latest revisioned host desktop state (ready / locked / sleeping ...).
+    private(set) var hostState: DesktopHostState?
+    /// Latest transport path sample, only published when `pathStats` is agreed.
+    private(set) var pathStats: DesktopCapabilities.PathStats?
+    /// Latest reliable host cursor sample, only published when `positionReliableV1`.
+    private(set) var cursorState: DesktopCapabilities.CursorState?
+    /// Monotonic clock seconds the latest reliable sample was accepted, for
+    /// the 500 ms stale rule the loupe applies.
+    private(set) var cursorStateUpdatedAt: TimeInterval?
+    /// T15: newest accepted `0x17` cursor datagram (only while `separateV1` is
+    /// agreed and the carrier has datagrams). Stale epochs and out-of-order
+    /// sequences are dropped before they reach this property.
+    private(set) var cursorDatagram: DesktopCursorTracker.Sample?
+    /// `meta.cursorEpoch`: the epoch every cursor source is keyed on.
+    private(set) var cursorEpoch: UInt32 = 0
+    /// T14: latest host audio state; `nil` until `audio_state` arrived.
+    private(set) var audioState: DesktopCapabilities.AudioState?
+    /// T14: the epoch the playback path must be keyed on (`nil` = silent).
+    private(set) var audioEpoch: UInt32?
+    /// T15: latest virtual display lease state.
+    private(set) var virtualDisplayState: DesktopCapabilities.VirtualDisplayState?
+    /// T14 audio relay: the transport queue hands `0x16` Opus packets to the
+    /// playback engine through a lock-guarded box, so the handler can be set
+    /// from the main actor without crossing isolation.
+    @ObservationIgnored private let audioRelay = DesktopAudioPacketRelay()
     /// Fired each time a decoded frame is published to the canvas (for live FPS telemetry).
     var onFrameRendered: (@MainActor (DesktopCodec) -> Void)?
     /// Fired when streaming stops/closes so telemetry resets FPS cleanly.
@@ -90,6 +125,10 @@ final class DesktopSocket {
     /// and cleared on every (re)connect. Empty means an old host: no `recover`,
     /// no new stats fields, byte-for-byte today's wire traffic (RV-006).
     @ObservationIgnored private var streamFeatures: Set<DesktopStreamFeature> = []
+    /// One capability handshake per authenticated connection (RV-004 contract).
+    @ObservationIgnored private var negotiation = DesktopCapabilities.Negotiation()
+    @ObservationIgnored private var negotiationTask: Task<Void, Never>?
+    @ObservationIgnored private var clipboardRequest: DesktopCapabilities.ClipboardRequest?
     private var visible = false
     private var backgrounded = false
     private var generation = 0
@@ -99,8 +138,14 @@ final class DesktopSocket {
     @ObservationIgnored private var quic: SeQuicTransport?
     @ObservationIgnored private var quicStream: SeQuicChannelStream?
     @ObservationIgnored private var isOnQuic = false
+    private var pairedUnlockPin: String?
+    private var directChannelPin: String?
     @ObservationIgnored private var quicReceiveTask: Task<Void, Error>?
     @ObservationIgnored private var datagramObserver: UUID?
+    @ObservationIgnored private var mediaObserver: UUID?
+    @ObservationIgnored private let cursorTracker = DesktopCursorTracker()
+    /// `meta.cursorEpoch` mirrored for the nonisolated transport queue.
+    @ObservationIgnored private let cursorEpochBox = DesktopAtomicBox<UInt32>(0)
 
     func configure(http: HostHTTP) { self.http = http }
 
@@ -123,6 +168,13 @@ final class DesktopSocket {
     /// Whether an owner has asked this socket to stream. `close()` clears it,
     /// and only for this instance: sockets never share lifecycle state.
     var isOpen: Bool { visible }
+
+    /// The current session fence, unchanged by hide/resume on a healthy channel.
+    var transportGeneration: Int { generation }
+
+    func setPairedUnlockPin(_ pin: String?) {
+        pairedUnlockPin = pin
+    }
 
     private func publish(frame: DesktopRenderedFrame?) {
         self.frame = frame
@@ -192,9 +244,12 @@ final class DesktopSocket {
     }
 
     func open() async {
-        guard state != .revoked else { return }
+        guard state != .revoked, !backgrounded else { return }
         visible = true
-        guard !backgrounded, connectionTask == nil else { return }
+        // A freshly opened stream renders; an owner that hides it later calls
+        // setVisible(false), which leaves this flag untouched.
+        if !isVisible { setVisible(true) }
+        guard connectionTask == nil else { return }
         generation += 1
         let epoch = generation
         connectionTask = Task { [weak self] in
@@ -206,12 +261,75 @@ final class DesktopSocket {
 
     func close() {
         visible = false
+        setVisible(false)
         disconnect()
         if state != .revoked { state = .idle }
     }
 
+    /// Pause or resume rendering for an owner that keeps the stream mounted
+    /// (RV-003). Never opens, closes or reconnects the transport and never bumps
+    /// the generation: the WebSocket/QUIC channel and the handshake survive a
+    /// tab switch, so the handshake count does not increase (T1 acceptance).
+    ///
+    /// Hidden: held input is released and control disabled *first* (so no key or
+    /// button leaks after the surface is gone), then the worker admits no frame
+    /// (no decode) and the ABR stats loop stops reporting. The host is asked to
+    /// stop sending frames via `set_visibility` only when it agreed to
+    /// `visibilityPause`; an old host simply keeps streaming into a closed gate.
+    ///
+    /// Resume: `set_visibility true` when negotiated (the host forces a keyframe
+    /// itself) **and** a keyframe request in every case, because both the old and
+    /// the new path drop H.264 frames while hidden and the decoder may have
+    /// drifted past a reference the host will not resend on its own.
+    ///
+    /// A hide that races connect/auth: the flag is read again after the handshake
+    /// completes (`completeNegotiation`) and after `startStream`, so a negotiated
+    /// host still receives `visible:false`; the socket never stays pending.
+    func setVisible(_ shown: Bool) {
+        guard shown != isVisible else { return }
+        if !shown {
+            // Input belongs to a surface the user can no longer see: release it
+            // before the gate closes so nothing is held against a hidden view.
+            setControlActive(false)
+            releaseHeldInput()
+            pointerCoalescer.reset()
+            cursorState = nil
+            cursorStateUpdatedAt = nil
+            cursorDatagram = nil
+            audioEpoch = nil
+        }
+        isVisible = shown
+        frameWorker.setVisible(shown)
+        // A resume only needs its own keyframe when a stream is already live;
+        // on a fresh open, startStream requests the first one.
+        if shown, authenticated { resumedSinceStreamStart = true }
+        guard authenticated, state != .revoked else { return }
+        applyVisibilityToHost()
+    }
+
+    /// Pushes the current visibility intent to a live, authenticated host.
+    /// Idempotent per change; safe to call again once negotiation or auth lands.
+    private func applyVisibilityToHost() {
+        guard authenticated, state != .revoked, selectedDisplay != nil else { return }
+        if capabilities?.visibilityPause == true {
+            enqueue(DesktopCapabilities.visibilityMessage(visible: isVisible))
+        }
+        // Only a resume after a real hide needs the extra keyframe: startup's
+        // first one is already in `startStream`, and the host's own resume
+        // keyframe may race the frames the client dropped while hidden.
+        if isVisible, resumedSinceStreamStart {
+            enqueue(["type": "keyframe"])
+            resumedSinceStreamStart = false
+        }
+    }
+
+    /// Set when `setVisible(true)` re-opens the gate while a stream is live, so
+    /// the next `applyVisibilityToHost` asks for a clean reference exactly once.
+    @ObservationIgnored private var resumedSinceStreamStart = false
+
     func revoke() {
         visible = false
+        setVisible(false)
         disconnect()
         state = .revoked
         publish(frame: nil)
@@ -220,12 +338,11 @@ final class DesktopSocket {
 
     func handleLifecycle(isBackground: Bool) {
         backgrounded = isBackground
-        if isBackground {
-            disconnect()
-            if state != .revoked { state = .paused }
-        } else if visible, state != .revoked {
-            Task { await open() }
-        }
+        guard isBackground else { return }
+        // The workspace owns foreground visibility. Keeping this channel also
+        // avoids a new handshake if the app returns to the Mac list.
+        setVisible(false)
+        if connectionTask == nil, state != .revoked { state = .paused }
     }
 
     /// Switching monitors keeps an active control session: the host carries the
@@ -301,6 +418,129 @@ final class DesktopSocket {
         controlActive = enabled && controlEnabled && state == .streaming
     }
 
+    // MARK: Capability-gated actions (frozen v1 contract)
+    //
+    // Every method below sends nothing unless the host echoed the matching
+    // capability in `desktop_capabilities_ok`. An old host (no `desktopCapsVersion`)
+    // or a refused/timeouted handshake leaves `capabilities` nil, so the wire
+    // stays byte-for-byte what it was before this contract existed.
+
+    /// Whether a gated action may be sent right now: authenticated, live, and
+    /// the host agreed to the capability.
+    private func admits(_ agreed: Bool) -> Bool {
+        authenticated && state != .revoked && agreed
+    }
+
+    /// Sends a system key (Spotlight, All Windows, spaces, sleep). Requires
+    /// `systemKeys` to list that exact key; the host checks the same set.
+    @discardableResult
+    func sendSystemKey(_ key: DesktopCapabilities.SystemKey) -> Bool {
+        guard let capabilities, admits(capabilities.allowsSystemKey(key)) else { return false }
+        enqueue(DesktopCapabilities.systemKeyMessage(key))
+        return true
+    }
+
+    /// Types dictated text into the host's focused field. Refused locally when
+    /// the text fails the host's own validity rule (empty / >2048 B / control).
+    @discardableResult
+    func sendDictation(_ text: String) -> Bool {
+        guard let capabilities, admits(capabilities.dictation),
+              let message = DesktopCapabilities.dictationMessage(text: text) else { return false }
+        enqueue(message)
+        return true
+    }
+
+    /// Copies a PNG screenshot into the host clipboard. Requires `clipboardImage`.
+    @discardableResult
+    func sendCopyImage(pngData: Data, requestId: String) -> Bool {
+        guard let capabilities, admits(capabilities.clipboardImage), !pngData.isEmpty,
+              clipboardRequest == nil else { return false }
+        clipboardRequest = .init(id: requestId)
+        enqueue(DesktopCapabilities.copyImageMessage(pngData: pngData, requestId: requestId))
+        return true
+    }
+
+    func clipboardCopy(requestId: String) -> DesktopCapabilities.ClipboardRequest? {
+        guard clipboardRequest?.id == requestId else { return nil }
+        return clipboardRequest
+    }
+
+    func finishClipboardCopy(requestId: String) {
+        if clipboardRequest?.id == requestId { clipboardRequest = nil }
+    }
+
+    /// Sends a Wake-on-LAN magic packet through the host. Requires `wakeOnLAN`
+    /// and a well-formed MAC address (from `info.wakeTarget` or user input).
+    @discardableResult
+    func sendWake(macAddress: String) -> Bool {
+        guard let capabilities, admits(capabilities.wakeOnLAN),
+              let message = DesktopCapabilities.wakeMessage(macAddress: macAddress) else { return false }
+        enqueue(message)
+        return true
+    }
+
+    /// Sets what the host does with the desktop when this device disconnects.
+    /// Requires `disconnectLock`; the host validates the mode itself.
+    @discardableResult
+    func sendDisconnectPolicy(_ policy: DesktopCapabilities.DisconnectPolicy) -> Bool {
+        guard let capabilities, admits(capabilities.disconnectLock) else { return false }
+        enqueue(DesktopCapabilities.disconnectPolicyMessage(policy))
+        return true
+    }
+
+    /// Unlock credentials never fall back to WS or a relay. Check the actual
+    /// desktop channel, not the preferred path or the host's capability alone.
+    var canSendUnlock: Bool {
+        pairedUnlockPin != nil && directChannelPin == pairedUnlockPin && admits(capabilities?.unlock == true)
+    }
+
+    nonisolated static func isPinnedDirectCarrier(
+        descriptor: SeWireTransportDescriptor, candidate: SeWireTransportCandidateKind?
+    ) -> Bool {
+        descriptor.normalizedPin != nil && (candidate?.isDirect ?? (descriptor.mode.lowercased() == "direct"))
+    }
+
+    @discardableResult
+    func sendUnlock(password: String, lockRevision: UInt64) -> Bool {
+        guard isVisible, canSendUnlock, let stream = quicStream else { return false }
+        enqueue(DesktopCapabilities.unlockMessage(password: password, lockRevision: lockRevision), onlyOn: stream)
+        return true
+    }
+
+    /// T14: installs the Opus packet sink. Called by the session view; the
+    /// handler runs on the transport queue and must hop to its own executor.
+    func setAudioPacketHandler(_ handler: (@Sendable (SeDesktopAudioPacket) -> Void)?) {
+        audioRelay.set(handler)
+    }
+
+    /// T14: toggles host system audio. Requires the negotiated `audioCodecs`
+    /// list to contain `opus` and a datagram carrier; the host answers with
+    /// `audio_state`. Nothing is sent on a WebSocket-only link.
+    @discardableResult
+    func sendAudio(enabled: Bool) -> Bool {
+        guard let capabilities, isOnQuic, admits(capabilities.audio) else { return false }
+        enqueue(DesktopCapabilities.setAudioMessage(enabled: enabled))
+        return true
+    }
+
+    /// T15: requests a virtual display lease (or releases it with `off`).
+    /// `off` is always sendable once any virtual display mode was agreed so a
+    /// lease can always be released; other modes must be in the list.
+    @discardableResult
+    func sendVirtualDisplay(
+        mode: DesktopCapabilities.VirtualDisplayMode,
+        viewportWidthPt: UInt32? = nil,
+        viewportHeightPt: UInt32? = nil,
+        moveWindows: Bool = false
+    ) -> Bool {
+        guard let capabilities, admits(!capabilities.virtualDisplayModes.isEmpty),
+              capabilities.allowsVirtualDisplay(mode) else { return false }
+        enqueue(DesktopCapabilities.setVirtualDisplayMessage(
+            mode: mode, viewportWidthPt: viewportWidthPt, viewportHeightPt: viewportHeightPt,
+            moveWindows: moveWindows))
+        return true
+    }
+
     /// Sends `left up` / key up for everything this socket holds, used when
     /// control ends or the display changes under an active controller.
     private func releaseHeldInput() {
@@ -359,6 +599,17 @@ final class DesktopSocket {
     private func invalidateTransport() {
         authenticated = false
         streamFeatures = []
+        // Every caps-gated fact belongs to the connection that produced it.
+        negotiation = DesktopCapabilities.Negotiation()
+        negotiationTask?.cancel()
+        negotiationTask = nil
+        resumedSinceStreamStart = false
+        capabilities = nil
+        hostState = nil
+        pathStats = nil
+        cursorState = nil
+        lastActionResult = nil
+        clipboardRequest = nil
         frameWorker.setRecoveryAllowed(false)
         configureFrames(display: nil, newStream: true)
         controlActive = false
@@ -380,10 +631,23 @@ final class DesktopSocket {
         quicStream?.close()
         quicStream = nil
         isOnQuic = false
+        directChannelPin = nil
         if let datagramObserver {
             quic?.removeObserver(datagramObserver)
             self.datagramObserver = nil
         }
+        if let mediaObserver {
+            quic?.removeObserver(mediaObserver)
+            self.mediaObserver = nil
+        }
+        audioRelay.set(nil)
+        cursorTracker.reset()
+        cursorDatagram = nil
+        cursorStateUpdatedAt = nil
+        cursorEpoch = 0
+        audioState = nil
+        audioEpoch = nil
+        virtualDisplayState = nil
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
         gate = nil
@@ -393,7 +657,7 @@ final class DesktopSocket {
 
     private func run(epoch: Int) async {
         var attempt = 0
-        while visible, !backgrounded, generation == epoch, !Task.isCancelled {
+        while visible, isVisible, !backgrounded, generation == epoch, !Task.isCancelled {
             state = attempt == 0 && frame == nil ? .connecting : .reconnecting
             do {
                 try await connect(epoch: epoch)
@@ -445,6 +709,7 @@ final class DesktopSocket {
                 }
                 invalidateTransport()
                 state = .reconnecting
+                guard isVisible, !backgrounded else { return }
                 attempt += 1
                 try? await Task.sleep(for: .seconds(min(8, 1 << min(attempt - 1, 3))))
             }
@@ -456,7 +721,7 @@ final class DesktopSocket {
         streamFeatures = []
         guard let http else { throw HostError.unexpected("Desktop transport is not configured") }
         let metadata = try await http.desktopInfo()
-        guard generation == epoch, !Task.isCancelled else { throw CancellationError() }
+        guard generation == epoch, !Task.isCancelled, isVisible, !backgrounded else { throw CancellationError() }
         // A JPEG fallback is sticky for this socket's lifetime: reconnect must
         // not re-request h264 just because the old cached info still lists it.
         // Only a fresh info that newly advertises h264 clears the flag.
@@ -480,6 +745,8 @@ final class DesktopSocket {
             selectedDisplay = displays.first(where: \.isPrimary)?.id ?? displays.first?.id
         }
         guard let display = selectedDisplay else { throw HostError.ipc("", "DISPLAY_NOT_FOUND") }
+        // The info already carries the host's state as of this probe.
+        hostState = metadata.hostState
         // QUIC first on channel 0x05. An access denial from the server is
         // rethrown; only a transport-level failure falls back to the socket.
         if let quic, quic.isReady {
@@ -540,9 +807,19 @@ final class DesktopSocket {
         await frameConfiguration?.value
         guard generation == epoch else { throw CancellationError() }
         authenticated = true
+        // Opt in to the v1 capability contract (if the host advertises it)
+        // right after authentication and before the first `start`. The answer
+        // is consumed on the receive loop; nothing here waits on it, so the
+        // WebSocket path never blocks before its receive loop is running.
+        beginNegotiation(epoch: epoch)
+        guard generation == epoch else { throw CancellationError() }
         // Startup joins the same ordered queue as subsequent display switches and inputs.
         // h264Disabled stays sticky across reconnects (see connect()).
         startStream(display: activeDisplay)
+        // A hide that raced connect/auth lands here: re-apply the intent so a
+        // negotiated host is told visible:false and never left streaming into a
+        // closed gate. A still-pending handshake is completed by completeNegotiation.
+        applyVisibilityToHost()
         startHeartbeat(socket: socket, epoch: epoch)
         startStats(epoch: epoch)
         issue = nil
@@ -556,6 +833,8 @@ final class DesktopSocket {
         guard generation == epoch else { throw CancellationError() }
         quicStream = stream
         isOnQuic = true
+        directChannelPin = Self.isPinnedDirectCarrier(descriptor: transport.descriptor, candidate: transport.candidateKind)
+            ? transport.descriptor.normalizedPin : nil
         // New host desktop stream => sequence numbers restart at 0.
         transport.resetDesktopFrameSequencing()
         subscribeDatagrams(transport)
@@ -584,13 +863,60 @@ final class DesktopSocket {
         await frameConfiguration?.value
         guard generation == epoch else { throw CancellationError() }
         authenticated = true
+        beginNegotiation(epoch: epoch)
         startStream(display: display)
+        applyVisibilityToHost()
         startStats(epoch: epoch)
         quicReceiveTask = Task { [weak self] in
             guard let self else { return }
             try await self.quicReceiveLoop(stream: stream, epoch: epoch)
         }
         issue = nil
+    }
+
+    /// Sends the one-shot `desktop_capabilities` handshake (RV-004 contract) and
+    /// arms its timeout; the answer is parsed on the control stream
+    /// (`handleControlJSON`) and completes the negotiation there. A legacy host
+    /// (`info` without `desktopCapsVersion`) sends nothing. A host that does not
+    /// answer within `negotiationTimeout`, answers with an error or echoes a
+    /// foreign `requestId` leaves `capabilities` nil for this connection: the
+    /// stream proceeds exactly as before and no gated message is ever sent.
+    /// The host re-emits `meta` with the agreed features when a stream already
+    /// exists, so `start` may precede the answer.
+    private func beginNegotiation(epoch: Int) {
+        negotiationTask?.cancel()
+        negotiationTask = nil
+        guard let info, let message = negotiation.begin(info: info, offering: .offering(datagramsAvailable: isOnQuic)) else {
+            return
+        }
+        enqueue(message)
+        let timeout = DesktopCapabilities.negotiationTimeout
+        negotiationTask = Task { [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard let self, !Task.isCancelled, self.generation == epoch else { return }
+            self.negotiationTask = nil
+            self.negotiation.timeout()
+            if case .refused(let code) = self.negotiation.phase {
+                HostLog.session.info("desktop capabilities not agreed stable_code=\(code ?? "NONE", privacy: .public)")
+            }
+        }
+    }
+
+    /// Called from the receive path when the matching `ok` arrived: publishes
+    /// the agreed set, cancels the timeout and, for an owner that is hidden
+    /// right now, tells the host to stop sending frames from the first moment
+    /// the capability is known to exist.
+    private func completeNegotiation(_ agreed: DesktopCapabilities.Model) {
+        negotiationTask?.cancel()
+        negotiationTask = nil
+        capabilities = agreed
+        HostLog.session.info("desktop capabilities agreed cursor=\(agreed.reliableCursor) hostState=\(agreed.hostState) visibilityPause=\(agreed.visibilityPause) dictation=\(agreed.dictation)")
+        // The hide may have landed before the answer: now that the capability is
+        // known, tell the host. (A visible owner needs nothing here: startStream
+        // already requested the first keyframe.)
+        if !isVisible, agreed.visibilityPause {
+            enqueue(DesktopCapabilities.visibilityMessage(visible: false))
+        }
     }
 
     private func quicReceiveLoop(stream: SeQuicChannelStream, epoch: Int) async throws {
@@ -629,7 +955,9 @@ final class DesktopSocket {
     }
 
     /// Reassembled datagram frames (kind 0x10) go through the same decode
-    /// pipeline as streamed binary frames.
+    /// pipeline as streamed binary frames. T14/T15 media datagrams ride the
+    /// same carrier through a separate observer so the reassembler never sees
+    /// them; the cursor is sequenced here and published on the main actor.
     private func subscribeDatagrams(_ transport: SeQuicTransport) {
         if let datagramObserver {
             transport.removeObserver(datagramObserver)
@@ -642,6 +970,29 @@ final class DesktopSocket {
                 self.frameWorker.submit(data, generation: self.frameGeneration)
             }
         }
+        if let mediaObserver {
+            transport.removeObserver(mediaObserver)
+        }
+        mediaObserver = transport.observeMediaDatagrams { [weak self] media in
+            guard let self else { return }
+            switch media {
+            case .cursor(let packet):
+                // Sequencing happens on the transport queue: only the first
+                // sample of a new epoch or a newer seq survives the hop.
+                guard let sample = self.cursorTracker.accept(packet, expectedEpoch: self.cursorEpochValue()) else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.capabilities?.separateCursor == true, self.isVisible else { return }
+                    self.cursorDatagram = sample
+                }
+            case .audio(let packet):
+                self.audioRelay.send(packet)
+            }
+        }
+    }
+
+    /// Lock-free read of the epoch for the transport-queue cursor filter.
+    nonisolated private func cursorEpochValue() -> UInt32 {
+        cursorEpochBox.load()
     }
 
     /// Drop the QUIC channel but leave the socket path (and lifecycle) intact.
@@ -651,10 +1002,23 @@ final class DesktopSocket {
         quicStream?.close()
         quicStream = nil
         isOnQuic = false
+        directChannelPin = nil
         if let datagramObserver {
             quic?.removeObserver(datagramObserver)
             self.datagramObserver = nil
         }
+        if let mediaObserver {
+            quic?.removeObserver(mediaObserver)
+            self.mediaObserver = nil
+        }
+        audioRelay.set(nil)
+        cursorTracker.reset()
+        cursorDatagram = nil
+        cursorStateUpdatedAt = nil
+        cursorEpoch = 0
+        audioState = nil
+        audioEpoch = nil
+        virtualDisplayState = nil
     }
 
     private func jsonText(_ object: [String: Any]) throws -> String {
@@ -737,6 +1101,9 @@ final class DesktopSocket {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard let self, self.generation == epoch, self.authenticated,
                       self.selectedDisplay != nil, self.state != .revoked else { return }
+                // A hidden tab has nothing to report and must not drive the
+                // host's ABR while it is not watching (RV-004).
+                guard self.isVisible else { continue }
                 // Real transport RTT (smoothed control ping). Reporting 0 made
                 // the host ABR treat every loss-free window as "clean" and keep
                 // raising bitrate while hundreds of ms of queueing built up.
@@ -813,13 +1180,83 @@ final class DesktopSocket {
     /// `control_state` and `error` are identical JSON either way.
     private func handleControlJSON(_ data: Data, epoch: Int) async throws {
         guard let object = try? WireJSON.object(from: data) else { return }
-        switch object["type"] as? String {
+        // Capability answers belong to the handshake, not to the stream: consume
+        // them first so an `INVALID_REQUEST` for the optional handshake never
+        // surfaces as a stream error, and a stray `ok` after a decision is inert.
+        // Session-ending errors (revocation, access failures) still fall through
+        // to the shared error handling below.
+        let type = object["type"] as? String
+        if negotiation.isPending, type == "desktop_capabilities_ok" || (type == "error" && !Self.isSessionEndingError(object)) {
+            if let agreed = negotiation.receive(object) {
+                completeNegotiation(agreed)
+                return
+            }
+            if type == "desktop_capabilities_ok" { return }
+            // An error while pending is the host's refusal of the handshake only.
+            HostLog.session.info("desktop capabilities refused stable_code=\(object["code"] as? String ?? "UNKNOWN", privacy: .public)")
+            return
+        }
+        switch type {
+        case "desktop_capabilities_ok":
+            return
+        case "desktop_action_result":
+            if let result = DesktopCapabilities.actionResult(from: object) {
+                clipboardRequest?.receive(result)
+                lastActionResult = result
+                if !result.ok {
+                    HostLog.session.info("desktop action \(result.action ?? "?", privacy: .public) refused stable_code=\(result.code ?? "UNKNOWN", privacy: .public)")
+                }
+            }
+        case "host_state":
+            // Only a host that agreed to `host_state` sends these; the state is
+            // revisioned so an out-of-order event can never move it backwards.
+            guard capabilities?.hostState == true,
+                  let next = DesktopCapabilities.hostState(from: object) else { return }
+            if let current = hostState, current.revision > next.revision { return }
+            hostState = next
+            if next.blocksFrames {
+                // The desktop is locked/asleep: no input can be applied and no
+                // frame will arrive. Release what this device holds.
+                setControlActive(false)
+                releaseHeldInput()
+            }
+        case "path_stats":
+            guard capabilities?.pathStats == true,
+                  let sample = DesktopCapabilities.pathStats(from: object) else { return }
+            pathStats = sample
+        case "cursor_state":
+            guard capabilities?.reliableCursor == true,
+                  let sample = DesktopCapabilities.cursorState(from: object) else { return }
+            // Per epoch, only newer sequences may move the pointer.
+            if let current = cursorState, current.epoch == sample.epoch, current.seq >= sample.seq { return }
+            cursorState = sample
+            cursorStateUpdatedAt = Self.nowMs() / 1000
+        case "audio_state":
+            // Only a host that agreed to Opus audio sends this. `enabled == false`
+            // (with a stable `code` on refusal) silences playback and clears the
+            // queue through the epoch the playback path keys on.
+            guard capabilities?.audio == true,
+                  let next = DesktopCapabilities.audioState(from: object) else { return }
+            audioState = next
+            audioEpoch = next.isDecodable ? next.epoch : nil
+        case "virtual_display_state":
+            guard capabilities?.virtualDisplayModes.isEmpty == false,
+                  let next = DesktopCapabilities.virtualDisplayState(from: object) else { return }
+            virtualDisplayState = next
         case "meta":
             if let list = object["displays"], let bytes = try? JSONSerialization.data(withJSONObject: list),
                let parsed = try? JSONDecoder().decode([DesktopDisplay].self, from: bytes) { displays = parsed }
             // Old hosts omit codec; their stream is always JPEG.
             let metaCodec = DesktopCodec(wire: object["codec"] as? String)
             cursorHidden = object["cursorHidden"] as? Bool ?? false
+            // Every cursor source is keyed on the epoch the host binds to this
+            // stream; a new display/stream restarts it, so stale samples drop.
+            if let epoch = (object["cursorEpoch"] as? NSNumber)?.uint32Value {
+                cursorEpoch = epoch
+                cursorEpochBox.store(epoch)
+                cursorTracker.reset()
+                cursorDatagram = nil
+            }
             if metaCodec != activeCodec {
                 activeCodec = metaCodec
                 // The host fell back to JPEG: stop probing both video codecs.
@@ -884,13 +1321,21 @@ final class DesktopSocket {
         throw HostError.ipc("", code)
     }
 
+    /// Error codes that end the session regardless of what was in flight. A
+    /// pending capability handshake must never swallow one of these.
+    nonisolated static func isSessionEndingError(_ object: [String: Any]) -> Bool {
+        guard let code = object["code"] as? String else { return false }
+        return code == "DEVICE_REVOKED" || HostError.accessFailure(code: code, capability: object["capability"] as? String) != nil
+            || code == "UNAUTHORIZED"
+    }
+
     private func publishRevocation() {
         let origin = http?.origin
         revoke()
         if let origin { HostError.deviceRevoked.publishAccessFailure(origin: origin) }
     }
 
-    private func enqueue(_ object: [String: Any]) {
+    private func enqueue(_ object: [String: Any], onlyOn requiredStream: SeQuicChannelStream? = nil) {
         guard authenticated else { return }
         // Serialize writes so pointer -> button and modifier down -> key -> up retain their order.
         guard let data = try? WireJSON.data(from: object), let text = String(data: data, encoding: .utf8) else { return }
@@ -899,6 +1344,9 @@ final class DesktopSocket {
         sendTask = Task { [weak self] in
             await previous?.value
             guard !Task.isCancelled, let self, self.generation == epoch else { return }
+            if let requiredStream {
+                guard self.isVisible, self.canSendUnlock, self.quicStream === requiredStream else { return }
+            }
             if self.isOnQuic {
                 guard let stream = self.quicStream else { return }
                 do { try await stream.sendText(text) }

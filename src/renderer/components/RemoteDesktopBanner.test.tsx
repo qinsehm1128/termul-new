@@ -44,6 +44,10 @@ describe('remote desktop local activity banner', () => {
     expect(screen.queryByRole('status')).toBeNull()
     emit({ ...idle, viewers: 1, display: '2' })
     expect(screen.getByRole('status').textContent).toContain('SeRemote 正在查看 · 屏幕 2')
+    expect(screen.getByRole('link', { name: '设备' })).toHaveAttribute(
+      'href',
+      '#/preferences?section=remote-access&remoteSection=devices'
+    )
     emit({ ...idle, controllers: 1, display: '3' })
     expect(screen.getByRole('status').textContent).toContain('SeRemote 正在控制 · 屏幕 3')
     emit(idle)
@@ -116,7 +120,7 @@ describe('remote desktop local activity banner', () => {
   it('unsubscribes and removes the shortcut on unmount', async () => {
     const { unmount } = await mountBanner()
     unmount()
-    expect(mocks.unlisten).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(mocks.unlisten).toHaveBeenCalledTimes(1))
     fireEvent.keyDown(window, { key: '.', ctrlKey: true, altKey: true, metaKey: true })
     expect(mocks.emergencyStop).not.toHaveBeenCalled()
   })

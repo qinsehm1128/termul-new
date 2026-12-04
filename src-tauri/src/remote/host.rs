@@ -892,6 +892,7 @@ impl RemoteServerState {
 
     async fn stop_inner(&self, retire: bool) -> Result<RemoteStatus, String> {
         let _lifecycle = self.lifecycle.lock().await;
+        super::desktop::DesktopService::stop_host_media();
         // Stop the LAN-Origin watchdog before the retirement below clears
         // Origins, so a tick cannot re-admit an Origin for a generation that
         // is about to be retired.

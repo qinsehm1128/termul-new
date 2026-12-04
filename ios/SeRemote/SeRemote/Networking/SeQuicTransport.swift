@@ -122,6 +122,9 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     private var pingRTTHandler: (@Sendable (Duration) -> Void)?
     /// Phase 3B: inbound `0x14 PathAck` observer (nonce, candidateIdx, rttUs).
     private var pathAckHandlers: [UUID: @Sendable (SePathAck) -> Void] = [:]
+    /// T14/T15: inbound `0x16` Opus and `0x17` cursor media datagrams (desktop
+    /// lane only; the reassembler never sees them).
+    private var mediaDatagramHandlers: [UUID: @Sendable (SeDesktopMediaDatagram) -> Void] = [:]
 
     func setPingRTTHandler(_ handler: (@Sendable (Duration) -> Void)?) {
         lock.withLock { pingRTTHandler = handler }
@@ -234,12 +237,21 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         return token
     }
 
+    /// T14/T15: observe decoded `0x16` Opus and `0x17` cursor datagrams. Only
+    /// well-formed packets reach the handler; a malformed one is dropped here.
+    func observeMediaDatagrams(_ handler: @escaping @Sendable (SeDesktopMediaDatagram) -> Void) -> UUID {
+        let token = UUID()
+        lock.withLock { mediaDatagramHandlers[token] = handler }
+        return token
+    }
+
     func removeObserver(_ token: UUID) {
         lock.withLock {
             controlHandlers.removeValue(forKey: token)
             datagramHandlers.removeValue(forKey: token)
             pathHandlers.removeValue(forKey: token)
             pathAckHandlers.removeValue(forKey: token)
+            mediaDatagramHandlers.removeValue(forKey: token)
         }
     }
 
@@ -1183,6 +1195,21 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             for handler in handlers { handler(ack) }
             return
         }
+        // T14/T15 media datagrams share the kind byte space but have their own
+        // fixed layouts (never chunked): decode and dispatch before the chunk
+        // decoder can mis-parse them.
+        if data.first == SeWire.DatagramKind.desktopAudio.rawValue {
+            guard let packet = SeDesktopAudioPacket.decode(data) else { return }
+            let handlers: [@Sendable (SeDesktopMediaDatagram) -> Void] = lock.withLock { Array(mediaDatagramHandlers.values) }
+            for handler in handlers { handler(.audio(packet)) }
+            return
+        }
+        if data.first == SeWire.DatagramKind.desktopCursor.rawValue {
+            guard let packet = SeDesktopCursorPacket.decode(data) else { return }
+            let handlers: [@Sendable (SeDesktopMediaDatagram) -> Void] = lock.withLock { Array(mediaDatagramHandlers.values) }
+            for handler in handlers { handler(.cursor(packet)) }
+            return
+        }
         guard let datagram = SeWireDatagram.decode(data) else { return }
         switch datagram.kind {
         case .desktopFrameChunk:
@@ -1199,8 +1226,8 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         case .desktopFrameFec:
             // Handled above; never reached here.
             break
-        case .pathProbe, .pathAck:
-            // Handled above (fixed-layout probe datagrams); never reached here.
+        case .pathProbe, .pathAck, .desktopAudio, .desktopCursor:
+            // Handled above (fixed-layout datagrams); never reached here.
             break
         }
     }

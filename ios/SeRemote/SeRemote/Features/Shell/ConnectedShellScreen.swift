@@ -6,7 +6,7 @@ import SwiftUI
 /// sibling of the pages, so switching destinations, opening the drawer or
 /// presenting a sheet never reconstructs its `TerminalScreen` (I1) and never
 /// ends a host PTY (I5). T1 lists terminals; T2 is the workbench; the bottom
-/// bar is the only place the three destinations live.
+/// bar and workbench rail share one set of primary destinations.
 struct ConnectedShellScreen: View {
     @Bindable var session: WorkspaceSession
     @Bindable var store: ConnectionStore
@@ -20,7 +20,8 @@ struct ConnectedShellScreen: View {
     @Environment(\.duoVerticalEdge) private var duoVerticalEdge
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var navigation = ShellNavigationState()
+    @Binding var navigation: ShellNavigationState
+    let onOpenSettings: () -> Void
     @State private var hub = TerminalsHubStore()
     @State private var terminalModel: TerminalWorkbenchModel
     /// One live `WKWebView` for the connected host: it survives tab switches,
@@ -31,7 +32,9 @@ struct ConnectedShellScreen: View {
     @State private var showsNeeds = false
     @State private var showsCommand = false
     @State private var showsDrawer = false
+    @State private var opensSettingsAfterDrawer = false
     @State private var showsHosts = false
+    @State private var showsRemotePairing = false
     @State private var showsFiles = false
     @State private var showsAttachment = false
     @State private var showsChatCover = false
@@ -58,14 +61,18 @@ struct ConnectedShellScreen: View {
     @State private var showsSwitcher = false
     @State private var newTerminalRoute: TerminalsHubScreen.NewTerminalRoute?
     @State private var didBootstrap = false
-    /// The tab the user left when opening Settings, so Back returns there
-    /// instead of always dropping them on Terminals.
-    @State private var previousDestination: SidebarDestination = .terminals
-
-    init(session: WorkspaceSession, store: ConnectionStore, link: RemoteLink) {
+    init(
+        session: WorkspaceSession,
+        store: ConnectionStore,
+        link: RemoteLink,
+        navigation: Binding<ShellNavigationState>,
+        onOpenSettings: @escaping () -> Void
+    ) {
         self.session = session
         self.store = store
         self.link = link
+        self._navigation = navigation
+        self.onOpenSettings = onOpenSettings
         _terminalModel = State(initialValue: TerminalWorkbenchModel(session: session))
     }
 
@@ -82,12 +89,6 @@ struct ConnectedShellScreen: View {
     /// the tab, independent of any open terminal.
     private var pluginsEntryEnabled: Bool {
         PluginBrowserPolicy.entryEnabled(isRevoked: link.isRevoked, scopes: link.scopes)
-    }
-
-    /// Settings' Back target: the last real tab the user was on, never
-    /// Settings itself, falling back to Terminals.
-    static func settingsBackTarget(from remembered: SidebarDestination) -> SidebarDestination {
-        SidebarDestination.primary.contains(remembered) ? remembered : .terminals
     }
 
     private var needs: [NeedsItem] {
@@ -276,7 +277,11 @@ struct ConnectedShellScreen: View {
             }
         }
         .background(palette.canvas.ignoresSafeArea())
-        .sheet(isPresented: $showsDrawer) {
+        .sheet(isPresented: $showsDrawer, onDismiss: {
+            guard opensSettingsAfterDrawer else { return }
+            opensSettingsAfterDrawer = false
+            onOpenSettings()
+        }) {
             phoneDrawerSheet
         }
         .fullScreenCover(isPresented: $showsCommand) {
@@ -335,13 +340,8 @@ struct ConnectedShellScreen: View {
             guard route != nil, session.phase == .connected else { return }
             Task { await consumePendingRoute() }
         }
-        .onChange(of: navigation.destination) { _, destination in
+        .onChange(of: navigation.destination) { _, _ in
             showsDrawer = false
-            // Remember the last real tab: Settings' Back returns there instead
-            // of always dropping the user on Terminals.
-            if destination != .settings {
-                previousDestination = destination
-            }
         }
         .sheet(isPresented: $showsNeeds) {
             NeedsSheetView(items: needs, onOpen: openNeed)
@@ -349,6 +349,16 @@ struct ConnectedShellScreen: View {
                 .presentationDragIndicator(.hidden)
         }
         .sheet(isPresented: $showsHosts) { hostPicker }
+        .sheet(isPresented: $showsRemotePairing) {
+            ShellPairingView { scanned in
+                showsRemotePairing = false
+                // Same fold-into-saved-record path as the home screen; a scan
+                // of another host replaces the session, this Mac is untouched.
+                _ = store.connect(link: scanned)
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $showsSwitcher) { switcherSheet }
         .sheet(item: $newTerminalRoute) { route in
             NewTerminalSheet(
@@ -465,218 +475,259 @@ struct ConnectedShellScreen: View {
         idealInspectorWidth: CGFloat
     ) -> some View {
         TabView(selection: destinationBinding) {
-            Tab(
-                SidebarDestination.terminals.title,
-                systemImage: SidebarDestination.terminals.systemImage,
-                value: SidebarDestination.terminals
-            ) {
-                HStack(spacing: 0) {
-                    // Side-by-side in HStack so NavigationStack / .inspector can
-                    // never overlap or obscure AdaptiveSidebarShell on iPad / Duo.
-                    if workbenchVisible && showsWorkbenchRail {
-                        AdaptiveSidebarShell(
-                            selection: Binding(
-                                get: { navigation.destination },
-                                set: { navigation.select($0) }
-                            ),
-                            collapsed: Binding(get: { collapsed }, set: { railCollapsed = $0 }),
-                            hostName: hostName,
-                            hostOnline: session.phase == .connected,
-                            counts: [.conversations: "\(conversationEntries.count)"],
-                            version: ShellPresentation.appVersion,
-                            onOpenCommand: { showsCommand = true },
-                            terminalGroups: railGroups,
-                            selectedTerminalID: terminalModel.activeID,
-                            onOpenTerminal: { row in openListed(terminalID: row.id) }
-                        )
-                        .transition(.move(edge: .leading).combined(with: .opacity))
-                    }
+            ForEach(SidebarDestination.primary) { destination in
+                Tab(destination.title, systemImage: destination.systemImage, value: destination) {
+                    switch destination {
+                    case .terminals:
+                        HStack(spacing: 0) {
+                            // Side-by-side in HStack so NavigationStack / .inspector can
+                            // never overlap or obscure AdaptiveSidebarShell on iPad / Duo.
+                            if workbenchVisible && showsWorkbenchRail {
+                                AdaptiveSidebarShell(
+                                    selection: destinationBinding,
+                                    collapsed: Binding(get: { collapsed }, set: { railCollapsed = $0 }),
+                                    hostName: hostName,
+                                    hostOnline: session.phase == .connected,
+                                    counts: [.conversations: "\(conversationEntries.count)"],
+                                    version: ShellPresentation.appVersion,
+                                    onOpenCommand: { showsCommand = true },
+                                    onOpenSettings: onOpenSettings,
+                                    terminalGroups: railGroups,
+                                    selectedTerminalID: terminalModel.activeID,
+                                    onOpenTerminal: { row in openListed(terminalID: row.id) }
+                                )
+                                .transition(.move(edge: .leading).combined(with: .opacity))
+                            }
 
-                    NavigationStack {
-                        ZStack {
-                            TerminalsHubScreen(
-                                session: session,
-                                store: hub,
-                                hostName: hostName,
-                                hostMeta: session.phase == .connected
-                                    ? String(localized: "Connected")
-                                    : String(localized: "Connecting"),
-                                themeIcon: themeIcon,
-                                lastTerminalID: navigation.openRequest?.terminalID,
-                                allowsCreate: link.allows("terminal.create"),
-                                isRefreshing: refreshingHub,
-                                notice: landingNotice,
-                                query: $hubQuery,
-                                onRefresh: { await refreshHub() },
-                                onSelectHost: { showsHosts = true },
-                                onToggleTheme: { settings.appearance = mode.toggled.appearance },
-                                onOpenDrawer: {
-                                    switch ShellPresentation.hubDrawerAction(
-                                        workbenchVisible: workbenchVisible,
-                                        usesSidebar: sidebar
-                                    ) {
-                                    case .revealWorkbenchRail:
-                                        workbenchRailVisibleOverride = true
-                                        railCollapsed = false
-                                    case .presentDrawerSheet:
-                                        showsDrawer = true
-                                    }
-                                },
-                                onOpenCommand: { showsCommand = true },
-                                onOpen: { request in Task { await open(request) } },
-                                onDismissNotice: { landingNotice = nil },
-                                usesSystemChrome: true
-                            )
-                            .opacity(workbenchVisible ? 0 : 1)
-                            .allowsHitTesting(!workbenchVisible)
-                            .accessibilityHidden(workbenchVisible)
-
-                            // Mounted once inside Tab(.terminals)'s persistent VC so
-                            // switching tabs or toggling panels never recreates TerminalScreen (I1/I5).
-                            workbench(
-                                inlineInspector: inlineInspector,
-                                isInspectorOpen: inspectorOpen,
-                                onToggleInspector: {
-                                    toggleInspector(
-                                        currentlyOpen: inspectorOpen,
-                                        requested: .files,
-                                        inlineInspector: inlineInspector
+                            NavigationStack {
+                                ZStack {
+                                    TerminalsHubScreen(
+                                        session: session,
+                                        store: hub,
+                                        hostName: hostName,
+                                        hostMeta: session.phase == .connected
+                                            ? String(localized: "Connected")
+                                            : String(localized: "Connecting"),
+                                        themeIcon: themeIcon,
+                                        lastTerminalID: navigation.openRequest?.terminalID,
+                                        allowsCreate: link.allows("terminal.create"),
+                                        isRefreshing: refreshingHub,
+                                        notice: landingNotice,
+                                        query: $hubQuery,
+                                        onRefresh: { await refreshHub() },
+                                        onSelectHost: { showsHosts = true },
+                                        onToggleTheme: { settings.appearance = mode.toggled.appearance },
+                                        onOpenDrawer: {
+                                            switch ShellPresentation.hubDrawerAction(
+                                                workbenchVisible: workbenchVisible,
+                                                usesSidebar: sidebar
+                                            ) {
+                                            case .revealWorkbenchRail:
+                                                workbenchRailVisibleOverride = true
+                                                railCollapsed = false
+                                            case .presentDrawerSheet:
+                                                showsDrawer = true
+                                            }
+                                        },
+                                        onOpenCommand: { showsCommand = true },
+                                        onOpen: { request in Task { await open(request) } },
+                                        onDismissNotice: { landingNotice = nil },
+                                        usesSystemChrome: true
                                     )
-                                },
-                                showsRailToggle: sidebar,
-                                isRailVisible: showsWorkbenchRail,
-                                onToggleRail: {
-                                    workbenchRailVisibleOverride = !showsWorkbenchRail
+                                    .opacity(workbenchVisible ? 0 : 1)
+                                    .allowsHitTesting(!workbenchVisible)
+                                    .accessibilityHidden(workbenchVisible)
+
+                                    // Mounted once inside Tab(.terminals)'s persistent VC so
+                                    // switching tabs or toggling panels never recreates TerminalScreen (I1/I5).
+                                    workbench(
+                                        inlineInspector: inlineInspector,
+                                        isInspectorOpen: inspectorOpen,
+                                        onToggleInspector: {
+                                            toggleInspector(
+                                                currentlyOpen: inspectorOpen,
+                                                requested: .files,
+                                                inlineInspector: inlineInspector
+                                            )
+                                        },
+                                        showsRailToggle: sidebar,
+                                        isRailVisible: showsWorkbenchRail,
+                                        onToggleRail: {
+                                            workbenchRailVisibleOverride = !showsWorkbenchRail
+                                        }
+                                    )
+                                    .opacity(workbenchVisible ? 1 : 0)
+                                    .allowsHitTesting(workbenchVisible)
+                                    .accessibilityHidden(!workbenchVisible)
                                 }
-                            )
-                            .opacity(workbenchVisible ? 1 : 0)
-                            .allowsHitTesting(workbenchVisible)
-                            .accessibilityHidden(!workbenchVisible)
-                        }
-                        // The workbench takes over from T1 with a light fade
-                        // (no move: the surface stays mounted where it is).
-                        // Reduce Motion keeps the switch instantaneous.
-                        .animation(
-                            reduceMotion ? nil : SeNocturneMotion.quick,
-                            value: workbenchVisible
-                        )
-                        .toolbar {
-                            if !workbenchVisible {
-                                hubToolbar(showsCompactDrawer: showsHubDrawer)
+                                // The workbench takes over from T1 with a light fade
+                                // (no move: the surface stays mounted where it is).
+                                // Reduce Motion keeps the switch instantaneous.
+                                .animation(
+                                    reduceMotion ? nil : SeNocturneMotion.quick,
+                                    value: workbenchVisible
+                                )
+                                .toolbar {
+                                    if !workbenchVisible {
+                                        hubToolbar(showsCompactDrawer: showsHubDrawer)
+                                    }
+                                }
+                                .toolbar(workbenchVisible && showsWorkbenchRail ? .hidden : .visible, for: .tabBar)
+                                .duoCompressionBehavior(workbenchVisible && showsWorkbenchRail ? .prefersToolbarItems : .prefersTabBar)
+                            }
+                            .tint(palette.accent)
+                            .inspector(isPresented: inspectorBinding) {
+                                inspector(root: fileRoot) {
+                                    inspectorOpenOverride = false
+                                    HostLog.ui.info("Inspector collapsed from header")
+                                }
+                                .inspectorColumnWidth(
+                                    min: ShellPresentation.inspectorMinWidth,
+                                    ideal: idealInspectorWidth,
+                                    max: ShellPresentation.inspectorMaxWidth
+                                )
                             }
                         }
-                        .toolbar(workbenchVisible ? .hidden : .visible, for: .tabBar)
-                        .duoCompressionBehavior(workbenchVisible ? .prefersToolbarItems : .prefersTabBar)
-                    }
-                    .tint(palette.accent)
-                    .inspector(isPresented: inspectorBinding) {
-                        inspector(root: fileRoot) {
-                            inspectorOpenOverride = false
-                            HostLog.ui.info("Inspector collapsed from header")
+                    case .conversations:
+                        NavigationStack {
+                            ConversationsScreen(
+                                session: session,
+                                hostName: hostName,
+                                hostMeta: session.phase == .connected ? String(localized: "Connected") : String(localized: "Connecting"),
+                                conversations: conversationEntries,
+                                needs: needs,
+                                summary: needSummary,
+                                themeIcon: themeIcon,
+                                onSelectHost: { showsHosts = true },
+                                onOpenConversation: openConversation,
+                                onOpenWorkbench: { showsChatCover = true },
+                                onOpenNeeds: { showsNeeds = true },
+                                onOpenCommand: { showsCommand = true },
+                                onToggleTheme: { settings.appearance = mode.toggled.appearance },
+                                onOpenRail: { showsDrawer = true },
+                                usesSystemChrome: true
+                            )
+                            .toolbar { hubToolbar(showsCompactDrawer: showsHubDrawer) }
                         }
-                        .inspectorColumnWidth(
-                            min: ShellPresentation.inspectorMinWidth,
-                            ideal: idealInspectorWidth,
-                            max: ShellPresentation.inspectorMaxWidth
+                    case .remoteControl:
+                        remoteControlTab
+                    case .plugins:
+                        // One persistent surface: the store keeps the same WKWebView
+                        // alive across every tab switch, so this tab is the only place
+                        // the plugin app is ever mounted.
+                        PluginBrowserScreen(
+                            origin: session.origin,
+                            token: pluginToken,
+                            store: pluginStore,
+                            entryEnabled: pluginsEntryEnabled
+                        )
+                    case .tools:
+                        WorkspaceHubScreen(
+                            session: session,
+                            onOpenSession: reopenWorkbench,
+                            onOpenCommand: { showsCommand = true },
+                            onToggleTheme: { settings.appearance = mode.toggled.appearance },
+                            onOpenDrawer: { showsDrawer = true },
+                            onSelectHost: { showsHosts = true },
+                            onOpenSettings: onOpenSettings,
+                            // Tools' plugin tile is a shortcut to the one persistent
+                            // Plugins tab, never a second web view in a cover.
+                            onOpenPluginsTab: { navigation.select(.plugins) },
+                            // A project row lands on that project's terminals. Without
+                            // this the hub scopes the project and replays the stale
+                            // `openRequest`, bouncing back to the previous project.
+                            onOpenProject: { projectID in
+                                navigation.select(.terminals)
+                                openProject(projectID)
+                            },
+                            usesSystemChrome: true,
+                            showsCompactDrawerButton: showsHubDrawer
                         )
                     }
                 }
-            }
-
-            Tab(
-                SidebarDestination.conversations.title,
-                systemImage: SidebarDestination.conversations.systemImage,
-                value: SidebarDestination.conversations
-            ) {
-                NavigationStack {
-                    ConversationsScreen(
-                        session: session,
-                        hostName: hostName,
-                        hostMeta: session.phase == .connected ? String(localized: "Connected") : String(localized: "Connecting"),
-                        conversations: conversationEntries,
-                        needs: needs,
-                        summary: needSummary,
-                        themeIcon: themeIcon,
-                        onSelectHost: { showsHosts = true },
-                        onOpenConversation: openConversation,
-                        onOpenWorkbench: { showsChatCover = true },
-                        onOpenNeeds: { showsNeeds = true },
-                        onOpenCommand: { showsCommand = true },
-                        onToggleTheme: { settings.appearance = mode.toggled.appearance },
-                        onOpenRail: { showsDrawer = true },
-                        usesSystemChrome: true
-                    )
-                    .toolbar { hubToolbar(showsCompactDrawer: showsHubDrawer) }
-                }
-            }
-            .badge(needSummary.total)
-
-            Tab(
-                SidebarDestination.plugins.title,
-                systemImage: SidebarDestination.plugins.systemImage,
-                value: SidebarDestination.plugins
-            ) {
-                // One persistent surface: the store keeps the same WKWebView
-                // alive across every tab switch, so this tab is the only place
-                // the plugin app is ever mounted.
-                PluginBrowserScreen(
-                    origin: session.origin,
-                    token: pluginToken,
-                    store: pluginStore,
-                    entryEnabled: pluginsEntryEnabled
-                )
-            }
-
-            Tab(
-                SidebarDestination.tools.title,
-                systemImage: SidebarDestination.tools.systemImage,
-                value: SidebarDestination.tools
-            ) {
-                WorkspaceHubScreen(
-                    session: session,
-                    onOpenSession: reopenWorkbench,
-                    onOpenCommand: { showsCommand = true },
-                    onToggleTheme: { settings.appearance = mode.toggled.appearance },
-                    onOpenDrawer: { showsDrawer = true },
-                    onSelectHost: { showsHosts = true },
-                    onOpenSettings: { navigation.select(.settings) },
-                    // Tools' plugin tile is a shortcut to the one persistent
-                    // Plugins tab, never a second web view in a cover.
-                    onOpenPluginsTab: { navigation.select(.plugins) },
-                    // A project row lands on that project's terminals. Without
-                    // this the hub scopes the project and replays the stale
-                    // `openRequest`, bouncing back to the previous project.
-                    onOpenProject: { projectID in
-                        navigation.select(.terminals)
-                        openProject(projectID)
-                    },
-                    usesSystemChrome: true,
-                    showsCompactDrawerButton: showsHubDrawer
-                )
-            }
-
-            Tab(
-                SidebarDestination.settings.title,
-                systemImage: SidebarDestination.settings.systemImage,
-                value: SidebarDestination.settings
-            ) {
-                NavigationStack {
-                    SettingsScreen(
-                        settings: settings,
-                        store: store,
-                        onBack: {
-                            navigation.select(ConnectedShellScreen.settingsBackTarget(from: previousDestination))
-                        },
-                        usesSystemChrome: true
-                    )
-                    .toolbar { hubToolbar(showsCompactDrawer: showsHubDrawer) }
-                }
+                .badge(destination == .conversations ? needSummary.total : 0)
             }
         }
         .tabViewStyle(.sidebarAdaptable)
         .duoPreferredTabBarPlacement()
         .duoCompressionBehavior(.prefersTabBar)
         .tint(palette.accent)
+    }
+
+    private var remoteControlTab: some View {
+        NavigationStack {
+            Group {
+                if !link.allows("screen.view") {
+                    ContentUnavailableView("Remote Control is not permitted", systemImage: "lock")
+                } else if session.desktopSupported == false {
+                    ContentUnavailableView("Remote Control is not supported on this host", systemImage: "desktopcomputer")
+                } else if case .failed = session.phase {
+                    ContentUnavailableView {
+                        Label("Host is offline", systemImage: "network.slash")
+                    } actions: {
+                        Button("Reconnect") { Task { await session.retry() } }
+                            .frame(minHeight: SeSpace.hitTarget)
+                    }
+                } else if session.phase == .connected && session.desktopSupportProbeFailed {
+                    ContentUnavailableView {
+                        Label("Could not check Remote Control support", systemImage: "desktopcomputer")
+                    } actions: {
+                        Button("Retry") { Task { await session.refreshDesktopSupport() } }
+                            .frame(minHeight: SeSpace.hitTarget)
+                    }
+                } else if session.phase != .connected || session.desktopSupported == nil {
+                    ProgressView(session.phase == .connected
+                        ? String(localized: "Checking Remote Control support…")
+                        : String(localized: "Connecting"))
+                } else if navigation.remoteShowsSession {
+                    remoteSession
+                } else {
+                    remoteMacList
+                }
+            }
+            .navigationTitle(SidebarDestination.remoteControl.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .background(palette.canvas.ignoresSafeArea())
+        }
+    }
+
+    /// The Mac list is the remote tab's landing page (prototype 06).
+    private var remoteMacList: some View {
+        RemoteMacsView(
+            store: store,
+            session: session,
+            currentLink: link,
+            onPairNewMac: { showsRemotePairing = true },
+            onOpenSettings: onOpenSettings,
+            onDisconnectCurrent: {
+                // Explicit Disconnect stops the desktop session; other shells
+                // and remote PTYs are untouched.
+                session.disconnectRemoteControl()
+                navigation.remoteShowsSession = false
+            },
+            onOpenCurrent: {
+                // The current host's session opens in place; the socket is
+                // opened lazily by the session view, never by the list.
+                navigation.remoteShowsSession = true
+            }
+        )
+        .toolbar(.visible, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                SeIconButton(icon: .gear, accessibilityLabel: String(localized: "Settings"), size: 34, action: onOpenSettings)
+            }
+        }
+    }
+
+    /// The session for the current host, pushed in place. Going back only hides
+    /// the stream; the socket, handshake and remote PTYs all survive.
+    private var remoteSession: some View {
+        DesktopFeatureView(
+            session: session,
+            isSelected: navigation.destination == .remoteControl,
+            onBack: { navigation.remoteShowsSession = false }
+        )
+        .toolbar(.hidden, for: .navigationBar)
     }
 
     @ToolbarContentBuilder
@@ -970,6 +1021,10 @@ struct ConnectedShellScreen: View {
                 showsDrawer = false
                 showsCommand = true
             },
+            onOpenSettings: {
+                opensSettingsAfterDrawer = true
+                showsDrawer = false
+            },
             terminalGroups: railGroups,
             selectedTerminalID: terminalModel.activeID,
             onOpenTerminal: { row in
@@ -1080,9 +1135,7 @@ struct ConnectedShellScreen: View {
             await session.ensureTerminalTransport()
             await refreshHub()
             if let request = await resumeRequest() {
-                await open(request)
-            } else {
-                navigation.connected(last: nil)
+                await open(request, selectingDestination: false)
             }
             await consumePendingRoute()
             startHubPolling()
@@ -1098,13 +1151,13 @@ struct ConnectedShellScreen: View {
         if hubRefreshTask == nil {
             startHubPolling()
         }
-        if workbenchVisible {
+        if navigation.workbench {
             await terminalModel.recoverAfterSessionReconnect()
             if terminalModel.activeID == nil, let request = navigation.openRequest {
-                await open(request)
+                await open(request, selectingDestination: false)
             }
         } else if navigation.openRequest == nil, let request = await resumeRequest() {
-            await open(request)
+            await open(request, selectingDestination: false)
         }
         await consumePendingRoute()
     }
@@ -1226,12 +1279,16 @@ struct ConnectedShellScreen: View {
     /// at its next checkpoint, and `openChain` serializes the surface opens so
     /// the two watches never interleave — the second open detaches the first
     /// terminal's watch and takes over the one canvas (I1) instead of racing it.
-    private func open(_ request: TerminalOpenRequest, presentingAgent: Bool = false) async {
+    private func open(
+        _ request: TerminalOpenRequest,
+        presentingAgent: Bool = false,
+        selectingDestination: Bool = true
+    ) async {
         openGeneration &+= 1
         let generation = openGeneration
         preview = nil
-        navigation.open(request)
-        session.terminalSurfaceVisible = true
+        navigation.open(request, selectingDestination: selectingDestination)
+        session.terminalSurfaceVisible = workbenchVisible
         // The surface is on screen now but nothing is watched yet: show the
         // attaching placeholder until the model installs (or fails) the open.
         terminalModel.beginAwaitingOpen()
@@ -1277,7 +1334,7 @@ struct ConnectedShellScreen: View {
         session.terminals.endPendingOpen(ifPending: request.terminalID)
         guard current else { return }
         TerminalLastSeen.save(request, origin: session.origin)
-        session.terminalSurfaceVisible = true
+        session.terminalSurfaceVisible = workbenchVisible
         if presentingAgent { terminalModel.present(.agent) }
     }
 
@@ -1344,7 +1401,7 @@ struct ConnectedShellScreen: View {
             )
         case .attach:
             showsAttachment = true
-        case .desktop, .agent, .more:
+        case .agent, .more:
             break
         }
     }

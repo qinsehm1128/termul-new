@@ -193,8 +193,7 @@ nonisolated enum DesktopFrameFreshness {
 
 /// The attach sheet's target rule (plan §6): a ready agent takes the staged
 /// path as a composer draft, every other terminal gets it typed at the prompt.
-/// Kept beside the other pure shot helpers so the sheet, its tests and the
-/// desktop sheet share one mapping.
+/// Shared by the attach sheet and its target-routing tests.
 extension DesktopShotTargetResolver {
     static func attachment(terminalID: String, agentReady: Bool) -> DesktopShotTarget {
         agentReady ? .agentChat(id: terminalID) : .terminal(id: terminalID)

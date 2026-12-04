@@ -146,6 +146,52 @@ struct DesktopInteractionTests {
     }
 
     #if canImport(UIKit)
+    @MainActor @Test func loupeReusesUnchangedCropAndInvalidatesOnNewPixelsOrMissingSample() {
+        let canvas = DesktopCanvasUIView(frame: bounds)
+        guard let loupe = canvas.layer.sublayers?.first(where: { $0.cornerRadius == DesktopPointerLoupe.diameter / 2 }),
+              let image = DesktopShotGeometryTests.makeImage(width: 400, height: 400),
+              let replacement = DesktopShotGeometryTests.makeImage(width: 400, height: 400) else {
+            Issue.record("Could not set up the canvas and image fixtures")
+            return
+        }
+        func setFrame(_ frame: CGImage) {
+            canvas.configure(frame: .image(frame), displayID: "A", mode: .trackpad, acceptsInput: true)
+            canvas.layoutIfNeeded()
+        }
+        func sample(u: Double, seq: UInt32) {
+            let uptime = ProcessInfo.processInfo.systemUptime
+            let cursor = DesktopCursorTracker.Sample(epoch: 1, seq: seq, u: u, v: 0.5,
+                                                     visible: true, shape: .arrow, acceptedAt: uptime)
+            canvas.updateOverlays(sample: cursor, sampledAt: uptime, separateCursor: false, loupeEnabled: true)
+        }
+
+        setFrame(image)
+        sample(u: 0.5, seq: 1)
+        guard let first = loupe.contents as AnyObject? else {
+            Issue.record("The first pointer sample did not produce a crop")
+            return
+        }
+        setFrame(image)
+        sample(u: 0.5, seq: 2)
+        let reused = (loupe.contents as AnyObject?) === first
+        #expect(reused)
+
+        sample(u: 0.75, seq: 3)
+        guard let moved = loupe.contents as AnyObject? else {
+            Issue.record("Moving the pointer removed the crop")
+            return
+        }
+        let movedCropChanged = moved !== first
+        #expect(movedCropChanged)
+        setFrame(replacement)
+        let replacedCropChanged = (loupe.contents as AnyObject?) !== moved
+        #expect(loupe.contents != nil)
+        #expect(replacedCropChanged)
+
+        canvas.updateOverlays(sample: nil, sampledAt: nil, separateCursor: false, loupeEnabled: true)
+        #expect(loupe.isHidden && loupe.contents == nil)
+    }
+
     @MainActor @Test func hardwareKeysEmitBalancedPairsWithPhysicalModifiers() {
         let view = DesktopKeyboardTextView()
         view.inputEnabled = true

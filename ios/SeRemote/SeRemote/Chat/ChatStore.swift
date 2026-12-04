@@ -141,6 +141,10 @@ final class ChatStore {
     /// True while the composer owns first responder. Distinguishes a chat
     /// keyboard from a terminal keyboard in the wide split layout.
     var composerActive = false
+    /// A screenshot queued for the composer (T8 / RV-007). It is shown as a
+    /// thumbnail with a remove control and is only sent when the user presses
+    /// Send; nothing here dispatches on its own.
+    var stagedImage: ChatImageAttachment?
     /// Host-event side channels consumed by WorkspaceSession to fire local
     /// notifications while the app is backgrounded.
     var onTurnSettled: (() -> Void)?
@@ -286,6 +290,9 @@ final class ChatStore {
         activeCwd = binding?.executionCwd ?? conversation.workspaceCwd
         activeSessionId = binding?.agentSessionId
         activeAgentId = binding?.runtimeAgentId
+        // A staged screenshot belongs to the conversation it was queued for; it
+        // must not ride along into a different transcript.
+        if switchingConversation { stagedImage = nil }
         hydrateCache(
             conversationId: conversation.id,
             sessionId: binding?.agentSessionId,
@@ -349,6 +356,7 @@ final class ChatStore {
         // The composer is gone with the view; a sticky focus claim would
         // mis-own the next terminal keyboard.
         composerActive = false
+        stagedImage = nil
         switchingStatus = nil
         isSwitchingAgent = false
     }
@@ -560,6 +568,24 @@ final class ChatStore {
 
     func send(_ text: String, in conversation: HostConversation? = nil) async {
         _ = await dispatch(text: text, image: nil, in: conversation)
+    }
+
+    /// Places a screenshot in the composer. Purely local: the next user Send
+    /// carries it, and `clearStagedImage` drops it without any host traffic.
+    func stageImage(_ image: ChatImageAttachment) {
+        guard !image.data.isEmpty else { return }
+        stagedImage = image
+    }
+
+    func clearStagedImage() {
+        stagedImage = nil
+    }
+
+    /// Sends the composer draft with the staged image. The caller clears
+    /// `stagedImage` only after this returns (success or mapped failure), so a
+    /// refused turn keeps the image for the user to retry or remove.
+    func send(_ text: String, image: ChatImageAttachment?, in conversation: HostConversation? = nil) async -> ChatSendFailure? {
+        await dispatch(text: text, image: image, in: conversation)
     }
 
     /// Sends a region screenshot as an ACP image block plus an optional caption.

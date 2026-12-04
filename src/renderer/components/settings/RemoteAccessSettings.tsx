@@ -6,14 +6,16 @@ import type {
   TunnelProviderKind
 } from '@shared/types/ipc.types'
 import { Check, ChevronDown, Search, X } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { tunnelConfigApi } from '@/lib/api'
+import { logFrontendError } from '@/lib/log-api'
 import { isTauriContext } from '@/lib/tauri-runtime'
 import { cn } from '@/lib/utils'
+import { useRemoteAccessModel } from '@/stores/remote-access-model'
 import { useSSHStore } from '@/stores/ssh-store'
 
 const PROVIDERS: TunnelProviderKind[] = [
@@ -52,93 +54,216 @@ const EMPTY_VIEW: TunnelConfigView = {
   seRelaySecretSet: false
 }
 
+function formFields(view: TunnelConfigView) {
+  return {
+    provider: view.provider,
+    hostname: view.cloudflareNamedHostname ?? '',
+    namedPort: view.cloudflareNamedLocalPort ? String(view.cloudflareNamedLocalPort) : '',
+    namedToken: '',
+    frpAddr: view.frpServerAddr ?? '',
+    frpPort: view.frpServerPort ? String(view.frpServerPort) : '',
+    frpDomain: view.frpCustomDomain ?? '',
+    frpRemotePort: view.frpRemotePort ? String(view.frpRemotePort) : '',
+    frpToken: '',
+    sshHost: view.sshHost ?? '',
+    sshPort: view.sshPort ? String(view.sshPort) : '',
+    sshUser: view.sshUser ?? '',
+    sshRemotePort: view.sshRemotePort ? String(view.sshRemotePort) : '',
+    sshPublicHostname: view.sshPublicHostname ?? '',
+    sshIdentityFile: view.sshIdentityFile ?? '',
+    sshPrivateKey: '',
+    sshPassword: '',
+    seRelayProfileId: view.seRelaySshProfileId ?? '',
+    seRelayPort: view.seRelayPort ? String(view.seRelayPort) : '8443',
+    seRelayPublicHostname: view.seRelayPublicHostname ?? ''
+  }
+}
+
+type FormFields = ReturnType<typeof formFields>
+type DraftFields = Omit<FormFields, 'provider'>
+
+/** Credentials must never be carried to a different destination by a refresh. */
+const CREDENTIAL_FIELDS = ['namedToken', 'frpToken', 'sshPrivateKey', 'sshPassword'] as const
+
+/**
+ * The connection a draft belongs to. A credential typed for this provider and
+ * destination must not survive a snapshot that points somewhere else.
+ */
+function draftIdentity(
+  view: Pick<
+    TunnelConfigView,
+    'provider' | 'sshHost' | 'sshUser' | 'frpServerAddr' | 'seRelaySshProfileId'
+  >
+): string {
+  return JSON.stringify([
+    view.provider,
+    view.sshHost ?? null,
+    view.sshUser ?? null,
+    view.frpServerAddr ?? null,
+    view.seRelaySshProfileId ?? null
+  ])
+}
+
+interface Draft {
+  fields: Partial<DraftFields>
+  /** Identity the credential fields were typed against. */
+  identity: string
+}
+
+const emptyDraft = (): Draft => ({ fields: {}, identity: '' })
+
+/** Wire keys of a save mapped onto the form fields they acknowledge. */
+const WIRE_TO_FIELD: Partial<Record<keyof TunnelConfigUpdate, keyof DraftFields>> = {
+  cloudflareNamedHostname: 'hostname',
+  cloudflareNamedLocalPort: 'namedPort',
+  cloudflareNamedToken: 'namedToken',
+  frpServerAddr: 'frpAddr',
+  frpServerPort: 'frpPort',
+  frpCustomDomain: 'frpDomain',
+  frpRemotePort: 'frpRemotePort',
+  frpToken: 'frpToken',
+  sshHost: 'sshHost',
+  sshPort: 'sshPort',
+  sshUser: 'sshUser',
+  sshRemotePort: 'sshRemotePort',
+  sshPublicHostname: 'sshPublicHostname',
+  sshIdentityFile: 'sshIdentityFile',
+  sshPrivateKey: 'sshPrivateKey',
+  sshPassword: 'sshPassword',
+  seRelaySshProfileId: 'seRelayProfileId',
+  seRelayPort: 'seRelayPort',
+  seRelayPublicHostname: 'seRelayPublicHostname'
+}
+
+/** Split a draft into the fields bound to `identity` and drop credentials typed for another destination. */
+function bindDraft(
+  draft: Draft,
+  identity: string
+): { fields: Partial<DraftFields>; stale: boolean } {
+  if (!draft.identity || draft.identity === identity) return { fields: draft.fields, stale: false }
+  const fields = { ...draft.fields }
+  let stale = false
+  for (const key of CREDENTIAL_FIELDS) {
+    if (fields[key]) {
+      delete fields[key]
+      stale = true
+    }
+  }
+  return { fields, stale }
+}
+
 export function RemoteAccessSettings(): React.JSX.Element {
   const { t } = useTranslation('settings')
   const desktop = isTauriContext()
   const sshProfiles = useSSHStore((state) => state.profiles)
   const loadSshProfiles = useSSHStore((state) => state.loadProfiles)
-  const [view, setView] = useState<TunnelConfigView>(EMPTY_VIEW)
-  const [hostname, setHostname] = useState('')
-  const [namedPort, setNamedPort] = useState('')
-  const [namedToken, setNamedToken] = useState('')
-  const [frpAddr, setFrpAddr] = useState('')
-  const [frpPort, setFrpPort] = useState('')
-  const [frpDomain, setFrpDomain] = useState('')
-  const [frpRemotePort, setFrpRemotePort] = useState('')
-  const [frpToken, setFrpToken] = useState('')
+  const tunnel = useRemoteAccessModel((s) => s.tunnel)
+  const tunnelError = useRemoteAccessModel((s) => s.tunnelError)
+  const view = tunnel ?? EMPTY_VIEW
+  const identity = draftIdentity(view)
+  // Refreshes update untouched values without erasing or hiding the active draft.
+  // A draft's credentials are bound to the identity they were typed against.
+  const [draftState, setDraftState] = useState<Draft>(emptyDraft)
+  const bound = bindDraft(draftState, identity)
+  const [reviewNotice, setReviewNotice] = useState(false)
+  useEffect(() => {
+    if (bound.stale) {
+      setDraftState({ fields: bound.fields, identity: '' })
+      setReviewNotice(true)
+    }
+  }, [bound.stale, bound.fields])
+  const draft = bound.fields
+  const form: FormFields = { ...formFields(view), ...draft }
+  const {
+    provider,
+    hostname,
+    namedPort,
+    namedToken,
+    frpAddr,
+    frpPort,
+    frpDomain,
+    frpRemotePort,
+    frpToken,
+    sshHost,
+    sshPort,
+    sshUser,
+    sshRemotePort,
+    sshPublicHostname,
+    sshIdentityFile,
+    sshPrivateKey,
+    sshPassword,
+    seRelayProfileId,
+    seRelayPort,
+    seRelayPublicHostname
+  } = form
   const [sshHosts, setSshHosts] = useState<SshConfigHost[]>([])
   const [sshConfigName, setSshConfigName] = useState('')
-  const [sshHost, setSshHost] = useState('')
-  const [sshPort, setSshPort] = useState('')
-  const [sshUser, setSshUser] = useState('')
-  const [sshRemotePort, setSshRemotePort] = useState('')
-  const [sshPublicHostname, setSshPublicHostname] = useState('')
-  const [sshIdentityFile, setSshIdentityFile] = useState('')
-  const [sshPrivateKey, setSshPrivateKey] = useState('')
-  const [sshPassword, setSshPassword] = useState('')
-  const [seRelayProfileId, setSeRelayProfileId] = useState('')
-  const [seRelayPort, setSeRelayPort] = useState('8443')
-  const [seRelayPublicHostname, setSeRelayPublicHostname] = useState('')
   const [deploying, setDeploying] = useState(false)
   const [deployResult, setDeployResult] = useState<SeRelayDeployResult | null>(null)
   const [busy, setBusy] = useState(false)
-  const [loaded, setLoaded] = useState(false)
 
-  const applyView = useCallback((next: TunnelConfigView) => {
-    setView(next)
-    setHostname(next.cloudflareNamedHostname ?? '')
-    setNamedPort(next.cloudflareNamedLocalPort ? String(next.cloudflareNamedLocalPort) : '')
-    setFrpAddr(next.frpServerAddr ?? '')
-    setFrpPort(next.frpServerPort ? String(next.frpServerPort) : '')
-    setFrpDomain(next.frpCustomDomain ?? '')
-    setFrpRemotePort(next.frpRemotePort ? String(next.frpRemotePort) : '')
-    setSshHost(next.sshHost ?? '')
-    setSshPort(next.sshPort ? String(next.sshPort) : '')
-    setSshUser(next.sshUser ?? '')
-    setSshRemotePort(next.sshRemotePort ? String(next.sshRemotePort) : '')
-    setSshPublicHostname(next.sshPublicHostname ?? '')
-    setSshIdentityFile(next.sshIdentityFile ?? '')
-    setSeRelayProfileId(next.seRelaySshProfileId ?? '')
-    setSeRelayPort(next.seRelayPort ? String(next.seRelayPort) : '8443')
-    setSeRelayPublicHostname(next.seRelayPublicHostname ?? '')
-    setNamedToken('')
-    setFrpToken('')
-    setSshPrivateKey('')
-    setSshPassword('')
-  }, [])
+  const editFields = (fields: Partial<DraftFields>): void => {
+    // Only `saveProvider` changes the provider; typing must never pin the old one.
+    setDraftState((current) => ({
+      fields: { ...bindDraft(current, identity).fields, ...fields },
+      identity
+    }))
+    setReviewNotice(false)
+  }
+
+  const editField = (field: keyof DraftFields) => (value: string) => editFields({ [field]: value })
 
   useEffect(() => {
-    if (!desktop) {
-      setLoaded(true)
-      return
-    }
+    if (!desktop) return
     let cancelled = false
+    void useRemoteAccessModel.getState().refresh('tunnel')
     void loadSshProfiles().catch(() => {})
-    void Promise.all([tunnelConfigApi.get(), tunnelConfigApi.listSshHosts()]).then(
-      ([configResult, hostsResult]) => {
-        if (cancelled) return
-        if (configResult.success) applyView(configResult.data)
-        else toast.error(configResult.error ?? t('remoteAccess.loadFailed'))
-        if (hostsResult.success) setSshHosts(hostsResult.data)
-        setLoaded(true)
-      }
-    )
+    void tunnelConfigApi.listSshHosts().then((result) => {
+      if (!cancelled && result.success) setSshHosts(result.data)
+    })
     return () => {
       cancelled = true
     }
-  }, [applyView, desktop, loadSshProfiles, t])
+  }, [desktop, loadSshProfiles])
 
-  const persist = async (update: TunnelConfigUpdate, silent = false): Promise<boolean> => {
+  const persist = async (
+    update: TunnelConfigUpdate,
+    sentForm: FormFields,
+    silent = false
+  ): Promise<boolean> => {
     if (!desktop) return false
     setBusy(true)
     try {
       const result = await tunnelConfigApi.set(update)
       if (result.success) {
-        applyView(result.data)
+        useRemoteAccessModel.getState().setTunnel(result.data)
+        setDraftState((current) => {
+          // Acknowledge only the fields this request actually sent, and only
+          // when the draft still shows the value that was sent: an edit typed
+          // while the save ran is newer than the acknowledgement and survives.
+          const fields = { ...current.fields }
+          for (const [wire, field] of Object.entries(WIRE_TO_FIELD) as [
+            keyof TunnelConfigUpdate,
+            keyof DraftFields
+          ][]) {
+            if (!(wire in update) || !(field in fields)) continue
+            if (fields[field] === sentForm[field]) delete fields[field]
+          }
+          return { fields, identity: current.identity }
+        })
+        void logFrontendError({
+          level: 'warn',
+          source: 'remote-access-network',
+          message: 'provider settings: saved'
+        })
         if (!silent) toast.success(t('remoteAccess.saved'))
         return true
       }
-      toast.error(result.error ?? t('remoteAccess.saveFailed'))
+      toast.error(t('remoteAccess.saveFailed'))
+      void logFrontendError({
+        source: 'remote-access-network',
+        message: 'provider settings: save failed'
+      })
       return false
     } finally {
       setBusy(false)
@@ -146,7 +271,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
   }
 
   const detailsUpdate = (): TunnelConfigUpdate => ({
-    provider: view.provider,
+    provider,
     cloudflareNamedHostname: hostname,
     cloudflareNamedLocalPort: namedPort ? Number(namedPort) : null,
     frpServerAddr: frpAddr,
@@ -168,17 +293,20 @@ export function RemoteAccessSettings(): React.JSX.Element {
 
   const saveProvider = (provider: TunnelProviderKind): void => {
     setDeployResult(null)
-    void persist({ ...detailsUpdate(), provider })
+    void persist({ ...detailsUpdate(), provider }, form)
   }
 
   const saveDetails = (): void => {
-    void persist({
-      ...detailsUpdate(),
-      cloudflareNamedToken: namedToken.trim() ? namedToken.trim() : undefined,
-      frpToken: frpToken.trim() ? frpToken.trim() : undefined,
-      sshPrivateKey: sshPrivateKey.trim() ? sshPrivateKey.trim() : undefined,
-      sshPassword: sshPassword.trim() ? sshPassword.trim() : undefined
-    })
+    void persist(
+      {
+        ...detailsUpdate(),
+        cloudflareNamedToken: namedToken.trim() ? namedToken.trim() : undefined,
+        frpToken: frpToken.trim() ? frpToken.trim() : undefined,
+        sshPrivateKey: sshPrivateKey.trim() ? sshPrivateKey.trim() : undefined,
+        sshPassword: sshPassword.trim() ? sshPassword.trim() : undefined
+      },
+      form
+    )
   }
 
   const saveAndDeploySeRelay = async (): Promise<void> => {
@@ -189,6 +317,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
         sshPrivateKey: sshPrivateKey.trim() ? sshPrivateKey.trim() : undefined,
         sshPassword: sshPassword.trim() ? sshPassword.trim() : undefined
       },
+      form,
       true
     )
     if (!saved) return
@@ -197,8 +326,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
       const result = await tunnelConfigApi.deploySeRelay()
       if (result.success) {
         setDeployResult(result.data)
-        const refreshed = await tunnelConfigApi.get()
-        if (refreshed.success) applyView(refreshed.data)
+        await useRemoteAccessModel.getState().refresh('tunnel')
         toast.success(
           t('remoteAccess.seRelayDeployed', {
             version: result.data.version,
@@ -229,31 +357,38 @@ export function RemoteAccessSettings(): React.JSX.Element {
   }
 
   const applySavedSshProfile = (profileId: string): void => {
-    setSeRelayProfileId(profileId)
     const profile = sshProfiles.find((item) => item.id === profileId)
-    if (!profile) return
+    if (!profile) {
+      editFields({ seRelayProfileId: profileId })
+      return
+    }
     setSshConfigName('')
-    setSshHost(profile.host)
-    setSshPort(String(profile.port))
-    setSshUser(profile.username)
-    setSshIdentityFile(profile.privateKeyPath ?? '')
-    if (!seRelayPort) setSeRelayPort('8443')
+    editFields({
+      seRelayProfileId: profileId,
+      sshHost: profile.host,
+      sshPort: String(profile.port),
+      sshUser: profile.username,
+      sshIdentityFile: profile.privateKeyPath ?? '',
+      ...(!seRelayPort && { seRelayPort: '8443' })
+    })
   }
 
   const applySshConfigHost = (name: string): void => {
     setSshConfigName(name)
-    setSeRelayProfileId('')
     const profile = sshHosts.find((host) => host.name === name)
-    if (!profile) return
-    setSshHost(profile.host)
-    setSshPort(String(profile.port))
-    setSshUser(profile.username)
-    setSshIdentityFile(profile.privateKeyPath ?? '')
-    if (view.provider === 'seRelay') {
-      if (!seRelayPort) setSeRelayPort('8443')
-    } else if (!sshRemotePort) {
-      setSshRemotePort('18787')
+    if (!profile) {
+      editFields({ seRelayProfileId: '' })
+      return
     }
+    editFields({
+      seRelayProfileId: '',
+      sshHost: profile.host,
+      sshPort: String(profile.port),
+      sshUser: profile.username,
+      sshIdentityFile: profile.privateKeyPath ?? '',
+      ...(provider === 'seRelay' && !seRelayPort && { seRelayPort: '8443' }),
+      ...(provider !== 'seRelay' && !sshRemotePort && { sshRemotePort: '18787' })
+    })
   }
 
   const sshHostOptions = useMemo<SshPickerOption[]>(
@@ -284,12 +419,32 @@ export function RemoteAccessSettings(): React.JSX.Element {
     return <p className="text-sm text-muted-foreground">{t('remoteAccess.desktopOnly')}</p>
   }
 
-  if (!loaded) {
+  if (tunnelError && !tunnel) {
+    return (
+      <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+        {t('remoteAccess.loadFailed')}
+        <button
+          type="button"
+          className="underline"
+          onClick={() => void useRemoteAccessModel.getState().refresh('tunnel')}
+        >
+          重试
+        </button>
+      </div>
+    )
+  }
+
+  if (!tunnel) {
     return <p className="text-sm text-muted-foreground">{t('remoteAccess.loading')}</p>
   }
 
   return (
     <div className="space-y-5">
+      {reviewNotice && (
+        <p role="alert" className="text-xs text-amber-600">
+          {t('remoteAccess.credentialDestinationChanged')}
+        </p>
+      )}
       <div>
         <label
           className="block text-sm font-medium text-secondary-foreground mb-2"
@@ -299,7 +454,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
         </label>
         <select
           id="tunnel-provider"
-          value={view.provider}
+          value={provider}
           disabled={busy}
           onChange={(event) => saveProvider(event.target.value as TunnelProviderKind)}
           className="w-full bg-secondary/50 border border-border rounded-lg px-3 py-2 text-sm text-foreground focus:ring-2 focus:ring-primary focus:border-transparent outline-none"
@@ -310,19 +465,17 @@ export function RemoteAccessSettings(): React.JSX.Element {
             </option>
           ))}
         </select>
-        <p className="text-xs text-muted-foreground mt-1">
-          {t(`remoteAccess.hints.${view.provider}`)}
-        </p>
+        <p className="text-xs text-muted-foreground mt-1">{t(`remoteAccess.hints.${provider}`)}</p>
       </div>
 
-      {view.provider === 'cloudflareNamed' && (
+      {provider === 'cloudflareNamed' && (
         <div className="space-y-3">
           <Field
             id="cf-hostname"
             label={t('remoteAccess.namedHostname')}
             hint={t('remoteAccess.namedHostnameHint')}
             value={hostname}
-            onChange={setHostname}
+            onChange={editField('hostname')}
             placeholder="se.example.com"
           />
           <Field
@@ -330,7 +483,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.namedLocalPort')}
             hint={t('remoteAccess.namedLocalPortHint')}
             value={namedPort}
-            onChange={setNamedPort}
+            onChange={editField('namedPort')}
             placeholder="18787"
             inputMode="numeric"
           />
@@ -343,21 +496,21 @@ export function RemoteAccessSettings(): React.JSX.Element {
                 : t('remoteAccess.namedTokenHint')
             }
             value={namedToken}
-            onChange={setNamedToken}
+            onChange={editField('namedToken')}
             type="password"
             autoComplete="off"
           />
         </div>
       )}
 
-      {view.provider === 'frp' && (
+      {provider === 'frp' && (
         <div className="space-y-3">
           <Field
             id="frp-addr"
             label={t('remoteAccess.frpServerAddr')}
             hint={t('remoteAccess.frpServerAddrHint')}
             value={frpAddr}
-            onChange={setFrpAddr}
+            onChange={editField('frpAddr')}
             placeholder="vps.example.com"
           />
           <Field
@@ -365,7 +518,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.frpServerPort')}
             hint={t('remoteAccess.frpServerPortHint')}
             value={frpPort}
-            onChange={setFrpPort}
+            onChange={editField('frpPort')}
             placeholder="7000"
             inputMode="numeric"
           />
@@ -374,7 +527,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.frpCustomDomain')}
             hint={t('remoteAccess.frpCustomDomainHint')}
             value={frpDomain}
-            onChange={setFrpDomain}
+            onChange={editField('frpDomain')}
             placeholder="se.example.com"
           />
           <Field
@@ -382,7 +535,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.frpRemotePort')}
             hint={t('remoteAccess.frpRemotePortHint')}
             value={frpRemotePort}
-            onChange={setFrpRemotePort}
+            onChange={editField('frpRemotePort')}
             placeholder="18787"
             inputMode="numeric"
           />
@@ -391,14 +544,14 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.frpToken')}
             hint={view.frpTokenSet ? t('remoteAccess.tokenSet') : t('remoteAccess.frpTokenHint')}
             value={frpToken}
-            onChange={setFrpToken}
+            onChange={editField('frpToken')}
             type="password"
             autoComplete="off"
           />
         </div>
       )}
 
-      {view.provider === 'sshReverse' && (
+      {provider === 'sshReverse' && (
         <div className="space-y-3">
           {sshHostOptions.length > 0 && (
             <SearchableSshPicker
@@ -420,7 +573,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.sshHost')}
             hint={t('remoteAccess.sshHostHint')}
             value={sshHost}
-            onChange={setSshHost}
+            onChange={editField('sshHost')}
             placeholder="vps.example.com"
           />
           <Field
@@ -428,7 +581,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.sshPort')}
             hint={t('remoteAccess.sshPortHint')}
             value={sshPort}
-            onChange={setSshPort}
+            onChange={editField('sshPort')}
             placeholder="22"
             inputMode="numeric"
           />
@@ -437,7 +590,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.sshUser')}
             hint={t('remoteAccess.sshUserHint')}
             value={sshUser}
-            onChange={setSshUser}
+            onChange={editField('sshUser')}
             placeholder="ubuntu"
           />
           <Field
@@ -447,7 +600,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
               view.sshPasswordSet ? t('remoteAccess.tokenSet') : t('remoteAccess.sshPasswordHint')
             }
             value={sshPassword}
-            onChange={setSshPassword}
+            onChange={editField('sshPassword')}
             type="password"
             autoComplete="off"
           />
@@ -456,7 +609,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.sshRemotePort')}
             hint={t('remoteAccess.sshRemotePortHint')}
             value={sshRemotePort}
-            onChange={setSshRemotePort}
+            onChange={editField('sshRemotePort')}
             placeholder="18787"
             inputMode="numeric"
           />
@@ -465,7 +618,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.sshPublicHostname')}
             hint={t('remoteAccess.sshPublicHostnameHint')}
             value={sshPublicHostname}
-            onChange={setSshPublicHostname}
+            onChange={editField('sshPublicHostname')}
             placeholder="vps.example.com:18787"
           />
           <Field
@@ -473,7 +626,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.sshIdentityFile')}
             hint={t('remoteAccess.sshIdentityFileHint')}
             value={sshIdentityFile}
-            onChange={setSshIdentityFile}
+            onChange={editField('sshIdentityFile')}
             placeholder="~/.ssh/id_ed25519"
           />
           <Field
@@ -485,14 +638,14 @@ export function RemoteAccessSettings(): React.JSX.Element {
                 : t('remoteAccess.sshPrivateKeyHint')
             }
             value={sshPrivateKey}
-            onChange={setSshPrivateKey}
+            onChange={editField('sshPrivateKey')}
             type="password"
             autoComplete="off"
           />
         </div>
       )}
 
-      {view.provider === 'seRelay' && (
+      {provider === 'seRelay' && (
         <div className="space-y-3">
           {sshProfileOptions.length > 0 && (
             <SearchableSshPicker
@@ -527,7 +680,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.sshHost')}
             hint={t('remoteAccess.sshHostHint')}
             value={sshHost}
-            onChange={setSshHost}
+            onChange={editField('sshHost')}
             placeholder="vps.example.com"
           />
           <div className="grid grid-cols-2 gap-3">
@@ -536,7 +689,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
               label={t('remoteAccess.sshPort')}
               hint={t('remoteAccess.sshPortHint')}
               value={sshPort}
-              onChange={setSshPort}
+              onChange={editField('sshPort')}
               placeholder="22"
               inputMode="numeric"
             />
@@ -545,7 +698,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
               label={t('remoteAccess.seRelayPort')}
               hint={t('remoteAccess.seRelayPortHint')}
               value={seRelayPort}
-              onChange={setSeRelayPort}
+              onChange={editField('seRelayPort')}
               placeholder="8443"
               inputMode="numeric"
             />
@@ -555,7 +708,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.sshUser')}
             hint={t('remoteAccess.sshUserHint')}
             value={sshUser}
-            onChange={setSshUser}
+            onChange={editField('sshUser')}
             placeholder="root"
           />
           <Field
@@ -563,7 +716,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.sshPublicHostname')}
             hint={t('remoteAccess.sshPublicHostnameHint')}
             value={seRelayPublicHostname}
-            onChange={setSeRelayPublicHostname}
+            onChange={editField('seRelayPublicHostname')}
             placeholder="relay.example.com"
           />
           <Field
@@ -571,7 +724,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             label={t('remoteAccess.sshIdentityFile')}
             hint={t('remoteAccess.sshIdentityFileHint')}
             value={sshIdentityFile}
-            onChange={setSshIdentityFile}
+            onChange={editField('sshIdentityFile')}
             placeholder="~/.ssh/id_ed25519"
           />
           <Field
@@ -581,7 +734,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
               view.sshPasswordSet ? t('remoteAccess.tokenSet') : t('remoteAccess.sshPasswordHint')
             }
             value={sshPassword}
-            onChange={setSshPassword}
+            onChange={editField('sshPassword')}
             type="password"
             autoComplete="off"
           />
@@ -594,7 +747,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
                 : t('remoteAccess.sshPrivateKeyHint')
             }
             value={sshPrivateKey}
-            onChange={setSshPrivateKey}
+            onChange={editField('sshPrivateKey')}
             type="password"
             autoComplete="off"
           />
@@ -639,7 +792,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
         </div>
       )}
 
-      {view.provider === 'seRelay' ? (
+      {provider === 'seRelay' ? (
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -660,7 +813,7 @@ export function RemoteAccessSettings(): React.JSX.Element {
             {t('remoteAccess.seRelayProbe')}
           </button>
         </div>
-      ) : view.provider !== 'cloudflareQuick' ? (
+      ) : provider !== 'cloudflareQuick' ? (
         <button
           type="button"
           disabled={busy}

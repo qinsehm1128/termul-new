@@ -12,10 +12,13 @@ struct SettingsScreen: View {
     @Environment(\.sePalette) private var palette
     @Environment(\.seThemeMode) private var mode
     @Environment(\.remoteDeviceLink) private var deviceLink
+    @Environment(\.remoteControlSession) private var remoteControlSession
     private var permissionLink: RemoteLink? { deviceLink ?? store?.activeLink ?? store?.savedLinks.first }
     @State private var terminalTextScale = TerminalTextScale.current
     @State private var notificationDenied = false
     @State private var hostToForget: RemoteLink?
+    /// Pushed in place; the Settings `init` signature is unchanged (RV-002).
+    @State private var showsRemoteControl = false
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -94,6 +97,11 @@ struct SettingsScreen: View {
 
                 SeGroupLabel(title: String(localized: "Appearance"), count: nil)
                 SeGroupCard {
+                    SeRowItem(icon: .desktop, title: String(localized: "Remote Control"), detail: String(localized: "Display, control, security, diagnostics")) {
+                        EmptyView()
+                    }
+                    .onTapGesture { showsRemoteControl = true }
+                    .accessibilityIdentifier("settings.remote-control")
                     SeRowItem(title: String(localized: "Theme")) {
                         SeThemePick(appearance: $settings.appearance)
                     }
@@ -179,6 +187,17 @@ struct SettingsScreen: View {
         }
         .seHaptic(.selection, trigger: settings.language)
         .seHaptic(.selection, trigger: settings.appearance)
+        .sheet(isPresented: $showsRemoteControl) {
+            NavigationStack {
+                RemoteControlSettingsScreen(
+                    preferences: RemoteControlPreferences(),
+                    session: remoteControlSession,
+                    onBack: { showsRemoteControl = false }
+                )
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
         .alert("Unpair host?", isPresented: Binding(
             get: { hostToForget != nil },
             set: { if !$0 { hostToForget = nil } }

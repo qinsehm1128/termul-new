@@ -793,6 +793,24 @@ describe('AppPreferences update component diff and forced install', () => {
     }
   })
 
+  it.each([['devices', '设备'], ['invalid', '连接']])('scrolls and focuses remote access %s', async (remoteSection, label) => {
+    const original = window.HTMLElement.prototype.scrollIntoView
+    const scrollIntoView = vi.fn()
+    window.HTMLElement.prototype.scrollIntoView = scrollIntoView
+    try {
+      render(
+        <MemoryRouter initialEntries={[`/preferences?section=remote-access&remoteSection=${remoteSection}`]}>
+          <AppPreferences />
+        </MemoryRouter>
+      )
+      const heading = screen.getByRole('heading', { name: label })
+      await waitFor(() => expect(heading).toHaveFocus())
+      expect(scrollIntoView.mock.contexts).toContain(heading)
+    } finally {
+      window.HTMLElement.prototype.scrollIntoView = original
+    }
+  })
+
   it('enables both install choices once the update is downloaded', () => {
     renderPage()
 
@@ -929,7 +947,7 @@ describe('AppPreferences updates and runtime grouping', () => {
     diagnosticsTitle
   }) => {
     const { container, coreRuntimeApi, i18n } = await renderHostPage({ language })
-    const nav = screen.getByRole('navigation')
+    const nav = screen.getByRole('navigation', { name: i18n.t('layout.categoriesAria', { ns: 'settings' }) })
     const updatesButton = within(nav).getByRole('button', {
       name: i18n.t('categories.updates', { ns: 'settings' }),
       exact: true
@@ -983,7 +1001,7 @@ describe('AppPreferences updates and runtime grouping', () => {
     expect(within(aiAgents).queryByText('Live sessions')).not.toBeInTheDocument()
     expect(scrollIntoView.mock.contexts).toContain(hooks)
     expect(
-      within(screen.getByRole('navigation')).getByRole('button', {
+      within(screen.getByRole('navigation', { name: 'Settings categories' })).getByRole('button', {
         name: hooksLabel,
         exact: true
       })
@@ -1038,7 +1056,7 @@ describe('AppPreferences updates and runtime grouping', () => {
     const { container, i18n, search } = await renderHostPage()
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'runtime' } })
     const runtimeLabel = i18n.t('categories.runtime', { ns: 'settings' })
-    const result = within(screen.getByRole('navigation')).getByRole('button', {
+    const result = within(screen.getByRole('navigation', { name: 'Settings categories' })).getByRole('button', {
       name: `${runtimeLabel}${runtimeLabel}`,
       exact: true
     })
@@ -1068,7 +1086,7 @@ describe('AppPreferences updates and runtime grouping', () => {
     expect(scrollIntoView.mock.contexts).toContain(target)
     const label = i18n.t(`categories.${section}`, { ns: 'settings' })
     expect(
-      within(screen.getByRole('navigation')).getByRole('button', { name: label, exact: true })
+      within(screen.getByRole('navigation', { name: 'Settings categories' })).getByRole('button', { name: label, exact: true })
     ).toHaveAttribute('aria-current', 'true')
   })
 
@@ -1094,7 +1112,7 @@ describe('AppPreferences updates and runtime grouping', () => {
       container.querySelector('[data-settings-section="data-migration"]')
     ).not.toBeInTheDocument()
     expect(screen.queryByText('Privacy & data')).not.toBeInTheDocument()
-    const nav = screen.getByRole('navigation')
+    const nav = screen.getByRole('navigation', { name: 'Settings categories' })
     expect(
       within(nav).getByRole('button', {
         name: i18n.t('categories.updates', { ns: 'settings' }),

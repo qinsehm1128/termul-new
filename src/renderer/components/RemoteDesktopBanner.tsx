@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { type RemoteDesktopState, remoteDesktopApi } from '@/lib/remote-desktop-api'
+import { remoteAccessHref } from '@/lib/remote-access-navigation'
+import { remoteDesktopApi } from '@/lib/remote-desktop-api'
 import { isTauriContext } from '@/lib/tauri-runtime'
+import { useRemoteAccessModel } from '@/stores/remote-access-model'
 
 /** Persistent local-host indicator, mounted in both renderer roots. */
 export function RemoteDesktopBanner(): React.JSX.Element | null {
   const desktop = isTauriContext()
-  const [state, setState] = useState<RemoteDesktopState | null>(null)
+  const state = useRemoteAccessModel((s) => s.desktopState)
   const [stopping, setStopping] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const mounted = useRef(false)
@@ -30,22 +32,7 @@ export function RemoteDesktopBanner(): React.JSX.Element | null {
   useEffect(() => {
     if (!desktop) return
     mounted.current = true
-    let disposed = false
-    let unlisten: (() => void) | undefined
-    void remoteDesktopApi
-      .subscribeState((next) => {
-        if (!disposed) {
-          setState(next)
-          setError(null)
-        }
-      })
-      .then((cleanup) => {
-        if (disposed) cleanup()
-        else unlisten = cleanup
-      })
-      .catch(() => {
-        if (!disposed) setError('无法读取远程桌面状态')
-      })
+    const release = useRemoteAccessModel.getState().retainDesktopListener()
 
     // No global-shortcut plugin is installed. Capture inside the app, including
     // terminal inputs, without claiming this works while another app has focus.
@@ -64,9 +51,8 @@ export function RemoteDesktopBanner(): React.JSX.Element | null {
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => {
-      disposed = true
       mounted.current = false
-      unlisten?.()
+      release()
       window.removeEventListener('keydown', onKeyDown, true)
     }
   }, [desktop, stop])
@@ -93,6 +79,9 @@ export function RemoteDesktopBanner(): React.JSX.Element | null {
       >
         {stopping ? '停止中…' : '停止'}
       </button>
+      <a href={`#${remoteAccessHref('devices')}`} className="shrink-0 underline">
+        设备
+      </a>
       {error && (
         <span role="alert" className="text-destructive">
           {error}

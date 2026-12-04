@@ -11,13 +11,64 @@ final class ShellPairingDraft {
     }
     private(set) var errorMessage: String?
 
+    /// Manual entry (prototype 07): host, port and one-time pairing key. Built
+    /// into the same access URL the QR carries, so it goes through the same
+    /// `RemoteLink` / secure handshake — no trust downgrade.
+    var host = ""
+    var port = ""
+    var pairKey = ""
+
     var canSubmit: Bool {
         !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// The manual form is complete when a host and a key are present; the port
+    /// is optional (defaults to the host's scheme port).
+    var canSubmitManual: Bool {
+        !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !pairKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func parse() -> RemoteLink? {
         do {
             let link = try RemoteLink.parse(url)
+            errorMessage = nil
+            return link
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Builds the access URL from the manual fields and parses it. Pure so the
+    /// assembly rule is unit-testable.
+    nonisolated static func accessURL(host: String, port: String, pairKey: String) -> String? {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = pairKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty, !trimmedKey.isEmpty else { return nil }
+        // A bare host gets https; an explicit scheme is honoured.
+        var base = trimmedHost
+        if !base.contains("://") { base = "https://" + base }
+        guard var components = URLComponents(string: base), components.host != nil else { return nil }
+        let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPort.isEmpty, let value = Int(trimmedPort), (1...65535).contains(value) {
+            components.port = value
+        }
+        components.path = ""
+        components.query = nil
+        components.fragment = "pair=" + trimmedKey
+        return components.url?.absoluteString
+    }
+
+    /// Parses the manual form. Keeps the fields on failure so the user can fix
+    /// them; the error never contains the key.
+    func parseManual() -> RemoteLink? {
+        guard let raw = Self.accessURL(host: host, port: port, pairKey: pairKey) else {
+            errorMessage = String(localized: "Enter a host and a pairing key.")
+            return nil
+        }
+        do {
+            let link = try RemoteLink.parse(raw)
             errorMessage = nil
             return link
         } catch {

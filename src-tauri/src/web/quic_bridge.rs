@@ -15,12 +15,14 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::Router;
+use axum::http::{header, HeaderMap};
+use axum::{Extension, Router};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
@@ -32,15 +34,18 @@ use se_transport::{
     read_channel_header, read_frame_for, write_channel_header, write_frame, ControlAuthErr,
     ControlAuthOk, ControlAuthRequest, ControlClosePayload, ControlPathSwitch, DatagramKind,
     FecPolicy, Frame, FrameType, HttpRpcRequestMeta, HttpRpcResponseMeta, PathStats,
-    TransportDescriptor, ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED, APP_ERR_DEVICE_REVOKED,
-    DATAGRAM_HEADER_LEN, FEC_STRIPE_SIZE, MAX_FRAME_SIZE,
+    TransportDescriptor, WireError, ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED,
+    APP_ERR_DEVICE_REVOKED, DATAGRAM_HEADER_LEN, FEC_STRIPE_SIZE, MAX_FRAME_SIZE,
 };
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::time::timeout;
 use tower::ServiceExt;
 use tracing::{debug, info, warn};
 
-use super::auth::RemoteAccessAuthority;
+use super::auth::{digest, RemoteAccessAuthority, RemoteCapability, RemotePrincipal};
+use super::devices::{DevicePathObservation, PathObservation};
 
 /// Authentication state shared by every stream of one QUIC connection (or of
 /// one relayed client inside a reverse tunnel). The raw bearer is retained in
@@ -55,6 +60,7 @@ struct AuthState {
 #[derive(Clone)]
 struct AuthSession {
     token: String,
+    principal: RemotePrincipal,
 }
 
 impl AuthState {
@@ -70,16 +76,35 @@ impl AuthState {
     async fn wait(&self, within: Duration) -> Option<AuthSession> {
         timeout(within, async {
             loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                // Register before inspecting the session so notify_waiters
+                // cannot race the first stream opened after auth_ok.
+                notified.as_mut().enable();
                 if let Some(session) = self.get().await {
                     return Some(session);
                 }
-                self.notify.notified().await;
+                notified.await;
             }
         })
         .await
         .ok()
         .flatten()
     }
+}
+
+/// Keep the in-flight decoder inside the stream, not inside `select!`'s
+/// `next()` future. Other branches may win after `read_exact` has consumed
+/// part of a header or payload. This retains that progress without prefetching
+/// or changing the existing per-channel frame limits.
+fn reliable_frames(
+    recv: impl AsyncRead + Unpin,
+    kind: se_transport::ChannelKind,
+) -> impl futures_util::Stream<Item = Result<Frame, WireError>> {
+    futures_util::stream::try_unfold(recv, move |mut recv| async move {
+        let frame = read_frame_for(&mut recv, kind).await?;
+        Ok(Some((frame, recv)))
+    })
 }
 
 /// Build the unreliable datagrams for one desktop delta frame.
@@ -124,6 +149,10 @@ fn fec_for_frame(stats: &PathStats, loss_permille: u32, policy: &mut FecPolicy) 
 /// buffer. Kept pure so the backpressure rule is unit-testable.
 fn frame_fits_send_buffer(needed_bytes: usize, buffer_space: usize) -> bool {
     needed_bytes <= buffer_space
+}
+
+fn media_datagram_fits(inner: usize, max_inner: usize, envelope: usize, buffer: usize) -> bool {
+    inner <= max_inner && frame_fits_send_buffer(inner + envelope, buffer)
 }
 
 /// Per-client inner datagram limits pushed by the relay
@@ -449,6 +478,7 @@ struct StreamCtx {
     desktop_input: RwLock<Option<mpsc::Sender<Bytes>>>,
     /// Active path metrics (updated by `path_switch`) driving MTU/FEC choices.
     path_stats: RwLock<PathStats>,
+    desktop_rtt: RwLock<DirectRttEvidence>,
 }
 
 impl StreamCtx {
@@ -469,7 +499,7 @@ impl StreamCtx {
         *self.path_stats.read()
     }
 
-    /// Apply a peer `path_switch` to this session's metrics.
+    /// Apply peer MTU/FEC hints, never used as observed path provenance.
     fn set_path_from_switch(&self, switch: &ControlPathSwitch) {
         *self.path_stats.write() = PathStats::for_path(&switch.path, switch.rtt_us);
     }
@@ -478,6 +508,369 @@ impl StreamCtx {
     fn close_connection(&self, code: u32, reason: &[u8]) {
         self.conn.close(VarInt::from_u32(code), reason);
     }
+}
+
+const DESKTOP_BRIDGE_PROOF: &str = "x-se-desktop-bridge-proof";
+const DESKTOP_PATH_TTL: Duration = Duration::from_secs(10);
+const DESKTOP_STREAM_PATH: &str = "/remote/desktop/stream";
+const DESKTOP_INFO_PATH: &str = "/remote/desktop/info";
+
+#[derive(Clone, Copy)]
+struct QuicRttSample {
+    at: Instant,
+    observed_at_ms: u64,
+    us: u64,
+}
+
+fn epoch_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Default)]
+struct DirectRttEvidence {
+    peer: Option<SocketAddr>,
+    ack_count: u64,
+    rtt: Option<QuicRttSample>,
+}
+
+impl DirectRttEvidence {
+    fn sample(&mut self, peer: SocketAddr, acks: u64, rtt: Duration) -> Option<QuicRttSample> {
+        if self.peer.replace(peer).is_some_and(|previous| previous != peer) {
+            // The counter covers the whole connection. Don't attribute old
+            // ACKs or a previous address's sample to the new address.
+            self.ack_count = acks;
+            self.rtt = None;
+        } else if acks > self.ack_count {
+            self.ack_count = acks;
+            let us = rtt.as_micros() as u64;
+            self.rtt = (us != 0).then(|| QuicRttSample {
+                at: Instant::now(),
+                observed_at_ms: epoch_millis(),
+                us,
+            });
+        }
+        if self.rtt.is_some_and(|sample| sample.at.elapsed() >= DESKTOP_PATH_TTL) {
+            // Keep the ACK watermark so re-reading stale stats cannot refresh it.
+            self.rtt = None;
+        }
+        self.rtt
+    }
+}
+
+/// Shared only by the WS handler and one bridged Desktop stream. Use an
+/// offset so zero can mean "not announced" even when the wire epoch is zero.
+#[derive(Default)]
+struct ForwardedEpoch(AtomicU64);
+
+impl ForwardedEpoch {
+    fn matches(&self, epoch: u32) -> bool {
+        self.0.load(Ordering::Acquire) == u64::from(epoch) + 1
+    }
+
+    fn clear(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+/// Reliable-submission record for one bridged Desktop channel. Neither flag
+/// implies the client received anything; each only says this host finished
+/// writing the matching message to the QUIC stream.
+#[derive(Default)]
+struct ForwardedEpochs {
+    audio: ForwardedEpoch,
+    cursor: ForwardedEpoch,
+}
+
+impl ForwardedEpochs {
+    fn clear(&self) {
+        self.audio.clear();
+        self.cursor.clear();
+    }
+
+    fn note_forwarded(&self, text: &str) {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type")]
+        enum Event {
+            #[serde(rename = "audio_state")]
+            AudioState { enabled: bool, epoch: u32 },
+            #[serde(rename = "meta")]
+            Meta { #[serde(rename = "cursorEpoch")] cursor_epoch: u32 },
+        }
+        match serde_json::from_str::<Event>(text) {
+            // A meta without cursorEpoch is legacy: it carries no cursor epoch
+            // to arm, so the last successfully forwarded one stays recorded.
+            Ok(Event::Meta { cursor_epoch }) => self.cursor.0.store(u64::from(cursor_epoch) + 1, Ordering::Release),
+            Ok(Event::AudioState { enabled, epoch }) => {
+                if enabled {
+                    self.audio.0.store(u64::from(epoch) + 1, Ordering::Release);
+                } else {
+                    self.audio.clear();
+                }
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+async fn forward_ws_text(
+    send: &mut (impl AsyncWrite + Unpin),
+    text: &str,
+    forwarded: Option<&ForwardedEpochs>,
+) -> Result<(), WireError> {
+    write_frame(send, &Frame::text(text.as_bytes().to_vec())).await?;
+    if let Some(forwarded) = forwarded {
+        forwarded.note_forwarded(text);
+    }
+    Ok(())
+}
+
+/// Created only from a validated control session. This describes transport;
+/// it never substitutes for Desktop's normal bearer, scope or consent checks.
+#[derive(Clone)]
+pub(crate) struct DesktopCarrierContext {
+    ctx: Arc<StreamCtx>,
+    principal: RemotePrincipal,
+    forwarded: Arc<ForwardedEpochs>,
+}
+
+impl DesktopCarrierContext {
+    fn new(ctx: &Arc<StreamCtx>, session: &AuthSession) -> Option<Self> {
+        let carrier = Self {
+            ctx: Arc::clone(ctx),
+            principal: session.principal.clone(),
+            forwarded: Arc::default(),
+        };
+        carrier.is_live().then_some(carrier)
+    }
+
+    fn is_live(&self) -> bool {
+        self.ctx.conn.close_reason().is_none()
+            && self.ctx.authority.validate_principal(&self.principal).is_ok()
+    }
+
+    pub(crate) fn is_relayed(&self) -> bool {
+        matches!(self.ctx.datagram_sink, DatagramSink::Relay { .. })
+    }
+
+    /// True once the matching enabled `audio_state` was submitted to the
+    /// reliable QUIC stream; this does not imply receipt by the client.
+    pub(crate) fn audio_epoch_announced(&self, epoch: u32) -> bool {
+        self.forwarded.audio.matches(epoch)
+    }
+
+    /// True once a `meta` carrying this `cursorEpoch` was submitted to the
+    /// reliable QUIC stream; this does not imply receipt by the client.
+    pub(crate) fn cursor_epoch_announced(&self, epoch: u32) -> bool {
+        self.forwarded.cursor.matches(epoch)
+    }
+
+    pub(crate) fn datagrams_available(&self) -> bool {
+        let max = match &self.ctx.datagram_sink {
+            DatagramSink::Direct(conn) => conn.max_datagram_size(),
+            DatagramSink::Relay {
+                conn,
+                client_id,
+                limits,
+            } => {
+                // The legacy fallback budget isn't a confirmed client-leg
+                // negotiation. New media requires both legs to report.
+                let client = limits.lock().get(client_id).copied();
+                client.and_then(|max| relay_inner_datagram_budget(conn.max_datagram_size(), Some(max)))
+            }
+        };
+        max.is_some_and(|size| {
+            size >= se_transport::DESKTOP_AUDIO_HEADER_LEN + se_transport::MAX_DESKTOP_OPUS_BYTES
+        })
+    }
+
+    /// Sends one Desktop media datagram (0x16 audio / 0x17 cursor) on the
+    /// QUIC datagram path. Never on the reliable stream. Returns `false` when
+    /// the datagram was dropped: the carrier is gone, the path cannot carry it
+    /// (relay leg limits included), or the send buffer is congested — media is
+    /// expendable under backpressure and the client conceals the gap.
+    pub(crate) fn send_media_datagram(&self, datagram: bytes::Bytes) -> bool {
+        if !self.is_live() || datagram.is_empty() {
+            return false;
+        }
+        let max = match &self.ctx.datagram_sink {
+            DatagramSink::Direct(conn) => conn.max_datagram_size(),
+            DatagramSink::Relay {
+                conn,
+                client_id,
+                limits,
+            } => {
+                let client = limits.lock().get(client_id).copied();
+                client.and_then(|max| relay_inner_datagram_budget(conn.max_datagram_size(), Some(max)))
+            }
+        };
+        let Some(max) = max else {
+            return false;
+        };
+        let envelope = match &self.ctx.datagram_sink {
+            DatagramSink::Direct(_) => 0,
+            DatagramSink::Relay { .. } => se_transport::RELAY_ENVELOPE_HEADER_LEN,
+        };
+        // The MTU budget excludes the envelope; Quinn's send buffer includes
+        // it. A media datagram is never split or queued for later.
+        if !media_datagram_fits(datagram.len(), max, envelope, self.ctx.conn.datagram_send_buffer_space()) {
+            return false;
+        }
+        match &self.ctx.datagram_sink {
+            DatagramSink::Direct(conn) => conn.send_datagram(datagram).is_ok(),
+            DatagramSink::Relay { conn, client_id, .. } => {
+                // The relay strips the envelope and forwards the media bytes unchanged.
+                conn.send_datagram(encode_relay_datagram(*client_id, &datagram)).is_ok()
+            }
+        }
+    }
+
+    pub(crate) fn path_observation(&self) -> Option<PathObservation> {
+        if !self.is_live() {
+            return None;
+        }
+        let (kind, rtt) = if self.is_relayed() {
+            // Quinn measures our host-to-relay leg, not the active client path.
+            ("relay", None)
+        } else {
+            // A probe confirms liveness, not LAN/Tailnet/P2P provenance.
+            // Report only the independently sampled, expiring QUIC RTT.
+            let mut evidence = self.ctx.desktop_rtt.write();
+            let peer = self.ctx.conn.remote_address();
+            let stats = self.ctx.conn.stats();
+            let rtt = evidence.sample(peer, stats.frame_rx.acks, stats.path.rtt);
+            ("unknown", rtt)
+        };
+        Some(PathObservation {
+            kind,
+            rtt_us: rtt.map(|sample| sample.us),
+            sample_source: rtt.map(|_| "quic"),
+            observed_at_ms: rtt.map_or_else(epoch_millis, |sample| sample.observed_at_ms),
+        })
+    }
+}
+
+struct PendingDesktopBridge {
+    proof: uuid::Uuid,
+    bearer_digest: [u8; 32],
+    carrier: DesktopCarrierContext,
+}
+
+static DESKTOP_BRIDGE_HANDOFFS: LazyLock<RwLock<HashMap<SocketAddr, PendingDesktopBridge>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+// The entry belongs to the actual outbound loopback TCP socket, not a
+// forwarded peer address. Drop also cleans up failed/cancelled upgrades.
+struct DesktopBridgeHandoff(SocketAddr);
+
+impl Drop for DesktopBridgeHandoff {
+    fn drop(&mut self) {
+        DESKTOP_BRIDGE_HANDOFFS.write().remove(&self.0);
+    }
+}
+
+pub(crate) fn desktop_carrier_context(
+    carrier: Option<Extension<DesktopCarrierContext>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> Option<DesktopCarrierContext> {
+    if let Some(Extension(carrier)) = carrier {
+        return carrier.is_live().then_some(carrier);
+    }
+    let Extension(ConnectInfo(peer)) = peer?;
+    if !peer.ip().is_loopback() {
+        return None;
+    }
+    let proof = uuid::Uuid::parse_str(headers.get(DESKTOP_BRIDGE_PROOF)?.to_str().ok()?).ok()?;
+    let bearer = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")?;
+    let mut handoffs = DESKTOP_BRIDGE_HANDOFFS.write();
+    let pending = handoffs.get(&peer)?;
+    if !bool::from(pending.proof.as_bytes().ct_eq(proof.as_bytes()))
+        || !bool::from(pending.bearer_digest.ct_eq(&digest(bearer.as_bytes())))
+    {
+        return None;
+    }
+    let carrier = handoffs.remove(&peer)?.carrier;
+    drop(handoffs);
+    carrier.is_live().then_some(carrier)
+}
+
+struct DesktopActivity {
+    carrier: DesktopCarrierContext,
+    sample: RwLock<Option<(Instant, SocketAddr)>>,
+}
+
+type DesktopActivities = HashMap<uuid::Uuid, Weak<DesktopActivity>>;
+static DESKTOP_ACTIVITIES: LazyLock<RwLock<DesktopActivities>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+struct DesktopActivityLease {
+    id: uuid::Uuid,
+    activity: Arc<DesktopActivity>,
+}
+
+impl DesktopActivityLease {
+    fn new(carrier: DesktopCarrierContext) -> Self {
+        let id = uuid::Uuid::new_v4();
+        let activity = Arc::new(DesktopActivity {
+            carrier,
+            sample: RwLock::default(),
+        });
+        DESKTOP_ACTIVITIES.write().insert(id, Arc::downgrade(&activity));
+        Self { id, activity }
+    }
+
+    fn refresh(&self) {
+        let peer = self.activity.carrier.ctx.conn.remote_address();
+        *self.activity.sample.write() = Some((Instant::now(), peer));
+    }
+}
+
+impl Drop for DesktopActivityLease {
+    fn drop(&mut self) {
+        self.activity.carrier.forwarded.clear();
+        DESKTOP_ACTIVITIES.write().remove(&self.id);
+    }
+}
+
+pub(super) fn device_path_observation(
+    authority: &RemoteAccessAuthority,
+    device_id: &str,
+) -> Option<DevicePathObservation> {
+    let activities: Vec<_> = DESKTOP_ACTIVITIES
+        .read()
+        .values()
+        .filter_map(Weak::upgrade)
+        .collect();
+    let (_, latest) = activities
+        .into_iter()
+        .filter_map(|activity| {
+            let carrier = &activity.carrier;
+            if !std::ptr::eq(authority, carrier.ctx.authority.as_ref())
+                || device_id != carrier.principal.device_id()
+                || carrier.ctx.conn.close_reason().is_some()
+                || authority
+                    .authorize(&carrier.principal, RemoteCapability::Scope("screen.view"))
+                    .is_err()
+            {
+                return None;
+            }
+            let (at, peer) = (*activity.sample.read())?;
+            (at.elapsed() < DESKTOP_PATH_TTL && peer == carrier.ctx.conn.remote_address())
+                .then_some((at, activity))
+        })
+        .max_by_key(|(at, _)| *at)?;
+    let observation = latest.carrier.path_observation()?;
+    Some(DevicePathObservation {
+        observation,
+        active: true,
+    })
 }
 
 /// Handle to the running QUIC host, shared with the HTTP discovery routes.
@@ -728,6 +1121,7 @@ async fn serve_se_wire_connection_at(
         peer: conn.remote_address(),
         desktop_input: RwLock::new(None),
         path_stats: RwLock::new(PathStats::relay()),
+        desktop_rtt: RwLock::default(),
         conn: conn.clone(),
     });
     spawn_direct_datagram_loop(Arc::clone(&ctx));
@@ -758,7 +1152,7 @@ fn spawn_direct_datagram_loop(ctx: Arc<StreamCtx>) {
                         continue;
                     }
                     if let Ok(d) = decode_datagram(&datagram) {
-                        if d.kind == DatagramKind::DesktopPointer {
+                        if d.kind == DatagramKind::DesktopPointer && d.chunk_total == 1 {
                             if let Some(tx) = ctx.desktop_input_tx() {
                                 let _ = tx.try_send(Bytes::copy_from_slice(d.payload));
                             }
@@ -856,23 +1250,25 @@ async fn handle_control(
         .map_err(|error| format!("control auth write failed: {error}"))?;
     info!(
         target: "se_manager::web::quic_bridge",
-        peer = %ctx.peer,
         generation = principal.generation(),
         "QUIC se-wire/1 client authenticated"
     );
     ctx.auth
         .set(AuthSession {
             token: request.token,
+            principal: principal.clone(),
         })
         .await;
 
     let mut generation_rx = ctx.authority.subscribe_generation();
     let mut devices_rx = ctx.authority.subscribe_devices();
+    let frames = reliable_frames(recv, se_transport::ChannelKind::Control);
+    tokio::pin!(frames);
     loop {
         tokio::select! {
-            frame = read_frame_for(&mut recv, se_transport::ChannelKind::Control) => {
+            frame = frames.next() => {
                 match frame {
-                    Ok(frame) => match frame.frame_type {
+                    Some(Ok(frame)) => match frame.frame_type {
                         FrameType::Ping => {
                             if let Some(nonce) = frame.ping_nonce() {
                                 if write_frame(&mut send, &Frame::pong(nonce)).await.is_err() {
@@ -897,7 +1293,7 @@ async fn handle_control(
                         FrameType::Close => return Ok(()),
                         _ => {}
                     },
-                    Err(_) => return Ok(()),
+                    Some(Err(_)) | None => return Ok(()),
                 }
             }
             changed = generation_rx.changed() => {
@@ -990,6 +1386,9 @@ async fn handle_http_rpc(
         .uri(normalized_path.as_str());
     let mut has_host = false;
     for (key, value) in &meta.headers {
+        if key.eq_ignore_ascii_case(DESKTOP_BRIDGE_PROOF) {
+            continue;
+        }
         if key.eq_ignore_ascii_case("host") {
             has_host = true;
         }
@@ -998,13 +1397,23 @@ async fn handle_http_rpc(
     if !has_host {
         builder = builder.header("host", ctx.http_addr.to_string());
     }
-    let _ = &session;
     let mut request = builder
         .body(Body::from(body))
         .map_err(|error| format!("rpc request build failed: {error}"))?;
-    request
-        .extensions_mut()
-        .insert(ConnectInfo(ctx.peer));
+    request.extensions_mut().insert(ConnectInfo(ctx.peer));
+    if request.method() == axum::http::Method::GET
+        && request.uri().path() == DESKTOP_INFO_PATH
+        && request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|bearer| bool::from(bearer.as_bytes().ct_eq(session.token.as_bytes())))
+    {
+        if let Some(carrier) = DesktopCarrierContext::new(&ctx, &session) {
+            request.extensions_mut().insert(carrier);
+        }
+    }
 
     let response = ctx
         .app
@@ -1094,24 +1503,58 @@ async fn handle_ws_bridge(
                 .append(HeaderName::from_static("sec-websocket-protocol"), value);
         }
     }
-    let (ws_stream, _response) = tokio_tungstenite::connect_async(request)
-        .await
-        .map_err(|error| {
+    let carrier = (path == DESKTOP_STREAM_PATH)
+        .then(|| DesktopCarrierContext::new(&ctx, &session))
+        .flatten();
+    let connect = async {
+        let tcp = tokio::net::TcpStream::connect(ctx.http_addr).await?;
+        let mut handoff = None;
+        if let Some(carrier) = carrier.as_ref() {
+            let peer = tcp.local_addr()?;
+            if ctx.http_addr.ip().is_loopback() && peer.ip().is_loopback() {
+                let proof = uuid::Uuid::new_v4();
+                let mut proof_header = HeaderValue::from_str(&proof.to_string())
+                    .expect("a UUID is a valid header value");
+                proof_header.set_sensitive(true);
+                request.headers_mut().insert(DESKTOP_BRIDGE_PROOF, proof_header);
+                DESKTOP_BRIDGE_HANDOFFS.write().insert(peer, PendingDesktopBridge {
+                    proof,
+                    bearer_digest: digest(session.token.as_bytes()),
+                    carrier: carrier.clone(),
+                });
+                handoff = Some(DesktopBridgeHandoff(peer));
+            } else {
+                debug!(stable_code = "NO_LOOPBACK", "desktop carrier handoff unavailable");
+            }
+        }
+        let result = tokio_tungstenite::client_async(
+            request,
+            tokio_tungstenite::MaybeTlsStream::Plain(tcp),
+        ).await;
+        drop(handoff);
+        result
+    };
+    let result = timeout(Duration::from_secs(15), connect).await;
+    let (ws_stream, _response) = match result {
+        Ok(Ok(upgrade)) => upgrade,
+        _ => {
+            // Tungstenite handshake errors can contain response headers/bodies.
             warn!(
                 target: "se_manager::web::quic_bridge",
-                path = path,
-                %error,
+                stable_code = "WS_BRIDGE_CONNECT_FAILED",
                 "QUIC WS bridge local connect failed"
             );
-            format!("ws bridge connect failed: {error}")
-        })?;
+            return Err("ws bridge local connect failed".to_string());
+        }
+    };
     info!(
         target: "se_manager::web::quic_bridge",
         path = path,
         "QUIC channel bridged to local WebSocket"
     );
 
-    pump_ws_quic(send, recv, ws_stream, ctx, input_rx).await
+    let activity = carrier.map(DesktopActivityLease::new);
+    pump_ws_quic(send, recv, ws_stream, ctx, input_rx, activity).await
 }
 
 async fn handle_desktop_bridge(
@@ -1125,23 +1568,26 @@ async fn handle_desktop_bridge(
     let _ = send.set_priority(10);
     let (tx, rx) = mpsc::channel::<Bytes>(256);
     ctx.install_desktop_input(tx);
-    let result = handle_ws_bridge(send, recv, Arc::clone(&ctx), "/remote/desktop/stream", &[], Some(rx)).await;
+    let result = handle_ws_bridge(send, recv, Arc::clone(&ctx), DESKTOP_STREAM_PATH, &[], Some(rx)).await;
     ctx.clear_desktop_input();
     result
 }
 
 async fn pump_ws_quic(
     mut send: SendStream,
-    mut recv: RecvStream,
+    recv: RecvStream,
     mut ws_stream: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     ctx: Arc<StreamCtx>,
     mut input_rx: Option<mpsc::Receiver<Bytes>>,
+    activity: Option<DesktopActivityLease>,
 ) -> Result<(), String> {
     use tokio_tungstenite::tungstenite::Message;
 
-    let kind = se_transport::ChannelKind::Desktop;
+    let frames = reliable_frames(recv, se_transport::ChannelKind::Desktop);
+    tokio::pin!(frames);
+    let forwarded = activity.as_ref().map(|lease| lease.activity.carrier.forwarded.as_ref());
     let mut datagram_seq: u32 = 0;
     // Adaptive FEC hysteresis for this desktop session: parity only costs
     // bandwidth while the measured path loss is above 1%.
@@ -1159,6 +1605,7 @@ async fn pump_ws_quic(
     // uni-stream task so a slow frame can never delay its replacement.
     let mut keyframe_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut backlog = VideoBacklog::default();
+    let mut next_observation_at = Instant::now();
     if is_desktop {
         info!(
             target: "se_manager::web::quic_bridge",
@@ -1168,11 +1615,8 @@ async fn pump_ws_quic(
     }
     loop {
         tokio::select! {
-            frame = read_frame_for(&mut recv, kind) => {
-                let frame = match frame {
-                    Ok(frame) => frame,
-                    Err(_) => break,
-                };
+            frame = frames.next() => {
+                let Some(Ok(frame)) = frame else { break };
                 match frame.frame_type {
                     FrameType::Text => {
                         let text = String::from_utf8_lossy(&frame.payload).into_owned();
@@ -1208,7 +1652,14 @@ async fn pump_ws_quic(
                         }
                     }
                     FrameType::Pong => {}
-                    FrameType::Close => break,
+                    FrameType::Close => {
+                        // Only an explicit Desktop Close frame is intentional.
+                        // FIN, reset and transport loss take the read-error path.
+                        if is_desktop {
+                            let _ = ws_stream.send(Message::Close(None)).await;
+                        }
+                        break;
+                    }
                 }
             }
             message = ws_stream.next() => {
@@ -1218,11 +1669,18 @@ async fn pump_ws_quic(
                 };
                 match message {
                     Message::Text(text) => {
-                        if write_frame(&mut send, &Frame::text(text.as_bytes().to_vec())).await.is_err() {
+                        if forward_ws_text(&mut send, text.as_str(), forwarded).await.is_err() {
                             break;
                         }
                     }
                     Message::Binary(binary) => {
+                        if let Some(activity) = &activity {
+                            let now = Instant::now();
+                            if now >= next_observation_at && desktop_frame_header(&binary).is_some() {
+                                activity.refresh();
+                                next_observation_at = now + Duration::from_secs(1);
+                            }
+                        }
                         // Desktop binary frames: IDR keyframes take a dedicated
                         // priority-0 uni-stream (no head-of-line queue); delta
                         // frames prefer unreliable 0x10 datagrams when the path
@@ -1323,9 +1781,10 @@ async fn pump_ws_quic(
             } => {
                 match input {
                     Some(payload) => {
-                        let ws_msg = desktop_input_datagram_to_ws_message(payload);
-                        if ws_stream.send(ws_msg).await.is_err() {
-                            break;
+                        if let Some(ws_msg) = desktop_input_datagram_to_ws_message(payload) {
+                            if ws_stream.send(ws_msg).await.is_err() {
+                                break;
+                            }
                         }
                     }
                     None => break,
@@ -1339,16 +1798,23 @@ async fn pump_ws_quic(
     Ok(())
 }
 
-/// Convert a `0x11` desktop pointer datagram payload into the WebSocket frame
-/// expected by `/remote/desktop/stream`. The desktop stream speaks JSON over
-/// `Message::Text`; non-UTF-8 payloads stay `Message::Binary` so the downstream
-/// parser can reject them with `INVALID_REQUEST`.
-fn desktop_input_datagram_to_ws_message(payload: Bytes) -> tokio_tungstenite::tungstenite::Message {
+/// Only legacy mouse messages may arrive via `0x11`. The reliable Desktop
+/// stream is the sole ingress for negotiation, auth and all v1 actions.
+fn desktop_input_datagram_to_ws_message(
+    payload: Bytes,
+) -> Option<tokio_tungstenite::tungstenite::Message> {
     use tokio_tungstenite::tungstenite::Message;
-    match std::str::from_utf8(&payload) {
-        Ok(text) => Message::Text(text.to_owned().into()),
-        Err(_) => Message::Binary(payload.to_vec().into()),
+
+    #[derive(serde::Deserialize)]
+    struct Kind<'a> {
+        #[serde(rename = "type")]
+        name: &'a str,
     }
+
+    let text = std::str::from_utf8(&payload).ok()?;
+    let kind = serde_json::from_str::<Kind<'_>>(text).ok()?;
+    matches!(kind.name, "pointer" | "button" | "click" | "scroll")
+        .then(|| Message::Text(text.to_owned().into()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1674,6 +2140,8 @@ async fn run_one_relay_connection(
     let register_limits = Arc::clone(&datagram_limits);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(10));
+        let frames = reliable_frames(register_recv, se_transport::ChannelKind::RelayRegister);
+        tokio::pin!(frames);
         loop {
             tokio::select! {
                 _ = register_cancel.cancelled() => return,
@@ -1683,17 +2151,18 @@ async fn run_one_relay_connection(
                         return;
                     }
                 }
-                frame = read_frame_for(&mut register_recv, se_transport::ChannelKind::RelayRegister) => {
-                    match frame {
-                        Ok(frame) if frame.frame_type == FrameType::Ping => {
+                frame = frames.next() => {
+                    let Some(Ok(frame)) = frame else { return };
+                    match frame.frame_type {
+                        FrameType::Ping => {
                             if let Some(nonce) = frame.ping_nonce() {
                                 if write_frame(&mut register_send, &Frame::pong(nonce)).await.is_err() {
                                     return;
                                 }
                             }
                         }
-                        Ok(frame) if frame.frame_type == FrameType::Close => return,
-                        Ok(frame) if frame.frame_type == FrameType::Text => {
+                        FrameType::Close => return,
+                        FrameType::Text => {
                             if let Some(value) = frame.as_json::<serde_json::Value>() {
                                 match value.get("type").and_then(|t| t.as_str()) {
                                     // Open the host NAT pinhole toward the client's
@@ -1710,8 +2179,7 @@ async fn run_one_relay_connection(
                                 }
                             }
                         }
-                        Ok(_) => {}
-                        Err(_) => return,
+                        _ => {}
                     }
                 }
             }
@@ -1746,7 +2214,7 @@ async fn run_one_relay_connection(
                                 continue;
                             }
                             if let Ok(d) = decode_datagram(inner) {
-                                if d.kind == DatagramKind::DesktopPointer {
+                                if d.kind == DatagramKind::DesktopPointer && d.chunk_total == 1 {
                                     let entry = clients.lock().get(&client_id).cloned();
                                     if let Some(entry) = entry {
                                         if let Some(tx) = entry.ctx.desktop_input_tx() {
@@ -1860,6 +2328,7 @@ async fn dispatch_relay_stream(
                                 peer: conn.remote_address(),
                                 desktop_input: RwLock::new(None),
                                 path_stats: RwLock::new(PathStats::relay()),
+                                desktop_rtt: RwLock::default(),
                             }),
                             active_streams: std::sync::atomic::AtomicUsize::new(0),
                         })
@@ -1951,6 +2420,13 @@ mod tests {
     }
 
     async fn authenticate(conn: &Connection, token: &str) -> ControlAuthOk {
+        let (ok, send, recv) = authenticated_control(conn, token).await;
+        // Leak the streams: the control channel must stay open for revocation.
+        std::mem::forget((send, recv));
+        ok
+    }
+
+    async fn authenticated_control(conn: &Connection, token: &str) -> (ControlAuthOk, SendStream, RecvStream) {
         let (mut send, mut recv) = conn.open_bi().await.expect("control stream");
         write_channel_header(&mut send, se_transport::ChannelKind::Control)
             .await
@@ -1967,10 +2443,7 @@ mod tests {
         let reply = read_frame_for(&mut recv, se_transport::ChannelKind::Control)
             .await
             .expect("auth reply frame");
-        let ok: ControlAuthOk = reply.as_json().expect("auth ok json");
-        // Leak the streams: the control channel must stay open for revocation.
-        std::mem::forget((send, recv));
-        ok
+        (reply.as_json().expect("auth ok json"), send, recv)
     }
 
     async fn rpc_get(
@@ -2354,6 +2827,7 @@ mod tests {
                     peer: conn.remote_address(),
                     desktop_input: RwLock::new(None),
                     path_stats: RwLock::new(PathStats::relay()),
+                    desktop_rtt: RwLock::default(),
                 }),
                 active_streams: std::sync::atomic::AtomicUsize::new(0),
             })
@@ -2428,21 +2902,29 @@ mod tests {
     }
 
     #[test]
-    fn desktop_input_datagram_converts_utf8_json_to_text_frame() {
+    fn desktop_input_datagram_allows_only_legacy_mouse_messages() {
         use tokio_tungstenite::tungstenite::Message;
-        let json = br#"{"type":"pointer","display":"macos:1","u":0.5,"v":0.25}"#;
-        let msg = desktop_input_datagram_to_ws_message(Bytes::from_static(json));
-        assert!(
-            matches!(msg, Message::Text(ref text) if text.as_str() == std::str::from_utf8(json).unwrap()),
-            "UTF-8 desktop pointer datagram must be forwarded as Message::Text, got {msg:?}"
-        );
-
-        let invalid = Bytes::from_static(&[0xff, 0xfe, 0xfd]);
-        let msg = desktop_input_datagram_to_ws_message(invalid);
-        assert!(
-            matches!(msg, Message::Binary(ref bytes) if bytes.as_ref() == [0xff, 0xfe, 0xfd]),
-            "Non-UTF-8 datagram stays Message::Binary for downstream rejection"
-        );
+        for text in [
+            r#"{"type":"pointer","display":"macos:1","u":0.5,"v":0.25}"#,
+            r#"{"type":"button","button":"left","down":true}"#,
+            r#"{"type":"click","button":"left","display":"macos:1","count":1}"#,
+            r#"{"type":"scroll","display":"macos:1","dx":0,"dy":5}"#,
+        ] {
+            let msg = desktop_input_datagram_to_ws_message(Bytes::copy_from_slice(text.as_bytes()));
+            assert!(matches!(msg, Some(Message::Text(msg)) if msg.as_str() == text));
+        }
+        for kind in [
+            "desktop_capabilities", "set_visibility", "system_key", "dictation_text",
+            "set_disconnect_policy", "desktop_unlock", "copy_image_to_clipboard",
+            "set_audio", "set_virtual_display", "authenticate", "key", "clipboard_set",
+        ] {
+            let text = serde_json::json!({"type": kind}).to_string();
+            assert!(desktop_input_datagram_to_ws_message(Bytes::from(text)).is_none());
+        }
+        assert!(desktop_input_datagram_to_ws_message(Bytes::from_static(&[0xff])).is_none());
+        assert!(desktop_input_datagram_to_ws_message(Bytes::from_static(
+            br#"{"type":"pointer","type":"system_key"}"#,
+        )).is_none());
     }
 
     // -----------------------------------------------------------------------
@@ -2566,6 +3048,148 @@ mod tests {
         assert_eq!(frame.seq, 21);
     }
 
+    #[tokio::test]
+    async fn audio_epoch_requires_a_complete_reliable_write_and_clears_on_disable() {
+        let forwarded = ForwardedEpochs::default();
+        let other_channel = ForwardedEpochs::default();
+        let (mut send, mut recv) = tokio::io::duplex(1);
+        let kind = se_transport::ChannelKind::Desktop;
+        let enabled = r#"{"type":"audio_state","enabled":true,"epoch":0}"#;
+        {
+            let write = forward_ws_text(&mut send, enabled, Some(&forwarded));
+            tokio::pin!(write);
+            // The one-byte buffer lets only part of the frame header through.
+            assert!(futures_util::poll!(&mut write).is_pending());
+            assert!(!forwarded.audio.matches(0));
+            let (result, frame) = tokio::join!(write, read_frame_for(&mut recv, kind));
+            result.unwrap();
+            assert_eq!(frame.unwrap().payload, enabled.as_bytes());
+        }
+        assert!(forwarded.audio.matches(0));
+        assert!(!other_channel.audio.matches(0));
+
+        let disabled = r#"{"type":"audio_state","enabled":false,"epoch":0}"#;
+        let (result, frame) = tokio::join!(
+            forward_ws_text(&mut send, disabled, Some(&forwarded)),
+            read_frame_for(&mut recv, kind),
+        );
+        result.unwrap();
+        assert_eq!(frame.unwrap().payload, disabled.as_bytes());
+        assert!(!forwarded.audio.matches(0));
+
+        drop(recv);
+        assert!(forward_ws_text(&mut send, enabled, Some(&forwarded)).await.is_err());
+        assert!(!forwarded.audio.matches(0));
+    }
+
+    #[tokio::test]
+    async fn cursor_epoch_is_announced_only_after_its_meta_is_fully_written() {
+        let forwarded = ForwardedEpochs::default();
+        let (mut send, mut recv) = tokio::io::duplex(1);
+        let kind = se_transport::ChannelKind::Desktop;
+        let meta = r#"{"type":"meta","display":"main","width":16,"height":16,"cursorEpoch":5}"#;
+        let (result, frame) = tokio::join!(
+            forward_ws_text(&mut send, meta, Some(&forwarded)),
+            read_frame_for(&mut recv, kind),
+        );
+        result.unwrap();
+        assert_eq!(frame.unwrap().payload, meta.as_bytes());
+        assert!(forwarded.cursor.matches(5));
+        // Another epoch of the same channel, and the audio record, stay unset.
+        assert!(!forwarded.cursor.matches(6));
+        assert!(!forwarded.audio.matches(5));
+
+        // A stalled write must not publish the new epoch ahead of its bytes.
+        let next = r#"{"type":"meta","display":"main","width":16,"height":16,"cursorEpoch":6}"#;
+        {
+            let write = forward_ws_text(&mut send, next, Some(&forwarded));
+            tokio::pin!(write);
+            assert!(futures_util::poll!(&mut write).is_pending());
+            assert!(forwarded.cursor.matches(5), "previous epoch stays recorded");
+            assert!(!forwarded.cursor.matches(6));
+            let (result, frame) = tokio::join!(write, read_frame_for(&mut recv, kind));
+            result.unwrap();
+            assert_eq!(frame.unwrap().payload, next.as_bytes());
+        }
+        assert!(forwarded.cursor.matches(6));
+        assert!(!forwarded.cursor.matches(5));
+
+        // Legacy meta without cursorEpoch arms nothing and keeps the record.
+        let legacy = r#"{"type":"meta","display":"main","width":16,"height":16}"#;
+        let (result, frame) = tokio::join!(
+            forward_ws_text(&mut send, legacy, Some(&forwarded)),
+            read_frame_for(&mut recv, kind),
+        );
+        result.unwrap();
+        assert_eq!(frame.unwrap().payload, legacy.as_bytes());
+        assert!(forwarded.cursor.matches(6));
+
+        forwarded.clear();
+        assert!(!forwarded.cursor.matches(6));
+    }
+
+    fn synthetic_pixel(x: u32, y: u32) -> image::Rgb<u8> {
+        image::Rgb([x as u8, y as u8, (x * y) as u8])
+    }
+
+    fn clipboard_upload_fixture() -> Frame {
+        use base64::Engine as _;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(192, 128, synthetic_pixel)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        Frame::text(serde_json::to_vec(&serde_json::json!({
+            "type": "copy_image_to_clipboard",
+            "requestId": "9de475ae-bf0b-410a-9d61-2befbc6dcd98",
+            "pngBase64": base64::engine::general_purpose::STANDARD.encode(png.into_inner()),
+        })).unwrap())
+    }
+
+    #[tokio::test]
+    async fn fragmented_clipboard_upload_survives_interleaved_video() {
+        use tokio::io::{duplex, split, AsyncWriteExt as _};
+
+        let upload = clipboard_upload_fixture();
+        let encoded = se_transport::encode_frame(&upload);
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(16, 16, synthetic_pixel)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = jpeg.into_inner();
+        let kind = se_transport::ChannelKind::Desktop;
+        let (mut client, server) = duplex(encoded.len() + jpeg.len() + 512);
+        let (recv, mut send) = split(server);
+        let frames = reliable_frames(recv, kind);
+        tokio::pin!(frames);
+
+        let mut offset = 0;
+        for (seq, end) in [2, 64, encoded.len() / 2].into_iter().enumerate() {
+            client.write_all(&encoded[offset..end]).await.unwrap();
+            offset = end;
+            let header = format!(r#"{{"type":"key","display":"d","seq":{seq},"w":16,"h":16,"tiles":[{{"x":0,"y":0,"w":16,"h":16,"len":{}}}]}}"#, jpeg.len());
+            let video = Frame::binary(desktop_packet(&header, &jpeg));
+            // Always poll the incomplete inbound frame before the ready video
+            // branch. Exercise both header and payload cancellation with valid
+            // wire bytes and no sleeps or QUIC scheduling assumptions.
+            tokio::select! {
+                biased;
+                _ = frames.next() => panic!("clipboard frame completed before its final fragment"),
+                _ = std::future::ready(()) => write_frame(&mut send, &video).await.unwrap(),
+            }
+            let received = read_frame_for(&mut client, kind).await.unwrap();
+            assert_eq!(received.frame_type, FrameType::Binary);
+            assert_eq!(received.payload, video.payload);
+        }
+
+        client.write_all(&encoded[offset..]).await.unwrap();
+        write_frame(&mut client, &Frame::ping([7; 8])).await.unwrap();
+        client.shutdown().await.unwrap();
+        let received = frames.next().await.unwrap().unwrap();
+        assert_eq!(received.frame_type, FrameType::Text);
+        assert!(received.payload == upload.payload, "clipboard message changed in transit");
+        assert_eq!(frames.next().await.unwrap().unwrap().ping_nonce(), Some([7; 8]));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn keyframe_uni_send_reports_fallback_on_closed_connection() {
         let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
@@ -2588,6 +3212,7 @@ mod tests {
     async fn start_desktop_ws_server() -> (
         SocketAddr,
         mpsc::Sender<Vec<u8>>,
+        mpsc::Receiver<bool>,
         tokio::task::JoinHandle<()>,
     ) {
         use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -2595,9 +3220,27 @@ mod tests {
 
         async fn display_ws(
             ws: WebSocketUpgrade,
+            peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+            headers: HeaderMap,
             Extension(outbound): Extension<Arc<tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>>>,
+            Extension(closed): Extension<mpsc::Sender<bool>>,
         ) -> Response {
+            let relayed = desktop_carrier_context(None, peer.clone(), &headers).map(|carrier| {
+                assert!(carrier.datagrams_available());
+                assert_eq!(carrier.path_observation().unwrap().sample_source, Some("quic"));
+                carrier.is_relayed()
+            });
+            // Even the same socket cannot consume the bridge handoff twice.
+            assert!(desktop_carrier_context(None, peer, &headers).is_none());
             ws.on_upgrade(move |mut socket: WebSocket| async move {
+                let state = match relayed {
+                    Some(true) => "relay",
+                    Some(false) => "direct",
+                    None => "no-carrier",
+                };
+                if socket.send(WsMessage::Text(state.into())).await.is_err() {
+                    return;
+                }
                 loop {
                     tokio::select! {
                         frame = async { outbound.lock().await.recv().await } => {
@@ -2612,8 +3255,26 @@ mod tests {
                         }
                         inbound = socket.recv() => {
                             match inbound {
+                                Some(Ok(WsMessage::Close(close))) => {
+                                    if relayed.is_some() {
+                                        let _ = closed.send(close.is_none()).await;
+                                    }
+                                    return;
+                                }
+                                Some(Ok(WsMessage::Text(text))) => {
+                                    // Observe bytes that reached the WS bridge without
+                                    // invoking the real desktop clipboard action.
+                                    if socket.send(WsMessage::Text(text)).await.is_err() {
+                                        return;
+                                    }
+                                }
                                 Some(Ok(_)) => {}
-                                _ => return,
+                                _ => {
+                                    if relayed.is_some() {
+                                        let _ = closed.send(false).await;
+                                    }
+                                    return;
+                                }
                             }
                         }
                     }
@@ -2623,36 +3284,89 @@ mod tests {
         }
 
         let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
+        let (close_tx, close_rx) = mpsc::channel::<bool>(4);
         let app = Router::new()
-            .route("/remote/desktop/stream", get(display_ws))
+            .route(DESKTOP_STREAM_PATH, get(display_ws))
+            .layer(Extension(close_tx))
             .layer(Extension(Arc::new(tokio::sync::Mutex::new(rx))));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("ws listener");
         let addr = listener.local_addr().expect("ws addr");
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
         });
-        (addr, tx, server)
+        (addr, tx, close_rx, server)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn desktop_idr_routes_to_uni_stream_and_delta_to_datagram() {
         let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
-        let (_device_id, token) = pair_device(&authority).await;
-        let (ws_addr, ws_tx, ws_server) = start_desktop_ws_server().await;
+        let (device_id, token) = pair_device(&authority).await;
+        authority.set_device_scopes(&device_id, vec!["screen.view".to_string()]).unwrap();
+        let fake_peer: SocketAddr = (Ipv4Addr::LOCALHOST, 1).into();
+        assert!(desktop_carrier_context(None, Some(Extension(ConnectInfo(fake_peer))), &HeaderMap::new()).is_none());
+        let (ws_addr, ws_tx, mut closed, ws_server) = start_desktop_ws_server().await;
+        {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+            // A regular WebSocket can send the same header name and a valid
+            // bearer, but it has no registered bridge handoff for that socket.
+            let mut request = format!("ws://{ws_addr}{DESKTOP_STREAM_PATH}")
+                .into_client_request().unwrap();
+            request.headers_mut().insert(DESKTOP_BRIDGE_PROOF, uuid::Uuid::new_v4().to_string().parse().unwrap());
+            request.headers_mut().insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+            let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            assert_eq!(ws.next().await.unwrap().unwrap().into_text().unwrap(), "no-carrier");
+            ws.close(None).await.unwrap();
+        }
 
         let placeholder = QuicHostHandle::for_test(9, &"a".repeat(64));
-        let app = test_app(authority.clone(), placeholder);
+        let app = test_app(authority.clone(), placeholder).route(DESKTOP_INFO_PATH, get(
+            |carrier: Option<Extension<DesktopCarrierContext>>, headers: HeaderMap| async move {
+                let observation = desktop_carrier_context(carrier, None, &headers)
+                    .and_then(|carrier| carrier.path_observation());
+                Json(observation)
+            },
+        ));
         let (handle, _shutdown, _dir) = start_test_host_at(authority.clone(), app, ws_addr).await;
         let (client_endpoint, conn) = connect_client(&handle).await;
-        authenticate(&conn, &token).await;
+        let (_, mut control_send, mut control_recv) = authenticated_control(&conn, &token).await;
+
+        // A successful liveness probe followed by a client-reported route
+        // leaves the diagnostic kind unknown, with independently observed RTT.
+        conn.send_datagram(se_transport::encode_path_probe(42, 3)).unwrap();
+        let ack = timeout(Duration::from_secs(10), conn.read_datagram()).await.unwrap().unwrap();
+        assert_eq!(se_transport::decode_path_ack(&ack), Some((42, 3, 0)));
+        let switch = serde_json::json!({"type":"path_switch", "path":"tailnet", "rttUs":123});
+        write_frame(&mut control_send, &Frame::text(serde_json::to_vec(&switch).unwrap())).await.unwrap();
+        write_frame(&mut control_send, &Frame::ping([3; 8])).await.unwrap();
+        let pong = timeout(Duration::from_secs(10), read_frame_for(&mut control_recv, se_transport::ChannelKind::Control))
+            .await.unwrap().unwrap();
+        assert_eq!(pong.ping_nonce(), Some([3; 8]));
+
+        let (status, body) = rpc_get(&conn, DESKTOP_INFO_PATH, Some(&token)).await;
+        assert_eq!(status, 200);
+        let observation: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(observation["kind"], "unknown");
+        assert_eq!(observation["sampleSource"], "quic");
+        assert!(observation["rttUs"].as_u64().is_some_and(|us| us > 0));
+        let (_, body) = rpc_get(&conn, DESKTOP_INFO_PATH, Some("different-credential")).await;
+        assert_eq!(body, b"null");
+        assert!(device_path_observation(&authority, &device_id).is_none());
 
         // Open the Desktop bidi channel; the bridge dials the local WS server.
-        let (mut desktop_send, _desktop_recv) = conn.open_bi().await.expect("desktop stream");
+        let (mut desktop_send, mut desktop_recv) = conn.open_bi().await.expect("desktop stream");
         write_channel_header(&mut desktop_send, se_transport::ChannelKind::Desktop)
             .await
             .unwrap();
+        let proof_result = timeout(Duration::from_secs(10), read_frame_for(
+            &mut desktop_recv, se_transport::ChannelKind::Desktop,
+        )).await.unwrap().unwrap();
+        assert_eq!(&proof_result.payload[..], b"direct");
+        let upload = clipboard_upload_fixture();
+        let encoded = se_transport::encode_frame(&upload);
+        desktop_send.write_all(&encoded[..2]).await.unwrap();
 
         // 1. IDR keyframe → dedicated uni-stream carrying [0x06][seq][len][packet].
         let key_frame = desktop_packet(
@@ -2674,6 +3388,12 @@ mod tests {
         .expect("valid keyframe uni framing");
         assert_eq!(header.seq, 41);
         assert_eq!(&payload[..], &key_frame[..], "IDR payload delivered verbatim");
+        let device_list = super::super::devices_api::list_service(&authority).unwrap();
+        let device_list = serde_json::to_value(device_list).unwrap();
+        let paired = device_list["devices"].as_array().unwrap().iter()
+            .find(|entry| entry["id"] == device_id).unwrap();
+        assert_eq!(paired["pathObservation"]["kind"], "unknown");
+        assert_eq!(paired["pathObservation"]["active"], true);
         let mut eof = [0u8; 1];
         assert_eq!(
             uni.read(&mut eof).await.expect("read eof"),
@@ -2681,6 +3401,7 @@ mod tests {
             "uni-stream finishes cleanly after the keyframe"
         );
 
+        desktop_send.write_all(&encoded[2..64]).await.unwrap();
         // 2. Delta frame → unreliable 0x10 datagram, never a uni-stream.
         let delta = desktop_packet(
             r#"{"type":"h264","display":"d","seq":42,"w":16,"h":16,"key":false,"ps":[],"len":5}"#,
@@ -2702,8 +3423,48 @@ mod tests {
             "a delta frame must not open a keyframe uni-stream"
         );
 
+        desktop_send.write_all(&encoded[64..]).await.unwrap();
+        let echoed = timeout(Duration::from_secs(10), read_frame_for(
+            &mut desktop_recv, se_transport::ChannelKind::Desktop,
+        )).await.unwrap().unwrap();
+        assert_eq!(echoed.frame_type, FrameType::Text);
+        assert!(echoed.payload == upload.payload, "clipboard message changed at the WS bridge");
+
+        write_frame(&mut desktop_send, &Frame { frame_type: FrameType::Close, payload: Bytes::new() })
+            .await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(10), closed.recv()).await.unwrap(), Some(true));
+
+        let (mut fin_send, mut fin_recv) = conn.open_bi().await.unwrap();
+        write_channel_header(&mut fin_send, se_transport::ChannelKind::Desktop).await.unwrap();
+        let proof_result = timeout(
+            Duration::from_secs(10),
+            read_frame_for(&mut fin_recv, se_transport::ChannelKind::Desktop),
+        ).await.unwrap().unwrap();
+        assert_eq!(&proof_result.payload[..], b"direct");
+        fin_send.finish().unwrap();
+        assert_eq!(timeout(Duration::from_secs(10), closed.recv()).await.unwrap(), Some(false));
+
         client_endpoint.close(VarInt::from_u32(0), b"done");
         ws_server.abort();
+    }
+
+    #[test]
+    fn direct_rtt_evidence_expires_without_new_acks_and_cannot_cross_peers() {
+        let mut evidence = DirectRttEvidence::default();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 101));
+        let migrated = SocketAddr::from(([127, 0, 0, 1], 102));
+        let rtt = Duration::from_micros(3124);
+        assert!(evidence.sample(peer, 0, rtt).is_none());
+        assert_eq!(evidence.sample(peer, 1, rtt).unwrap().us, 3124);
+        evidence.rtt.as_mut().unwrap().observed_at_ms = 123;
+        assert_eq!(evidence.sample(peer, 1, rtt).unwrap().observed_at_ms, 123);
+        evidence.rtt.as_mut().unwrap().at -= DESKTOP_PATH_TTL;
+        assert!(evidence.sample(peer, 1, rtt).is_none());
+        assert!(evidence.sample(peer, 1, rtt).is_none());
+        assert_eq!(evidence.sample(peer, 2, rtt).unwrap().us, 3124);
+        assert!(evidence.sample(migrated, 3, rtt).is_none());
+        assert!(evidence.sample(peer, 3, rtt).is_none());
+        assert_eq!(evidence.sample(peer, 4, rtt).unwrap().us, 3124);
     }
 
     // -----------------------------------------------------------------------
@@ -2937,6 +3698,20 @@ mod tests {
                     datagram.len()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn relay_media_datagram_fits_exact_inner_limit_and_charges_envelope_only_to_buffer() {
+        let envelope = se_transport::RELAY_ENVELOPE_HEADER_LEN;
+        let audio = se_transport::encode_desktop_audio(1, 2, 960, false, &[0xf8, 0xff, 0xfe]).unwrap();
+        let wrapped = encode_relay_datagram(7, &audio);
+        for (host, client) in [(wrapped.len(), audio.len() + 1), (wrapped.len() + 1, audio.len())] {
+            let budget = relay_inner_datagram_budget(Some(host), Some(client as u32)).unwrap();
+            assert_eq!(budget, audio.len());
+            assert!(media_datagram_fits(audio.len(), budget, envelope, wrapped.len()));
+            assert!(!media_datagram_fits(audio.len() + 1, budget, envelope, wrapped.len() + 1));
+            assert!(!media_datagram_fits(audio.len(), budget, envelope, wrapped.len() - 1));
         }
     }
 

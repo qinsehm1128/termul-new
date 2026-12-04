@@ -91,7 +91,7 @@ nonisolated struct TerminalSurfaceItem: Identifiable, Hashable, Sendable {
 /// Actions reachable from the collapsed title pill's overlay panel and the
 /// floating [+][keyboard] cluster.
 nonisolated enum TerminalPanelAction: Hashable, Sendable {
-    case files, desktop, agent, more, attach
+    case files, agent, more, attach
 }
 
 nonisolated struct FilePreviewRequest: Identifiable, Hashable, Sendable {

@@ -4640,6 +4640,7 @@ pub fn run() {
         // processes, skip the durable-persistence stages that need real async
         // time. When the graceful path did run, `CLEANUP_DONE` short-circuits it.
         if matches!(event, RunEvent::Exit) {
+            crate::remote::desktop::DesktopService::stop_host_media();
             // Last reading before the process goes away. Cheap (one sample) and
             // non-blocking, so it fits inside the bounded exit reap.
             #[cfg(target_os = "macos")]
@@ -4751,6 +4752,7 @@ pub fn run() {
                 return;
             }
             crate::host_admission::HostAdmission::global().close();
+            crate::remote::desktop::DesktopService::stop_host_media();
 
             let browser_tab_manager = app_handle
                 .try_state::<Arc<browser_tab_manager::BrowserTabManager>>()

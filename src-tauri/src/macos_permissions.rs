@@ -414,7 +414,23 @@ pub(crate) fn ensure_desktop_input_access() -> bool {
 /// Fail closed on a missing console session or the macOS lock screen.
 #[cfg(target_os = "macos")]
 pub(crate) fn desktop_session_active() -> bool {
-    imp::desktop_session_active()
+    desktop_session_locked() == Some(false) && !crate::screen::host_state::power_transition()
+}
+
+/// `None` means there is no active logged-in console session to interrogate.
+#[cfg(target_os = "macos")]
+pub(crate) fn desktop_session_locked() -> Option<bool> {
+    imp::desktop_session_locked()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn desktop_capture_authorized() -> bool {
+    imp::desktop_capture_authorized()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn desktop_input_authorized() -> bool {
+    imp::desktop_input_authorized()
 }
 
 #[cfg(target_os = "macos")]
@@ -505,13 +521,21 @@ mod imp {
         false
     }
 
-    pub fn desktop_session_active() -> bool {
+    pub fn desktop_capture_authorized() -> bool {
+        unsafe { CGPreflightScreenCaptureAccess() != 0 }
+    }
+
+    pub fn desktop_input_authorized() -> bool {
+        unsafe { AXIsProcessTrusted() != 0 }
+    }
+
+    pub fn desktop_session_locked() -> Option<bool> {
         // SAFETY: Copy/Create functions return owned CF objects. Values read
         // from the dictionary are borrowed, and only the owned objects release.
         unsafe {
             let session = CGSessionCopyCurrentDictionary();
             if session.is_null() {
-                return false;
+                return None;
             }
             let lock_key = CFStringCreateWithCString(
                 std::ptr::null(),
@@ -528,13 +552,13 @@ mod imp {
             if !console_key.is_null() {
                 CFRelease(console_key);
             }
-            let locked =
-                lock_key.is_null() || CFDictionaryGetValue(session, lock_key) == kCFBooleanTrue;
+            let locked = (!lock_key.is_null())
+                .then(|| CFDictionaryGetValue(session, lock_key) == kCFBooleanTrue);
             if !lock_key.is_null() {
                 CFRelease(lock_key);
             }
             CFRelease(session);
-            on_console && !locked
+            if on_console { locked } else { None }
         }
     }
 

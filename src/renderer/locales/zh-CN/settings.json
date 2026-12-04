@@ -350,6 +350,7 @@
     "seRelayUdpBlocked": "UDP 未通（请放行安全组/防火墙 UDP 端口）",
     "seRelayTcpReady": "TCP 回落已连通",
     "seRelayTcpBlocked": "TCP 未连通",
+    "credentialDestinationChanged": "连接目标已变化，已清除为原目标输入的令牌或密钥，请检查后重新输入。",
     "namedHostname": "公网主机名",
     "namedHostnameHint": "已经解析到这条命名隧道的域名，例如 se.example.com。",
     "namedLocalPort": "本地绑定端口",

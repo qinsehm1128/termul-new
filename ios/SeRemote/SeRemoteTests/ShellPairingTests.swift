@@ -56,6 +56,43 @@ struct ShellPairingTests {
         #expect(try #require(draft.parse()).pairingToken == "corrected")
     }
 
+    @Test("Manual entry builds the same access URL the QR carries and goes through RemoteLink")
+    func manualEntryBuildsAccessURL() throws {
+        // Bare host gets https; port is optional; key lands in the pair fragment.
+        let bare = try #require(ShellPairingDraft.accessURL(host: "studio-m4.local", port: "7422", pairKey: "trm_local"))
+        let link = try RemoteLink.parse(bare)
+        #expect(link.accessURL.host == "studio-m4.local")
+        #expect(link.accessURL.port == 7422)
+        #expect(link.pairCode == "trm_local")
+
+        let explicit = try #require(ShellPairingDraft.accessURL(host: "http://192.168.1.20", port: "", pairKey: "k"))
+        let lan = try RemoteLink.parse(explicit)
+        #expect(lan.accessURL.scheme == "http")
+        #expect(lan.accessURL.port == nil || lan.accessURL.port == 80)
+        #expect(lan.pairCode == "k")
+
+        // Whitespace is trimmed; an out-of-range port is ignored rather than failing.
+        let trimmed = try #require(ShellPairingDraft.accessURL(host: "  studio-m4.local ", port: " 70000 ", pairKey: " k "))
+        #expect(try RemoteLink.parse(trimmed).pairCode == "k")
+    }
+
+    @Test("Manual entry refuses an empty host or key and never echoes the key in its error")
+    func manualEntryValidation() {
+        #expect(ShellPairingDraft.accessURL(host: "", port: "7422", pairKey: "trm") == nil)
+        #expect(ShellPairingDraft.accessURL(host: "studio-m4.local", port: "7422", pairKey: "") == nil)
+        let draft = ShellPairingDraft()
+        draft.host = ""
+        draft.pairKey = "do-not-leak-pairing-key"
+        #expect(!draft.canSubmitManual)
+        #expect(draft.parseManual() == nil)
+        #expect(draft.errorMessage?.contains("do-not-leak-pairing-key") == false)
+        draft.host = "studio-m4.local"
+        draft.pairKey = ""
+        #expect(!draft.canSubmitManual)
+        draft.pairKey = "trm_local"
+        #expect(draft.canSubmitManual)
+    }
+
     @Test("Last opened persists separately from saved/connected state and stores no credentials")
     func recentActivity() throws {
         let suite = "ShellPairingTests.\(UUID().uuidString)"

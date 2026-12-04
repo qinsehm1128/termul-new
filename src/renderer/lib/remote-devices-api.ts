@@ -64,7 +64,7 @@ export const remoteDevicesApi = {
     request('remote_device_disconnect', `${devicePath(id)}/disconnect`, 'POST', { id }),
   revoke: (id: string): Promise<void> =>
     request('remote_device_revoke', `${devicePath(id)}/revoke`, 'POST', { id }),
-  /** Force revokes every device and legacy host credential; peers must pair again. */
+  /** Historical route name: revokes all devices, legacy credentials and unused pairing codes. */
   disconnectAll: (): Promise<void> =>
     request('remote_devices_disconnect_all', '/remote/devices/disconnect-all', 'POST'),
   audit: (): Promise<RemoteDeviceAuditEntry[]> =>

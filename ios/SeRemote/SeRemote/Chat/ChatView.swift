@@ -124,6 +124,19 @@ struct ChatView: View {
             renderedPermissions = session.chat.permissions
             renderedTimeline = session.chat.timeline
         }
+        .onChange(of: session.chat.boundConversationId, initial: true) { _, conversationID in
+            // A screenshot queued from the desktop picker lands in the composer
+            // when that conversation's composer mounts; it still needs a Send.
+            consumeConversationImageDraft(conversationID)
+        }
+        .onChange(of: session.conversationImageDraftRevision) { _, _ in
+            // The queue is @ObservationIgnored; this tracked counter tells an
+            // already-mounted composer that a draft arrived for it.
+            consumeConversationImageDraft(session.chat.boundConversationId)
+        }
+        .onAppear {
+            consumeConversationImageDraft(session.chat.boundConversationId)
+        }
         .onReceive(ShortcutCenter.shortcuts) { shortcut in
             if shortcut == .focusChat && allowsAgentRun {
                 composerFocused = true
@@ -394,6 +407,15 @@ struct ChatView: View {
         sendHaptic += 1
     }
 
+    /// Takes a screenshot queued for the bound conversation into the composer.
+    /// Safe to call repeatedly: nothing happens when no draft is queued or when
+    /// the composer already shows one (one image per draft).
+    private func consumeConversationImageDraft(_ conversationID: String?) {
+        guard let conversationID, session.chat.stagedImage == nil,
+              let queued = session.takeConversationImageDraft(conversationID: conversationID) else { return }
+        session.chat.stageImage(queued)
+    }
+
     private func performSend(_ action: @escaping @MainActor () async -> Void) {
         guard allowsAgentRun else { return }
         let existing = Set(session.chat.messages.map(\.id))
@@ -486,6 +508,11 @@ struct ChatView: View {
 
     private var composerBox: some View {
         VStack(spacing: 6) {
+            if let image = session.chat.stagedImage {
+                stagedImageRow(image)
+                    .padding(.top, 8)
+                    .padding(.horizontal, 12)
+            }
             TextField("Continue this session…", text: $draft, axis: .vertical)
                 .textInputAutocapitalization(.sentences)
                 .lineLimit(1 ... 6)
@@ -493,7 +520,7 @@ struct ChatView: View {
                 .foregroundStyle(palette.ink)
                 .focused($composerFocused)
                 .padding(.horizontal, 12)
-                .padding(.top, 9)
+                .padding(.top, session.chat.stagedImage == nil ? 9 : 2)
                 .frame(minHeight: 32, alignment: .topLeading)
             HStack(spacing: 6) {
                 modelChip
@@ -512,9 +539,7 @@ struct ChatView: View {
                     .accessibilityLabel(Text("Stop response"))
                 } else {
                     Button {
-                        let text = draft
-                        draft = ""
-                        performSend { await session.chat.send(text, in: session.conversations.active) }
+                        sendComposer()
                     } label: {
                         SeIconView(icon: .send, size: 14, stroke: 1.9, color: palette.onAccent)
                             .frame(width: 31, height: 31)
@@ -523,9 +548,8 @@ struct ChatView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                              || session.chat.isLoading || session.chat.isSwitchingAgent)
-                    .opacity(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1)
+                    .disabled(!canSendComposer)
+                    .opacity(canSendComposer ? 1 : 0.45)
                     .accessibilityLabel(Text("Send"))
                 }
             }
@@ -538,6 +562,63 @@ struct ChatView: View {
                 .stroke(composerFocused ? palette.accent : palette.strokeStrong, lineWidth: 1)
         }
         .animation(SeNocturneMotion.resolved(SeNocturneMotion.quick, reduceMotion: reduceMotion), value: composerFocused)
+    }
+
+    /// A staged screenshot is a complete message on its own: text is optional.
+    private var canSendComposer: Bool {
+        guard !session.chat.isLoading, !session.chat.isSwitchingAgent else { return false }
+        return !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || session.chat.stagedImage != nil
+    }
+
+    private func sendComposer() {
+        let text = draft
+        let image = session.chat.stagedImage
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || image != nil else { return }
+        draft = ""
+        performSend {
+            let failure = await session.chat.send(text, image: image, in: session.conversations.active)
+            // Keep the image for a refused turn so the user can retry; drop it
+            // once the host accepted (or already applied) the prompt.
+            if failure == nil { session.chat.clearStagedImage() }
+        }
+    }
+
+    private func stagedImageRow(_ image: ChatImageAttachment) -> some View {
+        HStack(spacing: 8) {
+            if let ui = UIImage(data: image.data) {
+                Image(uiImage: ui)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 36, height: 36)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(String(localized: "Screenshot"))
+                    .font(SeNocturneType.font(10.5, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                Text("\(image.width)×\(image.height)")
+                    .font(SeNocturneType.font(9, mono: true))
+                    .foregroundStyle(palette.inkTertiary)
+            }
+            Spacer(minLength: 4)
+            Button {
+                session.chat.clearStagedImage()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.inkTertiary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .frame(minWidth: SeSpace.hitTarget, minHeight: SeSpace.hitTarget)
+            .accessibilityLabel(Text("Remove screenshot"))
+        }
+        .padding(6)
+        .background(palette.cardAlt, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.staged-image")
     }
 
     @ViewBuilder

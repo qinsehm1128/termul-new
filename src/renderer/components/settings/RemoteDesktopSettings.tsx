@@ -1,167 +1,524 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { Link } from 'react-router-dom'
 import { Switch } from '@/components/ui/switch'
 import { openPrivacyPane, type PermissionId } from '@/lib/macos-permissions-api'
 import {
+  getRemoteAccessCredentialRevision,
+  subscribeRemoteAccessCredentialChanges
+} from '@/lib/remote-access-credential'
+import { remoteAccessHref } from '@/lib/remote-access-navigation'
+import {
   type RemoteDesktopSettings as DesktopSettings,
-  remoteDesktopApi
+  REMOTE_DESKTOP_OPT_INS,
+  type RemoteDesktopOptIn,
+  type RemoteDesktopSettingsUpdate
 } from '@/lib/remote-desktop-api'
 import { isTauriContext } from '@/lib/tauri-runtime'
+import { useRemoteAccessModel } from '@/stores/remote-access-model'
 
-/** Desktop consent only. Browsers cannot grant access to the remote host. */
-export function RemoteDesktopSettings(): React.JSX.Element {
-  const desktop = isTauriContext()
-  const [settings, setSettings] = useState<DesktopSettings | null>(null)
-  const [loading, setLoading] = useState(desktop)
-  const [saving, setSaving] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const mounted = useRef(false)
-  const busy = useRef(false)
+export const REMOTE_PERMISSION_RETRY_MS = 1000
+export const REMOTE_PERMISSION_RETRY_LIMIT_MS = 30_000
 
-  const refresh = useCallback(async () => {
-    if (!desktop || busy.current) return
-    busy.current = true
-    setLoading(true)
-    try {
-      const next = await remoteDesktopApi.getSettings()
-      if (mounted.current) {
-        // A host without the desktop service answers with nothing; render the
-        // load-error state instead of dereferencing a missing payload.
-        if (!next || typeof next !== 'object') {
-          setSettings(null)
-          setError('无法读取远程桌面设置，请重试')
-          return
-        }
-        setSettings(next)
-        setError(null)
-      }
-    } catch {
-      if (mounted.current) setError('无法读取远程桌面设置，请重试')
-    } finally {
-      busy.current = false
-      if (mounted.current) setLoading(false)
-    }
-  }, [desktop])
+type PermissionKey = 'screenRecording' | 'accessibility'
+
+const permissionLabels: Record<PermissionKey, string> = {
+  screenRecording: '屏幕录制',
+  accessibility: '辅助功能'
+}
+
+const permissionCopy: Record<PermissionKey, string> = {
+  screenRecording: '配对设备要看到这台电脑的屏幕，需要这项授权。未授权时只能保持连接，看不到画面。',
+  accessibility: '配对设备要点按和输入，需要这项授权。未授权时只能观看，无法操作。'
+}
+
+/**
+ * First permission a paired device still needs, in the order the Screen
+ * section asks for them: Screen Recording whenever anything is shared, then
+ * Accessibility only while control is armed. `null` when nothing is missing.
+ * Shared so the pairing QR gate and the Screen section cannot disagree.
+ */
+export function firstMissingRemotePermission(
+  settings: DesktopSettings | null
+): PermissionKey | null {
+  if (!settings?.supported) return null
+  if ((settings.viewEnabled || settings.controlEnabled) && !settings.permissions.screenRecording) {
+    return 'screenRecording'
+  }
+  if (settings.controlEnabled && !settings.permissions.accessibility) return 'accessibility'
+  return null
+}
+
+interface OptInRow {
+  key: RemoteDesktopOptIn
+  title: string
+  description: string
+  canEnable?: (settings: DesktopSettings) => boolean
+}
+
+const optInRows: readonly OptInRow[] = [
+  {
+    key: 'disconnectLockAllowed',
+    title: '断线即锁屏',
+    description:
+      '需辅助功能权限和设备选择锁屏策略；意外断线等待 60 秒，重连或有人正在使用 Mac 时不锁屏。',
+    canEnable: (settings) => settings.permissions.accessibility
+  },
+  {
+    key: 'allowWakeOnLan',
+    title: '允许同一网络唤醒',
+    description: '仅同一局域网内的配对设备能唤醒睡眠中的 Mac，公网中继不支持。'
+  },
+  {
+    key: 'allowRemoteUnlock',
+    title: '允许远程解锁',
+    description: 'macOS 不允许第三方应用远程解锁；只能关闭旧设置。',
+    canEnable: () => false
+  },
+  {
+    key: 'allowAudio',
+    title: '转发 Mac 声音',
+    description: '仅当 Mac 和协商后的会话均支持音频时才转发声音，不录制或保存。'
+  },
+  {
+    key: 'allowVirtualDisplay',
+    title: '使用虚拟显示器',
+    description: '仅当 Mac 和协商后的会话均支持虚拟显示器时，才创建独立屏幕。'
+  }
+]
+
+const rowClass = 'flex min-h-11 items-start justify-between gap-3 py-2'
+const copyClass = 'text-xs leading-relaxed text-muted-foreground'
+
+/** Only a boolean the host actually sent counts as a set opt-in. */
+const optInValue = (settings: DesktopSettings | null, key: RemoteDesktopOptIn): boolean =>
+  settings?.[key] === true
+
+/**
+ * Opt-ins the host exposes. A host that predates a key omits it from the
+ * payload; the row is then hidden rather than shown as a switch that would be
+ * silently dropped or rejected (`deny_unknown_fields`) on save.
+ */
+export function remoteDesktopOptInsPresent(settings: DesktopSettings | null): RemoteDesktopOptIn[] {
+  if (!settings) return []
+  return REMOTE_DESKTOP_OPT_INS.filter((key) => settings[key] !== undefined)
+}
+
+function SaveError({ message }: { message: string | null }): React.JSX.Element | null {
+  if (!message) return null
+  return (
+    <p role="alert" className="text-xs text-destructive">
+      {message}
+    </p>
+  )
+}
+
+/**
+ * A refresh failed while a previous snapshot is still on screen. The cached
+ * switches stay visible, but the operator must learn the values may be stale
+ * (e.g. a cleared opt-in) and get a way to retry.
+ */
+function StaleSnapshotNotice({
+  refreshing,
+  onRetry
+}: {
+  refreshing: boolean
+  onRetry: () => void
+}): React.JSX.Element {
+  return (
+    <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-destructive">
+      <span>无法刷新远程桌面设置，当前显示的可能是旧值。</span>
+      <button
+        type="button"
+        className="underline disabled:opacity-45"
+        disabled={refreshing}
+        onClick={onRetry}
+      >
+        重试
+      </button>
+    </div>
+  )
+}
+
+function useSettingsRefresh(desktop: boolean) {
+  const refresh = useRemoteAccessModel((s) => s.refresh)
+  const credentialRevision = useSyncExternalStore(
+    subscribeRemoteAccessCredentialChanges,
+    getRemoteAccessCredentialRevision
+  )
+  const admissionRevision = desktop ? 0 : credentialRevision
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Admission changes must revalidate the model; request completion must not.
+  useEffect(() => {
+    void refresh('settings')
+  }, [refresh, admissionRevision])
 
   useEffect(() => {
-    mounted.current = true
-    void refresh()
-    const onFocus = () => void refresh()
+    const onFocus = () => void refresh('focus')
     window.addEventListener('focus', onFocus)
-    return () => {
-      mounted.current = false
-      window.removeEventListener('focus', onFocus)
-    }
+    return () => window.removeEventListener('focus', onFocus)
   }, [refresh])
 
-  const update = async (key: 'viewEnabled' | 'controlEnabled', value: boolean) => {
-    if (!desktop || !settings?.supported || busy.current) return
-    busy.current = true
-    setSaving(true)
-    setError(null)
+  return refresh
+}
+
+function OptInToggle({
+  row,
+  checked,
+  disabled,
+  onChange
+}: {
+  row: OptInRow
+  checked: boolean
+  disabled: boolean
+  onChange: (value: boolean) => void
+}): React.JSX.Element {
+  const id = `remote-desktop-optin-${row.key}`
+  return (
+    <div className={rowClass}>
+      <div className="min-w-0 flex-1 space-y-1">
+        <label htmlFor={id} className="text-sm font-medium">
+          {row.title}
+        </label>
+        <p id={`${id}-description`} className={copyClass}>
+          {row.description}
+        </p>
+      </div>
+      <Switch
+        id={id}
+        className="shrink-0"
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={onChange}
+        aria-label={row.title}
+        aria-describedby={`${id}-description`}
+      />
+    </div>
+  )
+}
+
+/** Security-section opt-ins for the local operator, via either transport. */
+export function RemoteDesktopSecurityToggles(): React.JSX.Element {
+  const desktop = isTauriContext()
+  const settings = useRemoteAccessModel((s) => s.settings)
+  const settingsError = useRemoteAccessModel((s) => s.settingsError)
+  const saving = useRemoteAccessModel((s) => s.savingSettings)
+  const refreshing = useRemoteAccessModel((s) => s.refreshing)
+  const refresh = useSettingsRefresh(desktop)
+  const updateSettings = useRemoteAccessModel((s) => s.updateSettings)
+  const [saveError, setSaveError] = useState<string | null>(null)
+
+  const change = async (key: RemoteDesktopOptIn, value: boolean) => {
+    setSaveError(null)
     try {
-      // Persist both independent switches; never silently grant control with viewing.
-      const next = await remoteDesktopApi.setSettings({
-        viewEnabled: settings.viewEnabled,
-        controlEnabled: settings.controlEnabled,
-        [key]: value
-      })
-      if (mounted.current) setSettings(next)
-    } catch {
-      if (mounted.current) setError('无法保存远程桌面设置，请重试')
-    } finally {
-      busy.current = false
-      if (mounted.current) setSaving(false)
+      await updateSettings({ [key]: value })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : ''
+      setSaveError(
+        message === 'SCREEN_UNSUPPORTED'
+          ? '这台设备不支持这项能力，无法开启；关闭仍可保存。'
+          : '无法保存远程桌面设置，请重试'
+      )
+    }
+  }
+
+  if (settings && !settings.supported) {
+    return <p className="text-sm text-muted-foreground">此设备不支持远程桌面</p>
+  }
+
+  if (!settings) {
+    return (
+      <div className="space-y-2">
+        <p role="status" className="text-sm text-muted-foreground">
+          {settingsError ? '无法读取远程桌面安全设置' : '正在读取远程桌面安全设置…'}
+        </p>
+        {settingsError && (
+          <button
+            type="button"
+            className="text-xs text-muted-foreground underline"
+            disabled={refreshing}
+            onClick={() => void refresh('settings')}
+          >
+            重试
+          </button>
+        )}
+      </div>
+    )
+  }
+
+  const present = remoteDesktopOptInsPresent(settings)
+
+  return (
+    <section className="space-y-1" aria-label="远程桌面安全选项">
+      {settingsError && (
+        <StaleSnapshotNotice refreshing={refreshing} onRetry={() => void refresh('settings')} />
+      )}
+      {present.length === 0 ? (
+        <p className="text-sm text-muted-foreground">此设备没有可配置的远程桌面安全选项</p>
+      ) : (
+        <div className="divide-y divide-border rounded-2xl border border-border bg-secondary/15">
+          {optInRows
+            .filter((row) => present.includes(row.key))
+            .map((row) => {
+              const checked = optInValue(settings, row.key)
+              // Prerequisites apply only when enabling. Always allow clearing consent.
+              const disabled =
+                saving || refreshing || (!checked && row.canEnable?.(settings) === false)
+              return (
+                <OptInToggle
+                  key={row.key}
+                  row={row}
+                  checked={checked}
+                  disabled={disabled}
+                  onChange={(value) => void change(row.key, value)}
+                />
+              )
+            })}
+        </div>
+      )}
+      <SaveError message={saveError} />
+    </section>
+  )
+}
+
+/**
+ * Screen section: host permissions in a fixed order (Screen Recording →
+ * Accessibility, only while control is on). Checks run on focus or on demand;
+ * the native app also polls for up to 30s while waiting for a grant.
+ */
+export function RemoteDesktopSettings(): React.JSX.Element {
+  const desktop = isTauriContext()
+  const settings = useRemoteAccessModel((s) => s.settings)
+  const settingsError = useRemoteAccessModel((s) => s.settingsError)
+  const saving = useRemoteAccessModel((s) => s.savingSettings)
+  const refreshing = useRemoteAccessModel((s) => s.refreshing)
+  const refresh = useSettingsRefresh(desktop)
+  const updateSettings = useRemoteAccessModel((s) => s.updateSettings)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const [permissionError, setPermissionError] = useState<string | null>(null)
+  // Retry window: opened when a required permission is missing, closed by the
+  // 30s cap, by all grants being present, or by unmount. State (not a ref) so
+  // the status line changes the moment the window closes.
+  const [retryStatus, setRetryStatus] = useState<'idle' | 'active' | 'expired'>('idle')
+  const retryDeadline = useRef<number | null>(null)
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  const required: PermissionKey[] = []
+  if (settings?.supported && (settings.viewEnabled || settings.controlEnabled)) {
+    required.push('screenRecording')
+    if (settings.controlEnabled) required.push('accessibility')
+  }
+  // Both the retry window and the row list key off the same permission facts
+  // as firstMissingRemotePermission, so the QR link and this section agree.
+  const missing = firstMissingRemotePermission(settings)
+
+  const stopRetry = useCallback(() => {
+    clearTimeout(retryTimer.current)
+    retryTimer.current = undefined
+    retryDeadline.current = null
+    setRetryStatus('idle')
+  }, [])
+
+  /** Re-arm the next 1s tick while the window is open; close it at the 30s cap. */
+  const scheduleRetry = useCallback(() => {
+    clearTimeout(retryTimer.current)
+    retryTimer.current = undefined
+    const deadline = retryDeadline.current
+    if (deadline === null) return
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      retryDeadline.current = null
+      setRetryStatus('expired')
+      return
+    }
+    retryTimer.current = setTimeout(
+      () => {
+        if (Date.now() < deadline) void refresh('permissions')
+        scheduleRetry()
+      },
+      Math.min(remaining, REMOTE_PERMISSION_RETRY_MS)
+    )
+  }, [refresh])
+
+  const startRetryWindow = useCallback(() => {
+    if (!desktop) return
+    retryDeadline.current = Date.now() + REMOTE_PERMISSION_RETRY_LIMIT_MS
+    setRetryStatus('active')
+    scheduleRetry()
+  }, [desktop, scheduleRetry])
+
+  // Browser clients can check on focus or on demand without polling the host.
+  useEffect(() => {
+    if (!desktop || !missing) return
+    startRetryWindow()
+    return stopRetry
+  }, [desktop, missing, startRetryWindow, stopRetry])
+
+  const change = async (patch: Partial<RemoteDesktopSettingsUpdate>) => {
+    setSaveError(null)
+    try {
+      await updateSettings(patch)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : ''
+      setSaveError(
+        message === 'SCREEN_UNSUPPORTED'
+          ? '这台设备不支持这项能力，无法开启；关闭仍可保存。'
+          : '无法保存远程桌面设置，请重试'
+      )
     }
   }
 
   const openPermission = async (id: PermissionId) => {
+    setPermissionError(null)
     try {
       await openPrivacyPane(id)
     } catch {
-      if (mounted.current) setError('无法打开系统设置，请手动检查隐私权限')
+      setPermissionError('无法打开系统设置。请手动打开「系统设置 → 隐私与安全性」检查权限')
     }
   }
 
-  const unavailable = !desktop || (settings !== null && !settings.supported)
-  const disabled = unavailable || loading || saving || !settings
+  if (settings && !settings.supported) {
+    return (
+      <section className="space-y-3" aria-label="远程桌面">
+        <h3 className="text-sm font-medium">远程桌面</h3>
+        <p className="text-xs text-muted-foreground">此设备不支持远程桌面</p>
+      </section>
+    )
+  }
+
+  if (!settings) {
+    return (
+      <section className="space-y-3" aria-label="远程桌面">
+        <h3 className="text-sm font-medium">远程桌面</h3>
+        {settingsError ? (
+          <>
+            <p role="alert" className="text-xs text-destructive">
+              无法读取远程桌面设置。请重试
+            </p>
+            <button
+              type="button"
+              className="text-xs text-muted-foreground underline"
+              disabled={refreshing}
+              onClick={() => void refresh('settings')}
+            >
+              重试
+            </button>
+          </>
+        ) : (
+          <p role="status" className="text-xs text-muted-foreground">
+            正在读取远程桌面设置…
+          </p>
+        )}
+      </section>
+    )
+  }
+
+  const busy = saving || refreshing
+
   return (
     <section className="space-y-3" aria-label="远程桌面">
-      <h3 className="text-sm font-medium">远程桌面</h3>
-      {unavailable ? (
-        <p className="text-xs text-muted-foreground">
-          {desktop ? '此设备不支持远程桌面' : '请在桌面客户端设置远程桌面，浏览器不支持此功能'}
+      {settingsError && (
+        <StaleSnapshotNotice refreshing={refreshing} onRetry={() => void refresh('settings')} />
+      )}
+      <div className="divide-y divide-border rounded-2xl border border-border bg-secondary/15">
+        <div className={rowClass}>
+          <label htmlFor="remote-desktop-view" className="text-sm font-medium">
+            允许查看桌面
+          </label>
+          <Switch
+            id="remote-desktop-view"
+            checked={settings.viewEnabled}
+            disabled={busy}
+            onCheckedChange={(value) => void change({ viewEnabled: value })}
+            aria-label="允许查看桌面"
+          />
+        </div>
+        <div className={rowClass}>
+          <label htmlFor="remote-desktop-control" className="text-sm font-medium">
+            允许控制鼠标键盘
+          </label>
+          <Switch
+            id="remote-desktop-control"
+            checked={settings.controlEnabled}
+            // The host forces control off when viewing is off; do not offer a
+            // switch that pretends it could arm input against a disabled screen.
+            disabled={busy || !settings.viewEnabled}
+            onCheckedChange={(value) => void change({ controlEnabled: value })}
+            aria-label="允许控制鼠标键盘"
+          />
+        </div>
+      </div>
+      {settings.controlEnabled && (
+        <p className={copyClass}>
+          已配对设备可操作这台电脑。随时可以关闭，正在进行的控制会立即停止。
         </p>
-      ) : (
-        <>
-          <div className="flex items-center justify-between gap-3">
-            <label htmlFor="remote-desktop-view" className="text-sm">
-              允许查看桌面
-            </label>
-            <Switch
-              id="remote-desktop-view"
-              checked={settings?.viewEnabled ?? true}
-              disabled={disabled}
-              onCheckedChange={(value) => void update('viewEnabled', value)}
-              title="已配对设备可查看屏幕"
-            />
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <label htmlFor="remote-desktop-control" className="text-sm">
-              允许控制鼠标键盘
-            </label>
-            <Switch
-              id="remote-desktop-control"
-              checked={settings?.controlEnabled ?? false}
-              disabled={disabled}
-              onCheckedChange={(value) => void update('controlEnabled', value)}
-              title="默认关闭；可随时停止"
-            />
-          </div>
-          {settings?.controlEnabled && (
-            <p className="text-xs text-muted-foreground">已配对设备可操作这台电脑</p>
-          )}
-          {settings?.supported && (
-            <div className="space-y-2 rounded-md border border-border p-3">
-              {(
-                [
-                  ['screenRecording', '屏幕录制'],
-                  ['accessibility', '辅助功能']
-                ] as const
-              ).map(([id, label]) => (
-                <div key={id} className="flex items-center justify-between gap-3 text-xs">
-                  <span>
-                    {label} · {settings.permissions[id] ? '已授权' : '未授权'}
-                  </span>
+      )}
+
+      {required.length > 0 && (
+        <div className="space-y-2 rounded-2xl border border-border p-4">
+          <h4 className="text-sm font-medium">系统权限</h4>
+          {required.map((id) => {
+            const granted = settings.permissions[id]
+            const name = permissionLabels[id]
+            return (
+              <div key={id} className={rowClass}>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="text-sm font-medium">
+                    {name} ·{' '}
+                    <span data-testid={`${id}-state`}>{granted ? '已授权' : '未授权'}</span>
+                  </p>
+                  <p className={copyClass}>{permissionCopy[id]}</p>
+                </div>
+                {desktop && (
                   <button
                     type="button"
-                    className="underline text-muted-foreground"
+                    className="shrink-0 text-xs text-muted-foreground underline"
                     onClick={() => void openPermission(id)}
-                    title={`在系统设置中检查${label}权限`}
-                    aria-label={`打开${label}系统设置`}
+                    title={`在系统设置中检查${name}权限`}
+                    aria-label={`打开${name}系统设置`}
                   >
                     系统设置
                   </button>
-                </div>
-              ))}
-            </div>
+                )}
+              </div>
+            )
+          })}
+          {!desktop && missing && <p className={copyClass}>请在主机的 macOS 上授权后再检查。</p>}
+          {desktop && missing && retryStatus !== 'idle' && (
+            <p role="status" className={copyClass} data-testid="permission-retry-status">
+              {retryStatus === 'active'
+                ? '正在等待授权，每秒自动检查，最多 30 秒。'
+                : '自动检查已停止。若已授权但仍显示未授权，请在 macOS「隐私与安全性」中移除并重新添加此应用，然后重启应用。'}
+            </p>
           )}
-        </>
+          <button
+            type="button"
+            disabled={refreshing}
+            className="text-xs text-muted-foreground underline disabled:opacity-45"
+            onClick={() => {
+              void refresh('settings')
+              if (missing) startRetryWindow()
+            }}
+          >
+            {refreshing ? '检查中…' : '手动检查权限'}
+          </button>
+          {permissionError && (
+            <p role="alert" className="text-xs text-destructive">
+              {permissionError}
+            </p>
+          )}
+        </div>
       )}
-      {error && (
-        <p role="alert" className="text-xs text-destructive">
-          {error}
-        </p>
-      )}
-      {desktop && !unavailable && (
-        <button
-          type="button"
-          disabled={loading || saving}
-          onClick={() => void refresh()}
-          className="text-xs text-muted-foreground underline"
+
+      {desktop && (
+        <Link
+          to={remoteAccessHref('connection')}
+          className="inline-block text-xs text-primary underline"
         >
-          {loading ? '检查中…' : '重新检查权限'}
-        </button>
+          生成配对二维码
+        </Link>
       )}
+
+      <SaveError message={saveError} />
     </section>
   )
 }

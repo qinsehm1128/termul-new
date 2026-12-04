@@ -1,20 +1,13 @@
 import SwiftUI
 
-/// The places the connected shell exposes. Terminals lead: that is where the
-/// host lands, and the rail lists them before anything else. Plugins is the
-/// third primary section, so it keeps a 1-tap route in the iPhone bar, the
-/// iPad sidebar and the in-workbench rail.
+/// Primary destinations shared by the native tabs and the workbench rail/drawer.
 enum SidebarDestination: String, CaseIterable, Identifiable, Sendable {
-    case conversations
-    case terminals
-    case plugins
-    case tools
-    case settings
+    case terminals, conversations, remoteControl, plugins, tools
 
     var id: String { rawValue }
 
     /// The primary sections, in bar/rail order.
-    static let primary: [SidebarDestination] = [.terminals, .conversations, .plugins, .tools]
+    static let primary: [SidebarDestination] = allCases
 
     var title: String {
         switch self {
@@ -22,7 +15,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Sendable {
         case .terminals: String(localized: "Terminals")
         case .plugins: String(localized: "Plugins")
         case .tools: String(localized: "Tools")
-        case .settings: String(localized: "Settings")
+        case .remoteControl: String(localized: "Remote Control")
         }
     }
 
@@ -32,7 +25,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Sendable {
         case .terminals: .terminal
         case .plugins: .plugins
         case .tools: .folder
-        case .settings: .gear
+        case .remoteControl: .desktop
         }
     }
 
@@ -44,7 +37,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Sendable {
         case .terminals: "terminal.fill"
         case .plugins: "puzzlepiece.extension.fill"
         case .tools: "square.grid.2x2.fill"
-        case .settings: "gearshape.fill"
+        case .remoteControl: "desktopcomputer"
         }
     }
 }
@@ -59,6 +52,7 @@ struct AdaptiveSidebarShell: View {
     let counts: [SidebarDestination: String]
     let version: String
     let onOpenCommand: () -> Void
+    let onOpenSettings: () -> Void
     /// Terminals grouped by project. The iPad rail is the terminal list, so it
     /// reads the same grouped model T1 renders.
     var terminalGroups: [TerminalLandingModel.Group] = []
@@ -122,10 +116,9 @@ struct AdaptiveSidebarShell: View {
                     if !collapsed {
                         groupLabel(String(localized: "Sections"))
                     }
-                    nav(.terminals)
-                    nav(.conversations)
-                    nav(.plugins)
-                    nav(.tools)
+                    ForEach(SidebarDestination.primary) { destination in
+                        nav(destination)
+                    }
                     if !collapsed {
                         groupLabel(String(localized: "Host"))
                     }
@@ -378,23 +371,24 @@ struct AdaptiveSidebarShell: View {
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if collapsed {
-                Button {
-                    selection = .settings
-                } label: {
-                    SeIconView(icon: .gear,
-                               size: 17,
-                               stroke: 1.6,
-                               color: selection == .settings ? palette.accent : palette.inkSecondary)
-                        .frame(width: 44, height: 38)
-                        .background(selection == .settings ? palette.accentSubtle : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .contentShape(Rectangle())
+            Button(action: onOpenSettings) {
+                HStack(spacing: collapsed ? 0 : 10) {
+                    SeIconView(icon: .gear, size: 17, stroke: 1.6, color: palette.inkSecondary)
+                    if !collapsed {
+                        Text("Settings")
+                            .font(SeNocturneType.font(12.5))
+                            .foregroundStyle(palette.inkSecondary)
+                        Spacer(minLength: 4)
+                    }
                 }
-                .buttonStyle(SePressable())
-                .accessibilityLabel(String(localized: "Settings"))
-            } else {
-                nav(.settings)
+                .padding(.horizontal, collapsed ? 0 : 9)
+                .frame(maxWidth: collapsed ? nil : .infinity, alignment: collapsed ? .center : .leading)
+                .frame(width: collapsed ? 44 : nil, height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(SePressable())
+            .accessibilityLabel(String(localized: "Settings"))
+            if !collapsed {
                 Text(version)
                     .font(SeNocturneType.font(8, mono: true))
                     .foregroundStyle(palette.inkTertiary.opacity(0.75))

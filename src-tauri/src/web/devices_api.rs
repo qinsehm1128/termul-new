@@ -107,6 +107,9 @@ pub fn list_service(authority: &RemoteAccessAuthority) -> Result<DeviceList, Rem
     let registry = UpgradedConnectionRegistry::global();
     for device in &mut list.devices {
         device.connection_count = registry.device_connection_count(&device.id) as usize;
+        if device.revoked_at.is_none() {
+            device.path_observation = super::quic_bridge::device_path_observation(authority, &device.id);
+        }
     }
     Ok(list)
 }

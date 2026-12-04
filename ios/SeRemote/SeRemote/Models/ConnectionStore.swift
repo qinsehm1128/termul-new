@@ -48,6 +48,13 @@ final class ConnectionStore {
     /// consumes it once its host is on screen.
     var pendingTerminalRoute: TerminalRoute?
 
+    struct RemoteControlHostIntent: Equatable {
+        let stableHostID: String?
+        let sessionIdentity: String
+    }
+
+    private(set) var remoteControlHostIntent: RemoteControlHostIntent?
+
     init() {
         savedLinks = Self.load()
     }
@@ -119,6 +126,7 @@ final class ConnectionStore {
     /// link that was passed in.
     @discardableResult
     func connect(link: RemoteLink, surface: WorkspaceSurface = .chat) -> RemoteLink {
+        remoteControlHostIntent = nil
         let stored = remember(link)
         guard !stored.isRevoked else {
             requestRePairing(hostID: stored.id)
@@ -149,7 +157,28 @@ final class ConnectionStore {
         persist()
     }
 
+    /// Used only by the Remote Control device list. An ordinary host open,
+    /// pairing flow or notification does not carry this selection forward.
+    func connectForRemoteControl(to saved: RemoteLink) {
+        let target = activeLink?.sessionIdentity == saved.sessionIdentity ? activeLink : connect(link: saved)
+        guard let target, !target.isRevoked else { return }
+        remoteControlHostIntent = RemoteControlHostIntent(
+            stableHostID: target.stableHostID,
+            sessionIdentity: target.sessionIdentity
+        )
+    }
+
+    func takeRemoteControlHostIntent(for link: RemoteLink) -> Bool {
+        guard let intent = remoteControlHostIntent,
+              let active = activeLink, active.sessionIdentity == link.sessionIdentity,
+              intent.sessionIdentity == link.sessionIdentity,
+              intent.stableHostID == nil || intent.stableHostID == active.stableHostID else { return false }
+        remoteControlHostIntent = nil
+        return true
+    }
+
     func disconnect() {
+        remoteControlHostIntent = nil
         activeLink = nil
         surface = .chat
     }
@@ -205,6 +234,7 @@ final class ConnectionStore {
     /// route for the connected shell. An unknown host keeps the route pending
     /// and returns to the host list instead of dialing an arbitrary address.
     func openTerminalDestination(_ route: TerminalRoute) {
+        remoteControlHostIntent = nil
         pendingTerminalRoute = route
         if let active = activeLink, Self.matches(route, link: active) { return }
         if let saved = savedLinks.first(where: { Self.matches(route, link: $0) }) {

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { getMock, setMock, listHostsMock, deployMock, probeMock, isTauriRef } = vi.hoisted(() => ({
@@ -20,25 +20,23 @@ vi.mock('@/lib/api', () => ({
   }
 }))
 
-vi.mock('@/stores/ssh-store', () => ({
-  useSSHStore: (
-    selector: (state: { profiles: unknown[]; loadProfiles: () => Promise<void> }) => unknown
-  ) =>
-    selector({
-      profiles: [
-        {
-          id: 'prof-1',
-          name: 'Test VPS',
-          host: '66.154.107.152',
-          port: 22,
-          username: 'root',
-          authMethod: 'key',
-          privateKeyPath: '~/.ssh/id_ed25519'
-        }
-      ],
-      loadProfiles: async () => {}
-    })
-}))
+vi.mock('@/stores/ssh-store', () => {
+  const state = {
+    profiles: [
+      {
+        id: 'prof-1',
+        name: 'Test VPS',
+        host: '66.154.107.152',
+        port: 22,
+        username: 'root',
+        authMethod: 'key',
+        privateKeyPath: '~/.ssh/id_ed25519'
+      }
+    ],
+    loadProfiles: async () => {}
+  }
+  return { useSSHStore: (selector: (value: typeof state) => unknown) => selector(state) }
+})
 
 vi.mock('@/lib/tauri-runtime', () => ({
   isTauriContext: () => isTauriRef.current
@@ -52,6 +50,7 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key })
 }))
 
+import { useRemoteAccessModel } from '@/stores/remote-access-model'
 import { RemoteAccessSettings } from './RemoteAccessSettings'
 
 const VIEW = {
@@ -78,6 +77,7 @@ const VIEW = {
 
 describe('RemoteAccessSettings', () => {
   beforeEach(() => {
+    useRemoteAccessModel.setState({ tunnel: null, tunnelError: false })
     getMock.mockReset()
     setMock.mockReset()
     listHostsMock.mockReset()
@@ -131,6 +131,85 @@ describe('RemoteAccessSettings', () => {
     fireEvent.change(select, { target: { value: 'cloudflareNamed' } })
     await waitFor(() => {
       expect(setMock).toHaveBeenCalledWith(expect.objectContaining({ provider: 'cloudflareNamed' }))
+    })
+  })
+
+  it.each([
+    'cloudflareNamed',
+    'cloudflareQuick'
+  ] as const)('keeps cached form edits when the mount refresh reports %s', async (provider) => {
+    const cached = {
+      ...VIEW,
+      provider: 'cloudflareNamed' as const,
+      cloudflareNamedHostname: 'cached.example.com',
+      cloudflareNamedLocalPort: 18787
+    }
+    const fresh = {
+      ...cached,
+      provider,
+      cloudflareNamedHostname: 'fresh.example.com',
+      cloudflareNamedLocalPort: 28787
+    }
+    const saved = {
+      ...fresh,
+      provider: cached.provider,
+      cloudflareNamedHostname: 'saved.example.com',
+      cloudflareNamedTokenSet: true
+    }
+    useRemoteAccessModel.setState({ tunnel: cached })
+    let resolveRefresh!: (result: { success: true; data: typeof fresh }) => void
+    getMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRefresh = resolve
+      })
+    )
+    setMock.mockResolvedValueOnce({ success: true, data: saved })
+
+    render(<RemoteAccessSettings />)
+    await waitFor(() => expect(getMock).toHaveBeenCalledTimes(1))
+    const hostname = screen.getByLabelText<HTMLInputElement>('remoteAccess.namedHostname')
+    const token = screen.getByLabelText<HTMLInputElement>('remoteAccess.namedToken')
+    const port = screen.getByLabelText<HTMLInputElement>('remoteAccess.namedLocalPort')
+    expect(hostname.value).toBe('cached.example.com')
+    expect(port.value).toBe('18787')
+    fireEvent.change(hostname, { target: { value: 'draft.example.com' } })
+    const draftToken = 'draft-value'
+    fireEvent.change(token, { target: { value: draftToken } })
+
+    await act(async () => resolveRefresh({ success: true, data: fresh }))
+
+    expect(useRemoteAccessModel.getState().tunnel).toBe(fresh)
+    // RV-012: the provider is no longer pinned by typing. The select follows the
+    // host snapshot; text edits survive the refresh, while a credential typed for
+    // the previous provider is dropped for review instead of being mixed in.
+    expect(screen.getByLabelText<HTMLSelectElement>('remoteAccess.provider').value).toBe(provider)
+    if (provider === 'cloudflareNamed') {
+      expect(port.value).toBe('28787')
+      expect(hostname.value).toBe('draft.example.com')
+      expect(token.value).toBe(draftToken)
+    } else {
+      // A quick tunnel has no fields and no save button; the typed token was
+      // bound to the named-tunnel provider and must not carry over.
+      expect(screen.queryByLabelText('remoteAccess.namedHostname')).toBeNull()
+      expect(screen.queryByRole('button', { name: 'remoteAccess.save' })).toBeNull()
+      expect(screen.getByRole('alert').textContent).toBe(
+        'remoteAccess.credentialDestinationChanged'
+      )
+      return
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'remoteAccess.save' }))
+    await waitFor(() => {
+      expect(setMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: 'cloudflareNamed',
+          cloudflareNamedHostname: 'draft.example.com',
+          cloudflareNamedLocalPort: 28787,
+          cloudflareNamedToken: draftToken
+        })
+      )
+      expect(hostname.value).toBe('saved.example.com')
+      expect(token.value).toBe('')
     })
   })
 
@@ -232,5 +311,133 @@ describe('RemoteAccessSettings', () => {
     })
     expect(await screen.findByText('remoteAccess.seRelayUdpReady')).toBeDefined()
     expect(screen.getByText('remoteAccess.seRelayTcpReady')).toBeDefined()
+  })
+
+  it('RV-012: drops a credential draft when a later snapshot names a different destination, and asks for review', async () => {
+    const cached = {
+      ...VIEW,
+      provider: 'sshReverse' as const,
+      sshHost: 'old.example.com',
+      sshUser: 'old'
+    }
+    const moved = { ...cached, sshHost: 'new.example.com', sshUser: 'new' }
+    useRemoteAccessModel.setState({ tunnel: cached })
+    let resolveRefresh!: (result: { success: true; data: typeof moved }) => void
+    getMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRefresh = resolve
+      })
+    )
+    render(<RemoteAccessSettings />)
+    await waitFor(() => expect(getMock).toHaveBeenCalledTimes(1))
+    const host = screen.getByLabelText<HTMLInputElement>('remoteAccess.sshHost')
+    const password = screen.getByLabelText<HTMLInputElement>('remoteAccess.sshPassword')
+    expect(host.value).toBe('old.example.com')
+    fireEvent.change(password, { target: { value: 'typed-for-old-destination' } })
+
+    // The host moved the reverse tunnel elsewhere while the credential sat in the draft.
+    await act(async () => resolveRefresh({ success: true, data: moved }))
+    expect(useRemoteAccessModel.getState().tunnel).toBe(moved)
+
+    expect(screen.getByRole('alert').textContent).toBe('remoteAccess.credentialDestinationChanged')
+    expect(password.value).toBe('')
+    expect(host.value).toBe('new.example.com')
+
+    // Save sends the refreshed destination without the stale credential.
+    fireEvent.click(screen.getByRole('button', { name: 'remoteAccess.save' }))
+    await waitFor(() => expect(setMock).toHaveBeenCalledOnce())
+    const sent = setMock.mock.calls[0][0] as Record<string, unknown>
+    expect(sent).toMatchObject({
+      provider: 'sshReverse',
+      sshHost: 'new.example.com',
+      sshUser: 'new'
+    })
+    expect(sent.sshPassword).toBeUndefined()
+  })
+
+  it('RV-012: keeps the credential draft when the refresh leaves the destination unchanged', async () => {
+    const cached = { ...VIEW, provider: 'sshReverse' as const, sshHost: 'same.example.com' }
+    const fresh = { ...cached, sshPublicHostname: 'refreshed.example.com:18787' }
+    useRemoteAccessModel.setState({ tunnel: cached })
+    let resolveRefresh!: (result: { success: true; data: typeof fresh }) => void
+    getMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRefresh = resolve
+      })
+    )
+    render(<RemoteAccessSettings />)
+    await waitFor(() => expect(getMock).toHaveBeenCalledTimes(1))
+    const password = screen.getByLabelText<HTMLInputElement>('remoteAccess.sshPassword')
+    fireEvent.change(password, { target: { value: 'still-mine' } })
+    await act(async () => resolveRefresh({ success: true, data: fresh }))
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(password.value).toBe('still-mine')
+  })
+
+  it('RV-012: does not pin the old provider when the user types during a provider switch', async () => {
+    const frpView = { ...VIEW, provider: 'frp' as const }
+    const namedView = { ...VIEW, provider: 'cloudflareNamed' as const }
+    useRemoteAccessModel.setState({ tunnel: frpView })
+    // The mount refresh must agree with the cached snapshot, or it would win.
+    getMock.mockResolvedValue({ success: true, data: frpView })
+    let resolveSwitch!: (result: { success: true; data: typeof namedView }) => void
+    setMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveSwitch = resolve
+      })
+    )
+    render(<RemoteAccessSettings />)
+    await screen.findByLabelText('remoteAccess.provider')
+
+    // Switch provider; while that save is in flight the FRP fields are still shown.
+    fireEvent.change(screen.getByLabelText('remoteAccess.provider'), {
+      target: { value: 'cloudflareNamed' }
+    })
+    await waitFor(() => expect(setMock).toHaveBeenCalledOnce())
+    expect(setMock.mock.calls[0][0]).toMatchObject({ provider: 'cloudflareNamed' })
+
+    // A keystroke typed while that save runs must not pin the previous provider.
+    fireEvent.change(screen.getByLabelText('remoteAccess.frpServerAddr'), {
+      target: { value: 'typed-during-switch.example.com' }
+    })
+    await act(async () => resolveSwitch({ success: true, data: namedView }))
+    expect(screen.getByLabelText<HTMLSelectElement>('remoteAccess.provider').value).toBe(
+      'cloudflareNamed'
+    )
+
+    // The next save keeps the host provider instead of switching back to frp.
+    setMock.mockResolvedValueOnce({ success: true, data: namedView })
+    fireEvent.click(screen.getByRole('button', { name: 'remoteAccess.save' }))
+    await waitFor(() => expect(setMock).toHaveBeenCalledTimes(2))
+    expect(setMock.mock.calls[1][0]).toMatchObject({ provider: 'cloudflareNamed' })
+  })
+
+  it('RV-012: acknowledges only the fields a save actually sent', async () => {
+    const namedView = { ...VIEW, provider: 'cloudflareNamed' as const }
+    useRemoteAccessModel.setState({ tunnel: namedView })
+    // The mount refresh must agree with the cached snapshot, or it would win.
+    getMock.mockResolvedValue({ success: true, data: namedView })
+    // The host stores the hostname and token as sent, but reports a different
+    // local port than the form submitted: the draft port is not acknowledged.
+    const saved = {
+      ...VIEW,
+      provider: 'cloudflareNamed' as const,
+      cloudflareNamedHostname: 'sent.example.com',
+      cloudflareNamedLocalPort: 18787,
+      cloudflareNamedTokenSet: true
+    }
+    setMock.mockResolvedValueOnce({ success: true, data: saved })
+    render(<RemoteAccessSettings />)
+    const hostname = await screen.findByLabelText<HTMLInputElement>('remoteAccess.namedHostname')
+    const token = screen.getByLabelText<HTMLInputElement>('remoteAccess.namedToken')
+    const port = screen.getByLabelText<HTMLInputElement>('remoteAccess.namedLocalPort')
+    fireEvent.change(hostname, { target: { value: 'sent.example.com' } })
+    fireEvent.change(token, { target: { value: 'secret-sent' } })
+    fireEvent.change(port, { target: { value: '28787' } })
+    fireEvent.click(screen.getByRole('button', { name: 'remoteAccess.save' }))
+    await waitFor(() => expect(useRemoteAccessModel.getState().tunnel).toBe(saved))
+    // Every sent value still matching its draft is acknowledged (token cleared).
+    await waitFor(() => expect(token.value).toBe(''))
+    expect(hostname.value).toBe('sent.example.com')
   })
 })

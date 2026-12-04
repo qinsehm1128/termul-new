@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import SeRemote
 
@@ -9,28 +10,23 @@ private func L(_ key: String) -> String {
 
 @Suite("IA shell navigation")
 struct IAShellNavigationTests {
-    @Test func primarySectionsAreTerminalsConversationsPluginsTools() {
-        // Terminal first: connecting lands on the terminal surface. Plugins is
-        // a first-class primary section between conversations and tools, so
-        // the phone bar, iPad sidebar and workbench rail all reach it in one tap.
-        #expect(SidebarDestination.primary.map(\.rawValue) == ["terminals", "conversations", "plugins", "tools"])
-        #expect(SidebarDestination.primary.map(\.title) == [L("Terminals"), L("Conversations"), L("Plugins"), L("Tools")])
-        #expect(SidebarDestination.primary.map(\.icon.rawValue) == ["terminal", "chat", "plugins", "folder"])
+    @Test func primarySectionsShareOneOrderAcrossTabsRailAndDrawer() {
+        #expect(SidebarDestination.primary == [.terminals, .conversations, .remoteControl, .plugins, .tools])
+        #expect(SidebarDestination.primary.map(\.title) == [L("Terminals"), L("Conversations"), L("Remote Control"), L("Plugins"), L("Tools")])
+        #expect(SidebarDestination.primary.map(\.icon.rawValue) == ["terminal", "chat", "desktop", "plugins", "folder"])
+        #expect(SidebarDestination.remoteControl.systemImage == "desktopcomputer")
         #expect(SidebarDestination.plugins.systemImage == "puzzlepiece.extension.fill")
-        #expect(SidebarDestination.settings.title == L("Settings"))
-        #expect(!SidebarDestination.primary.contains(.settings))
     }
 
     @Test func toolHubKeepsThePrototypeFourTiles() {
         let hub = ToolDestination.hubCases
-        // 更改 / 定时任务 / 搜索 / 屏幕 / 插件, in that order.
+        // 更改 / 定时任务 / 搜索 / 文字快照 / 插件, in that order.
         #expect(hub.map(\.rawValue) == ["git", "scheduledTasks", "search", "screenText", "plugins"])
         #expect(hub.count == 5)
         // The grid is the whole destination list now.
         #expect(hub == ToolDestination.allCases)
         #expect(hub.map(\.title).allSatisfy { !$0.isEmpty })
-        // Quick terminals merged into 终端 and the desktop is reached from the
-        // screen page and the terminal panel, so neither is a tool.
+        // Quick terminals live in Terminals and the desktop lives in Remote Control.
         #expect(!hub.map(\.rawValue).contains("quickTerminals"))
         #expect(!hub.map(\.rawValue).contains("desktop"))
     }
@@ -39,9 +35,138 @@ struct IAShellNavigationTests {
         #expect(ToolDestination.hubCases.map(\.icon) == [.git, .clock, .search, .textview, .plugins])
     }
 
-    @Test func screenPageSegmentsAreSnapshotThenDesktop() {
-        #expect(ScreenSegment.allCases.map(\.rawValue) == ["snapshot", "desktop"])
-        #expect(ScreenSegment.allCases.map(\.title) == [L("Snapshot"), L("Desktop")])
+    @Test func toolsExposeTextSnapshotNotRemoteControl() {
+        #expect(ToolDestination.screenText.title == L("Text snapshot"))
+        #expect(!ToolDestination.hubCases.map(\.rawValue).contains("remoteControl"))
+    }
+
+    @Test func remoteTabKeepsMountedWorkbenchAndOwnsOfflinePresentation() {
+        var state = ShellNavigationState()
+        let request = TerminalOpenRequest(attach: .workspace(terminalID: "live"), title: "zsh", cwd: "/repo")
+        state.open(request)
+        state.select(.remoteControl)
+        #expect(state.workbench && !state.workbenchVisible)
+        #expect(state.openRequest == request)
+        #expect(state.showsConnectedShell(established: true, phase: .failed("offline"), recovering: false))
+        #expect(state.showsConnectedShell(established: true, phase: .connecting, recovering: false))
+        #expect(!state.showsConnectedShell(established: false, phase: .connecting, recovering: false))
+        #expect(!state.showsConnectedShell(established: true, phase: .revoked, recovering: false))
+        state.select(.terminals)
+        #expect(state.workbenchVisible && state.openRequest == request)
+        #expect(!state.showsConnectedShell(established: true, phase: .failed("offline"), recovering: false))
+        #expect(state.showsConnectedShell(established: true, phase: .connecting, recovering: true))
+    }
+
+    @MainActor @Test func remoteDesktopOpensOnlyForSessionAndRetainsItsTransportAcrossPauses() async throws {
+        let url = try #require(URL(string: "http://127.0.0.1:1"))
+        let session = WorkspaceSession(accessURL: url, bearer: "fixture")
+        let socket = session.desktopSocket
+        defer { session.stop() }
+        session.phase = .connected
+        var navigation = ShellNavigationState()
+        let unopened = socket.transportGeneration
+
+        func syncVisibility(obscured: Bool = false) async {
+            await session.setRemoteControlVisible(navigation.remoteSessionVisible(
+                allowed: true, supported: true, phase: session.phase,
+                obscured: obscured || session.isBackgrounded
+            ))
+        }
+
+        navigation.select(.remoteControl)
+        await syncVisibility()
+        #expect(!socket.isOpen && !socket.isVisible)
+        #expect(socket.transportGeneration == unopened)
+
+        navigation.remoteShowsSession = true
+        await syncVisibility()
+        let opened = socket.transportGeneration
+        #expect(opened == unopened + 1)
+        #expect(socket.isOpen && socket.isVisible)
+
+        // Terminal and text snapshots live in other primary destinations.
+        for destination: SidebarDestination in [.terminals, .tools] {
+            navigation.select(destination)
+            await syncVisibility()
+            #expect(socket.isOpen && !socket.isVisible)
+            #expect(socket.transportGeneration == opened)
+            navigation.select(.remoteControl)
+            await syncVisibility()
+            #expect(socket.isOpen && socket.isVisible)
+            #expect(socket.transportGeneration == opened)
+        }
+
+        // Covering the page with Settings pauses, rather than closing, too.
+        await syncVisibility(obscured: true)
+        #expect(socket.isOpen && !socket.isVisible)
+        await syncVisibility()
+        #expect(socket.isOpen && socket.isVisible)
+        #expect(socket.transportGeneration == opened)
+
+        navigation.remoteShowsSession = false
+        await syncVisibility()
+        #expect(socket.isOpen && !socket.isVisible)
+        session.handleScene(isBackground: true)
+        session.handleScene(isBackground: false)
+        await syncVisibility()
+        #expect(socket.isOpen && !socket.isVisible)
+        #expect(socket.transportGeneration == opened)
+
+        navigation.remoteShowsSession = true
+        await syncVisibility()
+        #expect(socket.isOpen && socket.isVisible)
+        #expect(socket.transportGeneration == opened)
+
+        session.disconnectRemoteControl()
+        let closed = socket.transportGeneration
+        #expect(!socket.isOpen && !socket.isVisible)
+        #expect(closed > opened)
+        navigation.remoteShowsSession = false
+        await syncVisibility()
+        #expect(socket.transportGeneration == closed)
+    }
+
+    @Test func remoteSessionVisibilityRequiresAReadyAuthorizedUnobscuredPage() {
+        var navigation = ShellNavigationState(destination: .remoteControl)
+        navigation.remoteShowsSession = true
+        #expect(navigation.remoteSessionVisible(allowed: true, supported: true, phase: .connected, obscured: false))
+        #expect(!navigation.remoteSessionVisible(allowed: false, supported: true, phase: .connected, obscured: false))
+        #expect(!navigation.remoteSessionVisible(allowed: true, supported: false, phase: .connected, obscured: false))
+        #expect(!navigation.remoteSessionVisible(allowed: true, supported: nil, phase: .connected, obscured: false))
+        #expect(!navigation.remoteSessionVisible(allowed: true, supported: true, phase: .connecting, obscured: false))
+        #expect(!navigation.remoteSessionVisible(allowed: true, supported: true, phase: .revoked, obscured: false))
+        #expect(!navigation.remoteSessionVisible(allowed: true, supported: true, phase: .connected, obscured: true))
+    }
+
+    @Test func hiddenTerminalResumeDoesNotReplaceRemoteHostIntentSelection() {
+        var state = ShellNavigationState(destination: .remoteControl)
+        let request = TerminalOpenRequest(attach: .workspace(terminalID: "last"), title: "zsh", cwd: "/repo")
+        state.open(request, selectingDestination: false)
+        #expect(state.destination == .remoteControl && !state.workbenchVisible)
+        state.select(.terminals)
+        #expect(state.workbenchVisible && state.openRequest == request)
+    }
+
+    @MainActor @Test func remoteHostIntentCannotBeConsumedByAnotherWorkspace() throws {
+        let activeURL = try #require(URL(string: "https://first.example.test"))
+        let otherURL = try #require(URL(string: "https://second.example.test"))
+        var active = RemoteLink(accessURL: activeURL)
+        active.hostId = "first-host"
+        var other = RemoteLink(accessURL: otherURL)
+        other.hostId = "second-host"
+        let store = ConnectionStore()
+        store.activeLink = active
+
+        store.connectForRemoteControl(to: active)
+        #expect(store.activeLink == active)
+        #expect(!store.takeRemoteControlHostIntent(for: other))
+        #expect(store.takeRemoteControlHostIntent(for: active))
+        #expect(!store.takeRemoteControlHostIntent(for: active))
+
+        store.connectForRemoteControl(to: active)
+        store.openTerminalDestination(TerminalRoute(hostID: active.stableHostID, terminalID: "live"))
+        #expect(!store.takeRemoteControlHostIntent(for: active))
+        #expect(store.takePendingTerminalRoute()?.terminalID == "live")
     }
 
     @Test func conversationListIsACPOnly() {

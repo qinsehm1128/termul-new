@@ -332,9 +332,9 @@ impl AbrController {
 
 /// Puts an unanswered keyframe / LTR refresh request back for the next tick
 /// of the same stream generation. A keyframe still wins over a refresh.
-fn rearm_repair(shared: &Shared, generation: u64, force_keyframe: bool, force_ltr_refresh: bool) {
+fn rearm_repair(shared: &Shared, stamp: (u64, u64), force_keyframe: bool, force_ltr_refresh: bool) {
     let mut state = shared.lock();
-    if state.generation != generation {
+    if !state.admits(stamp) {
         return;
     }
     state.force_keyframe |= force_keyframe;
@@ -528,6 +528,8 @@ struct State {
     display: String,
     generation: u64,
     force_keyframe: bool,
+    paused: bool,
+    visibility_epoch: u64,
     stopped: bool,
     closed: bool,
     receiver_alive: bool,
@@ -567,6 +569,38 @@ struct State {
     /// Mirrored from the live encoder session so the transport can report it
     /// without reaching into the capture thread.
     encoder_ltr_enabled: bool,
+    audio_grant: Option<crate::remote::desktop::MediaConsent>,
+    audio_status: AudioStatus,
+    /// Audio epoch/sequence stamps for the 0x16 datagrams; bumped on every
+    /// (re)start so the client flushes its jitter buffer.
+    audio_epoch: u32,
+    audio_seq: u32,
+    /// Encoded packets waiting for the transport (bounded, newest last).
+    audio_queue: VecDeque<super::audio::AudioPacket>,
+    audio_dropped: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AudioStatus {
+    Off,
+    Pending,
+    Active,
+    Unavailable,
+}
+
+impl State {
+    fn restart_audio(&mut self) {
+        static NEXT_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        self.audio_epoch = NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.audio_seq = 0;
+        self.audio_queue.clear();
+        self.audio_status = if self.audio_grant.is_some() && !self.paused { AudioStatus::Pending } else { AudioStatus::Off };
+    }
+
+    fn admits(&self, stamp: (u64, u64)) -> bool {
+        !self.stopped && !self.paused && self.receiver_alive
+            && (self.generation, self.visibility_epoch) == stamp
+    }
 }
 
 struct Shared {
@@ -695,6 +729,48 @@ impl Shared {
         state.closed = true;
         self.changed.notify_all();
     }
+
+    /// Drains encoded audio for one transport tick.
+    fn take_audio(&self) -> Vec<super::audio::AudioPacket> {
+        let mut state = self.lock();
+        if state.audio_grant.as_ref().is_some_and(|grant| grant.is_current()) {
+            state.audio_queue.drain(..).collect()
+        } else {
+            state.audio_queue.clear();
+            Vec::new()
+        }
+    }
+
+    /// Stamps one raw packet from the capture with the stream's epoch/seq and
+    /// queues it for the transport. Oldest packets are dropped on overflow;
+    /// the client conceals the gap through `seq` with PLC.
+    fn stamp_audio(&self, epoch: u32, sample_time: u64, discontinuity: bool, opus: Vec<u8>) {
+        if opus.is_empty() || opus.len() > se_transport::MAX_DESKTOP_OPUS_BYTES {
+            return;
+        }
+        let mut state = self.lock();
+        if state.stopped || state.closed || state.paused || !state.receiver_alive
+            || state.audio_epoch != epoch || state.audio_status != AudioStatus::Active
+            || !state.audio_grant.as_ref().is_some_and(|grant| grant.is_current())
+        {
+            return;
+        }
+        let seq = state.audio_seq;
+        state.audio_seq = state.audio_seq.wrapping_add(1);
+        let packet = super::audio::AudioPacket {
+            epoch: state.audio_epoch,
+            seq,
+            sample_time,
+            // seq 0 of an epoch always flags: the stream just (re)started.
+            discontinuity: discontinuity || seq == 0,
+            opus,
+        };
+        while state.audio_queue.len() >= super::audio::MAX_QUEUED_PACKETS {
+            state.audio_queue.pop_front();
+            state.audio_dropped = state.audio_dropped.saturating_add(1);
+        }
+        state.audio_queue.push_back(packet);
+    }
 }
 
 /// One consumer, with standard mpsc-style empty/disconnected distinctions.
@@ -713,6 +789,12 @@ impl StreamReceiver {
         } else {
             Err(TryRecvError::Empty)
         }
+    }
+
+    /// Drains encoded Opus packets queued since the last call. The transport
+    /// sends each as one 0x16 datagram; audio never rides the reliable stream.
+    pub fn take_audio(&self) -> Vec<super::audio::AudioPacket> {
+        self.shared.take_audio()
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Result<StreamEvent, RecvTimeoutError> {
@@ -760,21 +842,37 @@ enum CaptureSource {
 
 #[cfg(target_os = "macos")]
 struct SckSource {
-    capture: sck::SckCapture,
+    capture: Option<sck::SckCapture>,
+    /// Whether the open capture was created with system audio.
+    audio: bool,
 }
 
 #[cfg(target_os = "macos")]
 impl SckSource {
     /// Opens a stream for `display`, scaling in hardware to `max_width`.
-    fn open(display: &str, max_width: u32) -> Result<Self, ScreenError> {
+    fn open(display: &str, max_width: u32, audio: bool) -> Result<Self, ScreenError> {
         let display_id = sck::parse_display_id(display).ok_or(ScreenError::DisplayNotFound)?;
         let (pixel_width, pixel_height) = super::display_pixel_size(display)?;
         let (width, height) = sck::target_size(pixel_width, pixel_height, max_width)
             .ok_or_else(|| capture_error("invalid ScreenCaptureKit target size"))?;
         // Configure at the maximum capture rate: ABR throttles consumption, so
         // FPS step-downs never need to recreate the stream (and never stall it).
-        let capture = sck::SckCapture::new(display_id, width, height, codec::MAX_FPS_H264)?;
-        Ok(Self { capture })
+        let capture = sck::SckCapture::new_with_audio(display_id, width, height, codec::MAX_FPS_H264, audio)?;
+        Ok(Self { capture: Some(capture), audio })
+    }
+
+    /// Drains encoded Opus packets from the open capture into the stream's
+    /// audio queue. Called from the capture thread every tick; a static desktop
+    /// still ticks at the capture rate so packets never wait longer than a frame.
+    fn drain_audio(&mut self, shared: &Shared, epoch: u32) {
+        let Some(capture) = self.capture.as_mut().filter(|_| self.audio) else {
+            return;
+        };
+        // Non-blocking: anything already encoded is taken; the capture thread
+        // returns to frames immediately.
+        while let sck::AudioPoll::Packet(packet) = capture.next_audio(Duration::ZERO) {
+            shared.stamp_audio(epoch, packet.sample_time, packet.discontinuity, packet.opus);
+        }
     }
 }
 
@@ -856,13 +954,12 @@ impl StreamSession {
             #[cfg(target_os = "macos")]
             {
                 if effective_codec.is_video() && sck::available() {
-                    match SckSource::open(&config.display, config.max_width) {
+                    match SckSource::open(&config.display, config.max_width, false) {
                         Ok(source) => (CaptureSource::Sck(source), true),
                         Err(error) => {
                             log::warn!(
-                                "desktop_sck_fallback stable_code={} detail={}",
-                                error.code(),
-                                error
+                                "operation=desktop_sck_fallback stable_code={}",
+                                error.code()
                             );
                             (CaptureSource::Rgba(Box::new(capture_raw)), false)
                         }
@@ -882,6 +979,8 @@ impl StreamSession {
                 display: config.display.clone(),
                 generation: 0,
                 force_keyframe: true,
+                paused: false,
+                visibility_epoch: 0,
                 stopped: false,
                 closed: false,
                 receiver_alive: true,
@@ -901,6 +1000,12 @@ impl StreamSession {
                 client_ltr: false,
                 client_delay_abr: false,
                 encoder_ltr_enabled: false,
+                audio_grant: None,
+                audio_status: AudioStatus::Off,
+                audio_epoch: 0,
+                audio_seq: 0,
+                audio_queue: VecDeque::new(),
+                audio_dropped: 0,
             }),
             changed: Condvar::new(),
             capacity: config.queue_capacity.clamp(1, 4),
@@ -1104,6 +1209,7 @@ impl StreamSession {
             return Err(capture_error("stream already stopped"));
         }
         state.display = display;
+        if state.audio_grant.is_some() { state.restart_audio(); }
         state.generation = state.generation.wrapping_add(1);
         state.force_keyframe = true;
         state.force_ltr_refresh = false;
@@ -1176,6 +1282,38 @@ impl StreamSession {
         Ok(settings)
     }
 
+    /// Pause the producer without dropping the session or changing generation.
+    /// Audio stops with the picture (hide, lock, sleep) and resumes on a new
+    /// epoch so the client flushes its jitter buffer.
+    pub(crate) fn set_paused(&self, paused: bool) {
+        let mut state = self.shared.lock();
+        if state.paused == paused { return; }
+        state.paused = paused;
+        state.visibility_epoch = state.visibility_epoch.wrapping_add(1);
+        state.ltr_issued.clear();
+        state.ltr_acked.clear();
+        state.queue.retain(|event| matches!(event, StreamEvent::Error(_)));
+        state.force_keyframe = true;
+        state.force_ltr_refresh = false;
+        state.pending_stats = None;
+        if state.audio_grant.is_some() { state.restart_audio(); }
+        self.shared.changed.notify_all();
+    }
+
+    /// A grant is an operator-consent generation, not just a requested flag.
+    pub(crate) fn set_audio_grant(&self, grant: Option<crate::remote::desktop::MediaConsent>) {
+        let mut state = self.shared.lock();
+        if state.stopped || state.closed { return; }
+        state.audio_grant = grant;
+        state.restart_audio();
+        self.shared.changed.notify_all();
+    }
+
+    pub(crate) fn audio_status(&self) -> (u32, AudioStatus) {
+        let state = self.shared.lock();
+        (state.audio_epoch, state.audio_status)
+    }
+
     pub fn stop(&mut self) {
         {
             let mut state = self.shared.lock();
@@ -1207,40 +1345,80 @@ enum CapturedFrame {
 }
 
 impl CaptureSource {
+    fn suspend(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Self::Sck(source) = self { source.capture = None; }
+    }
+
     fn acquire(
         &mut self,
         display: &str,
         max_width: u32,
+        audio: bool,
     ) -> Result<Option<CapturedFrame>, ScreenError> {
         match self {
             Self::Rgba(capture) => Ok(Some(CapturedFrame::Rgba(capture(display, max_width)?))),
             #[cfg(target_os = "macos")]
             Self::Sck(source) => {
-                source.ensure(display, max_width)?;
+                // The audio-enabled source was already admitted above.
+                if !audio { source.ensure(display, max_width, false, None)?; }
                 // ScreenCaptureKit only emits on content changes; a short wait
                 // catches the frame for this tick without busy-spinning.
-                match source.capture.next_frame(Duration::from_millis(8)) {
+                match source.capture.as_mut().expect("SCK source opened by ensure").next_frame(Duration::from_millis(8)) {
                     sck::Poll::Frame(buffer) => Ok(Some(CapturedFrame::Pixel(buffer))),
                     sck::Poll::Timeout | sck::Poll::Reset => Ok(None),
                 }
             }
         }
     }
+
+    /// An audio-open failure leaves (or reopens) a video-only source.
+    fn ensure_audio(&mut self, display: &str, max_width: u32, grant: &crate::remote::desktop::MediaConsent) -> bool {
+        match self {
+            Self::Rgba(_) => { let _ = (display, max_width, grant); false }
+            #[cfg(target_os = "macos")]
+            Self::Sck(source) => source.ensure(display, max_width, true, Some(grant))
+                .is_ok() && source.capture.as_ref().is_some_and(|capture| capture.captures_audio()),
+        }
+    }
+
+    /// Drains audio packets that SCK already encoded (SCK source only).
+    fn drain_audio(&mut self, shared: &Shared, epoch: u32) {
+        #[cfg(target_os = "macos")]
+        if let Self::Sck(source) = self {
+            source.drain_audio(shared, epoch);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (self, shared, epoch);
+    }
 }
 
 #[cfg(target_os = "macos")]
 impl SckSource {
-    /// Rebinds to a different display or capture width. FPS is deliberately
-    /// not part of the identity: SCK runs at the ceiling and ABR throttles.
-    fn ensure(&mut self, display: &str, max_width: u32) -> Result<(), ScreenError> {
+    /// Rebinds to a different display, capture width or audio mode. FPS is
+    /// deliberately not part of the identity: SCK runs at the ceiling and ABR
+    /// throttles.
+    fn ensure(&mut self, display: &str, max_width: u32, audio: bool, grant: Option<&crate::remote::desktop::MediaConsent>) -> Result<(), ScreenError> {
+        // Stop the old audio source before any potentially blocking setup.
+        if self.audio && !audio { self.capture = None; }
         let display_id = sck::parse_display_id(display).ok_or(ScreenError::DisplayNotFound)?;
         let (pixel_width, pixel_height) = super::display_pixel_size(display)?;
         let (width, height) = sck::target_size(pixel_width, pixel_height, max_width)
             .ok_or_else(|| capture_error("invalid ScreenCaptureKit target size"))?;
-        if self.capture.display_id() == display_id && self.capture.dimensions() == (width, height) {
+        if self.capture.as_ref().is_some_and(|capture| {
+            capture.display_id() == display_id && capture.dimensions() == (width, height) && self.audio == audio
+        }) {
             return Ok(());
         }
-        self.capture = sck::SckCapture::new(display_id, width, height, codec::MAX_FPS_H264)?;
+        self.capture = None;
+        if grant.is_some_and(|g| !g.is_current()) {
+            return Err(capture_error("audio consent revoked"));
+        }
+        let admit = || grant.is_none_or(|grant| grant.is_current());
+        self.capture = Some(sck::SckCapture::new_with_audio_admission(
+            display_id, width, height, codec::MAX_FPS_H264, audio, &admit,
+        )?);
+        self.audio = audio;
         Ok(())
     }
 }
@@ -1259,23 +1437,34 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
     let mut errors = 0u64;
     let mut last_stats = Instant::now();
     let mut last_abr_log = Instant::now();
+    let mut source_visibility_epoch = 0;
+    let mut source_audio_epoch = None;
     log::info!(
-        "operation=desktop_capture_start display={} codec={} fps={} max_width={}",
-        config.display,
+        "operation=desktop_capture_start codec={} fps={} max_width={}",
         config.codec.as_str(),
         config.fps,
         config.max_width
     );
     loop {
-        let (display, generation, force_keyframe, force_ltr_refresh, fps, max_width, quality, bitrate_kbps) = {
+        let (display, stamp, force_keyframe, force_ltr_refresh, fps, max_width, quality, bitrate_kbps) = {
             let mut state = shared.lock();
             loop {
                 if state.stopped || !state.receiver_alive {
                     log::info!(
-                        "operation=desktop_capture_stop display={} ticks={ticks} frames={published} errors={errors}",
-                        state.display
+                        "operation=desktop_capture_stop ticks={ticks} frames={published} errors={errors}"
                     );
                     return;
+                }
+                if state.paused {
+                    // Closing the native capture can block. Never hold the
+                    // queue/state lock across that call.
+                    drop(state);
+                    source.suspend();
+                    state = shared.changed.wait_while(shared.lock(), |state| {
+                        state.paused && !state.stopped && state.receiver_alive
+                    }).unwrap_or_else(|e| e.into_inner());
+                    next_capture = Instant::now();
+                    continue;
                 }
                 let remaining = next_capture.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -1289,7 +1478,7 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
             }
             (
                 state.display.clone(),
-                state.generation,
+                (state.generation, state.visibility_epoch),
                 std::mem::take(&mut state.force_keyframe),
                 std::mem::take(&mut state.force_ltr_refresh),
                 state.fps,
@@ -1301,6 +1490,23 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
         // Closed-loop ABR: a user reconfigure moves the ceiling; client stats
         // and host queue drops move the effective values below it.
         abr.set_targets(bitrate_kbps, fps);
+        // A hide/show during native work still retires the old SCK source,
+        // including its retained frames. A fresh encoder starts with an IDR.
+        if source_visibility_epoch != stamp.1 {
+            source.suspend();
+            video_state = H264State::default();
+            differ.reset();
+            source_visibility_epoch = stamp.1;
+        }
+        let (audio_epoch, grant, audio_status) = {
+            let mut state = shared.lock();
+            if !state.admits(stamp) { continue; }
+            if state.audio_grant.as_ref().is_some_and(|g| !g.is_current()) {
+                state.audio_grant = None;
+                state.restart_audio();
+            }
+            (state.audio_epoch, state.audio_grant.clone(), state.audio_status)
+        };
         let (stats, drops) = shared.take_abr_inputs();
         if let Some(stats) = stats {
             abr.on_stats(stats);
@@ -1316,10 +1522,30 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
             Instant::now() + Duration::from_secs_f64(1.0 / f64::from(effective_fps.max(1)));
         let capture_started = Instant::now();
         let result: Result<bool, ScreenError> = (|| {
-            let Some(frame) = source.acquire(&display, max_width)? else {
+            let mut audio = grant.as_ref().is_some_and(|g| g.is_current()) && audio_status != AudioStatus::Unavailable;
+            if audio {
+                if source_audio_epoch.is_some_and(|previous| previous != audio_epoch) { source.suspend(); }
+                let ready = source.ensure_audio(&display, max_width, grant.as_ref().unwrap());
+                let mut state = shared.lock();
+                let admitted = state.admits(stamp) && state.audio_epoch == audio_epoch
+                    && grant.as_ref().is_some_and(|g| g.is_current());
+                if admitted {
+                    state.audio_status = if ready { AudioStatus::Active } else { AudioStatus::Unavailable };
+                }
+                drop(state);
+                if !admitted {
+                    source.suspend();
+                    return Ok(false);
+                }
+                audio = ready;
+                if audio { source.drain_audio(shared, audio_epoch); }
+            }
+            source_audio_epoch = audio.then_some(audio_epoch);
+            let Some(frame) = source.acquire(&display, max_width, audio)? else {
                 // Static desktop / no new SCK sample: nothing to encode.
                 return Ok(false);
             };
+            if !shared.lock().admits(stamp) { return Ok(false); }
             let did_publish = match config.codec {
                 StreamCodec::H264 | StreamCodec::Hevc => {
                     let codec = VideoCodec::from_stream(config.codec)
@@ -1331,7 +1557,7 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
                     };
                     capture_video(
                         shared,
-                        generation,
+                        stamp,
                         &display,
                         seq,
                         input,
@@ -1348,7 +1574,7 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
                         differ.set_quality(quality);
                         match differ.diff(&display, seq, image, force_keyframe)? {
                             Some(jpeg) => {
-                                publish_frame(shared, generation, jpeg, image, &mut differ)?;
+                                publish_frame(shared, stamp, jpeg, image, &mut differ)?;
                                 true
                             }
                             None => false,
@@ -1370,7 +1596,7 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
         // new SCK sample, the encoder dropped the frame, or the publish went
         // stale) is re-armed for the next picture instead of being lost.
         if matches!(&result, Ok(false)) && (force_keyframe || force_ltr_refresh) {
-            rearm_repair(shared, generation, force_keyframe, force_ltr_refresh);
+            rearm_repair(shared, stamp, force_keyframe, force_ltr_refresh);
         }
         ticks = ticks.saturating_add(1);
         if last_abr_log.elapsed() >= Duration::from_secs(10) {
@@ -1410,7 +1636,7 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
             if state.stopped {
                 return;
             }
-            if state.generation != generation {
+            if !state.admits(stamp) {
                 // A display switch supersedes failures of an old capture.
                 differ.reset();
                 continue;
@@ -1421,9 +1647,6 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
             shared.changed.notify_all();
             return;
         }
-        if result == Ok(true) {
-            published = published.saturating_add(1);
-        }
     }
 }
 
@@ -1432,14 +1655,14 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
 /// dependency chain, not merely its oldest keyframe, and publish a new key.
 fn publish_frame(
     shared: &Shared,
-    generation: u64,
+    stamp: (u64, u64),
     mut frame: Frame,
     image: &RgbaImage,
     differ: &mut FrameDiffer,
 ) -> Result<(), ScreenError> {
     let dropped = {
         let mut state = shared.lock();
-        if state.stopped || !state.receiver_alive || state.generation != generation {
+        if !state.admits(stamp) {
             return Ok(());
         }
         if state.queue.len() >= shared.capacity {
@@ -1456,7 +1679,7 @@ fn publish_frame(
     }
     let packet = codec::encode_frame(&frame).map_err(capture_error)?;
     let mut state = shared.lock();
-    if !state.stopped && state.receiver_alive && state.generation == generation {
+    if state.admits(stamp) {
         state.queue.push_back(StreamEvent::Frame(packet));
         shared.changed.notify_all();
     }
@@ -1543,12 +1766,12 @@ enum H264Publish {
 /// discarded; a delta frame is never published after its baseline was dropped.
 fn publish_h264_packet(
     shared: &Shared,
-    generation: u64,
+    stamp: (u64, u64),
     keyframe: bool,
     packet: Vec<u8>,
 ) -> Result<H264Publish, ScreenError> {
     let mut state = shared.lock();
-    if state.stopped || !state.receiver_alive || state.generation != generation {
+    if !state.admits(stamp) {
         return Ok(H264Publish::Stale);
     }
     let overflow = state.queue.len() >= shared.capacity;
@@ -1599,7 +1822,7 @@ impl FrameInput<'_> {
 #[allow(clippy::too_many_arguments)]
 fn capture_video(
     shared: &Shared,
-    generation: u64,
+    stamp: (u64, u64),
     display: &str,
     seq: u64,
     input: FrameInput<'_>,
@@ -1769,7 +1992,7 @@ fn capture_video(
             return Ok(false);
         }
     };
-    let outcome = publish_h264_packet(shared, generation, encoded.keyframe, packet)?;
+    let outcome = publish_h264_packet(shared, stamp, encoded.keyframe, packet)?;
     if let Some(image) = input.rgba() {
         state.last_frame = Some((width, height, frame_fingerprint(width, height, image)));
     }
@@ -1830,6 +2053,99 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rapid_visibility_change_discards_blocked_capture_and_starts_with_new_key() {
+        let (entered, blocked) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let mut first = true;
+        let (session, receiver) = StreamSession::start_with_capture(StreamConfig { display: "test".into(), ..Default::default() }, move |_, _| {
+            let size = if std::mem::take(&mut first) {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(2)).unwrap();
+                16
+            } else { 32 };
+            Ok(RgbaImage::from_pixel(size, size, image::Rgba([0, 0, 0, 255])))
+        }).unwrap();
+        blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+        session.set_paused(true);
+        session.set_paused(false);
+        release.send(()).unwrap();
+        let frame = event_frame(receiver.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert_eq!(frame.header.r#type, FrameType::Key);
+        assert_eq!(frame.header.w, 32, "the 16px frame finished after the hide/show and must not publish");
+        assert_eq!(session.shared.lock().generation, 0);
+    }
+
+    #[test]
+    fn audio_opt_out_fences_queued_and_deferred_epochs_even_after_reenable() {
+        use crate::remote::desktop::{DesktopService, DesktopSettingsUpdate};
+        let service = DesktopService::for_tests(true, true);
+        let opt_in = |allowed| service.update_settings(DesktopSettingsUpdate {
+            allow_audio: Some(allowed), ..Default::default()
+        }).unwrap();
+        opt_in(true);
+        let grant = service.audio_consent().unwrap();
+        let shared = shared(2);
+        let active = {
+            let mut state = shared.lock();
+            state.audio_grant = Some(grant.clone());
+            state.restart_audio();
+            state.audio_status = AudioStatus::Active;
+            state.audio_epoch
+        };
+        shared.stamp_audio(active, 1, false, vec![1]);
+        assert_eq!(shared.lock().audio_queue.len(), 1);
+        opt_in(false);
+        opt_in(true);
+        assert!(!grant.is_current(), "deferred Start must not consume an invalidated grant");
+        assert_eq!(grant.while_current(|| panic!("revoked audio reached transmit")), None::<()>);
+        shared.stamp_audio(active, 2, false, vec![2]);
+        assert!(shared.take_audio().is_empty());
+    }
+
+    #[test]
+    fn audio_with_non_native_capture_never_reports_enabled() {
+        use crate::remote::desktop::{DesktopService, DesktopSettingsUpdate};
+        let service = DesktopService::for_tests(true, true);
+        service.update_settings(DesktopSettingsUpdate { allow_audio: Some(true), ..Default::default() }).unwrap();
+        let (session, receiver) = StreamSession::start_with_capture(StreamConfig { display: "test".into(), ..Default::default() }, |_, _| {
+            Ok(RgbaImage::from_pixel(32, 32, image::Rgba([1, 2, 3, 255])))
+        }).unwrap();
+        session.set_audio_grant(service.audio_consent());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.audio_status().1 == AudioStatus::Pending && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.audio_status().1, AudioStatus::Unavailable);
+        let epoch = session.audio_status().0;
+        session.set_paused(true);
+        session.set_paused(false);
+        assert_ne!(session.audio_status().0, epoch);
+        assert_ne!(session.audio_status().1, AudioStatus::Active);
+        assert!(receiver.take_audio().is_empty());
+    }
+
+    #[test]
+    fn pause_keeps_capture_generation_and_resume_publishes_keyframe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let (session, rx) = StreamSession::start_with_capture(StreamConfig { display: "1".into(), ..Default::default() }, move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(RgbaImage::new(64, 64))
+        }).unwrap();
+        assert_eq!(event_frame(rx.recv_timeout(Duration::from_secs(2)).unwrap()).header.r#type, FrameType::Key);
+        let generation = session.shared.lock().generation;
+        session.set_paused(true);
+        assert!(matches!(rx.recv_timeout(Duration::from_millis(300)), Err(RecvTimeoutError::Timeout)));
+        let paused = calls.load(Ordering::SeqCst);
+        assert!(matches!(rx.recv_timeout(Duration::from_millis(300)), Err(RecvTimeoutError::Timeout)));
+        assert_eq!(calls.load(Ordering::SeqCst), paused);
+        session.set_paused(false);
+        assert_eq!(event_frame(rx.recv_timeout(Duration::from_secs(2)).unwrap()).header.r#type, FrameType::Key);
+        assert_eq!(session.shared.lock().generation, generation);
+    }
+
     fn shared(capacity: usize) -> Shared {
         Shared {
             state: Mutex::new(State {
@@ -1837,6 +2153,8 @@ mod tests {
                 display: "1".into(),
                 generation: 0,
                 force_keyframe: false,
+                paused: false,
+                visibility_epoch: 0,
                 stopped: false,
                 closed: false,
                 receiver_alive: true,
@@ -1856,6 +2174,12 @@ mod tests {
                 client_ltr: false,
                 client_delay_abr: false,
                 encoder_ltr_enabled: false,
+                audio_grant: None,
+                audio_status: AudioStatus::Off,
+                audio_epoch: 0,
+                audio_seq: 0,
+                audio_queue: VecDeque::new(),
+                audio_dropped: 0,
             }),
             changed: Condvar::new(),
             capacity,
@@ -2029,14 +2353,14 @@ mod tests {
             let mut differ = FrameDiffer::default();
             let mut image = canvas();
             let first = differ.diff("1", 0, &image, false).unwrap().unwrap();
-            publish_frame(&shared, 0, first, &image, &mut differ).unwrap();
+            publish_frame(&shared, (0, 0), first, &image, &mut differ).unwrap();
             paint(&mut image, 0, 0, [255, 0, 0, 255]);
             let delta = differ.diff("1", 1, &image, false).unwrap().unwrap();
             assert_eq!(delta.header.r#type, FrameType::Tiles);
-            publish_frame(&shared, 0, delta, &image, &mut differ).unwrap();
+            publish_frame(&shared, (0, 0), delta, &image, &mut differ).unwrap();
             paint(&mut image, 128, 128, [0, 0, 255, 255]);
             let delta = differ.diff("1", 2, &image, false).unwrap().unwrap();
-            publish_frame(&shared, 0, delta, &image, &mut differ).unwrap();
+            publish_frame(&shared, (0, 0), delta, &image, &mut differ).unwrap();
             let mut state = shared.lock();
             assert_eq!(state.queue.len(), 1);
             let recovered = event_frame(state.queue.pop_front().unwrap());
@@ -2055,7 +2379,7 @@ mod tests {
         let mut differ = FrameDiffer::default();
         let image = canvas();
         let frame = differ.diff("1", 0, &image, false).unwrap().unwrap();
-        publish_frame(&shared, 0, frame, &image, &mut differ).unwrap();
+        publish_frame(&shared, (0, 0), frame, &image, &mut differ).unwrap();
         assert!(shared.lock().queue.is_empty());
     }
 
@@ -2063,28 +2387,28 @@ mod tests {
     fn h264_overflow_drops_deltas_until_an_idr() {
         let stream = shared(1);
         assert_eq!(
-            publish_h264_packet(&stream, 0, true, vec![1]).unwrap(),
+            publish_h264_packet(&stream, (0, 0), true, vec![1]).unwrap(),
             H264Publish::Sent
         );
         // Queue full: the delta's baseline would be gone, so it is dropped and
         // the backlog cleared instead of forwarding later deltas.
         assert_eq!(
-            publish_h264_packet(&stream, 0, false, vec![2]).unwrap(),
+            publish_h264_packet(&stream, (0, 0), false, vec![2]).unwrap(),
             H264Publish::DroppedNeedsKeyframe
         );
         assert!(stream.lock().queue.is_empty());
         // An IDR is self-contained and always recoverable, even into a full queue.
         assert_eq!(
-            publish_h264_packet(&stream, 0, true, vec![3]).unwrap(),
+            publish_h264_packet(&stream, (0, 0), true, vec![3]).unwrap(),
             H264Publish::Sent
         );
         assert_eq!(
-            publish_h264_packet(&stream, 0, true, vec![4]).unwrap(),
+            publish_h264_packet(&stream, (0, 0), true, vec![4]).unwrap(),
             H264Publish::Sent
         );
         // Frames from a superseded display generation are never published.
         assert_eq!(
-            publish_h264_packet(&stream, 7, true, vec![5]).unwrap(),
+            publish_h264_packet(&stream, (7, 0), true, vec![5]).unwrap(),
             H264Publish::Stale
         );
     }
@@ -2097,7 +2421,7 @@ mod tests {
         // A tiny canvas has no even dimensions to encode at.
         assert!(capture_video(
             &stream,
-            0,
+            (0, 0),
             "1",
             0,
             FrameInput::Rgba(&RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 255]))),
@@ -2113,7 +2437,7 @@ mod tests {
         state.last_frame = Some((256, 256, frame_fingerprint(256, 256, &image)));
         assert!(!capture_video(
             &stream,
-            0,
+            (0, 0),
             "1",
             0,
             FrameInput::Rgba(&image),
@@ -2227,7 +2551,7 @@ mod tests {
         state.last_frame = Some((256, 256, frame_fingerprint(256, 256, &image)));
         assert!(capture_video(
             &shared,
-            0,
+            (0, 0),
             "1",
             0,
             FrameInput::Rgba(&image),
@@ -2681,10 +3005,10 @@ mod tests {
         let live = Arc::new(shared(2));
         let generation = live.lock().generation;
         // Static desktop: the refresh taken this tick produced no frame.
-        rearm_repair(&live, generation, false, true);
+        rearm_repair(&live, (generation, 0), false, true);
         assert!(live.lock().force_ltr_refresh);
         // A keyframe re-armed on top wins over the refresh.
-        rearm_repair(&live, generation, true, false);
+        rearm_repair(&live, (generation, 0), true, false);
         let state = live.lock();
         assert!(state.force_keyframe);
         assert!(!state.force_ltr_refresh);
@@ -2692,7 +3016,7 @@ mod tests {
         // A request from an older generation is never resurrected.
         let fresh = Arc::new(shared(2));
         let stale = fresh.lock().generation.wrapping_add(1);
-        rearm_repair(&fresh, stale, true, true);
+        rearm_repair(&fresh, (stale, 0), true, true);
         let state = fresh.lock();
         assert!(!state.force_keyframe);
         assert!(!state.force_ltr_refresh);
@@ -2733,7 +3057,7 @@ mod tests {
         // Publish the first IDR so the encoder exists and the canvas is known.
         assert!(capture_video(
             &stream,
-            0,
+            (0, 0),
             "1",
             0,
             FrameInput::Rgba(&image),
@@ -2749,7 +3073,7 @@ mod tests {
         // Same canvas, no request: nothing is encoded.
         assert!(!capture_video(
             &stream,
-            0,
+            (0, 0),
             "1",
             1,
             FrameInput::Rgba(&image),
@@ -2765,7 +3089,7 @@ mod tests {
         // Same canvas with a pending refresh: a frame is produced.
         assert!(capture_video(
             &stream,
-            0,
+            (0, 0),
             "1",
             2,
             FrameInput::Rgba(&image),

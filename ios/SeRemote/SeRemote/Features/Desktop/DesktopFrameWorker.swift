@@ -197,6 +197,7 @@ actor DesktopFrameWorker {
         private let lock = NSLock()
         private var generation = 0
         private var ready = false
+        private var visible = true
 
         func set(generation: Int, ready: Bool) {
             lock.lock()
@@ -205,10 +206,26 @@ actor DesktopFrameWorker {
             self.ready = ready
         }
 
+        /// RV-004: a hidden tab admits nothing, so no packet is decoded, JPEG
+        /// composited or published while the owner is not showing this stream.
+        /// Generation and readiness are untouched: the transport and the host's
+        /// sequence numbers keep running behind the gate.
+        func setVisible(_ visible: Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            self.visible = visible
+        }
+
+        var isVisible: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return visible
+        }
+
         func accepts(_ generation: Int) -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            return ready && self.generation == generation
+            return ready && visible && self.generation == generation
         }
     }
 
@@ -279,13 +296,24 @@ actor DesktopFrameWorker {
     nonisolated func setRecoveryAllowed(_ allowed: Bool) { recoveryFlag.set(allowed) }
 
     /// Nonisolated, bounded enqueue only. Decoding, JPEG work and CG snapshots
-    /// happen exclusively inside run(), on this actor's executor.
+    /// happen exclusively inside run(), on this actor's executor. A hidden
+    /// owner (RV-004) admits nothing: the packet is dropped here, before any
+    /// decode, and the host is separately asked to pause via `set_visibility`.
     @discardableResult
     nonisolated func submit(_ data: Data, generation: Int) -> Bool {
         guard admission.accepts(generation) else { return false }
         if case .dropped = continuation.yield(Job(data: data, generation: generation)) { return true }
         return false
     }
+
+    /// Gate frame admission and publication on whether the owner is showing
+    /// this stream (RV-003 / RV-004). Never touches the generation, the decoders
+    /// or the transport: `setVisible(true)` resumes on the next host frame, and
+    /// the host forces a keyframe on its own resume (stream.rs set_paused).
+    nonisolated func setVisible(_ visible: Bool) { admission.setVisible(visible) }
+
+    /// Whether the worker currently admits and publishes frames.
+    nonisolated var isVisible: Bool { admission.isVisible }
 
     nonisolated func finish() { continuation.finish() }
 
@@ -341,6 +369,9 @@ actor DesktopFrameWorker {
         defer { running = false }
         for await job in packets {
             guard !Task.isCancelled else { return }
+            // Visibility may have flipped while this job was queued: the gate is
+            // re-read on the actor so a frame buffered before hide is not decoded.
+            guard admission.isVisible else { continue }
             guard job.generation == generation, let display = selectedDisplay else { continue }
             let nowMs = ProcessInfo.processInfo.systemUptime * 1000
             let update: Update

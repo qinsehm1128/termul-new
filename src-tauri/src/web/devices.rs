@@ -33,6 +33,26 @@ pub(super) fn now() -> u64 {
         .as_secs()
 }
 
+/// A redacted observation of the active Desktop carrier, not a discovery candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathObservation {
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_source: Option<&'static str>,
+    pub observed_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicePathObservation {
+    #[serde(flatten)]
+    pub observation: PathObservation,
+    pub active: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteDevice {
@@ -46,6 +66,9 @@ pub struct RemoteDevice {
     pub legacy: bool,
     pub project_id: Option<String>,
     pub connection_count: usize,
+    // Live observations are added to the response DTO, never loaded from disk.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub path_observation: Option<DevicePathObservation>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredDevice {
@@ -353,6 +376,7 @@ impl RemoteAccessAuthority {
                     legacy: false,
                     project_id: None,
                     connection_count: 0,
+                    path_observation: None,
                 },
                 credential_digest: digest(token.as_bytes()),
             });
@@ -514,6 +538,7 @@ impl RemoteAccessAuthority {
                     legacy: true,
                     project_id: None,
                     connection_count: 0,
+                    path_observation: None,
                 });
             }
             Ok(DeviceList {
@@ -553,7 +578,12 @@ impl RemoteAccessAuthority {
             entry.device.scopes = scopes.into_iter().collect();
             registry.revision = registry.revision.saturating_add(1);
             Ok(())
-        })
+        })?;
+        // A scope change can bypass the Desktop recheck between polls. Never
+        // hold the registry mutex while taking the disconnect-policy mutex.
+        crate::remote::desktop_disconnect_policy::DisconnectPolicy::global()
+            .cancel_pending();
+        Ok(())
     }
     pub fn revoke_device(&self, id: &str) -> Result<(), RemoteAuthError> {
         self.change_devices(|registry| {
@@ -567,7 +597,11 @@ impl RemoteAccessAuthority {
                 registry.record("device_revoke", id, None);
             }
             Ok(())
-        })
+        })?;
+        // Remove the obsolete persisted mode and cancel any countdown after the
+        // registry mutation commits, outside the registry mutex.
+        crate::remote::desktop_disconnect_policy::DisconnectPolicy::global().revoke_device(id);
+        Ok(())
     }
     pub(super) fn adopt_device_credential(
         &self,
@@ -600,7 +634,9 @@ impl RemoteAccessAuthority {
         self.change_devices(|registry| {
             registry.revoke_all();
             Ok(())
-        })
+        })?;
+        crate::remote::desktop_disconnect_policy::DisconnectPolicy::global().cancel_pending();
+        Ok(())
     }
     pub fn record_device_disconnect(&self, id: &str) -> Result<(), RemoteAuthError> {
         self.change_devices(|registry| {

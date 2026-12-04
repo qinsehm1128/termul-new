@@ -12,6 +12,8 @@
 
 pub mod cloudflared;
 pub mod desktop;
+pub(crate) mod desktop_disconnect_policy;
+pub(crate) mod wake_target;
 pub mod host;
 pub mod intent;
 pub mod lan;

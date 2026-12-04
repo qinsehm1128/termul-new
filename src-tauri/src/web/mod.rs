@@ -60,6 +60,7 @@ pub mod projects_api;
 pub mod quic_bridge;
 pub mod quick_terminal_api;
 pub mod remote_attachments_api;
+mod desktop_caps;
 pub mod remote_desktop;
 pub mod router;
 pub mod scheduled_tasks_api;
@@ -225,6 +226,7 @@ async fn shutdown_standalone_resources_until(
     let mut failures = Vec::new();
 
     crate::host_admission::HostAdmission::global().close();
+    crate::remote::desktop::DesktopService::stop_host_media();
     crate::host_admission::HostAdmission::global()
         .drain_until(deadline)
         .await;

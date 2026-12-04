@@ -378,7 +378,7 @@ final class TerminalWorkbenchModel {
     // MARK: - Panel actions
 
     /// Collapse the panel and route the action. `.files`/`.attach` are owned by
-    /// the shell; the workbench presents `.desktop`/`.agent`/`.more` itself.
+    /// the shell; `.agent` and `.more` are handled in the workbench.
     /// This never touches the PTY: no resize, no write, no re-attach.
     func present(_ action: TerminalPanelAction) {
         panelExpanded = false
@@ -391,8 +391,8 @@ final class TerminalWorkbenchModel {
             } else {
                 sheetAction = .agent
             }
-        case .desktop, .more:
-            sheetAction = action
+        case .more:
+            sheetAction = .more
         }
     }
 

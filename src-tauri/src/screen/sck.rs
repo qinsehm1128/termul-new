@@ -64,6 +64,9 @@ mod native {
             width: u32,
             height: u32,
             fps: u32,
+            captures_audio: bool,
+            admission: Option<extern "C" fn(*const c_void) -> bool>,
+            admission_context: *const c_void,
             error_buffer: *mut c_char,
             error_capacity: usize,
         ) -> *mut c_void;
@@ -73,8 +76,48 @@ mod native {
         fn se_sck_height(capture: *const c_void) -> u32;
         fn se_sck_reset(capture: *mut c_void);
         fn se_sck_next_frame(capture: *mut c_void, timeout_ms: u32, out: *mut RawFrame) -> i32;
+        fn se_sck_captures_audio(capture: *const c_void) -> bool;
+        fn se_sck_next_audio(
+            capture: *mut c_void,
+            timeout_ms: u32,
+            out: *mut u8,
+            capacity: u32,
+            out_len: *mut u32,
+            sample_time: *mut u64,
+            discontinuity: *mut bool,
+        ) -> i32;
         fn CFRelease(cf: *const c_void);
     }
+
+    // Called from SCK's delivery/completion queues. The bridge supplies no OS
+    // strings, client data, or sample metadata. Unknown event IDs are ignored.
+    #[no_mangle]
+    extern "C" fn se_sck_audit(event: i32, count: u64) {
+        let (operation, code) = match event {
+            1 => ("desktop_sck_audio", "AUDIO_ENCODER_UNAVAILABLE"),
+            2 => ("desktop_sck_stream", "SCK_STREAM_STOPPED"),
+            3 => ("desktop_sck_stop", "OK"),
+            4 => ("desktop_sck_stop", "SCK_STOP_FAILED"),
+            5 => ("desktop_sck_stop", "SCK_STOP_TIMEOUT"),
+            6 => ("desktop_sck_late_start_cleanup", "OK"),
+            7 => ("desktop_sck_late_start_cleanup", "SCK_START_FAILED"),
+            8 => ("desktop_sck_late_stop_completion", "OK"),
+            9 => ("desktop_sck_late_stop_completion", "SCK_STOP_FAILED"),
+            10 => {
+                log::info!("operation=desktop_sck_audio stable_code=AUDIO_QUEUE_OVERFLOW count={count}");
+                return;
+            }
+            _ => return,
+        };
+        if code == "OK" {
+            log::info!("operation={operation} stable_code={code}");
+        } else {
+            log::warn!("operation={operation} stable_code={code}");
+        }
+    }
+
+    /// Largest Opus payload the bridge may hand back (wire limit).
+    pub const MAX_AUDIO_BYTES: usize = se_transport::MAX_DESKTOP_OPUS_BYTES;
 
     /// A retained BGRA `CVPixelBuffer` delivered by ScreenCaptureKit. Never
     /// copied: the pointer is handed straight to VideoToolbox.
@@ -116,7 +159,22 @@ mod native {
         Reset,
     }
 
-    /// Owns a running SCStream. Dropping it stops the stream synchronously.
+    /// One encoded Opus packet from the stream's audio queue.
+    pub struct AudioPacket {
+        /// Host sample clock of the packet's first frame (pts × sample rate).
+        pub sample_time: u64,
+        /// A gap preceded this packet (queue overflow, format change, restart).
+        pub discontinuity: bool,
+        pub opus: Vec<u8>,
+    }
+
+    pub enum AudioPoll {
+        Packet(AudioPacket),
+        Timeout,
+    }
+
+    /// Owns a running SCStream. Drop immediately closes sample delivery and
+    /// waits only up to the native stop deadline.
     pub struct SckCapture {
         handle: *mut c_void,
     }
@@ -132,13 +190,48 @@ mod native {
             height: u32,
             fps: u32,
         ) -> Result<Self, ScreenError> {
-            let mut error = [0 as c_char; 256];
+            Self::new_with_audio(display_id, width, height, fps, false)
+        }
+
+        /// Opens the stream; with `captures_audio` the stream also delivers
+        /// system audio (macOS 13+) as encoded Opus packets via `next_audio`.
+        pub fn new_with_audio(
+            display_id: u32,
+            width: u32,
+            height: u32,
+            fps: u32,
+            captures_audio: bool,
+        ) -> Result<Self, ScreenError> {
+            Self::new_with_audio_admission(display_id, width, height, fps, captures_audio, &|| true)
+        }
+
+        /// Rechecks an audio grant immediately before native start and again
+        /// before returning the stream. The callback is borrowed synchronously.
+        pub fn new_with_audio_admission(
+            display_id: u32,
+            width: u32,
+            height: u32,
+            fps: u32,
+            captures_audio: bool,
+            admission: &dyn Fn() -> bool,
+        ) -> Result<Self, ScreenError> {
+            extern "C" fn check_admission(context: *const c_void) -> bool {
+                // The native create stack calls synchronously; context points
+                // to the borrowed trait object in this constructor's frame.
+                let admission = unsafe { *context.cast::<&dyn Fn() -> bool>() };
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(admission)).unwrap_or(false)
+            }
+            log::info!("operation=desktop_sck_start stable_code=BEGIN");
+            let mut error = [0 as c_char; 64];
             let handle = unsafe {
                 se_sck_create(
                     display_id,
                     width,
                     height,
                     fps,
+                    captures_audio,
+                    captures_audio.then_some(check_admission),
+                    (&admission as *const &dyn Fn() -> bool).cast(),
                     error.as_mut_ptr(),
                     error.len(),
                 )
@@ -147,9 +240,45 @@ mod native {
                 let detail = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }
                     .to_string_lossy()
                     .into_owned();
+                log::warn!("operation=desktop_sck_start stable_code={detail}");
                 return Err(ScreenError::CaptureFailed(format!("sck: {detail}")));
             }
+            log::info!("operation=desktop_sck_start stable_code=OK");
             Ok(Self { handle })
+        }
+
+        /// True when this stream also captures system audio.
+        pub fn captures_audio(&self) -> bool {
+            unsafe { se_sck_captures_audio(self.handle) }
+        }
+
+        /// Waits up to `timeout` for one encoded Opus packet. Audio content is
+        /// never logged; the caller only sees byte counts.
+        pub fn next_audio(&mut self, timeout: std::time::Duration) -> AudioPoll {
+            let mut buffer = [0u8; MAX_AUDIO_BYTES];
+            let mut length = 0u32;
+            let mut sample_time = 0u64;
+            let mut discontinuity = false;
+            let timeout_ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
+            match unsafe {
+                se_sck_next_audio(
+                    self.handle,
+                    timeout_ms,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                    &mut length,
+                    &mut sample_time,
+                    &mut discontinuity,
+                )
+            } {
+                OK if length > 0 && length as usize <= MAX_AUDIO_BYTES => AudioPoll::Packet(AudioPacket {
+                    sample_time,
+                    discontinuity,
+                    opus: buffer[..length as usize].to_vec(),
+                }),
+                NO_FRAME | OK => AudioPoll::Timeout,
+                _ => AudioPoll::Timeout,
+            }
         }
 
         pub fn display_id(&self) -> u32 {
@@ -222,6 +351,17 @@ mod native {
 
     pub struct SckCapture;
 
+    pub struct AudioPacket {
+        pub sample_time: u64,
+        pub discontinuity: bool,
+        pub opus: Vec<u8>,
+    }
+
+    pub enum AudioPoll {
+        Packet(AudioPacket),
+        Timeout,
+    }
+
     impl SckCapture {
         pub fn new(
             _display_id: u32,
@@ -230,6 +370,31 @@ mod native {
             _fps: u32,
         ) -> Result<Self, ScreenError> {
             Err(ScreenError::Unsupported)
+        }
+        pub fn new_with_audio(
+            _display_id: u32,
+            _width: u32,
+            _height: u32,
+            _fps: u32,
+            _captures_audio: bool,
+        ) -> Result<Self, ScreenError> {
+            Err(ScreenError::Unsupported)
+        }
+        pub fn new_with_audio_admission(
+            _display_id: u32,
+            _width: u32,
+            _height: u32,
+            _fps: u32,
+            _captures_audio: bool,
+            _admission: &dyn Fn() -> bool,
+        ) -> Result<Self, ScreenError> {
+            Err(ScreenError::Unsupported)
+        }
+        pub fn captures_audio(&self) -> bool {
+            false
+        }
+        pub fn next_audio(&mut self, _timeout: Duration) -> AudioPoll {
+            AudioPoll::Timeout
         }
         pub fn display_id(&self) -> u32 {
             0
@@ -244,7 +409,12 @@ mod native {
     }
 }
 
-pub use native::{CapturedBuffer, Poll, SckCapture};
+pub use native::{AudioPacket, AudioPoll, CapturedBuffer, Poll, SckCapture};
+#[cfg(all(target_os = "macos", not(sck_missing)))]
+pub use native::MAX_AUDIO_BYTES;
+/// Largest Opus payload the bridge may hand back (wire limit).
+#[cfg(not(all(target_os = "macos", not(sck_missing))))]
+pub const MAX_AUDIO_BYTES: usize = se_transport::MAX_DESKTOP_OPUS_BYTES;
 
 #[cfg(test)]
 mod tests {

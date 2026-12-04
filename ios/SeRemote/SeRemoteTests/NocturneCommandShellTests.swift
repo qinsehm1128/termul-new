@@ -11,7 +11,7 @@ struct NocturneCommandShellTests {
         {"id":"p","name":"Project","path":"/project"}
         """)
         let entries = CommandPaletteMapping.entries(conversations: [conversation], projects: [project], query: "")
-        // Conversations and projects come first; the four tools always follow.
+        // Conversations and projects come first; tools always follow.
         #expect(entries.count == 2 + ToolDestination.allCases.count)
         #expect(Array(entries.prefix(2)).map(\.id) == ["conversation:c", "project:p"])
         #expect(Array(entries.prefix(2)).map(\.target) == [.conversation("c"), .project("p")])
@@ -47,9 +47,17 @@ struct NocturneCommandShellTests {
         #expect(entries.map(\.target) == ToolDestination.allCases.map { .tool($0) })
         #expect(entries.map(\.id) == ["tool:git", "tool:scheduledTasks", "tool:search", "tool:screenText", "tool:plugins"])
         #expect(entries.allSatisfy { $0.item.kind == .command })
-        // The merged quick-terminal and desktop destinations are gone.
+        // Quick terminals and Remote Control belong to the primary navigation.
         #expect(!entries.map(\.id).contains("tool:quickTerminals"))
         #expect(!entries.map(\.id).contains("tool:desktop"))
+        #expect(!entries.map(\.id).contains("tool:remoteControl"))
+    }
+
+    @Test func textSnapshotIsSearchableByItsTitle() {
+        let title = String(localized: "Text snapshot")
+        let entries = CommandPaletteMapping.entries(conversations: [], projects: [], query: title)
+        #expect(entries.map(\.target) == [.tool(.screenText)])
+        #expect(entries.first?.item.title == title)
     }
 
     @Test func archivedDeletedAndNonmatchingEntriesAreExcluded() throws {

@@ -33,8 +33,83 @@ nonisolated struct DesktopInfo: Decodable, Equatable, Sendable {
     /// Optional stream features the host accepts in `start.features`. Missing
     /// means an older host that rejects unknown `start` keys.
     let streamFeatures: [String]?
+    /// Wire contract version for `desktop_capabilities` (frozen v1 = 1). Missing
+    /// means an old host: no capability handshake and none of the new messages.
+    let desktopCapsVersion: Int?
+    /// Revisioned facts about the host desktop (ready / locked / sleeping ...),
+    /// as of this info response. Optional: old hosts omit it.
+    let hostState: DesktopHostState?
+    /// Where a sleeping host can be woken on the LAN. Optional.
+    let wakeTarget: DesktopWakeTarget?
 
     var supportedCodecs: [String] { codecs ?? ["jpeg"] }
+
+    /// True when the host speaks the frozen capability contract this client
+    /// implements; only then may the client offer or send any caps-gated message.
+    var negotiatesCapabilities: Bool { (desktopCapsVersion ?? 0) >= 1 }
+}
+
+/// `info.hostState` / `host_state` carry `reasonCode` and a snake_case state.
+/// Unknown state strings decode as `unknown` so a newer host
+/// never breaks an older client.
+nonisolated struct DesktopHostState: Decodable, Equatable, Sendable {
+    nonisolated enum Code: String, Decodable, Equatable, Sendable {
+        case ready, locked, sleeping, waking, permissionsMissing = "permissions_missing"
+        case unsupported, unknown
+    }
+    let revision: UInt64
+    let state: Code
+    let reasonCode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case revision, state, reasonCode
+    }
+
+    init(revision: UInt64, state: Code, reasonCode: String? = nil) {
+        self.revision = revision
+        self.state = state
+        self.reasonCode = reasonCode
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try container.decodeIfPresent(UInt64.self, forKey: .revision) ?? 0
+        // A newer host's state name is not an error: it maps to `unknown`.
+        state = (try? container.decode(Code.self, forKey: .state)) ?? .unknown
+        reasonCode = try container.decodeIfPresent(String.self, forKey: .reasonCode)
+    }
+
+    /// The host blocks frames in these states (mirrors `host_state.rs`).
+    var blocksFrames: Bool {
+        switch state {
+        case .locked, .sleeping, .waking: true
+        default: false
+        }
+    }
+}
+
+/// `info.wakeTarget`: the LAN address + UDP port a Wake-on-LAN magic packet
+/// goes to. All optional so a host without a route still decodes.
+nonisolated struct DesktopWakeTarget: Decodable, Equatable, Sendable {
+    let macAddress: String?
+    let lanIPv4: String?
+    let udpPort: Int?
+    let prefixLength: Int?
+
+    init(macAddress: String?, lanIPv4: String?, udpPort: Int?, prefixLength: Int?) {
+        self.macAddress = macAddress
+        self.lanIPv4 = lanIPv4
+        self.udpPort = udpPort
+        self.prefixLength = prefixLength
+    }
+
+    /// A target the phone can actually send to: both a MAC and a LAN address.
+    var isSendable: Bool {
+        guard let macAddress, let lanIPv4, let prefixLength,
+              let port = UInt16(exactly: udpPort ?? 9), port != 0 else { return false }
+        return DesktopWakeOnLAN.macOctets(macAddress) != nil
+            && DesktopWakeOnLAN.hostIPv4(lanIPv4, prefixLength: prefixLength) != nil
+    }
 }
 
 nonisolated enum DesktopProtocolError: Error, Equatable {

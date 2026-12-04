@@ -389,7 +389,7 @@ struct PluginBrowserPolicyTests {
     }
 
     @Test func pluginsIsAFirstClassPrimaryDestination() {
-        #expect(SidebarDestination.primary == [.terminals, .conversations, .plugins, .tools])
+        #expect(SidebarDestination.primary == [.terminals, .conversations, .remoteControl, .plugins, .tools])
         #expect(SidebarDestination.primary.contains(.plugins))
         #expect(SidebarDestination.plugins.title == String(localized: "Plugins"))
         #expect(SidebarDestination.plugins.systemImage == "puzzlepiece.extension.fill")

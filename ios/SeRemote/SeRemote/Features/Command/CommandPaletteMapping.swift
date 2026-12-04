@@ -16,7 +16,7 @@ struct CommandPaletteEntry: Identifiable {
 /// The palette only offers what has a destination of its own: ACP
 /// conversations, projects, and tools. Files belong to the terminal's file
 /// panel, quick terminals to the terminal landing, and the desktop to the
-/// terminal panel and the screen page.
+/// Remote Control tab only.
 enum CommandPaletteMapping {
     static func entries(
         conversations: [HostConversation], projects: [HostProject], query: String

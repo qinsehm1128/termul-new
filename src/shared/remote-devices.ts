@@ -13,7 +13,16 @@ export const REMOTE_DEVICE_SCOPES = [
 
 export type RemoteDeviceScope = (typeof REMOTE_DEVICE_SCOPES)[number]
 
-/** All timestamps are UNIX seconds, not JavaScript milliseconds. */
+/** A host-observed desktop path, not a candidate or publish mode. */
+export interface RemoteDevicePathObservation {
+  kind: 'lan' | 'tailnet' | 'p2p' | 'relay' | 'unknown'
+  rttUs?: number
+  sampleSource?: 'quic' | 'pathProbe' | 'relayProbe'
+  observedAtMs: number
+  active: boolean
+}
+
+/** Device record timestamps are UNIX seconds; pathObservation uses milliseconds. */
 export interface RemoteDevice {
   id: string
   name: string
@@ -25,6 +34,7 @@ export interface RemoteDevice {
   legacy: boolean
   projectId?: string | null
   connectionCount: number
+  pathObservation?: RemoteDevicePathObservation
 }
 
 export interface RemoteDeviceList {

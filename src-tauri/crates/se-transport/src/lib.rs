@@ -39,6 +39,9 @@ pub use datagram::{
     decode_fec_packet, decode_path_ack, decode_path_probe, decode_relay_datagram,
     encode_datagram, encode_fec_stripe, encode_path_ack, encode_path_probe,
     encode_relay_datagram, recover_fec_chunk,
+    decode_desktop_audio, decode_desktop_cursor, encode_desktop_audio, encode_desktop_cursor,
+    DesktopAudioRef, DesktopCursor, DESKTOP_AUDIO_HEADER_LEN, DESKTOP_CURSOR_LEN,
+    MAX_DESKTOP_OPUS_BYTES,
 };
 pub use path::{
     ActivePathKind, PathController, PathEvent, PathState, PathStats, DEFAULT_DIRECT_PROBE_INTERVAL,
@@ -82,6 +85,59 @@ mod tests {
     use tokio::time::timeout;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn desktop_media_wire_goldens() {
+        let audio = [
+            0x16, 0x01, 0x02, 0x03, 0x04, 0x11, 0x22, 0x33, 0x44,
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0xf8, 0xff,
+        ];
+        let cursor = [
+            0x17, 0x01, 0x02, 0x03, 0x04, 0x11, 0x22, 0x33, 0x44,
+            0x12, 0x34, 0xab, 0xcd, 0x01, 0x07,
+        ];
+        let state = DesktopCursor {
+            epoch: 0x0102_0304,
+            seq: 0x1122_3344,
+            u: 0x1234,
+            v: 0xabcd,
+            visible: true,
+            shape: 7,
+        };
+        let opus = DesktopAudioRef {
+            epoch: state.epoch,
+            seq: state.seq,
+            sample_time: 0x0123_4567_89ab_cdef,
+            discontinuity: true,
+            opus: &[0xf8, 0xff],
+        };
+        assert_eq!(decode_desktop_audio(&audio), Some(opus));
+        assert_eq!(
+            encode_desktop_audio(opus.epoch, opus.seq, opus.sample_time, true, opus.opus)
+                .unwrap().as_ref(),
+            audio,
+        );
+        assert_eq!(decode_desktop_cursor(&cursor), Some(state));
+        assert_eq!(encode_desktop_cursor(state).unwrap().as_ref(), cursor);
+        assert!(matches!(decode_datagram(&audio), Err(DatagramError::MediaNotAChunk(0x16))));
+        assert!(matches!(decode_datagram(&cursor), Err(DatagramError::MediaNotAChunk(0x17))));
+
+        assert!(decode_desktop_audio(&audio[..DESKTOP_AUDIO_HEADER_LEN]).is_none());
+        let mut bad_flags = audio;
+        bad_flags[17] = 2;
+        assert!(decode_desktop_audio(&bad_flags).is_none());
+        let largest = [0xf8; MAX_DESKTOP_OPUS_BYTES];
+        let mut largest = encode_desktop_audio(0, 0, 0, false, &largest).unwrap().to_vec();
+        assert!(decode_desktop_audio(&largest).is_some());
+        largest.push(0);
+        assert!(decode_desktop_audio(&largest).is_none());
+
+        assert!(decode_desktop_cursor(&cursor[..14]).is_none());
+        let mut bad_visibility = cursor;
+        bad_visibility[13] = 2;
+        assert!(decode_desktop_cursor(&bad_visibility).is_none());
+        assert!(encode_desktop_cursor(DesktopCursor { shape: 8, ..state }).is_none());
+    }
 
     fn init_tracing() {
         let _ = tracing_subscriber::fmt()

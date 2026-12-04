@@ -37,10 +37,9 @@ enum ToolDestination: String, CaseIterable, Identifiable, Hashable {
 
     /// 工具 lists the prototype's four terminal-scoped tiles followed by the
     /// host-scoped 插件 entry:
-    /// 更改 / 定时任务 / 搜索 / 屏幕 / 插件.
+    /// 更改 / 定时任务 / 搜索 / 文字快照 / 插件.
     ///
-    /// Quick terminals live in 终端 and the desktop is reached from the 屏幕
-    /// page and the terminal panel, so neither is a tool destination any more.
+    /// Quick terminals live in 终端 and only the Remote Control tab opens the desktop.
     /// Plugins is the one entry that does not follow a terminal: it runs the
     /// desktop's plugin host in the remote-access web app.
     static var hubCases: [ToolDestination] { allCases }
@@ -50,7 +49,7 @@ enum ToolDestination: String, CaseIterable, Identifiable, Hashable {
         case .git: String(localized: "Git")
         case .scheduledTasks: String(localized: "Scheduled tasks")
         case .search: String(localized: "Search")
-        case .screenText: String(localized: "Host screen text")
+        case .screenText: String(localized: "Text snapshot")
         case .plugins: String(localized: "Plugins")
         }
     }

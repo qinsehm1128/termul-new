@@ -116,6 +116,46 @@ describe('Plugins web route parity', () => {
   })
 })
 
+describe('Remote access center transport parity', () => {
+  it('keeps settings and device management on the existing Tauri and authorized web routes', () => {
+    const desktop = readFileSync(join(LIB_DIR, 'remote-desktop-api.ts'), 'utf-8')
+    const devices = readFileSync(join(LIB_DIR, 'remote-devices-api.ts'), 'utf-8')
+    const router = readFileSync(join(ROOT_DIR, 'src-tauri/src/web/router.rs'), 'utf-8')
+    const deviceRoutes = readFileSync(join(ROOT_DIR, 'src-tauri/src/web/devices_api.rs'), 'utf-8')
+    expect(desktop).toContain("invoke('get_remote_desktop_settings')")
+    expect(desktop).toContain("invoke('set_remote_desktop_settings'")
+    expect(desktop).toContain("webRequest('/api/remote-desktop/settings', 'GET')")
+    expect(desktop).toContain("webRequest('/api/remote-desktop/settings', 'PUT', settings)")
+    const operatorRoutes = router
+      .split('.merge(classified_routes(')
+      .find((block) => block.includes('"/remote-desktop/settings",'))
+    expect(operatorRoutes).toContain('RemoteRouteClass::LocalOperator')
+    for (const path of ['remote-desktop/settings', 'api/remote-desktop/settings']) {
+      const handler = `"/${path}",\n                get(super::remote_desktop::get_settings).put(super::remote_desktop::set_settings)`
+      expect(operatorRoutes).toContain(handler)
+    }
+    expect(devices).toContain("request('remote_devices_disconnect_all', '/remote/devices/disconnect-all', 'POST')")
+    expect(deviceRoutes).toContain('.route("/remote/devices/disconnect-all", post(disconnect_all))')
+    expect(existsSync(join(LIB_DIR, 'remote-desktop-api.test.ts'))).toBe(true)
+    expect(existsSync(join(LIB_DIR, 'remote-devices-api.test.ts'))).toBe(true)
+  })
+
+  it('shares preferences navigation and one desktop state listener across both roots', () => {
+    for (const filename of ['App.tsx', 'TauriApp.tsx']) {
+      const root = readFileSync(join(ROOT_DIR, 'src/renderer', filename), 'utf-8')
+      expect(root.match(/<RemoteDesktopBanner\s*\/>/g)).toHaveLength(1)
+      expect(root).toContain('createPortableRouter()')
+    }
+    const preferences = readFileSync(join(ROOT_DIR, 'src/renderer/pages/AppPreferences.tsx'), 'utf-8')
+    const model = readFileSync(join(ROOT_DIR, 'src/renderer/stores/remote-access-model.ts'), 'utf-8')
+    const banner = readFileSync(join(ROOT_DIR, 'src/renderer/components/RemoteDesktopBanner.tsx'), 'utf-8')
+    expect(preferences).toContain('<RemoteAccessCenter')
+    expect(model.match(/remoteDesktopApi\s*\.subscribeState\(/g)).toHaveLength(1)
+    expect(banner).toContain('.retainDesktopListener()')
+    expect(banner).not.toContain('.subscribeState(')
+  })
+})
+
 let semanticRepositoryFindingsCache: GuardFinding[] | undefined
 
 function semanticRepositoryFindings(): GuardFinding[] {
