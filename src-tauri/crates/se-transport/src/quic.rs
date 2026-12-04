@@ -49,6 +49,16 @@ pub const RECEIVE_WINDOW: u64 = 32 * 1024 * 1024;
 pub const SEND_WINDOW: u64 = 32 * 1024 * 1024;
 /// Upper bound for MTU discovery (fits common VPN/Tailscale MTUs with margin).
 pub const MTU_DISCOVERY_UPPER_BOUND: u16 = 1452;
+/// Packets a later acknowledgement may overtake before one is declared lost.
+///
+/// quinn's default (3, the RFC 9002 minimum) treats reordering as loss. Some
+/// phone access networks reorder heavily (the relay measured a TCP reordering
+/// degree of 83 to one carrier), which turned into 10-38% spurious "loss",
+/// needless retransmits and congestion back-off. Real loss is still caught by
+/// the time threshold below within about one RTT.
+pub const LOSS_PACKET_THRESHOLD: u32 = 64;
+/// Time-based loss threshold as a factor of RTT (quinn default 9/8).
+pub const LOSS_TIME_THRESHOLD: f32 = 1.5;
 
 /// Errors produced while building QUIC configs or connecting.
 #[derive(Debug, thiserror::Error)]
@@ -109,6 +119,8 @@ pub fn build_transport_config() -> TransportConfig {
         .receive_window(VarInt::from_u64(RECEIVE_WINDOW).expect("fits in VarInt"))
         .send_window(SEND_WINDOW)
         .mtu_discovery_config(Some(mtu))
+        .packet_threshold(LOSS_PACKET_THRESHOLD)
+        .time_threshold(LOSS_TIME_THRESHOLD)
         .congestion_controller_factory(Arc::new(BbrConfig::default()));
     config
 }
@@ -300,6 +312,14 @@ mod tests {
         let s = build_server_config(&id, &[crate::wire::ALPN_SE_WIRE]).unwrap();
         let c = build_pinned_client_config(&id.spki_sha256, &[crate::wire::ALPN_SE_WIRE]).unwrap();
         let _ = (s, c);
+    }
+
+    #[test]
+    fn loss_detection_tolerates_heavy_reordering() {
+        // RFC 9002 floor is 3; reordering-heavy phone networks need far more
+        // headroom, while the time threshold still bounds real-loss latency.
+        assert!(LOSS_PACKET_THRESHOLD >= 32);
+        assert!(LOSS_TIME_THRESHOLD > 9.0 / 8.0 && LOSS_TIME_THRESHOLD <= 2.0);
     }
 
     #[test]
