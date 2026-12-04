@@ -262,22 +262,38 @@ struct SeQuicTransportTests {
         #expect(completed == payload)
     }
 
-    @Test func reassemblerDropsOlderSequenceAndCompletesNewest() {
+    @Test func reassemblerDropsOnlyFramesBehindTheLastEmitted() {
         var reassembler = SeWireDatagramReassembler(maxFrameBytes: 1024)
-        let older = SeWireDatagram(kind: .desktopFrameChunk, sequence: 5, chunkIndex: 0, chunkTotal: 2, payload: Data([1]))
-        #expect(reassembler.ingest(older) == nil)
-        // Older sequence arriving late is dropped immediately.
+        _ = reassembler.ingest(SeWireDatagram(kind: .desktopFrameChunk, sequence: 5, chunkIndex: 0, chunkTotal: 1, payload: Data([1])))
+        #expect(reassembler.lastCompletedSequence == 5)
+        // A chunk of an already-passed frame is stale.
         let stale = SeWireDatagram(kind: .desktopFrameChunk, sequence: 4, chunkIndex: 0, chunkTotal: 2, payload: Data([2]))
         #expect(reassembler.ingest(stale) == .droppedStale(sequence: 4))
+    }
 
-        var newer = SeWireDatagramReassembler(maxFrameBytes: 1024)
-        _ = newer.ingest(SeWireDatagram(kind: .desktopFrameChunk, sequence: 5, chunkIndex: 0, chunkTotal: 2, payload: Data([1])))
-        // A newer sequence retires the stale pending frame.
-        _ = newer.ingest(SeWireDatagram(kind: .desktopFrameChunk, sequence: 6, chunkIndex: 0, chunkTotal: 2, payload: Data([7])))
-        let finish = newer.ingest(
-            SeWireDatagram(kind: .desktopFrameChunk, sequence: 6, chunkIndex: 1, chunkTotal: 2, payload: Data([8]))
-        )
-        #expect(finish == .completed(sequence: 6, payload: Data([7, 8])))
+    /// Reordering networks interleave the tail of frame N with the head of
+    /// frame N+1. Both frames must still complete, in order.
+    @Test func reassemblerCompletesInterleavedFrames() {
+        var reassembler = SeWireDatagramReassembler(maxFrameBytes: 1024)
+        func chunk(_ seq: UInt32, _ index: UInt16, _ byte: UInt8) -> SeWireDatagram {
+            SeWireDatagram(kind: .desktopFrameChunk, sequence: seq, chunkIndex: index, chunkTotal: 2, payload: Data([byte]))
+        }
+        #expect(reassembler.ingest(chunk(6, 0, 1)) == nil)
+        #expect(reassembler.ingest(chunk(7, 0, 3)) == nil)
+        #expect(reassembler.ingest(chunk(6, 1, 2)) == .completed(sequence: 6, payload: Data([1, 2])))
+        #expect(reassembler.ingest(chunk(7, 1, 4)) == .completed(sequence: 7, payload: Data([3, 4])))
+    }
+
+    /// An incomplete frame never blocks a newer one, and is retired once a
+    /// newer frame is emitted.
+    @Test func reassemblerSkipsALostFrameWithoutStalling() {
+        var reassembler = SeWireDatagramReassembler(maxFrameBytes: 1024, maxPendingFrames: 2)
+        _ = reassembler.ingest(SeWireDatagram(kind: .desktopFrameChunk, sequence: 1, chunkIndex: 0, chunkTotal: 2, payload: Data([1])))
+        let next = reassembler.ingest(SeWireDatagram(kind: .desktopFrameChunk, sequence: 2, chunkIndex: 0, chunkTotal: 1, payload: Data([9])))
+        #expect(next == .completed(sequence: 2, payload: Data([9])))
+        #expect(reassembler.pendingChunkCount == 0)
+        let late = SeWireDatagram(kind: .desktopFrameChunk, sequence: 1, chunkIndex: 1, chunkTotal: 2, payload: Data([2]))
+        #expect(reassembler.ingest(late) == .droppedStale(sequence: 1))
     }
 
     @Test func reassemblerRejectsOversizeFrame() {

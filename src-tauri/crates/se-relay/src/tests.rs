@@ -758,3 +758,14 @@ async fn host_learns_each_client_datagram_limit_and_its_removal() {
 
     drop(host_endpoint);
 }
+
+#[test]
+fn client_datagram_limit_never_rises_after_a_lower_value() {
+    let mut floor = None;
+    assert_eq!(super::server::conservative_datagram_limit(&mut floor, 1170), 1170);
+    // An MTU probe raised quinn's limit: keep reporting the proven floor.
+    assert_eq!(super::server::conservative_datagram_limit(&mut floor, 1359), 1170);
+    assert_eq!(super::server::conservative_datagram_limit(&mut floor, 1150), 1150);
+    // Datagrams briefly unavailable (0) keep the last floor.
+    assert_eq!(super::server::conservative_datagram_limit(&mut floor, 0), 1150);
+}

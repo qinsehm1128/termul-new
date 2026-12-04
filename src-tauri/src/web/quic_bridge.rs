@@ -214,6 +214,11 @@ impl DatagramSink {
         true
     }
 
+    /// Whether desktop delta frames should ride unreliable datagrams.
+    fn prefers_video_datagrams(&self) -> bool {
+        video_datagrams_preferred(matches!(self, Self::Relay { .. }), self.max_size())
+    }
+
     /// The QUIC connection this sink writes to (direct client or relay tunnel).
     fn connection(&self) -> &Connection {
         match self {
@@ -269,6 +274,117 @@ impl DatagramSink {
             }
         }
     }
+}
+
+/// Whether delta video frames should use unreliable datagrams on this path.
+///
+/// Relayed links cross the public internet to a phone network: even after
+/// reorder-tolerant loss detection they lose 1-2% of packets. A video frame
+/// spans many datagrams, so one lost chunk breaks decoder ancestry until the
+/// next keyframe; on the relay that left the phone at ~3 fps with blurry
+/// keyframes. Relayed deltas therefore use the reliable desktop stream, where
+/// QUIC retransmits a lost packet within one RTT. Direct paths keep datagrams.
+fn video_datagrams_preferred(relayed: bool, datagram_max: Option<usize>) -> bool {
+    !relayed && datagram_max.is_some()
+}
+
+/// Route for one desktop frame: datagram paths split keyframes onto a uni-stream
+/// and deltas onto datagrams; every other path keeps all frames in order on
+/// the reliable Desktop stream.
+fn desktop_video_route(relayed: bool, datagram_max: Option<usize>, payload: &[u8]) -> DesktopFrameRoute {
+    if video_datagrams_preferred(relayed, datagram_max) {
+        desktop_frame_route(payload, true)
+    } else {
+        DesktopFrameRoute::Reliable
+    }
+}
+
+/// Phone-reported queueing delay above which delta frames are skipped.
+const VIDEO_BACKLOG_ENTER: Duration = Duration::from_millis(600);
+/// Delay at or below which delta frames flow again.
+const VIDEO_BACKLOG_EXIT: Duration = Duration::from_millis(300);
+/// Send timestamps remembered for matching `ackedSeq` reports.
+const VIDEO_SEND_HISTORY: usize = 512;
+
+/// Bounds latency of video on the reliable Desktop stream.
+///
+/// A reliable stream never drops: when the link is slower than the encoder,
+/// frames pile up in QUIC's send buffer and the picture falls seconds behind.
+/// Each phone `stats` report names the newest frame it decoded (`ackedSeq`);
+/// the time since that frame was sent is the end-to-end delay. Above
+/// [`VIDEO_BACKLOG_ENTER`] delta frames are skipped (keyframes always pass, so
+/// the phone can resync) until a report shows the queue drained. The skipped
+/// frames surface as loss in the phone's next report, so ABR steps down.
+#[derive(Default)]
+struct VideoBacklog {
+    sent: std::collections::VecDeque<(u64, std::time::Instant)>,
+    congested: bool,
+    skipped: u64,
+}
+
+impl VideoBacklog {
+    fn note_sent(&mut self, seq: u64, at: std::time::Instant) {
+        if self.sent.back().is_some_and(|(last, _)| seq < *last) {
+            // A new capture stream restarted sequence numbers.
+            self.sent.clear();
+            self.congested = false;
+        }
+        if self.sent.len() >= VIDEO_SEND_HISTORY {
+            self.sent.pop_front();
+        }
+        self.sent.push_back((seq, at));
+    }
+
+    /// Apply one phone report; returns the measured delay when known.
+    fn note_acked(&mut self, acked_seq: u64, now: std::time::Instant) -> Option<Duration> {
+        let sent_at = self
+            .sent
+            .iter()
+            .find(|(seq, _)| *seq == acked_seq)
+            .map(|(_, at)| *at)?;
+        self.sent.retain(|(seq, _)| *seq >= acked_seq);
+        let delay = now.saturating_duration_since(sent_at);
+        if delay > VIDEO_BACKLOG_ENTER {
+            self.congested = true;
+        } else if delay <= VIDEO_BACKLOG_EXIT {
+            self.congested = false;
+        }
+        Some(delay)
+    }
+
+    fn should_skip_delta(&self) -> bool {
+        self.congested
+    }
+}
+
+/// `(seq, is_keyframe)` from a desktop frame's JSON header.
+fn desktop_frame_header(bytes: &[u8]) -> Option<(u64, bool)> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let header_len = u32::from_be_bytes(bytes[..4].try_into().ok()?) as usize;
+    if header_len == 0 || header_len > 256 * 1024 {
+        return None;
+    }
+    let end = 4usize.checked_add(header_len).filter(|end| *end <= bytes.len())?;
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        seq: u64,
+    }
+    let probe: Probe = serde_json::from_slice(&bytes[4..end]).ok()?;
+    Some((probe.seq, is_desktop_keyframe_packet(bytes).is_some()))
+}
+
+/// `ackedSeq` of a phone `{"type":"stats",...}` report.
+fn desktop_stats_acked_seq(text: &str) -> Option<u64> {
+    if !text.contains("\"stats\"") {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    if value.get("type")?.as_str()? != "stats" {
+        return None;
+    }
+    value.get("ackedSeq")?.as_u64()
 }
 
 /// How a binary desktop frame leaves the host toward one client.
@@ -1038,6 +1154,14 @@ async fn pump_ws_quic(
     // Only the newest IDR may be in flight: a newer keyframe aborts the older
     // uni-stream task so a slow frame can never delay its replacement.
     let mut keyframe_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut backlog = VideoBacklog::default();
+    if is_desktop {
+        info!(
+            target: "se_manager::web::quic_bridge",
+            delta_route = if ctx.datagram_sink.prefers_video_datagrams() { "datagram" } else { "reliable" },
+            "desktop video route selected"
+        );
+    }
     loop {
         tokio::select! {
             frame = read_frame_for(&mut recv, kind) => {
@@ -1048,6 +1172,21 @@ async fn pump_ws_quic(
                 match frame.frame_type {
                     FrameType::Text => {
                         let text = String::from_utf8_lossy(&frame.payload).into_owned();
+                        if is_desktop {
+                            if let Some(acked) = desktop_stats_acked_seq(&text) {
+                                let was = backlog.should_skip_delta();
+                                let delay = backlog.note_acked(acked, std::time::Instant::now());
+                                if was != backlog.should_skip_delta() {
+                                    info!(
+                                        target: "se_manager::web::quic_bridge",
+                                        congested = backlog.should_skip_delta(),
+                                        delay_ms = delay.map_or(0, |d| d.as_millis() as u64),
+                                        skipped = backlog.skipped,
+                                        "desktop video backlog state changed"
+                                    );
+                                }
+                            }
+                        }
                         if ws_stream.send(Message::Text(text.into())).await.is_err() {
                             break;
                         }
@@ -1086,8 +1225,13 @@ async fn pump_ws_quic(
                         // negotiated them, else the reliable Desktop stream.
                         // ACP/Terminal binary frames always stay on the
                         // reliable channel.
-                        let route = if is_desktop {
-                            desktop_frame_route(&binary, ctx.datagram_sink.max_size().is_some())
+                        // Without video datagrams every frame, keyframes
+                        // included, stays on the one in-order Desktop stream:
+                        // a keyframe on its own lower-priority uni-stream was
+                        // overtaken by the next delta, and the phone's decoder
+                        // read that as a gap and asked for yet another key.
+                        let route = if is_desktop && ctx.datagram_sink.prefers_video_datagrams() {
+                            desktop_frame_route(&binary, true)
                         } else {
                             DesktopFrameRoute::Reliable
                         };
@@ -1136,6 +1280,15 @@ async fn pump_ws_quic(
                                 }
                             }
                             DesktopFrameRoute::Reliable => {
+                                if is_desktop {
+                                    if let Some((seq, key)) = desktop_frame_header(&binary) {
+                                        if !key && backlog.should_skip_delta() {
+                                            backlog.skipped = backlog.skipped.wrapping_add(1);
+                                            continue;
+                                        }
+                                        backlog.note_sent(seq, std::time::Instant::now());
+                                    }
+                                }
                                 if write_frame(&mut send, &Frame::binary(binary.to_vec())).await.is_err() {
                                     break;
                                 }
@@ -2628,6 +2781,59 @@ mod tests {
             .sum();
         assert!(needed > payload.len());
         assert!(!frame_fits_send_buffer(needed, payload.len()));
+    }
+
+    #[test]
+    fn video_backlog_skips_deltas_until_the_queue_drains() {
+        let t0 = std::time::Instant::now();
+        let mut backlog = VideoBacklog::default();
+        for seq in 0..10u64 {
+            backlog.note_sent(seq, t0 + Duration::from_millis(seq * 33));
+        }
+        // Frame 2 decoded 100 ms after it was sent: healthy.
+        let delay = backlog.note_acked(2, t0 + Duration::from_millis(166)).unwrap();
+        assert_eq!(delay, Duration::from_millis(100));
+        assert!(!backlog.should_skip_delta());
+        // Frame 3 only decoded 900 ms after send: queue built up.
+        backlog.note_acked(3, t0 + Duration::from_millis(999));
+        assert!(backlog.should_skip_delta());
+        // Between thresholds: hold the state (no flapping).
+        backlog.note_acked(4, t0 + Duration::from_millis(132 + 450));
+        assert!(backlog.should_skip_delta());
+        // Drained.
+        backlog.note_acked(9, t0 + Duration::from_millis(297 + 200));
+        assert!(!backlog.should_skip_delta());
+        // Unknown seq changes nothing; a seq restart clears history.
+        assert!(backlog.note_acked(1234, t0).is_none());
+        backlog.note_sent(0, t0);
+        assert_eq!(backlog.sent.len(), 1);
+    }
+
+    #[test]
+    fn desktop_frame_header_and_stats_parse() {
+        fn packet(header: &str) -> Vec<u8> {
+            let mut out = (header.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(b"media");
+            out
+        }
+        assert_eq!(desktop_frame_header(&packet(r#"{"type":"hevc","seq":7,"key":false}"#)), Some((7, false)));
+        assert_eq!(desktop_frame_header(&packet(r#"{"type":"hevc","seq":8,"key":true}"#)), Some((8, true)));
+        assert_eq!(desktop_frame_header(b"xx"), None);
+        assert_eq!(desktop_stats_acked_seq(r#"{"type":"stats","ackedSeq":42,"lostFrames":0}"#), Some(42));
+        assert_eq!(desktop_stats_acked_seq(r#"{"type":"keyframe"}"#), None);
+    }
+
+    #[test]
+    fn relayed_video_uses_the_reliable_stream() {
+        assert!(!video_datagrams_preferred(true, Some(1150)));
+        assert!(video_datagrams_preferred(false, Some(1400)));
+        assert!(!video_datagrams_preferred(false, None));
+        assert_eq!(desktop_frame_route(b"delta", false), DesktopFrameRoute::Reliable);
+        assert_eq!(
+            desktop_video_route(true, Some(1150), b"delta"),
+            DesktopFrameRoute::Reliable
+        );
     }
 
     #[test]

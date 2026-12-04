@@ -736,9 +736,13 @@ nonisolated struct SeWireDatagram: Equatable, Sendable {
 
 /// Reassembles `desktopFrameChunk` datagrams into whole frames.
 ///
-/// Chunks are unreliable: a newer `seq` arriving means the older frame is
-/// stale and is dropped at once, never blocking the consumer. Memory stays
-/// bounded by `maxPendingFrames` and `maxFrameBytes`.
+/// Chunks are unreliable and may arrive reordered across frames: some phone
+/// networks interleave the tail of frame N with the head of frame N+1. Up to
+/// `maxPendingFrames` frames are therefore assembled side by side, and a frame
+/// is emitted the moment it completes. Only a frame at or behind the last one
+/// emitted is stale. Nothing is ever held after completion, so a lost chunk
+/// can never stall the stream. Memory stays bounded by `maxPendingFrames` and
+/// `maxFrameBytes`.
 nonisolated struct SeWireDatagramReassembler {
     nonisolated enum Event: Equatable, Sendable {
         case completed(sequence: UInt32, payload: Data)
@@ -746,141 +750,141 @@ nonisolated struct SeWireDatagramReassembler {
         case oversize(sequence: UInt32)
     }
 
-    /// Cap on one reassembled frame: the desktop frame budget.
-    let maxFrameBytes: Int
-    private(set) var pendingSequence: UInt32?
-    private(set) var pendingTotal: UInt16 = 0
-    private var chunks: [UInt16: Data] = [:]
-    private var pendingBytes = 0
-    private(set) var droppedStaleCount = 0
-    private(set) var completedCount = 0
-    /// Waiting `0x15` parity packets for the pending frame, keyed by stripe start.
-    private var fecPackets: [UInt16: SeWireFecPacket] = [:]
-
-    init(maxFrameBytes: Int = SeWire.maxDesktopFrameSize) {
-        self.maxFrameBytes = maxFrameBytes
+    private struct Partial {
+        var total: UInt16
+        var chunks: [UInt16: Data] = [:]
+        var bytes = 0
+        /// Waiting `0x15` parity packets, keyed by stripe start.
+        var fec: [UInt16: SeWireFecPacket] = [:]
     }
 
-    var pendingChunkCount: Int { chunks.count }
+    /// Cap on one reassembled frame: the desktop frame budget.
+    let maxFrameBytes: Int
+    /// Frames assembled concurrently before the oldest incomplete one is given up.
+    let maxPendingFrames: Int
+    private var partials: [UInt32: Partial] = [:]
+    /// Newest frame already emitted; anything not newer is stale.
+    private(set) var lastCompletedSequence: UInt32?
+    private(set) var droppedStaleCount = 0
+    private(set) var completedCount = 0
+
+    init(maxFrameBytes: Int = SeWire.maxDesktopFrameSize, maxPendingFrames: Int = 8) {
+        self.maxFrameBytes = maxFrameBytes
+        self.maxPendingFrames = max(1, maxPendingFrames)
+    }
+
+    /// Newest frame currently being assembled.
+    var pendingSequence: UInt32? {
+        partials.keys.max { Self.isNewer($1, than: $0) }
+    }
+
+    var pendingChunkCount: Int { partials.values.reduce(0) { $0 + $1.chunks.count } }
 
     /// Feed one datagram. Returns the completion event when a frame finished.
     mutating func ingest(_ datagram: SeWireDatagram) -> Event? {
         guard datagram.kind == .desktopFrameChunk, datagram.chunkTotal > 0,
               datagram.chunkIndex < datagram.chunkTotal else { return nil }
-        // A newer sequence retires whatever was pending: stale frames are
-        // dropped immediately so a lost chunk never stalls the stream.
-        if let pending = pendingSequence, datagram.sequence != pending {
-            if !Self.isNewer(datagram.sequence, than: pending) {
-                droppedStaleCount += 1
-                return .droppedStale(sequence: datagram.sequence)
-            }
-            dropPending()
+        let sequence = datagram.sequence
+        if isStale(sequence) {
+            droppedStaleCount += 1
+            return .droppedStale(sequence: sequence)
         }
-        if pendingSequence == nil {
-            pendingSequence = datagram.sequence
-            pendingTotal = datagram.chunkTotal
-            pendingBytes = 0
-            chunks.removeAll(keepingCapacity: true)
-            fecPackets.removeAll(keepingCapacity: true)
-        }
-        guard datagram.sequence == pendingSequence else { return nil }
-        if chunks[datagram.chunkIndex] == nil {
-            pendingBytes += datagram.payload.count
-            if pendingBytes > maxFrameBytes {
-                dropPending()
-                return .oversize(sequence: datagram.sequence)
+        guard var partial = partial(for: sequence, total: datagram.chunkTotal) else { return nil }
+        if partial.chunks[datagram.chunkIndex] == nil {
+            partial.bytes += datagram.payload.count
+            if partial.bytes > maxFrameBytes {
+                partials.removeValue(forKey: sequence)
+                return .oversize(sequence: sequence)
             }
         }
-        chunks[datagram.chunkIndex] = datagram.payload
+        partial.chunks[datagram.chunkIndex] = datagram.payload
+        partials[sequence] = partial
         // A waiting parity packet may now have exactly one chunk missing.
-        return recoverPending()
+        return recover(sequence)
     }
 
-    /// Feed one `0x15` FEC parity packet.
-    ///
-    /// Parity may arrive before any data chunk: the packet then arms the
-    /// pending sequence from its header so later chunks of that frame join it.
-    /// Returns the completion event when the parity packet supplies the last
-    /// missing chunk of the pending frame.
+    /// Feed one `0x15` FEC parity packet. Parity may arrive before any data
+    /// chunk of its frame: it then opens that frame from its own header.
     mutating func ingestFec(_ packet: SeWireFecPacket) -> Event? {
-        if let pending = pendingSequence, packet.sequence != pending {
-            if !Self.isNewer(packet.sequence, than: pending) {
-                droppedStaleCount += 1
-                return .droppedStale(sequence: packet.sequence)
-            }
-            dropPending()
+        let sequence = packet.sequence
+        if isStale(sequence) {
+            droppedStaleCount += 1
+            return .droppedStale(sequence: sequence)
         }
-        if pendingSequence == nil {
-            pendingSequence = packet.sequence
-            pendingTotal = packet.chunkTotal
-            pendingBytes = 0
-            chunks.removeAll(keepingCapacity: true)
-            fecPackets.removeAll(keepingCapacity: true)
-        }
-        guard packet.sequence == pendingSequence,
-              Int(packet.groupStart) + Int(packet.groupCount) <= Int(pendingTotal) else { return nil }
+        guard Int(packet.groupStart) + Int(packet.groupCount) <= Int(packet.chunkTotal),
+              var partial = partial(for: sequence, total: packet.chunkTotal) else { return nil }
         // Duplicate parity is idempotent: keep the first copy.
-        if fecPackets[packet.groupStart] == nil {
-            fecPackets[packet.groupStart] = packet
+        if partial.fec[packet.groupStart] == nil {
+            partial.fec[packet.groupStart] = packet
         }
-        return recoverPending()
+        partials[sequence] = partial
+        return recover(sequence)
+    }
+
+    mutating func reset() {
+        partials.removeAll(keepingCapacity: true)
+        lastCompletedSequence = nil
+    }
+
+    private func isStale(_ sequence: UInt32) -> Bool {
+        guard let last = lastCompletedSequence else { return false }
+        return !Self.isNewer(sequence, than: last)
+    }
+
+    /// The frame being assembled for `sequence`, opening it (and evicting the
+    /// oldest incomplete frame past the cap) when needed. `nil` when a chunk
+    /// disagrees with the frame's chunk count.
+    private mutating func partial(for sequence: UInt32, total: UInt16) -> Partial? {
+        if let existing = partials[sequence] {
+            return existing.total == total ? existing : nil
+        }
+        while partials.count >= maxPendingFrames,
+              let oldest = partials.keys.min(by: { Self.isNewer($1, than: $0) }) {
+            partials.removeValue(forKey: oldest)
+        }
+        return Partial(total: total)
     }
 
     /// Reconstruct missing chunks from any stripe that has exactly one hole
-    /// plus its parity packet, then assemble the frame when it is complete.
-    private mutating func recoverPending() -> Event? {
-        guard pendingSequence != nil else { return nil }
-        // Iterate a copy: recovering mutates `chunks`, `pendingBytes`, or drops
-        // the whole pending frame (which clears `fecPackets`).
-        let stripes = fecPackets
-        for (groupStart, packet) in stripes {
+    /// plus its parity packet, then emit the frame when it is complete.
+    private mutating func recover(_ sequence: UInt32) -> Event? {
+        guard var partial = partials[sequence] else { return nil }
+        for (groupStart, packet) in partial.fec {
             let start = Int(groupStart)
             let count = Int(packet.groupCount)
-            guard start + count <= Int(pendingTotal) else { continue }
-            // `chunks` is keyed by `UInt16`, so build the stripe view with the
-            // same index type instead of counting in `Int`.
+            guard start + count <= Int(partial.total) else { continue }
             var missing: [UInt16] = []
             var present: [Data] = []
             for offset in 0 ..< count {
                 guard let index = UInt16(exactly: start + offset) else { break }
-                if let chunk = chunks[index] {
+                if let chunk = partial.chunks[index] {
                     present.append(chunk)
                 } else {
                     missing.append(index)
                 }
             }
             // No hole needs nothing; two or more can never be rebuilt by one XOR stripe.
-            guard missing.count == 1 else { continue }
-            let hole = missing[0]
-            guard let payload = SeWireFecPacket.recoverChunk(parity: packet.xor, present: present) else { continue }
-            chunks[hole] = payload
-            pendingBytes += payload.count
-            if pendingBytes > maxFrameBytes {
-                dropPending()
-                return .oversize(sequence: packet.sequence)
+            guard missing.count == 1,
+                  let payload = SeWireFecPacket.recoverChunk(parity: packet.xor, present: present) else { continue }
+            partial.chunks[missing[0]] = payload
+            partial.bytes += payload.count
+            if partial.bytes > maxFrameBytes {
+                partials.removeValue(forKey: sequence)
+                return .oversize(sequence: sequence)
             }
         }
-        guard let sequence = pendingSequence, chunks.count == Int(pendingTotal) else { return nil }
-        var assembled = Data(capacity: pendingBytes)
-        for index in 0 ..< pendingTotal {
-            guard let chunk = chunks[index] else { return nil }
+        partials[sequence] = partial
+        guard partial.chunks.count == Int(partial.total) else { return nil }
+        var assembled = Data(capacity: partial.bytes)
+        for index in 0 ..< partial.total {
+            guard let chunk = partial.chunks[index] else { return nil }
             assembled.append(chunk)
         }
         completedCount += 1
-        dropPending()
+        lastCompletedSequence = sequence
+        // This frame and everything older can no longer be emitted.
+        partials = partials.filter { Self.isNewer($0.key, than: sequence) }
         return .completed(sequence: sequence, payload: assembled)
-    }
-
-    mutating func reset() {
-        dropPending()
-    }
-
-    private mutating func dropPending() {
-        pendingSequence = nil
-        pendingTotal = 0
-        pendingBytes = 0
-        chunks.removeAll(keepingCapacity: true)
-        fecPackets.removeAll(keepingCapacity: true)
     }
 
     /// QUIC sequence numbers wrap; compare with the standard serial-number

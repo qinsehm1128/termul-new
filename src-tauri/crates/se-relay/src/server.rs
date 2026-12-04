@@ -786,9 +786,10 @@ const CLIENT_DATAGRAM_LIMIT_POLL: Duration = Duration::from_millis(500);
 async fn client_datagram_limit_loop(state: Arc<RelayState>, conn: Connection, client_id: u64) {
     let mut last: Option<(u64, u32)> = None;
     let mut link = ClientLinkStats::default();
+    let mut floor: Option<u32> = None;
     loop {
         link.note(&conn, client_id);
-        let size = current_client_datagram_limit(&conn);
+        let size = conservative_datagram_limit(&mut floor, current_client_datagram_limit(&conn));
         if let Some(host) = state.current_host().await {
             let changed = last != Some((host.generation, size));
             if changed && push_client_datagram_limit(&host, client_id, size) {
@@ -862,6 +863,19 @@ impl ClientLinkStats {
             congestion_events: stats.path.congestion_events,
         }
     }
+}
+
+/// quinn's `max_datagram_size` rises after an MTU probe and falls back when a
+/// probe is black-holed. Chunks sized for the higher value are then rejected
+/// as `TooLarge` mid-frame, so the host is only ever told the lowest limit
+/// this client has shown.
+pub(crate) fn conservative_datagram_limit(floor: &mut Option<u32>, size: u32) -> u32 {
+    if size == 0 {
+        return floor.unwrap_or(0);
+    }
+    let lowest = floor.map_or(size, |current| current.min(size));
+    *floor = Some(lowest);
+    lowest
 }
 
 fn current_client_datagram_limit(conn: &Connection) -> u32 {
