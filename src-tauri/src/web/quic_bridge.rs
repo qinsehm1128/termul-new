@@ -114,9 +114,8 @@ fn desktop_frame_datagrams(seq: u32, payload: &[u8], max: usize, fec_enabled: bo
 
 /// Decide whether a desktop delta frame should carry FEC parity.
 ///
-/// Direct paths are pure loss-triggered (the hysteresis policy alone decides);
-/// the relay path keeps baseline FEC on so a lossy relay hop is protected even
-/// before the loss measurement has settled.
+/// Every path is loss-triggered by the hysteresis policy; `fec_baseline_enabled`
+/// remains as an opt-in for a path known to be lossy before measurement.
 fn fec_for_frame(stats: &PathStats, loss_permille: u32, policy: &mut FecPolicy) -> bool {
     policy.update(loss_permille) || stats.fec_baseline_enabled
 }
@@ -2515,7 +2514,7 @@ mod tests {
     fn path_stats_link_to_fec_and_datagram_budget() {
         let relay = PathStats::relay();
         assert_eq!(relay.active_kind, None);
-        assert!(relay.fec_baseline_enabled, "relay keeps baseline FEC");
+        assert!(!relay.fec_baseline_enabled, "relay FEC is loss-triggered only");
 
         let p2p = PathStats::for_path("p2p", 1200);
         assert_eq!(p2p.active_kind, Some(se_transport::ActivePathKind::P2p));
@@ -2525,10 +2524,17 @@ mod tests {
             "direct P2P budget must exceed the relay budget"
         );
 
+        // A clean relay hop must not pay +25% parity bandwidth (it inflated
+        // queueing RTT); measured loss still turns FEC on.
         let mut clean_relay = FecPolicy::new();
         assert!(
-            fec_for_frame(&relay, 0, &mut clean_relay),
-            "relay must keep FEC on even at 0 permille loss"
+            !fec_for_frame(&relay, 0, &mut clean_relay),
+            "clean relay stays FEC-free"
+        );
+        let mut lossy_relay = FecPolicy::new();
+        assert!(
+            fec_for_frame(&relay, 50, &mut lossy_relay),
+            "loss enables FEC on the relay"
         );
         let mut clean_direct = FecPolicy::new();
         assert!(

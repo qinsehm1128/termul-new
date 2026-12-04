@@ -138,13 +138,18 @@ pub struct PathStats {
 }
 
 impl PathStats {
-    /// Conservative relay stats: smaller MTU and baseline FEC enabled.
+    /// Conservative relay stats: smaller MTU, loss-triggered FEC only.
+    ///
+    /// Baseline FEC used to stay on for the relay, adding one parity datagram
+    /// per 4 chunks (+25% bandwidth) even on a clean hop. On a bandwidth-bound
+    /// relay that extra load deepened the send queue and inflated RTT; the
+    /// `FecPolicy` hysteresis (on above 1.0% loss) still protects a lossy hop.
     pub const fn relay() -> Self {
         Self {
             active_kind: None,
             rtt_us: 0,
             recommended_mtu: RELAY_RECOMMENDED_MTU,
-            fec_baseline_enabled: true,
+            fec_baseline_enabled: false,
         }
     }
 
@@ -173,8 +178,7 @@ impl PathStats {
             None => Self {
                 active_kind: None,
                 rtt_us,
-                recommended_mtu: RELAY_RECOMMENDED_MTU,
-                fec_baseline_enabled: true,
+                ..Self::relay()
             },
         }
     }
@@ -305,12 +309,7 @@ impl PathController {
                     fec_baseline_enabled,
                 }
             }
-            None => PathStats {
-                active_kind: None,
-                rtt_us: 0,
-                recommended_mtu: RELAY_RECOMMENDED_MTU,
-                fec_baseline_enabled: true,
-            },
+            None => PathStats::relay(),
         }
     }
 
@@ -684,7 +683,7 @@ mod tests {
         assert!(ctrl.p2p_skipped_for_symmetric_nat());
         assert!(ctrl.begin(Duration::from_secs(0)).is_empty());
         assert_eq!(ctrl.state(), PathState::RelayOnly);
-        assert!(ctrl.stats().fec_baseline_enabled);
+        assert!(!ctrl.stats().fec_baseline_enabled, "relay FEC is loss-triggered only");
 
         // Symmetric on the LOCAL side skips P2P just the same, but LAN stays.
         let mut ctrl = PathController::new(
@@ -775,7 +774,7 @@ mod tests {
         .stats();
         assert_eq!(relay_only.active_kind, None);
         assert_eq!(relay_only.recommended_mtu, RELAY_RECOMMENDED_MTU);
-        assert!(relay_only.fec_baseline_enabled);
+        assert!(!relay_only.fec_baseline_enabled, "relay FEC is loss-triggered only");
 
         let mut direct = PathController::new(
             NatKind::Cone,
