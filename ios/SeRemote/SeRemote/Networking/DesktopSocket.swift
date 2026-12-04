@@ -530,6 +530,8 @@ final class DesktopSocket {
         guard generation == epoch else { throw CancellationError() }
         quicStream = stream
         isOnQuic = true
+        // New host desktop stream => sequence numbers restart at 0.
+        transport.resetDesktopFrameSequencing()
         subscribeDatagrams(transport)
         let id = UUID().uuidString
         let auth: [String: Any] = [

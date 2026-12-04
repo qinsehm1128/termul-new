@@ -32,6 +32,62 @@ struct SeQuicTransportTests {
         #expect(pin as? SeQuicTransport.TransportError == .pinRejected)
     }
 
+    // MARK: - Desktop stream restart
+
+    private nonisolated final class FrameSink: @unchecked Sendable {
+        private let lock = NSLock()
+        private var frames: [Data] = []
+        func append(_ data: Data) { lock.withLock { frames.append(data) } }
+        var count: Int { lock.withLock { frames.count } }
+    }
+
+    private func desktopTransport() -> SeQuicTransport {
+        let origin = URL(string: "https://host.example:8443")!
+        return SeQuicTransport(
+            descriptor: SeWireTransportDescriptor(quicPort: 8443, spkiSha256: String(repeating: "ab", count: 32)),
+            origin: origin,
+            credentials: HostCredentials(accessURL: origin, bearer: "fixture")
+        )
+    }
+
+    /// The host restarts keyframe sequence numbers at 0 for every desktop
+    /// stream. Reopening the desktop on the same QUIC transport must accept
+    /// the new stream's first IDR instead of discarding it as stale (which
+    /// left the phone on "connecting" until seq caught up).
+    @Test func reopenedDesktopStreamAcceptsKeyframeSequenceRestart() {
+        let transport = desktopTransport()
+        let sink = FrameSink()
+        transport.observeDatagramFrames { sink.append($0) }
+
+        transport.deliverKeyframe(sequence: 876, payload: Data([1]))
+        #expect(sink.count == 1)
+        // Without a reset, the restarted stream's IDR looks stale.
+        transport.deliverKeyframe(sequence: 0, payload: Data([2]))
+        #expect(sink.count == 1)
+
+        transport.resetDesktopFrameSequencing()
+        transport.deliverKeyframe(sequence: 0, payload: Data([3]))
+        #expect(sink.count == 2)
+    }
+
+    @Test func reopenedDesktopStreamDropsPendingDatagramFrame() {
+        let transport = desktopTransport()
+        let sink = FrameSink()
+        transport.observeDatagramFrames { sink.append($0) }
+        // Previous stream left a half-received frame pending at seq 900.
+        transport.ingestDatagram(SeWireDatagram.chunk(
+            kind: .desktopFrameChunk, sequence: 900, payload: Data([9, 9, 9, 9]), payloadBudget: 2
+        )[0])
+
+        transport.resetDesktopFrameSequencing()
+        for packet in SeWireDatagram.chunk(
+            kind: .desktopFrameChunk, sequence: 0, payload: Data([1, 2, 3, 4]), payloadBudget: 2
+        ) {
+            transport.ingestDatagram(packet)
+        }
+        #expect(sink.count == 1)
+    }
+
     // MARK: - Channel headers
 
     @Test func channelHeaderRoundTripsEveryKind() throws {

@@ -201,6 +201,21 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         return token
     }
 
+    /// The host restarts desktop sequence numbers at 0 for every new desktop
+    /// stream (new capture loop, new datagram pump), while this transport
+    /// outlives many desktop channels. Without a reset the previous stream's
+    /// high-water marks make every new keyframe and datagram chunk look stale,
+    /// so the phone sits on "connecting" until the new counters catch up.
+    func resetDesktopFrameSequencing() {
+        let previous: UInt32? = lock.withLock {
+            let latest = latestKeyframeSequence
+            latestKeyframeSequence = nil
+            reassembler.reset()
+            return latest
+        }
+        HostLog.session.info("se-wire desktop sequencing reset (previous keyframe seq \(previous.map(String.init) ?? "none", privacy: .public))")
+    }
+
     @discardableResult
     func observePathChanges(_ handler: @escaping @Sendable (PathEvent) -> Void) -> UUID {
         let token = UUID()
@@ -620,7 +635,8 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     }
 
     /// Deliver a completed IDR unless a newer one already completed.
-    private func deliverKeyframe(sequence: UInt32, payload: Data) {
+    /// Internal (not private) so tests can pin the stale-sequence gate.
+    func deliverKeyframe(sequence: UInt32, payload: Data) {
         let handlers: [@Sendable (Data) -> Void] = lock.withLock {
             if let latest = latestKeyframeSequence,
                !SeWireDatagramReassembler.isNewer(sequence, than: latest) {
