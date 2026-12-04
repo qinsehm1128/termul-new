@@ -785,7 +785,9 @@ const CLIENT_DATAGRAM_LIMIT_POLL: Duration = Duration::from_millis(500);
 /// registration changes, so the host sizes relayed desktop chunks to fit.
 async fn client_datagram_limit_loop(state: Arc<RelayState>, conn: Connection, client_id: u64) {
     let mut last: Option<(u64, u32)> = None;
+    let mut link = ClientLinkStats::default();
     loop {
+        link.note(&conn, client_id);
         let size = current_client_datagram_limit(&conn);
         if let Some(host) = state.current_host().await {
             let changed = last != Some((host.generation, size));
@@ -799,6 +801,65 @@ async fn client_datagram_limit_loop(state: Arc<RelayState>, conn: Connection, cl
         tokio::select! {
             _ = conn.closed() => return,
             _ = tokio::time::sleep(CLIENT_DATAGRAM_LIMIT_POLL) => {}
+        }
+    }
+}
+
+/// How often the relay logs the relay→client QUIC path quality.
+const CLIENT_LINK_STATS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Per-interval relay→client path quality (loss, RTT, congestion window), so a
+/// lossy or narrow phone leg is visible in the journal instead of guessed.
+#[derive(Default)]
+struct ClientLinkStats {
+    since: Option<std::time::Instant>,
+    sent_packets: u64,
+    lost_packets: u64,
+    sent_bytes: u64,
+    congestion_events: u64,
+}
+
+impl ClientLinkStats {
+    fn note(&mut self, conn: &Connection, client_id: u64) {
+        let now = std::time::Instant::now();
+        let stats = conn.stats();
+        let Some(since) = self.since else {
+            *self = Self::snapshot(now, &stats);
+            return;
+        };
+        let elapsed = now.duration_since(since);
+        if elapsed < CLIENT_LINK_STATS_INTERVAL {
+            return;
+        }
+        let sent = stats.path.sent_packets.saturating_sub(self.sent_packets);
+        let lost = stats.path.lost_packets.saturating_sub(self.lost_packets);
+        let bytes = stats.udp_tx.bytes.saturating_sub(self.sent_bytes);
+        let congestion = stats.path.congestion_events.saturating_sub(self.congestion_events);
+        if sent > 0 {
+            let loss_permille = lost.saturating_mul(1000) / sent.max(1);
+            let kbps = bytes.saturating_mul(8) / elapsed.as_millis().max(1) as u64;
+            info!(
+                client_id,
+                sent_packets = sent,
+                lost_packets = lost,
+                loss_permille,
+                tx_kbps = kbps,
+                congestion_events = congestion,
+                rtt_ms = stats.path.rtt.as_millis() as u64,
+                cwnd = stats.path.cwnd,
+                "relay: client link"
+            );
+        }
+        *self = Self::snapshot(now, &stats);
+    }
+
+    fn snapshot(now: std::time::Instant, stats: &quinn::ConnectionStats) -> Self {
+        Self {
+            since: Some(now),
+            sent_packets: stats.path.sent_packets,
+            lost_packets: stats.path.lost_packets,
+            sent_bytes: stats.udp_tx.bytes,
+            congestion_events: stats.path.congestion_events,
         }
     }
 }

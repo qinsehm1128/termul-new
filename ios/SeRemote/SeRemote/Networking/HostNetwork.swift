@@ -106,8 +106,11 @@ nonisolated enum HostURLSession {
         }
     }
 
-    /// Replace the pool. The old session is flushed so its idle sockets close
-    /// and no in-flight request is silently reused on a dead path.
+    /// Replace the pool. New requests use a fresh session, so stale idle
+    /// sockets are never reused. In-flight requests are left to finish (or
+    /// hit their own timeout) on the old session: a VPN such as Shadowrocket
+    /// reports dozens of path changes per minute, and cancelling then aborted
+    /// healthy uploads mid-body (host answered 400 "failed to buffer body").
     nonisolated static func resetPool(reason: String) {
         lock.lock()
         let old = _shared
@@ -115,10 +118,7 @@ nonisolated enum HostURLSession {
         _generation += 1
         let generation = _generation
         lock.unlock()
-        old.getAllTasks { tasks in
-            for task in tasks { task.cancel() }
-            old.finishTasksAndInvalidate()
-        }
+        old.finishTasksAndInvalidate()
         HostLog.session.info("HTTP pool reset (#\(generation, privacy: .public)): \(reason, privacy: .public)")
     }
 

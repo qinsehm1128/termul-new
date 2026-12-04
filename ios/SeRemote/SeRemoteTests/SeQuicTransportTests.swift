@@ -423,6 +423,16 @@ struct SeQuicTransportTests {
         #expect(HostURLSession.shared !== oldSession)
     }
 
+    @Test func onlyARealInterfaceChangeFlushesThePool() {
+        // Baseline callback is never a change.
+        #expect(!WorkspaceSession.isMeaningfulPathChange(wasSatisfied: nil, previousSignature: nil, signature: "en0"))
+        // A VPN re-announcing the same path is noise.
+        #expect(!WorkspaceSession.isMeaningfulPathChange(wasSatisfied: true, previousSignature: "utun4,en0|e=false|c=false", signature: "utun4,en0|e=false|c=false"))
+        // Wi-Fi -> cellular, or coming back from no route, is a real change.
+        #expect(WorkspaceSession.isMeaningfulPathChange(wasSatisfied: true, previousSignature: "en0", signature: "pdp_ip0"))
+        #expect(WorkspaceSession.isMeaningfulPathChange(wasSatisfied: false, previousSignature: "en0", signature: "en0"))
+    }
+
     @Test func concurrentPoolResetsAndDataRequestsNeverCrashOnInvalidatedSession() async {
         // Hammer concurrent task creation and pool invalidation on a dead local port.
         // Previously, reading `HostURLSession.shared` outside the lock allowed

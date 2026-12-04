@@ -97,6 +97,9 @@ final class WorkspaceSession {
     private var pathMonitor: NWPathMonitor?
     private var pathRefreshTask: Task<Void, Never>?
     private var lastPathWasSatisfied: Bool?
+    /// Interfaces of the last satisfied path. VPN tunnels re-announce the same
+    /// path many times a minute; only a real interface change counts.
+    private var lastPathSignature: String?
     /// Host-backed running state (live terminals + live agent processes) is
     /// polled: the host does not push a terminal-started event to the phone.
     private var runningRefreshTask: Task<Void, Never>?
@@ -918,6 +921,7 @@ final class WorkspaceSession {
         pathMonitor?.cancel()
         pathMonitor = nil
         lastPathWasSatisfied = nil
+        lastPathSignature = nil
         runningRefreshTask?.cancel()
         runningRefreshTask = nil
         quicUpgradeTask?.cancel()
@@ -1021,23 +1025,52 @@ final class WorkspaceSession {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
+            let signature = Self.pathSignature(path)
             Task { @MainActor in
-                self?.handlePathUpdate(satisfied: satisfied)
+                self?.handlePathUpdate(satisfied: satisfied, signature: signature)
             }
         }
         monitor.start(queue: DispatchQueue(label: "\(HostLog.subsystem).session.path"))
         pathMonitor = monitor
     }
 
-    private func handlePathUpdate(satisfied: Bool) {
+    /// Stable identity of a path: the ordered interface names and types plus
+    /// the cost flags. Excludes transient attributes a VPN keeps re-reporting.
+    nonisolated static func pathSignature(_ path: NWPath) -> String {
+        let interfaces = path.availableInterfaces
+            .map { "\($0.name):\(String(describing: $0.type))" }
+            .joined(separator: ",")
+        return "\(interfaces)|e=\(path.isExpensive)|c=\(path.isConstrained)"
+    }
+
+    /// Whether a satisfied path update is a real change worth flushing
+    /// connections for. Exposed for tests.
+    nonisolated static func isMeaningfulPathChange(
+        wasSatisfied: Bool?,
+        previousSignature: String?,
+        signature: String
+    ) -> Bool {
+        guard let wasSatisfied else { return false }
+        if !wasSatisfied { return true }
+        return previousSignature != signature
+    }
+
+    private func handlePathUpdate(satisfied: Bool, signature: String) {
         let wasSatisfied = lastPathWasSatisfied
+        let previousSignature = lastPathSignature
         lastPathWasSatisfied = satisfied
         guard satisfied else {
             HostLog.session.info("Network path unavailable")
             return
         }
-        // The initial callback is the baseline, not a change.
-        guard wasSatisfied != nil else { return }
+        lastPathSignature = signature
+        // The initial callback is the baseline; repeats of the same path are
+        // VPN noise, not a change.
+        guard Self.isMeaningfulPathChange(
+            wasSatisfied: wasSatisfied,
+            previousSignature: previousSignature,
+            signature: signature
+        ) else { return }
         // Stale HTTP/1.1 Keep-Alive sockets outlive a path change and hang the
         // next request for the full timeout. Flush the pool before we retry.
         HostURLSession.resetPool(reason: "path_change")
