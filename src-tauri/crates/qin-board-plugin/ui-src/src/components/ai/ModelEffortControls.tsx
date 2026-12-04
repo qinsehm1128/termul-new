@@ -1,6 +1,11 @@
 import * as Popover from '@radix-ui/react-popover'
 import { Brain, Check, ChevronDown, Cpu, Search, ShieldAlert, Zap } from 'lucide-react'
 import React, { useMemo, useState } from 'react'
+import {
+  buildModelPickerOptions,
+  formatModelTriggerLabel,
+  isModelOptionActive
+} from '@qb/core/model-routes'
 import { EFFORT_LEVELS } from '@qb/core/slash'
 import type { ModelRouteInfo, PermissionMode } from '@qb/core/types'
 import { cn } from '@qb/core/utils'
@@ -9,6 +14,7 @@ export function ModelPicker({
   models,
   routes,
   current,
+  currentProvider,
   disabled,
   placeholder = '默认模型',
   allowDefaultOption = false,
@@ -17,6 +23,7 @@ export function ModelPicker({
   models: string[]
   routes?: ModelRouteInfo[]
   current: string | null
+  currentProvider?: string | null
   disabled?: boolean
   placeholder?: string
   allowDefaultOption?: boolean
@@ -25,25 +32,42 @@ export function ModelPicker({
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
 
-  const items = useMemo(() => {
-    const routeByModel = new Map<string, ModelRouteInfo>()
-    ;(routes || []).forEach((r) => {
-      if (r && r.model) routeByModel.set(r.model, r)
-    })
-    const all = Array.from(new Set([...models, ...(routes || []).map((r) => r.model), ...(current ? [current] : [])]))
-      .filter(Boolean)
-    const q = query.trim().toLowerCase()
-    const filtered = q
-      ? all.filter((m) => {
-          const r = routeByModel.get(m)
-          return m.toLowerCase().includes(q) || (r?.provider || '').toLowerCase().includes(q)
-        })
-      : all
-    return filtered.map((m) => ({ id: m, route: routeByModel.get(m) || null }))
-  }, [models, routes, current, query])
+  const allItems = useMemo(
+    () =>
+      buildModelPickerOptions({
+        models,
+        routes,
+        current,
+        currentProvider
+      }),
+    [models, routes, current, currentProvider]
+  )
+
+  const items = useMemo(
+    () =>
+      buildModelPickerOptions({
+        models,
+        routes,
+        current,
+        currentProvider,
+        query
+      }),
+    [models, routes, current, currentProvider, query]
+  )
+
+  const triggerLabel = useMemo(
+    () =>
+      formatModelTriggerLabel({
+        current,
+        currentProvider,
+        routes,
+        placeholder
+      }),
+    [current, currentProvider, routes, placeholder]
+  )
 
   const trimmedQuery = query.trim()
-  const exactMatch = items.some((it) => it.id === trimmedQuery)
+  const exactMatch = items.some((it) => it.specifier === trimmedQuery || it.model === trimmedQuery)
 
   return (
     <Popover.Root
@@ -58,13 +82,13 @@ export function ModelPicker({
           type="button"
           disabled={disabled}
           className={cn(
-            'inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-border/70 bg-secondary/50 px-2.5 py-1 text-[12px] text-foreground transition-colors hover:bg-secondary disabled:opacity-45'
+            'inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border border-border/70 bg-secondary/50 px-2.5 py-1 text-[12px] text-foreground transition-colors hover:bg-secondary disabled:opacity-45'
           )}
-          title={current || placeholder}
+          title={triggerLabel}
           aria-label="选择模型"
         >
           <Cpu className="size-3.5 shrink-0 text-primary" />
-          <span className="truncate font-mono text-[11.5px]">{current || placeholder}</span>
+          <span className="truncate font-mono text-[11.5px]">{triggerLabel}</span>
           <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
         </button>
       </Popover.Trigger>
@@ -103,13 +127,13 @@ export function ModelPicker({
               </button>
             ) : null}
             {items.map((it) => {
-              const active = it.id === current
+              const active = isModelOptionActive(it, current, currentProvider, allItems)
               return (
                 <button
-                  key={it.id}
+                  key={it.key}
                   type="button"
                   onClick={() => {
-                    onSelect(it.id)
+                    onSelect(it.specifier)
                     setOpen(false)
                   }}
                   className={cn(
@@ -118,11 +142,11 @@ export function ModelPicker({
                   )}
                 >
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate font-mono text-[11.5px]">{it.id}</span>
-                    {it.route?.provider ? (
+                    <span className="block truncate font-mono text-[11.5px]">{it.model}</span>
+                    {it.providerLabel ? (
                       <span className="block truncate text-[10.5px] text-muted-foreground">
-                        {it.route.provider}
-                        {it.route.detail ? ` · ${it.route.detail}` : ''}
+                        {it.providerLabel}
+                        {it.route?.detail ? ` · ${it.route.detail}` : ''}
                       </span>
                     ) : null}
                   </span>

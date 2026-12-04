@@ -1347,6 +1347,7 @@ export function ChatView({
           models={models}
           routes={routes}
           currentModel={chatState.model || meta.model || null}
+          currentProvider={chatState.provider}
           currentEffort={chatState.effort}
           permissionMode={permissionMode}
           usage={chatState.usage}

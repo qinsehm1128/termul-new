@@ -81,6 +81,7 @@ export interface PromptComposerProps {
   models: string[]
   routes: ModelRouteInfo[]
   currentModel: string | null
+  currentProvider?: string | null
   currentEffort: string | null
   permissionMode: PermissionMode
   usage: UsageTotals | null
@@ -110,6 +111,7 @@ export function PromptComposer({
   models,
   routes,
   currentModel,
+  currentProvider,
   currentEffort,
   permissionMode,
   usage,
@@ -158,13 +160,15 @@ export function PromptComposer({
     if (disabled || slashDismissed || !text.startsWith('/')) return []
     return buildSlashSections(text, {
       models,
+      routes,
       currentModel,
+      currentProvider,
       currentEffort,
       permissionMode,
       skills,
       commands
     })
-  }, [disabled, slashDismissed, text, models, currentModel, currentEffort, permissionMode, skills, commands])
+  }, [disabled, slashDismissed, text, models, routes, currentModel, currentProvider, currentEffort, permissionMode, skills, commands])
 
   const flatEntries = useMemo(() => sections.flatMap((sec) => sec.items), [sections])
 
@@ -611,6 +615,7 @@ export function PromptComposer({
                       models={models}
                       routes={routes}
                       current={currentModel}
+                      currentProvider={currentProvider}
                       disabled={disabled}
                       onSelect={(m) => {
                         if (m) onSelectModel(m)
@@ -765,6 +770,7 @@ export function PromptComposer({
                 models={models}
                 routes={routes}
                 current={currentModel}
+                currentProvider={currentProvider}
                 disabled={disabled}
                 onSelect={(m) => {
                   if (m) onSelectModel(m)

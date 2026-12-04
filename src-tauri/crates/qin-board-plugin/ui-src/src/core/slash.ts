@@ -1,4 +1,5 @@
-import type { ChatItem, SlashCatalogItem, SlashEntry, SlashSection } from './types'
+import { buildModelPickerOptions, isModelOptionActive } from './model-routes'
+import type { ChatItem, ModelRouteInfo, SlashCatalogItem, SlashEntry, SlashSection } from './types'
 
 const USER_TS_PREFIX = /^(?:\[\d{4}-\d{2}-\d{2}T[\d:.+\-Z]+\]\s*)+/
 const ATTACHED_IMG_RE = /\[Attached image associated with the preceding tool result:[^\]]*\]\s*/g
@@ -520,7 +521,9 @@ export function buildSlashSections(
   text: string,
   catalog: {
     models: string[]
+    routes?: ModelRouteInfo[]
     currentModel?: string | null
+    currentProvider?: string | null
     currentEffort?: string | null
     permissionMode?: string | null
     skills: SlashCatalogItem[]
@@ -534,17 +537,32 @@ export function buildSlashSections(
   const sections: SlashSection[] = []
 
   if (head === 'model' || (head && 'model'.startsWith(head) && arg)) {
-    const items: SlashEntry[] = (catalog.models || [])
-      .filter((m) => !arg || m.toLowerCase().includes(arg))
+    const allOptions = buildModelPickerOptions({
+      models: catalog.models || [],
+      routes: catalog.routes,
+      current: catalog.currentModel,
+      currentProvider: catalog.currentProvider
+    })
+    const items: SlashEntry[] = buildModelPickerOptions({
+      models: catalog.models || [],
+      routes: catalog.routes,
+      current: catalog.currentModel,
+      currentProvider: catalog.currentProvider,
+      query: arg
+    })
       .slice(0, 30)
-      .map((m) => ({
-        kind: 'model',
-        key: `model:${m}`,
-        title: m,
-        badge: m === catalog.currentModel ? '当前' : '',
-        active: m === catalog.currentModel,
-        value: m
-      }))
+      .map((opt) => {
+        const active = isModelOptionActive(opt, catalog.currentModel, catalog.currentProvider, allOptions)
+        return {
+          kind: 'model',
+          key: `model:${opt.key}`,
+          title: opt.model,
+          sub: opt.providerLabel ? `${opt.providerLabel}${opt.route?.detail ? ` · ${opt.route.detail}` : ''}` : undefined,
+          badge: active ? '当前' : opt.providerLabel || '',
+          active,
+          value: opt.specifier
+        }
+      })
     if (items.length) sections.push({ title: '切换模型', items })
     return sections
   }
