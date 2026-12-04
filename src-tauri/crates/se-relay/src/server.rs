@@ -718,16 +718,70 @@ async fn host_ping_loop(
     }
 }
 
+/// Datagram forwarding counters, logged at most once per
+/// [`DATAGRAM_STATS_INTERVAL`] so a congested hop is visible in the journal.
+///
+/// quinn's `send_datagram` silently evicts the *oldest* queued datagram when
+/// the send buffer is full, so the relay used to drop video with no trace.
+/// The relay now checks the remaining buffer first and drops the *new*
+/// datagram instead (counting it), which keeps already-queued chunks of the
+/// current frame intact.
+#[derive(Default)]
+struct DatagramForwardStats {
+    forwarded: u64,
+    dropped_full: u64,
+    send_errors: u64,
+    since: Option<std::time::Instant>,
+}
+
+const DATAGRAM_STATS_INTERVAL: Duration = Duration::from_secs(5);
+
+impl DatagramForwardStats {
+    fn note(&mut self, direction: &'static str, client_id: u64) {
+        let now = std::time::Instant::now();
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) < DATAGRAM_STATS_INTERVAL {
+            return;
+        }
+        if self.dropped_full > 0 || self.send_errors > 0 {
+            warn!(
+                direction,
+                client_id,
+                forwarded = self.forwarded,
+                dropped_full = self.dropped_full,
+                send_errors = self.send_errors,
+                "relay: datagram forwarding dropped under congestion"
+            );
+        }
+        *self = Self { since: Some(now), ..Self::default() };
+    }
+}
+
+/// Forward one datagram without letting quinn evict older queued datagrams.
+fn forward_datagram(conn: &Connection, payload: Bytes, stats: &mut DatagramForwardStats) {
+    if conn.datagram_send_buffer_space() < payload.len() {
+        stats.dropped_full += 1;
+        return;
+    }
+    match conn.send_datagram(payload) {
+        Ok(()) => stats.forwarded += 1,
+        Err(error) => {
+            stats.send_errors += 1;
+            debug!(%error, "relay: datagram send failed");
+        }
+    }
+}
+
 /// Forward host datagrams to the addressed client (unwrapping the envelope).
 async fn host_datagram_loop(state: Arc<RelayState>, conn: Connection) {
+    let mut stats = DatagramForwardStats::default();
     loop {
         match conn.read_datagram().await {
             Ok(datagram) => {
                 if let Some((client_id, inner)) = decode_relay_datagram(datagram.as_ref()) {
                     if let Some(client) = state.client(client_id).await {
-                        if let Err(error) = client.send_datagram(Bytes::copy_from_slice(inner)) {
-                            debug!(client_id, %error, "relay: client datagram send failed");
-                        }
+                        forward_datagram(&client, Bytes::copy_from_slice(inner), &mut stats);
+                        stats.note("host_to_client", client_id);
                     } else {
                         debug!(client_id, "relay: datagram for unknown/closed client");
                     }
@@ -775,14 +829,14 @@ async fn handle_client(state: Arc<RelayState>, conn: Connection) {
 
 /// Wrap each client datagram with the relay envelope and send it to the host.
 async fn client_datagram_loop(state: Arc<RelayState>, conn: Connection, client_id: u64) {
+    let mut stats = DatagramForwardStats::default();
     loop {
         match conn.read_datagram().await {
             Ok(datagram) => {
                 if let Some(host) = state.current_host().await {
                     let wrapped = encode_relay_datagram(client_id, datagram.as_ref());
-                    if let Err(error) = host.conn.send_datagram(wrapped) {
-                        debug!(client_id, %error, "relay: host datagram send failed");
-                    }
+                    forward_datagram(&host.conn, wrapped, &mut stats);
+                    stats.note("client_to_host", client_id);
                 }
             }
             Err(_) => return,
@@ -947,6 +1001,10 @@ async fn forward_client_stream(
     // relayed client stream is the highest-priority stream on this connection,
     // while IDR keyframe uni-streams stay at priority 0.
     let _ = host_tx.set_priority(10);
+    // Same for the relay→client half: pongs, control replies and terminal
+    // output must not wait behind desktop keyframe uni-streams (priority 0)
+    // on the client connection.
+    let _ = client_tx.set_priority(10);
 
     let mut header = [0u8; 11];
     header[..3].copy_from_slice(&channel_header_bytes(ChannelKind::RelayClientStream));
