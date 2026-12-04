@@ -6,7 +6,6 @@ import {
   DEFAULT_COMMANDER_CONFIG,
   isActive,
   isCommander,
-  normalizeCommanderConfig,
   projectDir,
   shouldKeepHeadlessOnDetach
 } from '@qb/core/board-model'
@@ -19,7 +18,6 @@ import {
   createNotificationDispatcher,
   createNotificationGate,
   DEFAULT_NOTIFICATION_PREFS,
-  normalizeNotificationPrefs,
   type NotificationDispatcher,
   type NotificationEventKind,
   type NotificationPrefs
@@ -28,17 +26,23 @@ import {
   CELEBRATE_WINDOW_MS,
   DEFAULT_PET_PREFS,
   isPetViewMode,
-  normalizePetPrefs,
   resolveCommanderPetState,
   shouldShowDockedPetFallback,
   type FloatingWindowState,
   type PetPrefs
 } from '@qb/core/pet'
+import {
+  clampBoardPanelWidth,
+  createBoardPrefsStore,
+  createPetPrefsStore,
+  mergeBoardPrefsPatch,
+  type BoardNonPetPrefs,
+  type BoardPrefsStore,
+  type PetPrefsStore
+} from '@qb/core/prefs-store'
 import { createRefresher, type Refresher } from '@qb/core/refresh'
 import { createTransport, type Transport } from '@qb/core/transport'
 import {
-  PANEL_MAX_WIDTH,
-  PANEL_MIN_WIDTH,
   type AskAnswerPayload,
   type BoardPrefs,
   type BoardReply,
@@ -49,7 +53,6 @@ import {
   type ConnectionState,
   type MessageBookmark,
   type ModelRouteInfo,
-  type PanelTab,
   type PermissionMode,
   type SendPayload,
   type SlashCatalogItem,
@@ -93,7 +96,6 @@ function ChatLoadingSkeleton({ onBack }: { onBack: () => void }) {
   )
 }
 
-const PREFS_KEY = 'qin-board.prefs'
 const BOARD_PERIOD_MS = 10000
 const PET_BOARD_PERIOD_MS = 4000
 const PET_PREFS_SYNC_MS = 5000
@@ -113,11 +115,6 @@ function isMobileViewport(): boolean {
 }
 
 const DEFAULT_PANEL_WIDTH = 320
-
-function clampPanelWidth(raw: unknown): number {
-  const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw) : DEFAULT_PANEL_WIDTH
-  return Math.max(PANEL_MIN_WIDTH, Math.min(PANEL_MAX_WIDTH, n))
-}
 
 export function App() {
   const se = window.se
@@ -194,7 +191,9 @@ export function App() {
   const followProjectRef = useRef(true)
   const projectPathRef = useRef<string | null>(null)
   const prefsRef = useRef<BoardPrefs>(prefs)
-  const prefsRevRef = useRef<number | null>(null)
+  const boardPrefsStoreRef = useRef<BoardPrefsStore | null>(null)
+  const petPrefsStoreRef = useRef<PetPrefsStore | null>(null)
+  const pendingBoardPatchRef = useRef<Partial<BoardNonPetPrefs>>({})
   const prefsTimerRef = useRef<number | null>(null)
   const toastTimerRef = useRef<number | null>(null)
   const lastStreamEventAtRef = useRef<number>(0)
@@ -325,68 +324,68 @@ export function App() {
     setChatState(chatModelRef.current.snapshot())
   }, [])
 
-  const persistPrefsNow = useCallback(
-    async (next: BoardPrefs) => {
-      prefsRef.current = next
-      setPrefs(next)
-      if (!se) return
-      if (prefsTimerRef.current != null) {
-        window.clearTimeout(prefsTimerRef.current)
-        prefsTimerRef.current = null
-      }
-      if (prefsRevRef.current == null || disposedRef.current) return
-      const writeOnce = async (expectedRevision: number) => {
-        const res = await se.storage.set({
-          requestId: makeRequestId(),
-          scope: 'profile',
-          key: PREFS_KEY,
-          value: {
-            dir: next.dir,
-            filter: next.filter,
-            todoOpen: next.todoOpen,
-            commander: next.commander,
-            commanderId: next.commanderId,
-            notifications: next.notifications,
-            pet: next.pet,
-            panelTab: next.panelTab,
-            panelWidth: next.panelWidth,
-            chatWidth: next.chatWidth
-          },
-          expectedRevision
-        })
-        if (res && Number.isSafeInteger(res.revision)) prefsRevRef.current = res.revision!
-      }
-      try {
-        await writeOnce(prefsRevRef.current)
-      } catch {
-        // Retry once after refreshing storage revision so edits from the floating pet
-        // window and main window never silently drop each other's updates.
-        try {
-          const latest = await se.storage.get({ requestId: makeRequestId(), scope: 'profile', key: PREFS_KEY })
-          if (latest && Number.isSafeInteger(latest.revision) && !disposedRef.current) {
-            prefsRevRef.current = latest.revision!
-            await writeOnce(latest.revision!)
-          }
-        } catch {
-          // ignore storage conflict on concurrent tabs
-        }
-      }
-    },
-    [se]
-  )
+  const flushBoardPrefsPatch = useCallback(async () => {
+    const store = boardPrefsStoreRef.current
+    const patch = pendingBoardPatchRef.current
+    pendingBoardPatchRef.current = {}
+    if (!store || disposedRef.current || Object.keys(patch).length === 0) return
+    const saved = await store.savePatch(patch)
+    if (saved && !disposedRef.current) {
+      // Preserve live pet state (owned exclusively by `qin-board.pet`) while absorbing any non-conflicting merges.
+      const merged: BoardPrefs = { ...saved, pet: prefsRef.current.pet }
+      prefsRef.current = merged
+      setPrefs(merged)
+    }
+  }, [])
 
   const savePrefs = useCallback(
-    (next: BoardPrefs) => {
+    (patch: Partial<BoardNonPetPrefs>) => {
+      const { pet: currentPet, ...currentNonPet } = prefsRef.current
+      const nextNonPet = mergeBoardPrefsPatch(currentNonPet, patch)
+      const next: BoardPrefs = { ...nextNonPet, pet: currentPet }
       prefsRef.current = next
       setPrefs(next)
       if (!se) return
+      pendingBoardPatchRef.current = {
+        ...pendingBoardPatchRef.current,
+        ...patch,
+        ...(patch.commander
+          ? { commander: { ...(pendingBoardPatchRef.current.commander || currentNonPet.commander), ...patch.commander } }
+          : {}),
+        ...(patch.notifications
+          ? {
+              notifications: {
+                ...(pendingBoardPatchRef.current.notifications || currentNonPet.notifications),
+                ...patch.notifications
+              }
+            }
+          : {})
+      }
       if (prefsTimerRef.current != null) window.clearTimeout(prefsTimerRef.current)
       prefsTimerRef.current = window.setTimeout(() => {
         prefsTimerRef.current = null
-        void persistPrefsNow(prefsRef.current)
+        void flushBoardPrefsPatch()
       }, 350)
     },
-    [se, persistPrefsNow]
+    [se, flushBoardPrefsPatch]
+  )
+
+  const persistPetPrefsNow = useCallback(
+    async (nextPet: PetPrefs): Promise<PetPrefs> => {
+      const merged: BoardPrefs = { ...prefsRef.current, pet: nextPet }
+      prefsRef.current = merged
+      setPrefs(merged)
+      const store = petPrefsStoreRef.current
+      if (!store || disposedRef.current) return nextPet
+      const saved = await store.save(nextPet)
+      if (!disposedRef.current) {
+        const synced: BoardPrefs = { ...prefsRef.current, pet: saved }
+        prefsRef.current = synced
+        setPrefs(synced)
+      }
+      return saved
+    },
+    []
   )
 
   const syncFloatingPetWindow = useCallback(
@@ -430,6 +429,30 @@ export function App() {
       }
     },
     [petOnlyMode, se, notify]
+  )
+
+  const syncPetPrefsFromStorage = useCallback(
+    async (opts?: { legacyPet?: unknown; allowRestoreFloating?: boolean }) => {
+      const store = petPrefsStoreRef.current
+      if (!store || disposedRef.current) return
+      const res = await store.load({ legacyPet: opts?.legacyPet })
+      if (disposedRef.current || !res.applied) return
+      const merged: BoardPrefs = { ...prefsRef.current, pet: res.prefs }
+      prefsRef.current = merged
+      setPrefs(merged)
+      if (res.migrated) {
+        // Materialize dedicated `qin-board.pet` key once after seamless legacy migration.
+        void store.save(res.prefs)
+      }
+      if (opts?.allowRestoreFloating && !petOnlyMode && res.prefs.enabled && !floatingRestoredRef.current) {
+        floatingRestoredRef.current = true
+        void syncFloatingPetWindow(res.prefs)
+      }
+      if (petOnlyMode && !res.prefs.enabled && typeof se?.window?.closeFloating === 'function') {
+        void se.window.closeFloating({ id: 'commander-pet' }).catch(() => {})
+      }
+    },
+    [petOnlyMode, se, syncFloatingPetWindow]
   )
 
   const teardownCommanderObserver = useCallback((closePassiveChan: boolean) => {
@@ -542,6 +565,12 @@ export function App() {
     }
   }, [])
 
+  const openCommanderSettings = useCallback(() => {
+    void refreshCatalogModels()
+    void syncPetPrefsFromStorage()
+    setSettingsOpen(true)
+  }, [refreshCatalogModels, syncPetPrefsFromStorage])
+
   const loadTodosForActive = useCallback(async () => {
     const api = apiRef.current
     const s = activeSessionRef.current
@@ -584,7 +613,7 @@ export function App() {
         })
         const matched = projectDir(m.dirs, projectPathRef.current)
         if (matched && matched !== prefsRef.current.dir) {
-          savePrefs({ ...prefsRef.current, dir: matched })
+          savePrefs({ dir: matched })
         }
       }
 
@@ -725,7 +754,7 @@ export function App() {
       setActiveSession(session)
       if (isCommander(session) && prefsRef.current.commanderId !== session.session_id) {
         console.info('qin-board: pin hub commander', { session_id: session.session_id, dir: session.working_dir || null })
-        savePrefs({ ...prefsRef.current, commanderId: session.session_id })
+        savePrefs({ commanderId: session.session_id })
       }
       chatModelRef.current = createChatModel()
       if (session.model) chatModelRef.current.state.model = session.model
@@ -1112,63 +1141,50 @@ export function App() {
       }
     }
 
+    const boardPrefsStore = createBoardPrefsStore(se, {
+      defaultTodoOpen: !isMobileViewport(),
+      makeRequestId
+    })
+    const petPrefsStore = createPetPrefsStore(se, makeRequestId)
+    boardPrefsStoreRef.current = boardPrefsStore
+    petPrefsStoreRef.current = petPrefsStore
+
     const loadPrefs = async () => {
-      try {
-        const res = await se.storage.get({ requestId: makeRequestId(), scope: 'profile', key: PREFS_KEY })
-        if (!res || !Number.isSafeInteger(res.revision)) return
-        prefsRevRef.current = res.revision!
-        const v = res.value as Record<string, unknown> | null
-        if (v && typeof v === 'object') {
-          const loaded: BoardPrefs = {
-            dir: typeof v.dir === 'string' || v.dir === null ? (v.dir as string | null) : null,
-            filter: v.filter === 'active' || v.filter === 'all' ? v.filter : 'all',
-            todoOpen: typeof v.todoOpen === 'boolean' ? v.todoOpen : !isMobileViewport(),
-            commander: normalizeCommanderConfig(v.commander),
-            commanderId: typeof v.commanderId === 'string' && v.commanderId ? v.commanderId : null,
-            notifications: normalizeNotificationPrefs(v.notifications),
-            pet: normalizePetPrefs(v.pet),
-            panelTab:
-              v.panelTab === 'outline' ||
-              v.panelTab === 'bookmarks' ||
-              v.panelTab === 'files' ||
-              v.panelTab === 'changes'
-                ? (v.panelTab as PanelTab)
-                : 'todo',
-            panelWidth: clampPanelWidth(v.panelWidth),
-            chatWidth: v.chatWidth === 'wide' || v.chatWidth === 'full' ? v.chatWidth : 'normal'
-          }
-          const prevCommanderId = prefsRef.current.commanderId
-          prefsRef.current = loaded
-          setPrefs(loaded)
-          if (loaded.commanderId !== prevCommanderId && transport.state === 'open') {
-            void boardRefresher.trigger('prefs')
-          }
-          if (!petOnlyMode && loaded.pet.enabled && !floatingRestoredRef.current) {
-            floatingRestoredRef.current = true
-            void syncFloatingPetWindow(loaded.pet)
-          }
-          if (petOnlyMode && !loaded.pet.enabled && typeof se.window?.closeFloating === 'function') {
-            void se.window.closeFloating({ id: 'commander-pet' }).catch(() => {})
-          }
+      const boardRes = await boardPrefsStore.load()
+      if (disposedRef.current) return
+      if (boardRes.loaded) {
+        const prevCommanderId = prefsRef.current.commanderId
+        const merged: BoardPrefs = { ...boardRes.prefs, pet: prefsRef.current.pet }
+        prefsRef.current = merged
+        setPrefs(merged)
+        if (merged.commanderId !== prevCommanderId && transport.state === 'open') {
+          void boardRefresher.trigger('prefs')
         }
-      } catch {
-        prefsRevRef.current = null
       }
+      await syncPetPrefsFromStorage({ legacyPet: boardRes.legacyPet, allowRestoreFloating: true })
     }
 
     if (petOnlyMode) {
       const petPrefsTimer = window.setInterval(() => {
         if (!disposedRef.current && document.visibilityState === 'visible') {
-          void loadPrefs()
+          void syncPetPrefsFromStorage()
         }
       }, PET_PREFS_SYNC_MS)
       const onPetFocus = () => {
-        if (!disposedRef.current) void loadPrefs()
+        if (!disposedRef.current) void syncPetPrefsFromStorage()
       }
       window.addEventListener('focus', onPetFocus)
       cleanups.push(() => {
         window.clearInterval(petPrefsTimer)
         window.removeEventListener('focus', onPetFocus)
+      })
+    } else {
+      const onMainFocus = () => {
+        if (!disposedRef.current) void syncPetPrefsFromStorage()
+      }
+      window.addEventListener('focus', onMainFocus)
+      cleanups.push(() => {
+        window.removeEventListener('focus', onMainFocus)
       })
     }
 
@@ -1256,6 +1272,7 @@ export function App() {
     attachSession,
     resumeSession,
     syncFloatingPetWindow,
+    syncPetPrefsFromStorage,
     teardownCommanderObserver
   ])
 
@@ -1500,7 +1517,7 @@ export function App() {
         chatModelRef.current.state.model = model
         syncChatSnapshot()
         if (isCommander(s)) {
-          savePrefs({ ...prefsRef.current, commander: { ...prefsRef.current.commander, model } })
+          savePrefs({ commander: { ...prefsRef.current.commander, model } })
         }
         notify(`已切换模型：${model}`)
       } catch (error) {
@@ -1521,7 +1538,6 @@ export function App() {
         syncChatSnapshot()
         if (isCommander(s)) {
           savePrefs({
-            ...prefsRef.current,
             commander: { ...prefsRef.current.commander, reasoningEffort: effort as CommanderConfig['reasoningEffort'] }
           })
         }
@@ -1541,7 +1557,7 @@ export function App() {
       chatModelRef.current.state.permissionMode = mode
       syncChatSnapshot()
       if (isCommander(s)) {
-        savePrefs({ ...prefsRef.current, commander: { ...prefsRef.current.commander, permissionMode: mode } })
+        savePrefs({ commander: { ...prefsRef.current.commander, permissionMode: mode } })
       }
       try {
         await api.setPermissionMode(s.session_id, mode)
@@ -1601,7 +1617,7 @@ export function App() {
 
   const handleSaveCommanderConfig = useCallback(
     async (nextCfg: CommanderConfig) => {
-      savePrefs({ ...prefsRef.current, commander: nextCfg })
+      savePrefs({ commander: nextCfg })
       const api = apiRef.current
       const liveCmd =
         (activeSessionRef.current && isCommander(activeSessionRef.current) ? activeSessionRef.current : null) ||
@@ -1690,7 +1706,7 @@ export function App() {
 
   const handleSaveNotifications = useCallback(
     (next: NotificationPrefs) => {
-      savePrefs({ ...prefsRef.current, notifications: next })
+      savePrefs({ notifications: next })
       boardRefresherRef.current?.sync('notif_prefs')
       syncCommanderObserver(boardModel?.commander?.root || null)
     },
@@ -1699,12 +1715,11 @@ export function App() {
 
   const handleSavePet = useCallback(
     (next: PetPrefs) => {
-      const merged: BoardPrefs = { ...prefsRef.current, pet: next }
       floatingRestoredRef.current = true
       if (next.showBubble) setPetBubbleDismissed(false)
-      // Flush storage BEFORE opening/reopening the floating window so `?view=pet`
-      // immediately reads the latest style/showBubble/enabled instead of stale prefs.
-      void persistPrefsNow(merged).finally(() => {
+      // Flush dedicated `qin-board.pet` storage BEFORE opening/reopening the floating window so
+      // `?view=pet` immediately reads the latest style/showBubble/enabled instead of stale prefs.
+      void persistPetPrefsNow(next).finally(() => {
         if (petOnlyMode) {
           if (!next.enabled && typeof se?.window?.closeFloating === 'function') {
             void se.window.closeFloating({ id: 'commander-pet' }).catch(() => {})
@@ -1716,19 +1731,19 @@ export function App() {
         syncCommanderObserver(boardModel?.commander?.root || null)
       })
     },
-    [persistPrefsNow, petOnlyMode, se, syncFloatingPetWindow, syncCommanderObserver, boardModel]
+    [persistPetPrefsNow, petOnlyMode, se, syncFloatingPetWindow, syncCommanderObserver, boardModel]
   )
 
   const handleChangePetStyle = useCallback(
     (nextStyle: PetPrefs['style']) => {
       const nextPet: PetPrefs = { ...prefsRef.current.pet, style: nextStyle }
       if (petOnlyMode) {
-        void persistPrefsNow({ ...prefsRef.current, pet: nextPet })
+        void persistPetPrefsNow(nextPet)
         return
       }
       handleSavePet(nextPet)
     },
-    [petOnlyMode, persistPrefsNow, handleSavePet]
+    [petOnlyMode, persistPetPrefsNow, handleSavePet]
   )
 
   const handleTogglePetBubble = useCallback(
@@ -1736,12 +1751,12 @@ export function App() {
       if (nextShowBubble) setPetBubbleDismissed(false)
       const nextPet: PetPrefs = { ...prefsRef.current.pet, showBubble: nextShowBubble }
       if (petOnlyMode) {
-        void persistPrefsNow({ ...prefsRef.current, pet: nextPet })
+        void persistPetPrefsNow(nextPet)
         return
       }
       handleSavePet(nextPet)
     },
-    [petOnlyMode, persistPrefsNow, handleSavePet]
+    [petOnlyMode, persistPetPrefsNow, handleSavePet]
   )
 
   const handleClosePet = useCallback(() => {
@@ -1914,7 +1929,7 @@ export function App() {
                 <button
                   type="button"
                   aria-pressed={prefs.filter === 'active'}
-                  onClick={() => savePrefs({ ...prefs, filter: 'active' })}
+                  onClick={() => savePrefs({ filter: 'active' })}
                   className={cn(
                     'rounded-md px-2 py-0.5 transition-colors sm:px-2.5',
                     prefs.filter === 'active' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'
@@ -1925,7 +1940,7 @@ export function App() {
                 <button
                   type="button"
                   aria-pressed={prefs.filter === 'all'}
-                  onClick={() => savePrefs({ ...prefs, filter: 'all' })}
+                  onClick={() => savePrefs({ filter: 'all' })}
                   className={cn(
                     'rounded-md px-2 py-0.5 transition-colors sm:px-2.5',
                     prefs.filter === 'all' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'
@@ -1967,14 +1982,11 @@ export function App() {
           commanderLaunching={commanderLaunching}
           onSelectDir={(dir) => {
             followProjectRef.current = false
-            savePrefs({ ...prefs, dir })
+            savePrefs({ dir })
           }}
           onOpenSession={openSession}
           onOpenCommander={(existing) => void openCommander(existing)}
-          onOpenCommanderSettings={() => {
-            void refreshCatalogModels()
-            setSettingsOpen(true)
-          }}
+          onOpenCommanderSettings={openCommanderSettings}
           onRestartService={() => void handleRestartService()}
           onRetry={handleRefresh}
         />
@@ -2006,16 +2018,13 @@ export function App() {
             onToggleBookmark={handleToggleBookmark}
             onRemoveBookmark={handleRemoveBookmark}
             parentSession={parentSession}
-            onToggleTodo={() => savePrefs({ ...prefs, todoOpen: !prefs.todoOpen })}
-            onPanelTab={(panelTab) => savePrefs({ ...prefsRef.current, panelTab, todoOpen: true })}
-            onPanelWidth={(w) => savePrefs({ ...prefsRef.current, panelWidth: clampPanelWidth(w) })}
-            onChatWidth={(chatWidth) => savePrefs({ ...prefsRef.current, chatWidth })}
+            onToggleTodo={() => savePrefs({ todoOpen: !prefsRef.current.todoOpen })}
+            onPanelTab={(panelTab) => savePrefs({ panelTab, todoOpen: true })}
+            onPanelWidth={(w) => savePrefs({ panelWidth: clampBoardPanelWidth(w) })}
+            onChatWidth={(chatWidth) => savePrefs({ chatWidth })}
             onReferencePath={(path) => appendDraft(`\`${path}\` `)}
             onOpenParent={openSession}
-            onOpenCommanderSettings={() => {
-              void refreshCatalogModels()
-              setSettingsOpen(true)
-            }}
+            onOpenCommanderSettings={openCommanderSettings}
             onSend={(payload) => void handleSend(payload)}
             onStop={() => void handleStop()}
             onCancelSoftInterrupts={() => void handleCancelSoftInterrupts()}
