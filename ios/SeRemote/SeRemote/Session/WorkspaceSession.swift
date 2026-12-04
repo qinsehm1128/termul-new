@@ -101,6 +101,8 @@ final class WorkspaceSession {
     /// polled: the host does not push a terminal-started event to the phone.
     private var runningRefreshTask: Task<Void, Never>?
     private var quicUpgradeTask: Task<Void, Never>?
+    /// Guards `recoverQuicIfDropped` against overlapping re-establish races.
+    private var isRecoveringQuic = false
     private var bootstrapRefreshTask: Task<Void, Never>?
     // MARK: Phase 3B dual-path racing
     /// Persistent relay transport (`groupRelay`). Always kept warm and
@@ -925,9 +927,39 @@ final class WorkspaceSession {
                 try? await Task.sleep(for: .seconds(15))
                 guard let self, !Task.isCancelled else { return }
                 guard self.phase == .connected, !self.isBackgrounded else { continue }
+                await self.recoverQuicIfDropped(reason: "periodic")
                 await self.refreshRunningState()
             }
         }
+    }
+
+    /// A QUIC transport that failed mid-session (ping timeouts on a lossy
+    /// relay hop, path change) used to leave every channel on HTTP/WS until
+    /// the whole session restarted. Re-run the QUIC race in the background;
+    /// live PTY streams are never touched, only future opens use the new
+    /// transport.
+    private func recoverQuicIfDropped(reason: String) async {
+        guard phase == .connected, !isBackgrounded, !isRecoveringQuic else { return }
+        if let active = http.quicTransport, active.isReady { return }
+        isRecoveringQuic = true
+        defer { isRecoveringQuic = false }
+        HostLog.session.info("QUIC transport not ready after \(reason, privacy: .public); re-establishing")
+        if let relay = relayQuicTransport, !relay.isReady {
+            // The dead relay can no longer be the hot standby; drop it so the
+            // fresh transport becomes the relay and the race restarts.
+            stopDualPath()
+        }
+        if let stale = http.quicTransport, !stale.isReady {
+            stale.cancel()
+            http.bindQuic(nil)
+        }
+        await establishQuicIfAvailable(fastTimeout: .milliseconds(1200), epoch: startEpoch)
+        if http.quicTransport?.isReady == true {
+            HostLog.session.info("QUIC transport re-established after \(reason, privacy: .public)")
+        } else {
+            HostLog.session.info("QUIC re-establish pending or unavailable after \(reason, privacy: .public)")
+        }
+        refreshTransportTelemetry()
     }
 
     private func refreshRunningState() async {
@@ -1048,6 +1080,7 @@ final class WorkspaceSession {
                     HostLog.session.info("Terminal transport \(String(describing: terminalLiveness), privacy: .public) after \(reason, privacy: .public); rebuilding terminal socket")
                     await rebuildTerminalTransport()
                 }
+                await recoverQuicIfDropped(reason: reason)
                 await convergeAfterTransportRecovery()
                 return
             }

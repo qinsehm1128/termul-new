@@ -8,6 +8,30 @@ import Testing
 @Suite("se-wire transport")
 struct SeQuicTransportTests {
 
+    // MARK: - Stream error mapping
+
+    @Test func streamTimeoutMapsToTransportTimeoutAndFallsBack() {
+        let mapped = SeQuicTransport.transportError(from: SeQuicStreamCore.StreamError.timeout)
+        #expect(mapped as? SeQuicTransport.TransportError == .timeout("rpc"))
+        #expect(HostHTTP.mayFallBackToHTTP(mapped))
+        #expect(HostHTTP.isTransientTransportFailure(mapped))
+        // The raw stream error is what used to leak as "StreamError error 2".
+        #expect(!HostHTTP.mayFallBackToHTTP(SeQuicStreamCore.StreamError.timeout))
+    }
+
+    @Test func streamClosedAndMalformedMapToStreamClosed() {
+        for raw in [SeQuicStreamCore.StreamError.closed, .malformed] {
+            let mapped = SeQuicTransport.transportError(from: raw)
+            #expect(mapped as? SeQuicTransport.TransportError == .streamClosed)
+            #expect(HostHTTP.mayFallBackToHTTP(mapped))
+        }
+    }
+
+    @Test func nonStreamErrorsPassThroughUnchanged() {
+        let pin = SeQuicTransport.transportError(from: SeQuicTransport.TransportError.pinRejected)
+        #expect(pin as? SeQuicTransport.TransportError == .pinRejected)
+    }
+
     // MARK: - Channel headers
 
     @Test func channelHeaderRoundTripsEveryKind() throws {

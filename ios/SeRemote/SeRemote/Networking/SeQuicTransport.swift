@@ -999,6 +999,35 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         body: Data? = nil,
         timeout: Duration = .seconds(20)
     ) async throws -> SeWireRpcResponse {
+        do {
+            return try await httpRpcExchange(method: method, path: path, headers: headers, body: body, timeout: timeout)
+        } catch {
+            let mapped = Self.transportError(from: error)
+            if case .timeout? = mapped as? TransportError {
+                HostLog.session.error("se-wire QUIC rpc \(method, privacy: .public) \(path, privacy: .public) timed out")
+            }
+            throw mapped
+        }
+    }
+
+    /// Stream-level failures (`SeQuicStreamCore.StreamError`) must never leak
+    /// to callers: they are not classified by the HTTP fallback policy and
+    /// surface in the UI as a raw "StreamError error 2".
+    nonisolated static func transportError(from error: Error) -> Error {
+        guard let stream = error as? SeQuicStreamCore.StreamError else { return error }
+        switch stream {
+        case .timeout: return TransportError.timeout("rpc")
+        case .closed, .malformed: return TransportError.streamClosed
+        }
+    }
+
+    private func httpRpcExchange(
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: Data?,
+        timeout: Duration
+    ) async throws -> SeWireRpcResponse {
         let core = try await openStream(kind: .httpRpc)
         defer {
             core.cancel()
