@@ -151,7 +151,7 @@ nonisolated enum DesktopQualityPreset: String, CaseIterable, Identifiable, Senda
         switch self {
         case .smooth: "speedometer"
         case .balanced: "dial.medium"
-        case .hd: "hdmiport"
+        case .hd: "4k.tv"
         case .original: "sparkles.tv"
         }
     }

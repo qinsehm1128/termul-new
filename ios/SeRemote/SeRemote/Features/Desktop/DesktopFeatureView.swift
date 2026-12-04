@@ -767,6 +767,21 @@ private struct DesktopFullscreenOverlay: View {
                         .background(.black.opacity(0.55), in: Capsule())
                         .foregroundStyle(.white)
                 }
+                // Always reachable: the strip's exit button can be clipped
+                // when the strip is wider than the screen.
+                Button(action: onExit) {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(.black.opacity(0.45), in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.2), lineWidth: 1))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(SePressable(scale: 0.94))
+                .accessibilityLabel(Text("退出全屏"))
+                .accessibilityIdentifier("desktop.fullscreen.exitTop")
             }
             .padding(.horizontal, 12).padding(.top, 8)
             Spacer()
@@ -913,8 +928,21 @@ private struct DesktopFullscreenOverlay: View {
     }
 
     private func stripBody(trailing: Bool) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            stripButtons(trailing: trailing)
+        }
+        .defaultScrollAnchor(trailing ? .trailing : .leading)
+        .frame(height: DesktopFloatingBallLayout.diameter)
+        .background(.black.opacity(0.55), in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
+        .clipShape(Capsule())
+    }
+
+    private func stripButtons(trailing: Bool) -> some View {
         HStack(spacing: 2) {
-            if trailing { Spacer(minLength: 0) }
+            stripButton(icon: "xmark", label: "退出全屏", active: false, id: "exit") {
+                onExit()
+            }
             stripButton(icon: keyboardVisible ? "keyboard.chevron.compact.down" : keyboardMode.iconName,
                         label: keyboardVisible ? String(localized: "收起键盘") : keyboardMode.shortTitle,
                         active: keyboardVisible, id: "keyboard") {
@@ -974,15 +1002,9 @@ private struct DesktopFullscreenOverlay: View {
             }
             .accessibilityLabel(Text("Clipboard sync"))
             .accessibilityIdentifier("desktop.fullscreen.clipboard")
-            stripButton(icon: "xmark", label: "退出全屏", active: false, id: "exit") {
-                onExit()
-            }
-            if !trailing { Spacer(minLength: 0) }
         }
         .padding(.horizontal, 4)
         .frame(height: DesktopFloatingBallLayout.diameter)
-        .background(.black.opacity(0.55), in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
     }
 
     private func stripButton(icon: String, label: String, active: Bool, id: String, action: @escaping () -> Void) -> some View {
