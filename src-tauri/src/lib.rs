@@ -4247,6 +4247,9 @@ pub fn run() {
             plugin_commands::plugin_window_close_floating,
             plugin_commands::plugin_window_focus_main,
             plugin_commands::plugin_window_set_ignore_cursor_events,
+            plugin_commands::plugin_window_start_dragging,
+            plugin_commands::plugin_window_get_position,
+            plugin_commands::plugin_window_set_position,
             // Restart-required Conversation migration maintenance
             commands::conversation_migration_control,
             // Terminal commands

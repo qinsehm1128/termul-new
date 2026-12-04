@@ -135,6 +135,66 @@ describe('PluginFloatingHost end-to-end host-event ACL, iframe rendering and cle
     })
     expect(iframe.className).toContain('bg-transparent')
 
+    // Bridge forwards window.startDragging / getPosition / setPosition bound strictly to session.pluginId,
+    // ignoring any plugin-forged pluginId and rejecting non-numeric position inputs.
+    const sendRpc = (requestId: string, method: string, params: Record<string, unknown>): void => {
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            source: iframe.contentWindow,
+            origin: 'null',
+            data: JSON.stringify({
+              channel: 'se-plugin-ui',
+              version: 1,
+              sessionId: SESSION_ID,
+              nonce: NONCE,
+              type: 'request',
+              requestId,
+              method,
+              params
+            })
+          })
+        )
+      })
+    }
+
+    sendRpc('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'window.startDragging', {
+      pluginId: 'org.evil.spoof'
+    })
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('plugin_window_start_dragging', {
+        payload: { pluginId: PLUGIN_ID }
+      })
+    })
+
+    sendRpc('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'window.getPosition', {
+      pluginId: 'org.evil.spoof'
+    })
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('plugin_window_get_position', {
+        payload: { pluginId: PLUGIN_ID }
+      })
+    })
+
+    sendRpc('cccccccccccccccccccccccccccccccc', 'window.setPosition', {
+      pluginId: 'org.evil.spoof',
+      x: 200,
+      y: 160
+    })
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('plugin_window_set_position', {
+        payload: { pluginId: PLUGIN_ID, x: 200, y: 160 }
+      })
+    })
+
+    sendRpc('dddddddddddddddddddddddddddddddd', 'window.setPosition', { x: 'bad', y: 160 })
+    await waitFor(() => {
+      expect(postMessage).toHaveBeenCalledWith(
+        expect.stringContaining('"code":"PLUGIN_INVALID_REQUEST"'),
+        '*'
+      )
+    })
+
     // Unmount must unlisten both events (requiring core:event:allow-unlisten) and close web session.
     unmount()
     expect(unlistenByEvent.get('plugins:connection_changed')).toHaveBeenCalledTimes(1)

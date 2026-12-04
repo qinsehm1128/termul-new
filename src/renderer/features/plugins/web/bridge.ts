@@ -11,8 +11,11 @@ import {
 import {
   closePluginFloatingWindow,
   focusPluginMainWindow,
+  getPluginFloatingWindowPosition,
   openPluginFloatingWindow,
-  setPluginWindowIgnoreCursorEvents
+  setPluginFloatingWindowPosition,
+  setPluginWindowIgnoreCursorEvents,
+  startDraggingPluginFloatingWindow
 } from '@/lib/plugin-window-api'
 import type { PluginWebSession, TauriPluginApi } from '../plugin-api'
 import { collectTheme, observeTheme } from './theme'
@@ -126,6 +129,8 @@ export function createWebBridge({
         const entry = windowString(input.entry, 512)
         const width = windowNumber(input.width)
         const height = windowNumber(input.height)
+        const x = windowNumber(input.x)
+        const y = windowNumber(input.y)
         const transparent = windowFlag(input.transparent)
         const alwaysOnTop = windowFlag(input.alwaysOnTop)
         const clickThrough = windowFlag(input.clickThrough)
@@ -137,6 +142,8 @@ export function createWebBridge({
           ...(entry ? { entry } : {}),
           ...(width === undefined ? {} : { width }),
           ...(height === undefined ? {} : { height }),
+          ...(x === undefined ? {} : { x }),
+          ...(y === undefined ? {} : { y }),
           ...(transparent === undefined ? {} : { transparent }),
           ...(alwaysOnTop === undefined ? {} : { alwaysOnTop }),
           ...(clickThrough === undefined ? {} : { clickThrough })
@@ -159,6 +166,30 @@ export function createWebBridge({
           pluginId: session.pluginId,
           ignore: input.ignore === true
         })
+      case 'window.startDragging':
+        return startDraggingPluginFloatingWindow({
+          pluginId: session.pluginId
+        })
+      case 'window.getPosition':
+        return getPluginFloatingWindowPosition({
+          pluginId: session.pluginId
+        })
+      case 'window.setPosition': {
+        const x = windowNumber(input.x)
+        const y = windowNumber(input.y)
+        if (x === undefined || y === undefined) {
+          return Promise.resolve({
+            success: false as const,
+            code: 'PLUGIN_INVALID_REQUEST',
+            error: 'Invalid plugin window position'
+          })
+        }
+        return setPluginFloatingWindowPosition({
+          pluginId: session.pluginId,
+          x,
+          y
+        })
+      }
       default:
         return Promise.resolve({
           success: false as const,
