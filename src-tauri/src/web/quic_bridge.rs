@@ -120,6 +120,12 @@ fn fec_for_frame(stats: &PathStats, loss_permille: u32, policy: &mut FecPolicy) 
     policy.update(loss_permille) || stats.fec_baseline_enabled
 }
 
+/// Whether a frame's datagrams fit the connection's remaining datagram send
+/// buffer. Kept pure so the backpressure rule is unit-testable.
+fn frame_fits_send_buffer(needed_bytes: usize, buffer_space: usize) -> bool {
+    needed_bytes <= buffer_space
+}
+
 /// How desktop binary frames leave this host for a given stream's client.
 #[derive(Clone)]
 enum DatagramSink {
@@ -139,11 +145,27 @@ impl DatagramSink {
         }
     }
 
-    fn send_desktop_frame(&self, seq: u32, payload: &[u8], fec_enabled: bool, budget_cap: usize) {
+    /// Send one desktop delta frame as datagrams, all-or-nothing.
+    ///
+    /// quinn evicts the *oldest* queued datagram when its send buffer is full,
+    /// which used to shred the frame in flight and kept the queue (and every
+    /// ping behind it) permanently saturated. If the whole frame does not fit
+    /// in the remaining buffer it is skipped instead: the phone sees the
+    /// sequence gap, requests a keyframe, and its loss report steps ABR down.
+    /// Returns `false` when the frame was dropped for backpressure.
+    fn send_desktop_frame(&self, seq: u32, payload: &[u8], fec_enabled: bool, budget_cap: usize) -> bool {
         let Some(max) = self.max_size().map(|max| max.min(budget_cap)) else {
-            return;
+            return true;
         };
         let datagrams = desktop_frame_datagrams(seq, payload, max, fec_enabled);
+        let envelope = match self {
+            Self::Direct(_) => 0,
+            Self::Relay { .. } => se_transport::RELAY_ENVELOPE_HEADER_LEN,
+        };
+        let needed: usize = datagrams.iter().map(|datagram| datagram.len() + envelope).sum();
+        if !frame_fits_send_buffer(needed, self.connection().datagram_send_buffer_space()) {
+            return false;
+        }
         match self {
             Self::Direct(conn) => {
                 for datagram in datagrams {
@@ -158,6 +180,7 @@ impl DatagramSink {
                 }
             }
         }
+        true
     }
 
     /// The QUIC connection this sink writes to (direct client or relay tunnel).
@@ -972,6 +995,8 @@ async fn pump_ws_quic(
     // Adaptive FEC hysteresis for this desktop session: parity only costs
     // bandwidth while the measured path loss is above 1%.
     let mut fec_policy = FecPolicy::new();
+    // Delta frames skipped because the datagram send buffer was full.
+    let mut backpressure_drops: u64 = 0;
     // ACP and Terminal share this pump but never use desktop routing: only the
     // Desktop bridge installs `input_rx`.
     let is_desktop = input_rx.is_some();
@@ -1053,21 +1078,31 @@ async fn pump_ws_quic(
                             }
                             DesktopFrameRoute::Datagram => {
                                 datagram_seq = datagram_seq.wrapping_add(1);
-                                // Direct paths use a larger MTU and pure
-                                // loss-triggered FEC; the relay path stays
-                                // conservative (smaller MTU + baseline FEC).
+                                // Direct paths use a larger MTU; every path
+                                // uses loss-triggered FEC. A frame that does
+                                // not fit the send buffer is skipped whole.
                                 let stats = ctx.path_stats();
                                 let fec_enabled = fec_for_frame(
                                     &stats,
                                     super::remote_desktop::current_loss_permille(),
                                     &mut fec_policy,
                                 );
-                                ctx.datagram_sink.send_desktop_frame(
+                                let sent = ctx.datagram_sink.send_desktop_frame(
                                     datagram_seq,
                                     &binary,
                                     fec_enabled,
                                     stats.recommended_mtu as usize,
                                 );
+                                if !sent {
+                                    backpressure_drops = backpressure_drops.wrapping_add(1);
+                                    if backpressure_drops == 1 || backpressure_drops % 60 == 0 {
+                                        info!(
+                                            drops = backpressure_drops,
+                                            bytes = binary.len(),
+                                            "desktop frame skipped: QUIC datagram send buffer full"
+                                        );
+                                    }
+                                }
                             }
                             DesktopFrameRoute::Reliable => {
                                 if write_frame(&mut send, &Frame::binary(binary.to_vec())).await.is_err() {
@@ -2508,6 +2543,24 @@ mod tests {
             Some((0, 0)),
             "the first punch packet is a 0x13 path probe"
         );
+    }
+
+    #[test]
+    fn frame_backpressure_skips_frames_that_do_not_fit_whole() {
+        // Exactly fits: send. One byte over: skip the whole frame instead of
+        // letting quinn evict older queued chunks.
+        assert!(frame_fits_send_buffer(4_000, 4_000));
+        assert!(!frame_fits_send_buffer(4_001, 4_000));
+        assert!(!frame_fits_send_buffer(1, 0));
+        // Budget linkage: a relay frame needs at least its payload plus headers.
+        let payload = vec![0x5Au8; 10_000];
+        let chunks = desktop_frame_datagrams(1, &payload, 1_200, false);
+        let needed: usize = chunks
+            .iter()
+            .map(|chunk| chunk.len() + se_transport::RELAY_ENVELOPE_HEADER_LEN)
+            .sum();
+        assert!(needed > payload.len());
+        assert!(!frame_fits_send_buffer(needed, payload.len()));
     }
 
     #[test]
