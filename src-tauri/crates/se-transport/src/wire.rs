@@ -859,6 +859,32 @@ impl ControlPunchCandidates {
     }
 }
 
+/// Relay → host: the largest inner datagram the relay can currently forward to
+/// one client (`quinn::Connection::max_datagram_size` of the relay→client leg).
+///
+/// It is re-sent whenever the value changes (PMTU discovery, black-hole
+/// fallback) or a new host registers. The host must size relayed desktop
+/// chunks to fit, otherwise the relay's `send_datagram` fails with
+/// `TooLarge` and the chunk is lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlClientDatagramLimit {
+    /// Relay-assigned client id (matches the relay datagram envelope id).
+    pub client_id: u64,
+    /// Max inner datagram bytes (relay envelope excluded); 0 = client gone.
+    pub max_datagram_size: u32,
+}
+
+impl ControlClientDatagramLimit {
+    /// Wire `type` tag.
+    pub const TYPE: &'static str = "client_datagram_limit";
+
+    /// Serialize with `"type": "client_datagram_limit"`.
+    pub fn to_wire_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        control_message_with_type(self, Self::TYPE)
+    }
+}
+
 /// Peer → peer: this session switched its active path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

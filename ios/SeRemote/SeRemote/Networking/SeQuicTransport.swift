@@ -37,7 +37,10 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
 
     struct Configuration: Sendable {
         var idleTimeoutMilliseconds: Int = 30_000
-        var maxDatagramFrameSize: Int = 1_200
+        /// QUIC `max_datagram_frame_size` this client accepts. Kept above the
+        /// 1452-byte PMTU-discovery ceiling so path MTU, not this parameter,
+        /// bounds the host's desktop chunks once discovery grows the MTU.
+        var maxDatagramFrameSize: Int = 1_500
         var initialMaxStreamsBidirectional: Int = 128
         var initialMaxStreamsUnidirectional: Int = 32
         var initialMaxData: Int = 16_777_216

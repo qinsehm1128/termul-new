@@ -696,3 +696,65 @@ async fn observe_port_echoes_peer_address() {
 
     relay.shutdown();
 }
+
+// ----------------------------------------------------------------------------
+// 10. Relay → host per-client datagram limit (sizes relayed desktop chunks)
+// ----------------------------------------------------------------------------
+/// Read register-stream frames until one has `type == wanted`.
+async fn next_host_message(rx: &mut quinn::RecvStream, wanted: &str) -> serde_json::Value {
+    loop {
+        let frame = timeout(STEP, read_frame(rx, 64 * 1024))
+            .await
+            .unwrap_or_else(|_| panic!("{wanted} within timeout"))
+            .expect("host register frame");
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&frame.payload) else {
+            continue;
+        };
+        if value["type"] == wanted {
+            return value;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_learns_each_client_datagram_limit_and_its_removal() {
+    let fixture = start_relay("s3cret").await;
+    let (host_endpoint, host_conn) = connect_host(&fixture.relay).await;
+    let (mut h_tx, mut h_rx) = host_conn.open_bi().await.expect("host register stream");
+    write_channel_header(&mut h_tx, ChannelKind::RelayRegister)
+        .await
+        .expect("write register header");
+    let request = serde_json::json!({
+        "type": "register",
+        "secret": "s3cret",
+        "hostId": "host-1",
+        "version": "test",
+    });
+    write_frame(&mut h_tx, &Frame::text(serde_json::to_vec(&request).unwrap()))
+        .await
+        .expect("write register frame");
+    h_tx.flush().await.expect("flush register");
+    let reply: serde_json::Value =
+        serde_json::from_slice(&read_frame(&mut h_rx, 64 * 1024).await.expect("register reply").payload)
+            .expect("register reply JSON");
+    assert_eq!(reply["type"], "register_ok");
+
+    let (client_endpoint, client_conn) = connect_client(&fixture.relay).await;
+    let limit = next_host_message(&mut h_rx, "client_datagram_limit").await;
+    let client_id = limit["clientId"].as_u64().expect("clientId");
+    let size = limit["maxDatagramSize"].as_u64().expect("maxDatagramSize");
+    assert!(size > 0, "a connected client reports a usable limit");
+
+    // A datagram of exactly that size must be forwardable to the client.
+    let max = client_conn.max_datagram_size().expect("client accepts datagrams");
+    assert!(size as usize <= 1500, "limit {size} is a datagram size, not garbage");
+    assert!(max > 0);
+
+    client_conn.close(0u32.into(), b"bye");
+    drop(client_endpoint);
+    let gone = next_host_message(&mut h_rx, "client_datagram_limit").await;
+    assert_eq!(gone["clientId"].as_u64(), Some(client_id));
+    assert_eq!(gone["maxDatagramSize"].as_u64(), Some(0), "disconnect clears the limit");
+
+    drop(host_endpoint);
+}

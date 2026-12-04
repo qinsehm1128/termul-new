@@ -49,8 +49,10 @@ pub const DIRECT_ACKS_TO_CONFIRM: u16 = 3;
 /// Consecutive missed acks that fall back to the relay (~1 s at 500 ms).
 pub const MISSED_ACKS_TO_FALLBACK: u16 = 2;
 
-/// MTU the relay path advertises (conservative: relay hops/TCP fallback).
-pub const RELAY_RECOMMENDED_MTU: u16 = 1200;
+/// Upper bound on relay-path datagram chunks. The effective size is the
+/// relay-reported per-client limit (`client_datagram_limit`, which follows
+/// PMTU discovery on both legs); this only caps it.
+pub const RELAY_RECOMMENDED_MTU: u16 = 1400;
 /// MTU a LAN/Tailnet direct path advertises.
 pub const DIRECT_RECOMMENDED_MTU: u16 = 1400;
 /// MTU a P2P direct path advertises (no relay hop, widest budget).

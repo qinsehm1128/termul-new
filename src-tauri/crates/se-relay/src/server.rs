@@ -32,7 +32,8 @@ use tracing::{debug, info, warn};
 use se_transport::{
     channel_header_bytes, decode_relay_datagram, encode_desktop_keyframe_uni, encode_frame,
     encode_relay_datagram, load_or_generate_identity, read_channel_header, read_frame_for,
-    read_relay_desktop_keyframe_uni, write_frame, CertIdentity, ChannelKind, ControlClientHello,
+    read_relay_desktop_keyframe_uni, write_frame, CertIdentity, ChannelKind,
+    ControlClientDatagramLimit, ControlClientHello,
     ControlClientHelloOk, ControlPunchCandidates, Frame, FrameType, NatKind, ObservedEndpoint,
     TransportCandidate, ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED, APP_ERR_GOING_AWAY,
 };
@@ -730,6 +731,8 @@ async fn host_ping_loop(
 struct DatagramForwardStats {
     forwarded: u64,
     dropped_full: u64,
+    /// Larger than the receiving leg's `max_datagram_size` (sender mis-sized).
+    too_large: u64,
     send_errors: u64,
     since: Option<std::time::Instant>,
 }
@@ -743,12 +746,13 @@ impl DatagramForwardStats {
         if now.duration_since(since) < DATAGRAM_STATS_INTERVAL {
             return;
         }
-        if self.dropped_full > 0 || self.send_errors > 0 {
+        if self.dropped_full > 0 || self.too_large > 0 || self.send_errors > 0 {
             warn!(
                 direction,
                 client_id,
                 forwarded = self.forwarded,
                 dropped_full = self.dropped_full,
+                too_large = self.too_large,
                 send_errors = self.send_errors,
                 "relay: datagram forwarding dropped under congestion"
             );
@@ -765,11 +769,60 @@ fn forward_datagram(conn: &Connection, payload: Bytes, stats: &mut DatagramForwa
     }
     match conn.send_datagram(payload) {
         Ok(()) => stats.forwarded += 1,
+        Err(quinn::SendDatagramError::TooLarge) => stats.too_large += 1,
         Err(error) => {
             stats.send_errors += 1;
             debug!(%error, "relay: datagram send failed");
         }
     }
+}
+
+/// How often the relay re-reads a client's datagram limit.
+const CLIENT_DATAGRAM_LIMIT_POLL: Duration = Duration::from_millis(500);
+
+/// Push `client_datagram_limit` to the host whenever the relay→client
+/// `max_datagram_size` (PMTU discovery, black-hole fallback) or the host
+/// registration changes, so the host sizes relayed desktop chunks to fit.
+async fn client_datagram_limit_loop(state: Arc<RelayState>, conn: Connection, client_id: u64) {
+    let mut last: Option<(u64, u32)> = None;
+    loop {
+        let size = current_client_datagram_limit(&conn);
+        if let Some(host) = state.current_host().await {
+            let changed = last != Some((host.generation, size));
+            if changed && push_client_datagram_limit(&host, client_id, size) {
+                if last.map(|(_, previous)| previous) != Some(size) {
+                    info!(client_id, max_datagram_size = size, "relay: client datagram limit");
+                }
+                last = Some((host.generation, size));
+            }
+        }
+        tokio::select! {
+            _ = conn.closed() => return,
+            _ = tokio::time::sleep(CLIENT_DATAGRAM_LIMIT_POLL) => {}
+        }
+    }
+}
+
+fn current_client_datagram_limit(conn: &Connection) -> u32 {
+    conn.max_datagram_size()
+        .map_or(0, |size| u32::try_from(size).unwrap_or(u32::MAX))
+}
+
+/// Queue one `client_datagram_limit` on the host's register stream. Returns
+/// `false` when the signal queue is full so the caller retries next poll.
+fn push_client_datagram_limit(host: &HostConnection, client_id: u64, max_datagram_size: u32) -> bool {
+    let message = ControlClientDatagramLimit {
+        client_id,
+        max_datagram_size,
+    };
+    let Some(value) = message
+        .to_wire_json()
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return true;
+    };
+    host.signal_tx.try_send(value).is_ok()
 }
 
 /// Forward host datagrams to the addressed client (unwrapping the envelope).
@@ -806,6 +859,7 @@ async fn handle_client(state: Arc<RelayState>, conn: Connection) {
     debug!(client_id, "relay: client connection accepted");
 
     let datagrams = tokio::spawn(client_datagram_loop(state.clone(), conn.clone(), client_id));
+    let limits = tokio::spawn(client_datagram_limit_loop(state.clone(), conn.clone(), client_id));
 
     loop {
         tokio::select! {
@@ -822,6 +876,11 @@ async fn handle_client(state: Arc<RelayState>, conn: Connection) {
     }
 
     datagrams.abort();
+    limits.abort();
+    // 0 tells the host to forget this client's limit.
+    if let Some(host) = state.current_host().await {
+        let _ = push_client_datagram_limit(&host, client_id, 0);
+    }
     state.clear_keyframes(client_id).await;
     state.remove_client(client_id).await;
     debug!(client_id, "relay: client connection closed");

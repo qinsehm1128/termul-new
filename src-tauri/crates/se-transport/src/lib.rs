@@ -57,7 +57,8 @@ pub use tls::{
 pub use wire::{
     ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED, APP_ERR_DEVICE_REVOKED, APP_ERR_GOING_AWAY,
     CHANNEL_HEADER_LEN, ChannelKind, CloseCode, ControlAuthErr, ControlAuthOk, ControlAuthRequest,
-    ControlClientHello, ControlClientHelloOk, ControlClosePayload, ControlPathSwitch,
+    ControlClientDatagramLimit, ControlClientHello, ControlClientHelloOk, ControlClosePayload,
+    ControlPathSwitch,
     ControlPunchCandidates, FRAME_HEADER_LEN, Frame, FrameType, HttpRpcRequestMeta,
     HttpRpcResponseMeta, KEYFRAME_UNI_HEADER_LEN, KeyframeUniHeader, MAX_DESKTOP_FRAME_BYTES,
     MAX_DESKTOP_FRAME_SIZE, MAX_FRAME_SIZE, NatKind, ObservedEndpoint, PING_PAYLOAD_LEN,

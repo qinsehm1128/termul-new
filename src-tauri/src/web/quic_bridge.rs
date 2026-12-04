@@ -126,22 +126,53 @@ fn frame_fits_send_buffer(needed_bytes: usize, buffer_space: usize) -> bool {
     needed_bytes <= buffer_space
 }
 
+/// Per-client inner datagram limits pushed by the relay
+/// (`client_datagram_limit`), keyed by relay client id.
+type RelayDatagramLimits = Arc<parking_lot::Mutex<HashMap<u64, u32>>>;
+
+/// Inner datagram budget used for a relayed client before the relay has
+/// reported its real limit (older relays never do). Worst case of the relay's
+/// 1200-byte initial MTU minus the largest 1-RTT overhead (1 + 20-byte CID +
+/// 4-byte PN + 16-byte tag) and quinn's 9-byte DATAGRAM frame bound.
+const RELAY_FALLBACK_CLIENT_DATAGRAM: usize = 1150;
+
+/// Largest inner payload one relayed datagram may carry: it must fit both the
+/// host→relay leg (minus the relay envelope) and the relay→client leg, or the
+/// relay's `send_datagram` fails with `TooLarge` and the chunk is lost.
+fn relay_inner_datagram_budget(
+    host_leg_max: Option<usize>,
+    client_leg_max: Option<u32>,
+) -> Option<usize> {
+    let host = host_leg_max?.saturating_sub(se_transport::RELAY_ENVELOPE_HEADER_LEN);
+    let client = client_leg_max.map_or(RELAY_FALLBACK_CLIENT_DATAGRAM, |size| size as usize);
+    Some(host.min(client))
+}
+
 /// How desktop binary frames leave this host for a given stream's client.
 #[derive(Clone)]
 enum DatagramSink {
     /// Direct QUIC connection: datagrams are sent verbatim.
     Direct(Connection),
     /// Reverse `se-relay` tunnel: datagrams are wrapped in the relay envelope.
-    Relay { conn: Connection, client_id: u64 },
+    Relay {
+        conn: Connection,
+        client_id: u64,
+        limits: RelayDatagramLimits,
+    },
 }
 
 impl DatagramSink {
     fn max_size(&self) -> Option<usize> {
         match self {
             Self::Direct(conn) => conn.max_datagram_size(),
-            Self::Relay { conn, .. } => conn
-                .max_datagram_size()
-                .map(|size| size.saturating_sub(se_transport::RELAY_ENVELOPE_HEADER_LEN)),
+            Self::Relay {
+                conn,
+                client_id,
+                limits,
+            } => {
+                let client = limits.lock().get(client_id).copied();
+                relay_inner_datagram_budget(conn.max_datagram_size(), client)
+            }
         }
     }
 
@@ -172,7 +203,7 @@ impl DatagramSink {
                     let _ = conn.send_datagram(datagram);
                 }
             }
-            Self::Relay { conn, client_id } => {
+            Self::Relay { conn, client_id, .. } => {
                 // `0x15` parity packets ride the same opaque relay envelope, so
                 // `se-relay` forwards them with zero extra logic.
                 for datagram in datagrams {
@@ -1277,6 +1308,30 @@ impl std::fmt::Debug for RelayReverseConnector {
     }
 }
 
+/// Record (or, for 0, forget) one relayed client's datagram limit.
+fn apply_client_datagram_limit(limits: &RelayDatagramLimits, value: serde_json::Value) {
+    let Ok(limit) = serde_json::from_value::<se_transport::ControlClientDatagramLimit>(value) else {
+        debug!("se-relay sent a malformed client_datagram_limit");
+        return;
+    };
+    let previous = {
+        let mut guard = limits.lock();
+        if limit.max_datagram_size == 0 {
+            guard.remove(&limit.client_id)
+        } else {
+            guard.insert(limit.client_id, limit.max_datagram_size)
+        }
+    };
+    if previous != Some(limit.max_datagram_size) && limit.max_datagram_size != 0 {
+        info!(
+            target: "se_manager::web::quic_bridge",
+            client_id = limit.client_id,
+            max_datagram_size = limit.max_datagram_size,
+            "relay client datagram limit updated"
+        );
+    }
+}
+
 /// Extract the client's observed `ip:port` from a `punch_candidates` message.
 fn punch_target_from(value: &serde_json::Value) -> Option<SocketAddr> {
     value
@@ -1457,7 +1512,9 @@ async fn run_one_relay_connection(
         return Err("relay did not acknowledge registration".to_string());
     }
 
+    let datagram_limits: RelayDatagramLimits = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let register_cancel = cancel.clone();
+    let register_limits = Arc::clone(&datagram_limits);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(10));
         loop {
@@ -1480,14 +1537,19 @@ async fn run_one_relay_connection(
                         }
                         Ok(frame) if frame.frame_type == FrameType::Close => return,
                         Ok(frame) if frame.frame_type == FrameType::Text => {
-                            // The relay pushes punch_candidates here; open the
-                            // host NAT pinhole toward the client's observed
-                            // endpoint from the listener's shared UDP port.
                             if let Some(value) = frame.as_json::<serde_json::Value>() {
-                                if value.get("type").and_then(|t| t.as_str()) == Some("punch_candidates") {
-                                    if let Some(target) = punch_target_from(&value) {
-                                        fire_punch(target);
+                                match value.get("type").and_then(|t| t.as_str()) {
+                                    // Open the host NAT pinhole toward the client's
+                                    // observed endpoint from the listener's shared UDP port.
+                                    Some("punch_candidates") => {
+                                        if let Some(target) = punch_target_from(&value) {
+                                            fire_punch(target);
+                                        }
                                     }
+                                    Some(se_transport::ControlClientDatagramLimit::TYPE) => {
+                                        apply_client_datagram_limit(&register_limits, value);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -1556,12 +1618,13 @@ async fn run_one_relay_connection(
                     Err(_) => break,
                 };
                 let clients = Arc::clone(&clients);
+                let limits = Arc::clone(&datagram_limits);
                 let conn = conn.clone();
                 let app = app.clone();
                 let authority = Arc::clone(&authority);
                 tokio::spawn(async move {
                     if let Err(error) = dispatch_relay_stream(
-                        send, recv, conn, clients, app, authority, http_local_port,
+                        send, recv, conn, clients, limits, app, authority, http_local_port,
                     ).await {
                         debug!(%error, "relay stream ended");
                     }
@@ -1573,11 +1636,13 @@ async fn run_one_relay_connection(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_relay_stream(
     mut send: SendStream,
     mut recv: RecvStream,
     conn: Connection,
     clients: Arc<parking_lot::Mutex<HashMap<u64, Arc<RelayClientEntry>>>>,
+    datagram_limits: RelayDatagramLimits,
     app: Router,
     authority: Arc<RemoteAccessAuthority>,
     http_local_port: u16,
@@ -1633,6 +1698,7 @@ async fn dispatch_relay_stream(
                                 datagram_sink: DatagramSink::Relay {
                                     conn: conn.clone(),
                                     client_id,
+                                    limits: Arc::clone(&datagram_limits),
                                 },
                                 peer: conn.remote_address(),
                                 desktop_input: RwLock::new(None),
@@ -2126,6 +2192,7 @@ mod tests {
                     datagram_sink: DatagramSink::Relay {
                         conn: conn.clone(),
                         client_id,
+                        limits: RelayDatagramLimits::default(),
                     },
                     peer: conn.remote_address(),
                     desktop_input: RwLock::new(None),
@@ -2601,7 +2668,8 @@ mod tests {
         );
 
         // Budget linkage: the relay's smaller MTU splits a frame into more chunks.
-        let payload = vec![0x7Au8; 4000];
+        // 4300 B = 4 relay chunks (1391 B each) but 3 P2P chunks (1443 B each).
+        let payload = vec![0x7Au8; 4300];
         let relay_chunks =
             desktop_frame_datagrams(1, &payload, relay.recommended_mtu as usize, false).len();
         let p2p_chunks =
@@ -2610,5 +2678,72 @@ mod tests {
             relay_chunks > p2p_chunks,
             "relay budget must produce more chunks ({relay_chunks}) than P2P ({p2p_chunks})"
         );
+    }
+
+    // Regression: the host chunked relayed desktop frames at 1200 B while the
+    // relay→phone leg only accepted ~1150 B, so the relay dropped every full
+    // chunk with `TooLarge` and the desktop ran at ~1 fps.
+    #[test]
+    fn relay_inner_datagram_budget_fits_both_legs() {
+        let envelope = se_transport::RELAY_ENVELOPE_HEADER_LEN;
+        // No datagrams on the host→relay leg: no budget at all.
+        assert_eq!(relay_inner_datagram_budget(None, Some(1400)), None);
+        // Before the relay reports, stay under the worst-case client limit.
+        assert_eq!(
+            relay_inner_datagram_budget(Some(1400), None),
+            Some(RELAY_FALLBACK_CLIENT_DATAGRAM)
+        );
+        // A small client leg wins over a large host leg.
+        assert_eq!(relay_inner_datagram_budget(Some(1400), Some(1159)), Some(1159));
+        // PMTU growth on the client leg is used, bounded by the host leg.
+        assert_eq!(
+            relay_inner_datagram_budget(Some(1300), Some(1411)),
+            Some(1300 - envelope)
+        );
+
+        // Every chunk built from the budget fits the client leg exactly.
+        let client_leg = 1159usize;
+        let budget = relay_inner_datagram_budget(Some(1400), Some(client_leg as u32)).unwrap();
+        let payload = vec![0x5Au8; 10_000];
+        for fec in [false, true] {
+            for datagram in desktop_frame_datagrams(7, &payload, budget, fec) {
+                assert!(
+                    datagram.len() <= client_leg,
+                    "chunk {} B exceeds the {client_leg} B relay→client limit (fec={fec})",
+                    datagram.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn client_datagram_limit_updates_and_clears_per_client() {
+        let limits = RelayDatagramLimits::default();
+        let message = |client_id: u64, size: u32| {
+            let bytes = se_transport::ControlClientDatagramLimit {
+                client_id,
+                max_datagram_size: size,
+            }
+            .to_wire_json()
+            .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        assert_eq!(
+            message(4, 1159)["type"],
+            se_transport::ControlClientDatagramLimit::TYPE
+        );
+        apply_client_datagram_limit(&limits, message(4, 1159));
+        apply_client_datagram_limit(&limits, message(5, 1411));
+        assert_eq!(limits.lock().get(&4), Some(&1159));
+        assert_eq!(limits.lock().get(&5), Some(&1411));
+        // PMTU growth replaces the old value.
+        apply_client_datagram_limit(&limits, message(4, 1411));
+        assert_eq!(limits.lock().get(&4), Some(&1411));
+        // 0 = client disconnected: forget it.
+        apply_client_datagram_limit(&limits, message(4, 0));
+        assert_eq!(limits.lock().get(&4), None);
+        // Malformed messages are ignored.
+        apply_client_datagram_limit(&limits, serde_json::json!({"type": "client_datagram_limit"}));
+        assert_eq!(limits.lock().len(), 1);
     }
 }
