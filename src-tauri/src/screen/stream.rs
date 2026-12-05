@@ -205,14 +205,22 @@ impl AbrController {
     fn step_fps_down(&mut self) {
         let next = if self.effective_fps > 30 {
             30
+        } else if self.effective_fps > 15 {
+            15
+        } else if self.effective_fps > 10 {
+            10
         } else {
-            self.min_fps.min(15)
+            self.min_fps
         };
         self.effective_fps = next.max(self.min_fps).min(self.effective_fps);
     }
 
     fn step_fps_up(&mut self) {
-        let next = if self.effective_fps < 30 {
+        let next = if self.effective_fps < 10 {
+            10.min(self.target_fps)
+        } else if self.effective_fps < 15 {
+            15.min(self.target_fps)
+        } else if self.effective_fps < 30 {
             30.min(self.target_fps)
         } else {
             self.target_fps
@@ -280,6 +288,12 @@ impl AbrController {
             if self.overuse_reports >= 2 || loss_backstop {
                 self.effective_bitrate_kbps = ((self.effective_bitrate_kbps as u64 * 85) / 100)
                     .max(u64::from(codec::MIN_BITRATE_KBPS)) as u32;
+                // Text-first weak-network ladder: when bandwidth drops below
+                // 1.5 Mbps on a 1080p+ desktop, step FPS down (30 -> 15 -> 10
+                // -> 6) so each frame gets 2.5x–3x more bits for crisp text.
+                if self.effective_bitrate_kbps <= 1_500 {
+                    self.step_fps_down();
+                }
                 self.reset_after_backoff();
             }
             return;
@@ -1427,7 +1441,12 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
     let mut next_capture = Instant::now();
     let mut differ = FrameDiffer::new(config.quality);
     let mut video_state = H264State::default();
-    let min_fps = codec::clamp_fps(config.codec, Some(0)).min(15);
+    // Allow video streams to step down to 6 fps under weak 5G/relay links so
+    // per-frame bit budget stays high enough to read dense terminal text.
+    let min_fps = match config.codec {
+        StreamCodec::H264 | StreamCodec::Hevc => 6.min(config.fps.max(1)),
+        StreamCodec::Jpeg => codec::clamp_fps(config.codec, Some(0)).min(15),
+    };
     let mut abr = AbrController::new(config.bitrate_kbps, config.fps, min_fps);
     let mut seq = 0u64;
     // Boundaries only: start/stop/errors at info, aggregate stats at debug and
@@ -1541,21 +1560,53 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
                 if audio { source.drain_audio(shared, audio_epoch); }
             }
             source_audio_epoch = audio.then_some(audio_epoch);
-            let Some(frame) = source.acquire(&display, max_width, audio)? else {
-                // Static desktop / no new SCK sample: nothing to encode.
-                return Ok(false);
+            let acquired = source.acquire(&display, max_width, audio)?;
+            let mut is_still_refine = false;
+            let frame = match acquired {
+                Some(frame) => frame,
+                None => {
+                    // Static desktop: if the last frame was encoded at a low
+                    // bitrate during motion, send ONE high-bitrate refinement
+                    // P-frame once the screen has settled for 400 ms so dense
+                    // terminal/code text snaps into sharp focus.
+                    if matches!(config.codec, StreamCodec::H264 | StreamCodec::Hevc)
+                        && !force_keyframe
+                        && !force_ltr_refresh
+                        && should_refine_still(
+                            video_state.last_motion_at,
+                            video_state.last_encoded_bitrate_kbps,
+                            video_state.still_refined,
+                            Instant::now(),
+                        )
+                    {
+                        if let Some(settled) = video_state.still_frame.take() {
+                            is_still_refine = true;
+                            settled
+                        } else {
+                            return Ok(false);
+                        }
+                    } else {
+                        return Ok(false);
+                    }
+                }
             };
             if !shared.lock().admits(stamp) { return Ok(false); }
             let did_publish = match config.codec {
                 StreamCodec::H264 | StreamCodec::Hevc => {
                     let codec = VideoCodec::from_stream(config.codec)
                         .ok_or_else(|| capture_error("invalid video codec"))?;
+                    let encode_bitrate = if is_still_refine {
+                        video_state.last_frame = None;
+                        bitrate_kbps.max(STILL_REFINE_BOOST_KBPS)
+                    } else {
+                        effective_bitrate_kbps
+                    };
                     let input = match &frame {
                         CapturedFrame::Rgba(image) => FrameInput::Rgba(image),
                         #[cfg(target_os = "macos")]
                         CapturedFrame::Pixel(buffer) => FrameInput::Pixel(buffer),
                     };
-                    capture_video(
+                    let published_now = capture_video(
                         shared,
                         stamp,
                         &display,
@@ -1564,10 +1615,30 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
                         force_keyframe,
                         force_ltr_refresh,
                         &mut video_state,
-                        effective_bitrate_kbps,
+                        encode_bitrate,
                         effective_fps,
                         codec,
-                    )?
+                    )?;
+                    if published_now {
+                        if is_still_refine {
+                            log::info!(
+                                "operation=desktop_still_refine seq={seq} from_kbps={} boost_kbps={encode_bitrate}",
+                                video_state.last_encoded_bitrate_kbps
+                            );
+                            video_state.still_refined = true;
+                            video_state.last_encoded_bitrate_kbps = encode_bitrate;
+                        } else {
+                            video_state.last_motion_at = Some(Instant::now());
+                            video_state.last_encoded_bitrate_kbps = encode_bitrate;
+                            video_state.still_refined = false;
+                            // Retain the settled frame only when encoded below
+                            // the clarity threshold so high-bitrate streams
+                            // hold zero extra buffers.
+                            video_state.still_frame =
+                                (encode_bitrate < STILL_REFINE_TRIGGER_KBPS).then_some(frame);
+                        }
+                    }
+                    published_now
                 }
                 StreamCodec::Jpeg => match &frame {
                     CapturedFrame::Rgba(image) => {
@@ -1686,12 +1757,37 @@ fn publish_frame(
     Ok(())
 }
 
+/// Settle time after the last moving frame before sending one sharp P-frame.
+const STILL_REFINE_DELAY: Duration = Duration::from_millis(400);
+/// Frames encoded below this bitrate trigger a single still-screen refinement.
+const STILL_REFINE_TRIGGER_KBPS: u32 = 2_500;
+/// Temporary encoder bitrate used for the one-shot crisp refinement P-frame.
+const STILL_REFINE_BOOST_KBPS: u32 = 6_000;
+
+fn should_refine_still(
+    last_motion_at: Option<Instant>,
+    last_encoded_bitrate_kbps: u32,
+    still_refined: bool,
+    now: Instant,
+) -> bool {
+    !still_refined
+        && last_encoded_bitrate_kbps > 0
+        && last_encoded_bitrate_kbps < STILL_REFINE_TRIGGER_KBPS
+        && last_motion_at.is_some_and(|at| now.saturating_duration_since(at) >= STILL_REFINE_DELAY)
+}
+
 #[derive(Default)]
 struct H264State {
     encoder: Option<H264Encoder>,
     /// Cheap change detection: `(width, height, fingerprint)`. A full RGBA
     /// copy per frame (~8 MiB at 1080p, 30 fps) is never retained.
     last_frame: Option<(u32, u32, u64)>,
+    /// Last captured frame retained only while encoded below
+    /// `STILL_REFINE_TRIGGER_KBPS`, dropped immediately after refinement or reset.
+    still_frame: Option<CapturedFrame>,
+    last_motion_at: Option<Instant>,
+    last_encoded_bitrate_kbps: u32,
+    still_refined: bool,
     /// Set after a dropped frame or queue overflow: the next frame must be an IDR.
     force_keyframe: bool,
     /// Effective bitrate after oversize/encode-failure step-downs.
@@ -1882,6 +1978,8 @@ fn capture_video(
         // A new encoder session invalidates every token the previous one issued.
         shared.clear_ltr("encoder_recreate");
         state.encoder = None;
+        state.still_frame = None;
+        state.still_refined = false;
         force_keyframe = true;
         match H264Encoder::new_with_codec(codec, even_width, even_height, effective_bitrate_kbps, fps)
         {
@@ -2878,6 +2976,66 @@ mod tests {
         // A raised ceiling does not teleport the effective bitrate.
         abr.set_targets(20_000, 60);
         assert!(abr.effective_bitrate_kbps() <= low.max(1_000));
+    }
+
+    #[test]
+    fn abr_lowers_fps_to_6_on_weak_link_and_recovers_ladder() {
+        let mut abr = AbrController::new(4_000, 30, 6);
+        for _ in 0..25 {
+            abr.on_stats(ClientStats {
+                queue_ms: Some(500),
+                trend_ms: Some(25),
+                ..ClientStats::default()
+            });
+        }
+        assert_eq!(abr.effective_bitrate_kbps(), codec::MIN_BITRATE_KBPS);
+        assert_eq!(abr.effective_fps(), 6, "weak-network video steps down to 6 fps");
+        // Clean delay reports climb 6 -> 10 -> 15 -> 30.
+        let mut seen = vec![abr.effective_fps()];
+        for _ in 0..25 {
+            abr.on_stats(ClientStats {
+                queue_ms: Some(0),
+                trend_ms: Some(0),
+                ..ClientStats::default()
+            });
+            if *seen.last().unwrap() != abr.effective_fps() {
+                seen.push(abr.effective_fps());
+            }
+        }
+        assert_eq!(seen, vec![6, 10, 15, 30]);
+    }
+
+    #[test]
+    fn still_refinement_triggers_once_after_low_bitrate_motion() {
+        let t0 = Instant::now();
+        // High-bitrate frame does not need refinement.
+        assert!(!should_refine_still(
+            Some(t0),
+            STILL_REFINE_TRIGGER_KBPS,
+            false,
+            t0 + STILL_REFINE_DELAY
+        ));
+        // Too soon after motion: wait for settle.
+        assert!(!should_refine_still(
+            Some(t0),
+            500,
+            false,
+            t0 + Duration::from_millis(200)
+        ));
+        // Settled after low-bitrate motion: refine once.
+        assert!(should_refine_still(
+            Some(t0),
+            500,
+            false,
+            t0 + STILL_REFINE_DELAY
+        ));
+        // Already refined: never repeat.
+        assert!(!should_refine_still(
+            Some(t0),
+            500,
+            true,
+            t0 + Duration::from_secs(5)
+        ));
     }
 
     /// Session-level wiring: a stats report is visible to the transport and the

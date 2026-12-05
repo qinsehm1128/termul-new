@@ -112,6 +112,9 @@ nonisolated struct DesktopDelayEstimator: Sendable {
     nonisolated static let regressionWindow = 20
     /// WebRTC trendline: slope over the window, times gain, in ms per window.
     nonisolated static let trendGain = 4.0
+    /// If no frame has arrived for this long, the stream is idle and the queue
+    /// has drained: report 0 ms rather than freezing ABR on a stale spike.
+    nonisolated static let idleDecayMs: Double = 1_500
     /// An `owd` this far below the running minimum means the host clock
     /// restarted (new stream without a reset): start over instead of letting
     /// a poisoned minimum hide queueing for 10 s.
@@ -210,6 +213,19 @@ nonisolated final class DesktopDelayEstimatorBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !estimator.samples.isEmpty else { return nil }
+        return (estimator.queueMs, estimator.trendMs)
+    }
+
+    /// Current `queueMs` / `trendMs` evaluated at `nowMs`. When no frame has
+    /// arrived for `idleDecayMs`, the pipe has drained during idle, so return
+    /// `(0, 0)` instead of holding a stale spike that pins ABR at 500 kbps.
+    func snapshot(nowMs: Double) -> (queueMs: Int, trendMs: Int)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let newest = estimator.samples.last else { return nil }
+        if nowMs > newest.arrivalMs && nowMs - newest.arrivalMs > DesktopDelayEstimator.idleDecayMs {
+            return (0, 0)
+        }
         return (estimator.queueMs, estimator.trendMs)
     }
 }

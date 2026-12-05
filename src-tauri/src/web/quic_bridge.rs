@@ -329,36 +329,41 @@ fn desktop_video_route(relayed: bool, datagram_max: Option<usize>, payload: &[u8
 }
 
 /// Phone-reported queueing delay above which delta frames are skipped.
-const VIDEO_BACKLOG_ENTER: Duration = Duration::from_millis(600);
+/// Set above normal 5G+relay jitter (400–1200 ms) so ABR handles routine
+/// congestion without breaking HEVC P-frame ancestry.
+const VIDEO_BACKLOG_ENTER: Duration = Duration::from_millis(1500);
 /// Delay at or below which delta frames flow again.
-const VIDEO_BACKLOG_EXIT: Duration = Duration::from_millis(300);
-/// Hard ceiling on how long delta skipping may stay active without a fresh ack
-/// (prevents permanent video freeze when skipping deltas stops acks from moving).
-const VIDEO_BACKLOG_MAX_PAUSE: Duration = Duration::from_millis(800);
+const VIDEO_BACKLOG_EXIT: Duration = Duration::from_millis(700);
+/// Minimum interval between upstream `recover` requests while congested/fenced.
+const VIDEO_BACKLOG_REPAIR_COOLDOWN: Duration = Duration::from_millis(1200);
 /// Send timestamps remembered for matching `ackedSeq` reports.
 const VIDEO_SEND_HISTORY: usize = 512;
 
 /// Bounds latency of video on the reliable Desktop stream.
 ///
-/// A reliable stream never drops: when the link is slower than the encoder,
+/// A reliable stream never drops: when the link stalls far behind the encoder,
 /// frames pile up in QUIC's send buffer and the picture falls seconds behind.
 /// Each phone `stats` report names the newest frame it decoded (`ackedSeq`);
 /// the time since that frame was sent is the end-to-end delay. Above
-/// [`VIDEO_BACKLOG_ENTER`] delta frames are skipped (keyframes always pass, so
-/// the phone can resync) until a fresh report shows the queue drained or
-/// [`VIDEO_BACKLOG_MAX_PAUSE`] elapses. Already-acknowledged sequence numbers
-/// are evicted so repeated reports on a static desktop never look like multi-
-/// second delay.
+/// [`VIDEO_BACKLOG_ENTER`] delta frames are skipped, setting `awaiting_repair`
+/// so no orphaned P-frames are ever sent after a gap; only a self-contained
+/// repair frame (IDR or LTR recovery) clears the fence and resumes deltas.
+/// Already-acknowledged sequence numbers are evicted so repeated reports on a
+/// static desktop never look like multi-second delay.
 #[derive(Default)]
 struct VideoBacklog {
     sent: std::collections::VecDeque<(u64, std::time::Instant)>,
     last_acked: Option<u64>,
     congested_since: Option<std::time::Instant>,
+    /// True once at least one delta frame has been skipped; stays true until
+    /// a self-contained repair frame (`key == true`) passes through.
+    awaiting_repair: bool,
+    last_repair_request: Option<std::time::Instant>,
     skipped: u64,
 }
 
 impl VideoBacklog {
-    fn note_sent(&mut self, seq: u64, at: std::time::Instant) {
+    fn note_sent(&mut self, seq: u64, is_repair: bool, at: std::time::Instant) {
         if self.sent.back().is_some_and(|(last, _)| seq < *last)
             || self.last_acked.is_some_and(|last| seq < last)
         {
@@ -366,6 +371,18 @@ impl VideoBacklog {
             self.sent.clear();
             self.last_acked = None;
             self.congested_since = None;
+            self.awaiting_repair = false;
+            self.last_repair_request = None;
+        }
+        if is_repair {
+            // A self-contained IDR / LTR refresh closes any skipped-delta gap.
+            self.awaiting_repair = false;
+            if self
+                .congested_since
+                .is_some_and(|since| at.saturating_duration_since(since) >= VIDEO_BACKLOG_REPAIR_COOLDOWN)
+            {
+                self.congested_since = None;
+            }
         }
         if self.sent.len() >= VIDEO_SEND_HISTORY {
             self.sent.pop_front();
@@ -403,18 +420,25 @@ impl VideoBacklog {
         self.congested_since.is_some()
     }
 
-    /// Whether a non-repair delta frame should be skipped at `now`. Auto-clears
-    /// after [`VIDEO_BACKLOG_MAX_PAUSE`] so skipping deltas can never deadlock
-    /// the stream when no new `ackedSeq` arrives.
-    fn should_skip_delta(&mut self, now: std::time::Instant) -> bool {
-        let Some(since) = self.congested_since else {
-            return false;
-        };
-        if now.saturating_duration_since(since) >= VIDEO_BACKLOG_MAX_PAUSE {
-            self.congested_since = None;
-            return false;
+    /// Decide whether to skip a non-repair delta frame at `now`.
+    /// Returns `(skip, should_request_repair)`. Once any delta is skipped,
+    /// `awaiting_repair` prevents orphaned P-frames from leaking until a
+    /// repair frame passes; a rate-limited `recover` request is emitted so
+    /// the stream never deadlocks.
+    fn decide_delta(&mut self, now: std::time::Instant) -> (bool, bool) {
+        let should_skip = self.congested_since.is_some() || self.awaiting_repair;
+        if !should_skip {
+            return (false, false);
         }
-        true
+        self.awaiting_repair = true;
+        self.skipped = self.skipped.wrapping_add(1);
+        let request_repair = self
+            .last_repair_request
+            .is_none_or(|last| now.saturating_duration_since(last) >= VIDEO_BACKLOG_REPAIR_COOLDOWN);
+        if request_repair {
+            self.last_repair_request = Some(now);
+        }
+        (true, request_repair)
     }
 }
 
@@ -1777,22 +1801,28 @@ async fn pump_ws_quic(
                                 if is_desktop {
                                     if let Some((seq, key)) = desktop_frame_header(&binary) {
                                         let now = std::time::Instant::now();
-                                        let was = backlog.is_congested();
-                                        let skip = !key && backlog.should_skip_delta(now);
-                                        if was && !backlog.is_congested() {
+                                        if !key {
+                                            let (skip, request_repair) = backlog.decide_delta(now);
+                                            if request_repair {
+                                                let _ = ws_stream
+                                                    .send(Message::Text(r#"{"type":"recover"}"#.into()))
+                                                    .await;
+                                            }
+                                            if skip {
+                                                continue;
+                                            }
+                                        }
+                                        let was_congested = backlog.is_congested();
+                                        backlog.note_sent(seq, key, now);
+                                        if was_congested && !backlog.is_congested() {
                                             info!(
                                                 target: "se_manager::web::quic_bridge",
                                                 congested = false,
                                                 delay_ms = 0u64,
                                                 skipped = backlog.skipped,
-                                                "desktop video backlog pause elapsed; resuming deltas"
+                                                "desktop video backlog cleared by repair frame"
                                             );
                                         }
-                                        if skip {
-                                            backlog.skipped = backlog.skipped.wrapping_add(1);
-                                            continue;
-                                        }
-                                        backlog.note_sent(seq, now);
                                     }
                                 }
                                 if write_frame(&mut send, &Frame::binary(binary.to_vec())).await.is_err() {
@@ -3593,36 +3623,43 @@ mod tests {
     }
 
     #[test]
-    fn video_backlog_skips_deltas_until_the_queue_drains() {
+    fn video_backlog_skips_deltas_until_repair_frame_after_severe_delay() {
         let t0 = std::time::Instant::now();
         let mut backlog = VideoBacklog::default();
         for seq in 0..10u64 {
-            backlog.note_sent(seq, t0 + Duration::from_millis(seq * 33));
+            backlog.note_sent(seq, seq == 0, t0 + Duration::from_millis(seq * 33));
         }
-        // Frame 2 decoded 100 ms after it was sent: healthy.
+        // Frame 2 decoded 100 ms after send: healthy.
         let t_ack2 = t0 + Duration::from_millis(166);
         let delay = backlog.note_acked(2, t_ack2).unwrap();
         assert_eq!(delay, Duration::from_millis(100));
-        assert!(!backlog.should_skip_delta(t_ack2));
-        // Repeated ack of the same frame on a static desktop must be ignored
-        // rather than accumulating wall-clock age into fake congestion.
+        assert_eq!(backlog.decide_delta(t_ack2), (false, false));
+        // Repeated ack on static desktop must be ignored.
         assert!(backlog.note_acked(2, t0 + Duration::from_millis(5_000)).is_none());
-        assert!(!backlog.should_skip_delta(t0 + Duration::from_millis(5_000)));
-        // Frame 3 only decoded 900 ms after send: queue built up.
-        let t_ack3 = t0 + Duration::from_millis(999);
+        assert_eq!(backlog.decide_delta(t0 + Duration::from_millis(5_000)), (false, false));
+        // Normal 5G+relay jitter (1100 ms) must NOT drop P-frames.
+        let t_ack3 = t0 + Duration::from_millis(99 + 1100);
         backlog.note_acked(3, t_ack3);
-        assert!(backlog.should_skip_delta(t_ack3));
-        // Between thresholds: hold the state (no flapping).
-        let t_ack4 = t0 + Duration::from_millis(132 + 450);
+        assert_eq!(backlog.decide_delta(t_ack3), (false, false));
+        // Severe backlog (1800 ms > 1500 ms): enters congestion, skips deltas,
+        // and emits one rate-limited repair request.
+        let t_ack4 = t0 + Duration::from_millis(132 + 1800);
         backlog.note_acked(4, t_ack4);
-        assert!(backlog.should_skip_delta(t_ack3 + Duration::from_millis(200)));
-        // Drained.
+        assert!(backlog.is_congested());
+        assert_eq!(backlog.decide_delta(t_ack4), (true, true));
+        assert_eq!(backlog.decide_delta(t_ack4 + Duration::from_millis(33)), (true, false));
+        // Even if delay later drains, orphaned deltas stay fenced until a repair
+        // frame passes so the decoder never sees a broken P-frame gap.
         let t_ack9 = t0 + Duration::from_millis(297 + 200);
         backlog.note_acked(9, t_ack9);
-        assert!(!backlog.should_skip_delta(t_ack9));
-        // Unknown seq changes nothing; a seq restart clears history.
+        assert!(!backlog.is_congested());
+        assert_eq!(backlog.decide_delta(t_ack9).0, true);
+        // Repair frame passes -> fence clears and deltas resume cleanly.
+        backlog.note_sent(10, true, t_ack9 + Duration::from_millis(10));
+        assert_eq!(backlog.decide_delta(t_ack9 + Duration::from_millis(40)), (false, false));
+        // Unknown seq changes nothing; seq restart clears history.
         assert!(backlog.note_acked(1234, t0).is_none());
-        backlog.note_sent(0, t0);
+        backlog.note_sent(0, true, t0);
         assert_eq!(backlog.sent.len(), 1);
     }
 
@@ -3630,22 +3667,24 @@ mod tests {
     fn video_backlog_never_deadlocks_on_static_desktop_or_skipped_deltas() {
         let t0 = std::time::Instant::now();
         let mut backlog = VideoBacklog::default();
-        // Initial keyframe (seq 0) taking 998 ms over a relay must not freeze
-        // the stream on startup, nor may repeated 500 ms reports of seq 0.
-        backlog.note_sent(0, t0);
-        let _ = backlog.note_acked(0, t0 + Duration::from_millis(998));
-        assert!(!backlog.should_skip_delta(t0 + Duration::from_millis(998)));
-        assert!(backlog.note_acked(0, t0 + Duration::from_millis(1_500)).is_none());
-        assert!(!backlog.should_skip_delta(t0 + Duration::from_millis(1_500)));
+        // Initial keyframe (seq 0) taking 2000 ms over a relay must not trip
+        // congestion on startup, nor may repeated reports of seq 0.
+        backlog.note_sent(0, true, t0);
+        let _ = backlog.note_acked(0, t0 + Duration::from_millis(2_000));
+        assert!(!backlog.is_congested());
+        assert!(backlog.note_acked(0, t0 + Duration::from_millis(3_000)).is_none());
+        assert_eq!(backlog.decide_delta(t0 + Duration::from_millis(3_000)), (false, false));
 
-        // When a later frame DOES enter congestion and no new ack arrives
-        // because deltas are being skipped, the pause ceiling auto-resumes.
-        backlog.note_sent(1, t0 + Duration::from_millis(1_000));
-        let enter_at = t0 + Duration::from_millis(1_900);
+        // When a later frame enters congestion, a repair frame after the
+        // cooldown clears both the fence and congestion without deadlocking.
+        backlog.note_sent(1, false, t0 + Duration::from_millis(1_000));
+        let enter_at = t0 + Duration::from_millis(2_700);
         backlog.note_acked(1, enter_at);
-        assert!(backlog.should_skip_delta(enter_at));
-        assert!(backlog.should_skip_delta(enter_at + Duration::from_millis(500)));
-        assert!(!backlog.should_skip_delta(enter_at + VIDEO_BACKLOG_MAX_PAUSE));
+        assert_eq!(backlog.decide_delta(enter_at), (true, true));
+        let repair_at = enter_at + VIDEO_BACKLOG_REPAIR_COOLDOWN;
+        backlog.note_sent(2, true, repair_at);
+        assert!(!backlog.is_congested());
+        assert_eq!(backlog.decide_delta(repair_at + Duration::from_millis(33)), (false, false));
     }
 
     #[test]

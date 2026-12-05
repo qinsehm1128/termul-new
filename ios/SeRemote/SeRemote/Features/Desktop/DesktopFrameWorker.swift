@@ -271,9 +271,9 @@ actor DesktopFrameWorker {
     }
 
     /// Receive-stats access for the socket's 500 ms ABR timer.
-    nonisolated func takeStatsWindow(rttMs: Int) -> DesktopReceiveStatsBox.Snapshot {
+    nonisolated func takeStatsWindow(rttMs: Int, nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000) -> DesktopReceiveStatsBox.Snapshot {
         var snapshot = stats.takeWindow(rttMs: rttMs)
-        if let delay = delayEstimator.snapshot() {
+        if let delay = delayEstimator.snapshot(nowMs: nowMs) {
             snapshot.queueMs = delay.queueMs
             snapshot.trendMs = delay.trendMs
         }

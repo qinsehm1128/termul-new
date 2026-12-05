@@ -141,4 +141,18 @@ struct DesktopSocketTests {
         #expect(session.terminals.terminals == [pty])
         #expect(session.terminals.activeId == pty.id)
     }
+
+    @Test func delayEstimatorDecaysToZeroWhenStreamIsIdle() {
+        let box = DesktopDelayEstimatorBox()
+        // Baseline OWD 50 ms, then a 450 ms queue spike.
+        box.record(ts: 1_000, arrivalMs: 1_050)
+        box.record(ts: 1_100, arrivalMs: 1_600)
+        box.record(ts: 1_200, arrivalMs: 1_750)
+        let active = box.snapshot(nowMs: 1_800)
+        #expect((active?.queueMs ?? 0) > 100)
+        // After 1.5 s with no new frames, report drained (0, 0) so ABR recovers.
+        let idle = box.snapshot(nowMs: 1_750 + DesktopDelayEstimator.idleDecayMs + 100)
+        #expect(idle?.queueMs == 0)
+        #expect(idle?.trendMs == 0)
+    }
 }
