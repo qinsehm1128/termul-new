@@ -183,11 +183,10 @@ export function resolveCommanderPetState(snap: CommanderPetSnapshot): ResolvedPe
 
   const now = snap.nowMs ?? Date.now()
   const cmd = isCommanderRoot(snap.commander) ? snap.commander : null
-  const proactiveP0 = Math.max(
-    0,
-    Number(snap.proactiveUnreadP0) || 0,
-    Number(cmd?.proactive_unread_p0) || 0
-  )
+  const proactiveP0 =
+    snap.proactiveUnreadP0 !== undefined
+      ? Math.max(0, Number(snap.proactiveUnreadP0) || 0)
+      : Math.max(0, Number(cmd?.proactive_unread_p0) || 0)
   const activeSubagents = Math.max(0, Number(snap.activeSubagents) || 0)
 
   const waiting =

@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest'
+import { buildModel } from '../board-model'
+import { createCommanderMonitor } from '../commander-monitor'
+import { resolveCommanderPetState } from '../pet'
 import {
   createBoardPrefsStore,
+  createPetAckStore,
   createPetPrefsStore,
+  PET_ACK_KEY,
   PET_PREFS_KEY,
   PREFS_KEY
 } from '../prefs-store'
@@ -221,5 +226,69 @@ describe('pet & board prefs storage isolation, anti-rollback, and field-level co
       panelTab: 'files',
       chatWidth: 'full'
     })
+  })
+
+  it('syncs P0 acknowledgment across main and floating windows via independent qin-board.pet-ack without regressing pet style', async () => {
+    const mock = createMockProfileStorage({
+      revision: 400,
+      values: {
+        [PET_PREFS_KEY]: { enabled: true, style: 'cyber-fox', showBubble: true },
+        [PREFS_KEY]: { dir: '/Users/qs/project/me/termul', filter: 'all' }
+      }
+    })
+
+    const mainAckStore = createPetAckStore(mock.se)
+    const floatAckStore = createPetAckStore(mock.se)
+    const floatPetStore = createPetPrefsStore(mock.se)
+
+    // Floating pet loads chosen `cyber-fox` style
+    const loadedStyle = await floatPetStore.load()
+    expect(loadedStyle.prefs.style).toBe('cyber-fox')
+
+    const cmdCard = buildModel(
+      [
+        {
+          session_id: 'ses-cmd-hub',
+          kind: 'root',
+          role: 'hub-commander',
+          is_commander: true,
+          working_dir: '/Users/qs/.qin-code/hub',
+          title: 'Hub Commander',
+          state: 'idle',
+          live: true,
+          proactive_unread_p0: 4
+        }
+      ],
+      { filter: 'all' }
+    ).commander
+
+    // Main window views Hub Commander chat and acknowledges watermark 4
+    const mainMonitor = createCommanderMonitor()
+    mainMonitor.onConnectionChange(true)
+    mainMonitor.applyBoardCard(cmdCard, 10_000)
+    const { ack } = mainMonitor.acknowledgeProactiveP0({ sessionId: 'ses-cmd-hub', nowMs: 10_500 })
+    expect(ack).not.toBeNull()
+    await mainAckStore.save(ack!)
+
+    // Dedicated `qin-board.pet-ack` holds watermark 4 while `qin-board.pet` stays `cyber-fox`
+    expect(mock.values[PET_ACK_KEY]).toMatchObject({ sessionId: 'ses-cmd-hub', watermark: 4 })
+    expect(mock.values[PET_PREFS_KEY]).toEqual({ enabled: true, style: 'cyber-fox', showBubble: true })
+
+    // Floating window syncs ack (even before or after applying board card) -> stays idle, NOT alert
+    const floatMonitor = createCommanderMonitor()
+    floatMonitor.onConnectionChange(true)
+    const synced = await floatAckStore.load()
+    expect(synced.applied).toBe(true)
+    floatMonitor.syncAcknowledgedProactiveP0(synced.ack)
+    floatMonitor.applyBoardCard(cmdCard, 12_000)
+    expect(resolveCommanderPetState(floatMonitor.snapshot(12_100))).toEqual({
+      state: 'idle',
+      bubble: null,
+      urgent: false
+    })
+
+    // Pet style remains `cyber-fox` after cross-window ack sync
+    const styleAfterAck = await floatPetStore.load()
+    expect(styleAfterAck.prefs.style).toBe('cyber-fox')
   })
 })

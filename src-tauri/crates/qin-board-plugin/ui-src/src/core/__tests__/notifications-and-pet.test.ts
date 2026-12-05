@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { CommanderPetWidget } from '../../components/CommanderPetWidget'
 import { createApi } from '../api'
 import { buildModel } from '../board-model'
-import { createCommanderMonitor } from '../commander-monitor'
+import { createCommanderMonitor, PROACTIVE_P0_STALE_MS } from '../commander-monitor'
 import {
   createNotificationDispatcher,
   createNotificationGate,
@@ -595,6 +595,78 @@ describe('Hub Commander passive monitor (floating & non-chat tracking, isolation
     const interrupted = monitor.applySessionFrame('ses-cmd-hub', { ev: 'interrupted' }, 11_200)
     expect(interrupted.signals).toEqual([])
     expect(resolveCommanderPetState(monitor.snapshot(11_300)).state).toBe('idle')
+  })
+
+  it('acknowledges proactive P0 watermark on dismiss/activate/chat view, prevents turn_done resurrection, re-alerts on increment, and auto-decays after 10 minutes', () => {
+    const monitor = createCommanderMonitor()
+    monitor.onConnectionChange(true)
+
+    // Initial board snapshot has 4 unread proactive P0 notices -> alert + urgent exclamation
+    const fourP0 = buildModel([cmdSession({ state: 'idle', proactive_unread_p0: 4 })], { filter: 'all' })
+    monitor.applyBoardCard(fourP0.commander, 1_000)
+    expect(resolveCommanderPetState(monitor.snapshot(1_100))).toEqual({
+      state: 'alert',
+      bubble: '总控有 4 条 P0 紧急提醒',
+      urgent: true
+    })
+
+    // User clicks `×` (or clicks pet / opens commander chat) -> acknowledges watermark 4
+    const acked = monitor.acknowledgeProactiveP0({ nowMs: 2_000 })
+    expect(acked.changed).toBe(true)
+    expect(acked.ack).toEqual({ sessionId: 'ses-cmd-hub', watermark: 4, updatedAtMs: 2_000 })
+
+    // Even though backend list_board still carries proactive_unread_p0=4, alert & exclamation are GONE!
+    monitor.applyBoardCard(fourP0.commander, 5_000)
+    expect(resolveCommanderPetState(monitor.snapshot(5_100))).toEqual({
+      state: 'idle',
+      bubble: null,
+      urgent: false
+    })
+
+    // Subsequent ordinary turn_done (reopenBubble: true) shows celebrate and NEVER resurrects old 4 P0 alert
+    monitor.applySessionFrame('ses-cmd-hub', { ev: 'text_delta', text: '普通回答' }, 6_000)
+    const done = monitor.applySessionFrame('ses-cmd-hub', { ev: 'turn_done' }, 6_500)
+    expect(done.signals).toHaveLength(1)
+    expect(done.signals[0].reopenBubble).toBe(true)
+    expect(resolveCommanderPetState(monitor.snapshot(6_600))).toEqual({
+      state: 'celebrate',
+      bubble: 'Hub Commander',
+      urgent: false
+    })
+    // After celebrate expires -> clean idle, NOT alert
+    expect(resolveCommanderPetState(monitor.snapshot(6_500 + CELEBRATE_WINDOW_MS + 100))).toEqual({
+      state: 'idle',
+      bubble: null,
+      urgent: false
+    })
+
+    // Genuine NEW P0 arrives (4 -> 5) -> re-enters alert with delta count 1 and reopenBubble
+    const fiveP0 = buildModel([cmdSession({ state: 'idle', proactive_unread_p0: 5 })], { filter: 'all' })
+    const raised = monitor.applyBoardCard(fiveP0.commander, 30_000)
+    expect(raised.signals).toHaveLength(1)
+    expect(raised.signals[0]).toMatchObject({ kind: 'p0', reopenBubble: true })
+    expect(resolveCommanderPetState(monitor.snapshot(30_100))).toEqual({
+      state: 'alert',
+      bubble: '总控有 1 条 P0 紧急提醒',
+      urgent: true
+    })
+
+    // Still active at 9m59s, auto-decays to idle at >= 10m without new increment
+    expect(monitor.nextExpiryDelayMs(30_000 + 60_000)).toBeGreaterThan(0)
+    expect(resolveCommanderPetState(monitor.snapshot(30_000 + PROACTIVE_P0_STALE_MS - 1_000)).state).toBe('alert')
+    expect(resolveCommanderPetState(monitor.snapshot(30_000 + PROACTIVE_P0_STALE_MS)).state).toBe('idle')
+    expect(resolveCommanderPetState(monitor.snapshot(30_000 + PROACTIVE_P0_STALE_MS)).urgent).toBe(false)
+
+    // Backend counter drops to 0 (daemon reset/cleared) -> watermark clamps down so next 1 triggers alert
+    const zeroP0 = buildModel([cmdSession({ state: 'idle', proactive_unread_p0: 0 })], { filter: 'all' })
+    monitor.applyBoardCard(zeroP0.commander, 700_000)
+    const oneFreshP0 = buildModel([cmdSession({ state: 'idle', proactive_unread_p0: 1 })], { filter: 'all' })
+    const afterReset = monitor.applyBoardCard(oneFreshP0.commander, 705_000)
+    expect(afterReset.signals).toHaveLength(1)
+    expect(resolveCommanderPetState(monitor.snapshot(705_100))).toMatchObject({
+      state: 'alert',
+      urgent: true
+    })
   })
 })
 

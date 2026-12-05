@@ -1,6 +1,6 @@
 import { isActive, isCommander, type BoardCard } from './board-model'
 import type { NotificationEventKind } from './notifications'
-import type { CommanderPetSnapshot } from './pet'
+import { CELEBRATE_WINDOW_MS, type CommanderPetSnapshot } from './pet'
 import type { BoardSession } from './types'
 
 const BUSY_RE =
@@ -20,6 +20,19 @@ const TERMINAL_STOP_REASONS = new Set([
 
 /** Dedup window between live stream `turn_done` / `message_end` and subsequent `list_board` snapshots. */
 const TURN_DONE_DEDUP_MS = 15_000
+
+/**
+ * Auto-decay window for unacknowledged proactive P0 reminders (10 minutes).
+ * If no new P0 increment arrives within this window, the pet stops showing
+ * a stale persistent alert / exclamation badge.
+ */
+export const PROACTIVE_P0_STALE_MS = 10 * 60 * 1000
+
+export interface ProactiveP0Ack {
+  sessionId: string
+  watermark: number
+  updatedAtMs?: number
+}
 
 export interface CommanderMonitorSignal {
   kind: NotificationEventKind
@@ -47,6 +60,19 @@ export interface CommanderMonitor {
     frame: Record<string, any> | null | undefined,
     nowMs?: number
   ) => { changed: boolean; signals: CommanderMonitorSignal[] }
+  /**
+   * Explicitly acknowledge the current Hub Commander proactive P0 watermark
+   * (e.g. clicking `×`, clicking the pet, or viewing/messaging Hub Commander).
+   * Clears stale `alert` state and returns the persisted ack payload for cross-window sync.
+   */
+  acknowledgeProactiveP0: (opts?: {
+    sessionId?: string | null
+    nowMs?: number
+  }) => { changed: boolean; ack: ProactiveP0Ack | null }
+  /** Apply a cross-window synced P0 acknowledgment watermark (from main <-> floating window). */
+  syncAcknowledgedProactiveP0: (ack: ProactiveP0Ack | null | undefined) => boolean
+  /** Remaining ms until the next time-based state expiry (`celebrate` or 10m proactive P0 decay). */
+  nextExpiryDelayMs: (nowMs?: number) => number | null
   /** Current bound Hub Commander session id, if any. */
   getBoundSessionId: () => string | null
   /** Produce a `CommanderPetSnapshot` for `resolveCommanderPetState`. */
@@ -62,6 +88,8 @@ export interface CommanderMonitor {
  * - Combines real-time passive session events (`text_delta`, `permission_request`,
  *   `ask_request`, `background_progress`, `turn_done`) with board snapshots
  *   (`activeSubagents`, `proactive_unread_p0`, `streaming`).
+ * - Tracks an acknowledged proactive P0 watermark + 10-minute auto-decay so dismissed,
+ *   viewed, or stale P0 reminders never stay stuck in `alert` or resurrect on `turn_done`.
  * - Disconnecting immediately switches snapshot to `connected: false` (`unknown`)
  *   and re-baselines on reconnect without synthesizing false completions or duplicate alerts.
  */
@@ -72,7 +100,11 @@ export function createCommanderMonitor(): CommanderMonitor {
 
   let commander: BoardSession | null = null
   let activeSubagents = 0
-  let proactiveUnreadP0 = 0
+  let rawProactiveUnreadP0 = 0
+  let acknowledgedProactiveP0 = 0
+  let proactiveP0UpdatedAtMs: number | null = null
+  let liveProactiveAlert: { message: string; atMs: number } | null = null
+  const ackWatermarkBySession = new Map<string, { watermark: number; updatedAtMs: number }>()
 
   let liveAttached = false
   let liveBusy = false
@@ -93,6 +125,23 @@ export function createCommanderMonitor(): CommanderMonitor {
   let alertSummary: string | null = null
   const seenP0RequestIds = new Set<string>()
 
+  function effectiveBoardProactiveP0(now: number): number {
+    const unread = Math.max(0, rawProactiveUnreadP0 - acknowledgedProactiveP0)
+    if (unread <= 0) return 0
+    if (proactiveP0UpdatedAtMs != null && now - proactiveP0UpdatedAtMs >= PROACTIVE_P0_STALE_MS) {
+      return 0
+    }
+    return unread
+  }
+
+  function activeLiveProactiveMessage(now: number): string | null {
+    if (!liveProactiveAlert) return null
+    if (now - liveProactiveAlert.atMs >= PROACTIVE_P0_STALE_MS) {
+      return null
+    }
+    return liveProactiveAlert.message
+  }
+
   function clearLiveTransient() {
     liveAttached = false
     liveBusy = false
@@ -107,7 +156,11 @@ export function createCommanderMonitor(): CommanderMonitor {
     clearLiveTransient()
     commander = nextCmd
     activeSubagents = 0
-    proactiveUnreadP0 = 0
+    rawProactiveUnreadP0 = 0
+    const remembered = nextCmd ? ackWatermarkBySession.get(nextCmd.session_id) : undefined
+    acknowledgedProactiveP0 = remembered ? remembered.watermark : 0
+    proactiveP0UpdatedAtMs = null
+    liveProactiveAlert = null
     prevBoardBusy = false
     prevBoardWaiting = false
     prevBoardProactiveP0 = 0
@@ -172,7 +225,7 @@ export function createCommanderMonitor(): CommanderMonitor {
     const root = card && isCommander(card.root) && card.root.kind !== 'teammate' ? card.root : null
 
     if (!root) {
-      if (commander === null && activeSubagents === 0 && proactiveUnreadP0 === 0) {
+      if (commander === null && activeSubagents === 0 && rawProactiveUnreadP0 === 0) {
         return { changed: false, signals }
       }
       clearAllForSessionSwitch(null)
@@ -191,10 +244,23 @@ export function createCommanderMonitor(): CommanderMonitor {
     const cmdBusy = !!(root.live && BUSY_RE.test(root.state || ''))
     const cmdWaiting = WAIT_RE.test(root.state || '')
 
+    // If the backend counter decreased (e.g. daemon cleared or restarted), lower the
+    // acknowledged watermark to match so future P0s starting at 1 trigger immediately.
+    if (nextProactiveP0 < acknowledgedProactiveP0) {
+      acknowledgedProactiveP0 = nextProactiveP0
+      const prevRec = ackWatermarkBySession.get(root.session_id)
+      if (prevRec && nextProactiveP0 < prevRec.watermark) {
+        ackWatermarkBySession.set(root.session_id, {
+          watermark: nextProactiveP0,
+          updatedAtMs: prevRec.updatedAtMs
+        })
+      }
+    }
+
     if (switched || needsResync) {
       // Baseline cleanly after first load, session switch, or reconnect.
       activeSubagents = nextSubagents
-      proactiveUnreadP0 = nextProactiveP0
+      rawProactiveUnreadP0 = nextProactiveP0
       prevBoardBusy = cmdBusy
       prevBoardWaiting = cmdWaiting
       prevBoardProactiveP0 = nextProactiveP0
@@ -202,23 +268,36 @@ export function createCommanderMonitor(): CommanderMonitor {
       if (!root.live) {
         clearLiveTransient()
       }
-      if (nextProactiveP0 > 0 && !alertSummary) {
-        alertSummary = `总控有 ${nextProactiveP0} 条 P0 紧急提醒`
+      const unacked = Math.max(0, nextProactiveP0 - acknowledgedProactiveP0)
+      if (unacked > 0) {
+        if (proactiveP0UpdatedAtMs == null) {
+          proactiveP0UpdatedAtMs = now
+        }
+        if (effectiveBoardProactiveP0(now) > 0 && !alertSummary) {
+          alertSummary = `总控有 ${unacked} 条 P0 紧急提醒`
+        }
+      } else {
+        proactiveP0UpdatedAtMs = null
+        if (pendingPermissions.size === 0 && pendingAsks.size === 0 && !activeLiveProactiveMessage(now) && !cmdWaiting) {
+          alertSummary = null
+        }
       }
       needsResync = false
       return { changed: true, signals }
     }
 
     activeSubagents = nextSubagents
-    proactiveUnreadP0 = nextProactiveP0
+    rawProactiveUnreadP0 = nextProactiveP0
 
     if (!root.live) {
       clearLiveTransient()
     }
 
-    // Proactive unread P0 increment (works even when chat is not open and stream missed it).
-    if (nextProactiveP0 > prevBoardProactiveP0) {
-      const msg = root.current_task || `总控有 ${nextProactiveP0} 条 P0 紧急提醒`
+    // Proactive unread P0 increment (triggers ONLY when strictly above both previous raw & acked watermark).
+    if (nextProactiveP0 > prevBoardProactiveP0 && nextProactiveP0 > acknowledgedProactiveP0) {
+      proactiveP0UpdatedAtMs = now
+      const unacked = nextProactiveP0 - acknowledgedProactiveP0
+      const msg = root.current_task || `总控有 ${unacked} 条 P0 紧急提醒`
       alertSummary = msg
       signals.push({
         kind: 'p0',
@@ -228,6 +307,14 @@ export function createCommanderMonitor(): CommanderMonitor {
         severity: 'warning',
         reopenBubble: true
       })
+    } else if (
+      effectiveBoardProactiveP0(now) === 0 &&
+      !activeLiveProactiveMessage(now) &&
+      pendingPermissions.size === 0 &&
+      pendingAsks.size === 0 &&
+      !cmdWaiting
+    ) {
+      alertSummary = null
     }
 
     // Fallback waiting detection from board state when not already covered by live stream.
@@ -256,6 +343,113 @@ export function createCommanderMonitor(): CommanderMonitor {
     boardTurnStartedAt = cmdBusy ? boardTurnStartedAt || root.streaming_since_ms || now : null
 
     return { changed: true, signals }
+  }
+
+  function acknowledgeProactiveP0(opts?: {
+    sessionId?: string | null
+    nowMs?: number
+  }): { changed: boolean; ack: ProactiveP0Ack | null } {
+    const now = opts?.nowMs ?? Date.now()
+    const targetSid = opts?.sessionId || commander?.session_id || null
+    if (commander && targetSid && targetSid !== commander.session_id) {
+      return { changed: false, ack: null }
+    }
+    const prevEff = effectiveBoardProactiveP0(now)
+    const hadLive = activeLiveProactiveMessage(now) !== null
+    const nextWatermark = Math.max(acknowledgedProactiveP0, rawProactiveUnreadP0)
+    const watermarkAdvanced = nextWatermark > acknowledgedProactiveP0
+
+    acknowledgedProactiveP0 = nextWatermark
+    proactiveP0UpdatedAtMs = null
+    liveProactiveAlert = null
+    if (pendingPermissions.size === 0 && pendingAsks.size === 0 && !(commander && WAIT_RE.test(commander.state || ''))) {
+      alertSummary = null
+    }
+
+    if (targetSid) {
+      const prevRec = ackWatermarkBySession.get(targetSid)
+      const persistedWatermark = Math.max(prevRec?.watermark ?? 0, nextWatermark)
+      ackWatermarkBySession.set(targetSid, { watermark: persistedWatermark, updatedAtMs: now })
+    }
+
+    const changed = prevEff > 0 || hadLive || watermarkAdvanced
+    const ack: ProactiveP0Ack | null = targetSid
+      ? {
+          sessionId: targetSid,
+          watermark: nextWatermark,
+          updatedAtMs: now
+        }
+      : null
+    return { changed, ack }
+  }
+
+  function syncAcknowledgedProactiveP0(ack: ProactiveP0Ack | null | undefined): boolean {
+    if (!ack || typeof ack.sessionId !== 'string' || !ack.sessionId) return false
+    const watermark = Math.max(0, Math.floor(Number(ack.watermark) || 0))
+    const updatedAtMs =
+      typeof ack.updatedAtMs === 'number' && Number.isFinite(ack.updatedAtMs) ? ack.updatedAtMs : 0
+
+    const prevRec = ackWatermarkBySession.get(ack.sessionId)
+    if (prevRec && prevRec.watermark >= watermark && prevRec.updatedAtMs >= updatedAtMs) {
+      return false
+    }
+    ackWatermarkBySession.set(ack.sessionId, {
+      watermark: Math.max(prevRec?.watermark ?? 0, watermark),
+      updatedAtMs: Math.max(prevRec?.updatedAtMs ?? 0, updatedAtMs)
+    })
+
+    if (!commander || commander.session_id !== ack.sessionId) {
+      return false
+    }
+
+    let changed = false
+    if (watermark > acknowledgedProactiveP0) {
+      acknowledgedProactiveP0 = watermark
+      changed = true
+    }
+    if (liveProactiveAlert && (updatedAtMs === 0 || updatedAtMs >= liveProactiveAlert.atMs)) {
+      liveProactiveAlert = null
+      changed = true
+    }
+    if (rawProactiveUnreadP0 <= acknowledgedProactiveP0) {
+      proactiveP0UpdatedAtMs = null
+      if (
+        !liveProactiveAlert &&
+        pendingPermissions.size === 0 &&
+        pendingAsks.size === 0 &&
+        !WAIT_RE.test(commander.state || '')
+      ) {
+        if (alertSummary !== null) changed = true
+        alertSummary = null
+      }
+    }
+    return changed
+  }
+
+  function nextExpiryDelayMs(nowMs?: number): number | null {
+    const now = nowMs ?? Date.now()
+    let minDelay: number | null = null
+    const push = (remain: number) => {
+      if (remain <= 0) return
+      const clamped = Math.max(50, remain + 50)
+      if (minDelay === null || clamped < minDelay) minDelay = clamped
+    }
+    if (typeof lastCompletedAtMs === 'number' && Number.isFinite(lastCompletedAtMs)) {
+      const remain = CELEBRATE_WINDOW_MS - (now - lastCompletedAtMs)
+      if (remain > 0) push(remain)
+    }
+    if (
+      Math.max(0, rawProactiveUnreadP0 - acknowledgedProactiveP0) > 0 &&
+      proactiveP0UpdatedAtMs != null
+    ) {
+      const remain = PROACTIVE_P0_STALE_MS - (now - proactiveP0UpdatedAtMs)
+      if (remain > 0) push(remain)
+    }
+    if (liveProactiveAlert) {
+      const remain = PROACTIVE_P0_STALE_MS - (now - liveProactiveAlert.atMs)
+      if (remain > 0) push(remain)
+    }
+    return minDelay
   }
 
   function onAttachState(sessionId: string, status: string | null | undefined, nowMs?: number): boolean {
@@ -417,7 +611,10 @@ export function createCommanderMonitor(): CommanderMonitor {
         if (typeof frame.message !== 'string') return { changed: false, signals }
         if (frame.message.includes('[proactive-p0]')) {
           const text = frame.message.replace('[proactive-p0]', '').trim()
-          alertSummary = text.slice(0, 60) || '总控有紧急汇报'
+          const summary = text.slice(0, 60) || '总控有紧急汇报'
+          liveProactiveAlert = { message: summary, atMs: now }
+          proactiveP0UpdatedAtMs = now
+          alertSummary = summary
           signals.push({
             kind: 'p0',
             sessionId,
@@ -481,8 +678,23 @@ export function createCommanderMonitor(): CommanderMonitor {
   }
 
   function snapshot(nowMs?: number): CommanderPetSnapshot {
+    const now = nowMs ?? Date.now()
     const firstPerm = pendingPermissions.values().next().value
     const firstAsk = pendingAsks.values().next().value?.label
+    const effBoardP0 = effectiveBoardProactiveP0(now)
+    const liveP0Msg = activeLiveProactiveMessage(now)
+    const effectiveP0Count = effBoardP0 > 0 ? effBoardP0 : liveP0Msg ? 1 : 0
+    const cmdWaiting = !!(commander && WAIT_RE.test(commander.state || ''))
+    const effectiveAlertSummary =
+      firstPerm ||
+      firstAsk ||
+      liveP0Msg ||
+      (effBoardP0 > 0
+        ? alertSummary || `总控有 ${effBoardP0} 条 P0 紧急提醒`
+        : cmdWaiting
+          ? alertSummary
+          : null)
+
     return {
       connected,
       connectionDetail,
@@ -491,10 +703,10 @@ export function createCommanderMonitor(): CommanderMonitor {
       pendingAsks: pendingAsks.size,
       activeBgTasks: bgTasks.size,
       activeSubagents,
-      proactiveUnreadP0,
+      proactiveUnreadP0: effectiveP0Count,
       liveBusy,
       lastCompletedAtMs,
-      alertSummary: firstPerm || firstAsk || alertSummary,
+      alertSummary: effectiveAlertSummary,
       celebrateSummary,
       nowMs
     }
@@ -506,6 +718,9 @@ export function createCommanderMonitor(): CommanderMonitor {
     onAttachState,
     onDetach,
     applySessionFrame,
+    acknowledgeProactiveP0,
+    syncAcknowledgedProactiveP0,
+    nextExpiryDelayMs,
     getBoundSessionId: () => commander?.session_id ?? null,
     snapshot
   }

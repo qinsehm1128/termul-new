@@ -1,10 +1,12 @@
 import { DEFAULT_COMMANDER_CONFIG, normalizeCommanderConfig } from './board-model'
+import type { ProactiveP0Ack } from './commander-monitor'
 import { DEFAULT_NOTIFICATION_PREFS, normalizeNotificationPrefs } from './notifications'
 import { DEFAULT_PET_PREFS, normalizePetPrefs, type PetPrefs } from './pet'
 import { PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, type BoardPrefs, type PanelTab, type SeHostBridge } from './types'
 
 export const PREFS_KEY = 'qin-board.prefs'
 export const PET_PREFS_KEY = 'qin-board.pet'
+export const PET_ACK_KEY = 'qin-board.pet-ack'
 
 const DEFAULT_PANEL_WIDTH = 320
 
@@ -373,5 +375,161 @@ export function createBoardPrefsStore(
     load,
     savePatch,
     current: () => ({ ...latest })
+  }
+}
+
+export function normalizeProactiveP0Ack(raw: unknown): ProactiveP0Ack | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  const sessionId = typeof r.sessionId === 'string' ? r.sessionId.trim() : ''
+  if (!sessionId) return null
+  const watermark =
+    typeof r.watermark === 'number' && Number.isFinite(r.watermark) ? Math.max(0, Math.floor(r.watermark)) : 0
+  const updatedAtMs =
+    typeof r.updatedAtMs === 'number' && Number.isFinite(r.updatedAtMs) ? Math.max(0, Math.floor(r.updatedAtMs)) : 0
+  return { sessionId, watermark, updatedAtMs }
+}
+
+function mergeProactiveP0Ack(base: ProactiveP0Ack | null, incoming: ProactiveP0Ack): ProactiveP0Ack {
+  if (!base || base.sessionId !== incoming.sessionId) {
+    return { ...incoming }
+  }
+  return {
+    sessionId: incoming.sessionId,
+    watermark: Math.max(base.watermark, incoming.watermark),
+    updatedAtMs: Math.max(base.updatedAtMs ?? 0, incoming.updatedAtMs ?? 0)
+  }
+}
+
+export interface PetAckStore {
+  load: () => Promise<{ ack: ProactiveP0Ack | null; applied: boolean }>
+  save: (next: ProactiveP0Ack) => Promise<ProactiveP0Ack | null>
+  current: () => ProactiveP0Ack | null
+}
+
+/**
+ * Dedicated persistence store for Hub Commander proactive P0 acknowledgment watermarks
+ * under `PET_ACK_KEY = 'qin-board.pet-ack'`.
+ *
+ * Completely isolated from `qin-board.prefs` and `qin-board.pet` so dismissing or
+ * syncing P0 reminders across main <-> floating windows never clobbers pet style or board prefs.
+ */
+export function createPetAckStore(
+  se?: Pick<SeHostBridge, 'storage'> | null,
+  makeRequestId: () => string = () => `qin-board-ack-${Date.now()}-${Math.random().toString(16).slice(2)}`
+): PetAckStore {
+  let revision: number | null = null
+  let writeGen = 0
+  let inFlightWrites = 0
+  let latestLocal: ProactiveP0Ack | null = null
+  let writeQueue: Promise<void> = Promise.resolve()
+
+  const load = async (): Promise<{ ack: ProactiveP0Ack | null; applied: boolean }> => {
+    const startGen = writeGen
+    if (inFlightWrites > 0 || !se?.storage) {
+      return { ack: latestLocal ? { ...latestLocal } : null, applied: false }
+    }
+    try {
+      const res = await se.storage.get({
+        requestId: makeRequestId(),
+        scope: 'profile',
+        key: PET_ACK_KEY
+      })
+      if (writeGen !== startGen || inFlightWrites > 0) {
+        return { ack: latestLocal ? { ...latestLocal } : null, applied: false }
+      }
+      if (res && Number.isSafeInteger(res.revision)) {
+        revision = res.revision!
+      }
+      const parsed = normalizeProactiveP0Ack(res?.value)
+      if (!parsed) {
+        return { ack: latestLocal ? { ...latestLocal } : null, applied: false }
+      }
+      latestLocal = mergeProactiveP0Ack(latestLocal, parsed)
+      return { ack: { ...latestLocal }, applied: true }
+    } catch {
+      return { ack: latestLocal ? { ...latestLocal } : null, applied: false }
+    }
+  }
+
+  const save = (next: ProactiveP0Ack): Promise<ProactiveP0Ack | null> => {
+    const normalized = normalizeProactiveP0Ack(next)
+    if (!normalized) return Promise.resolve(latestLocal ? { ...latestLocal } : null)
+    writeGen += 1
+    inFlightWrites += 1
+    latestLocal = mergeProactiveP0Ack(latestLocal, normalized)
+    const target = { ...latestLocal }
+
+    const run = async (): Promise<ProactiveP0Ack | null> => {
+      if (!se?.storage) return { ...target }
+
+      const writePayload = async (payload: ProactiveP0Ack, expectedRevision: number) => {
+        const res = await se.storage.set({
+          requestId: makeRequestId(),
+          scope: 'profile',
+          key: PET_ACK_KEY,
+          value: {
+            sessionId: payload.sessionId,
+            watermark: payload.watermark,
+            updatedAtMs: payload.updatedAtMs ?? Date.now()
+          },
+          expectedRevision
+        })
+        if (res && Number.isSafeInteger(res.revision)) {
+          revision = res.revision!
+        }
+      }
+
+      const fetchState = async (): Promise<{ rev: number | null; remote: ProactiveP0Ack | null }> => {
+        const cur = await se.storage.get({
+          requestId: makeRequestId(),
+          scope: 'profile',
+          key: PET_ACK_KEY
+        })
+        const rev = cur && Number.isSafeInteger(cur.revision) ? cur.revision! : null
+        if (rev != null) revision = rev
+        return { rev, remote: normalizeProactiveP0Ack(cur?.value) }
+      }
+
+      try {
+        let expected = revision
+        let payload = target
+        if (expected == null) {
+          const cur = await fetchState()
+          if (cur.rev == null) return { ...payload }
+          expected = cur.rev
+          payload = mergeProactiveP0Ack(cur.remote, target)
+          latestLocal = payload
+        }
+        try {
+          await writePayload(payload, expected)
+        } catch {
+          const refreshed = await fetchState()
+          if (refreshed.rev != null) {
+            payload = mergeProactiveP0Ack(refreshed.remote, target)
+            latestLocal = payload
+            await writePayload(payload, refreshed.rev)
+          }
+        }
+        return { ...payload }
+      } catch {
+        return { ...target }
+      }
+    }
+
+    const resultPromise = writeQueue.then(run, run)
+    writeQueue = resultPromise.then(
+      () => {},
+      () => {}
+    )
+    return resultPromise.finally(() => {
+      inFlightWrites = Math.max(0, inFlightWrites - 1)
+    })
+  }
+
+  return {
+    load,
+    save,
+    current: () => (latestLocal ? { ...latestLocal } : null)
   }
 }
