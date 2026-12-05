@@ -42,6 +42,13 @@ struct DesktopLocalViewport: Equatable {
                        y: min(1, max(0, (point.y - rect.minY) / rect.height)))
     }
 
+    /// True whenever the rendered image overflows the visible canvas bounds
+    /// (from pinch zoom or fill cropping), so panning changes what is visible.
+    func canPan(in bounds: CGRect, imageSize: CGSize) -> Bool {
+        let rect = imageRect(in: bounds, imageSize: imageSize)
+        return rect.width > bounds.width + 1 || rect.height > bounds.height + 1
+    }
+
     mutating func constrain(in bounds: CGRect, imageSize: CGSize) {
         zoom = min(5, max(1, zoom.isFinite ? zoom : 1))
         let rect = imageRect(in: bounds, imageSize: imageSize)
@@ -49,6 +56,22 @@ struct DesktopLocalViewport: Equatable {
         let y = max(0, (rect.height - bounds.height) / 2)
         pan.width = min(x, max(-x, pan.width.isFinite ? pan.width : 0))
         pan.height = min(y, max(-y, pan.height.isFinite ? pan.height : 0))
+    }
+
+    /// Keeps a normalized host pointer inside the visible canvas when zoomed in
+    /// by nudging `pan` only when the pointer crosses an inner margin.
+    mutating func followPointer(_ normalized: CGPoint, in bounds: CGRect, imageSize: CGSize) {
+        guard canPan(in: bounds, imageSize: imageSize) else { return }
+        let rect = imageRect(in: bounds, imageSize: imageSize)
+        let px = rect.minX + normalized.x * rect.width
+        let py = rect.minY + normalized.y * rect.height
+        let marginX = min(44, bounds.width * 0.14)
+        let marginY = min(44, bounds.height * 0.14)
+        if px < bounds.minX + marginX { pan.width += (bounds.minX + marginX) - px }
+        else if px > bounds.maxX - marginX { pan.width -= px - (bounds.maxX - marginX) }
+        if py < bounds.minY + marginY { pan.height += (bounds.minY + marginY) - py }
+        else if py > bounds.maxY - marginY { pan.height -= py - (bounds.maxY - marginY) }
+        constrain(in: bounds, imageSize: imageSize)
     }
 
     mutating func magnify(by factor: CGFloat, around anchor: CGPoint, in bounds: CGRect, imageSize: CGSize) {

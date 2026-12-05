@@ -89,6 +89,14 @@ final class WorkspaceSession {
     private(set) var desktopSupported: Bool?
     private(set) var desktopSupportProbeFailed = false
     @ObservationIgnored private var remoteControlVisible = false
+
+    #if DEBUG
+    /// DEBUG-only: lets `DesktopSessionPreviewScreen` mount the session page
+    /// without probing a real host. Compiled out of release builds.
+    func setPreviewDesktopSupported(_ supported: Bool) {
+        desktopSupported = supported
+    }
+    #endif
     /// Pending composer drafts keyed by terminal id. The draft survives a
     /// panel that is not mounted, replacing the one-shot notification route.
     @ObservationIgnored private var agentDrafts: [String: String] = [:]
@@ -178,6 +186,9 @@ final class WorkspaceSession {
         }
         desktopSocket.onFrameRendered = { [weak self] codec in
             self?.telemetry.recordDesktopFrame(codec: codec)
+        }
+        desktopSocket.onFrameWireBytes = { [weak self] bytes in
+            self?.telemetry.recordDesktopBytes(bytes)
         }
         desktopSocket.onStreamStopped = { [weak self] in
             self?.telemetry.resetDesktopStream()

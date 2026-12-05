@@ -84,6 +84,21 @@ struct DesktopTrackpadSequenceTests {
         #expect(!sequencer.locked)
     }
 
+    @Test func teardownReleasesExactlyOnceWithOrWithoutFingersDown() {
+        for liftBeforeTeardown in [false, true] {
+            var sequencer = DesktopTrackpadSequencer()
+            #expect(sequencer.handle(.longPressCompleted(fingers: 1, location: center)) == [.lockEngaged])
+            if liftBeforeTeardown {
+                #expect(sequencer.handle(.lifted).isEmpty)
+            }
+            #expect(sequencer.locked)
+            #expect(sequencer.revoke() == [.button(button: "left", down: false)])
+            #expect(sequencer.revoke().isEmpty)
+            #expect(!sequencer.locked)
+            #expect(sequencer.fingers == 0)
+        }
+    }
+
     @Test func revokeWithoutALockSendsNothing() {
         var sequencer = DesktopTrackpadSequencer()
         #expect(sequencer.revoke().isEmpty)

@@ -116,10 +116,12 @@ struct DesktopFeedSurface: UIViewRepresentable {
     let contentMode: DesktopCanvasContentMode
     let dragLocked: Bool
     let inertialScrolling: Bool
+    var zoom: CGFloat? = nil
     let pointer: DesktopPointerController
     let onInput: (DesktopInputMessage) -> Void
     let onKeyboard: () -> Void
     let onLoupeToggle: () -> Void
+    var onZoomChanged: ((CGFloat) -> Void)? = nil
     var onAutoSwitchDisplay: ((String, CGPoint) -> Void)?
     var onNeedsKeyframe: (() -> Void)?
 
@@ -145,6 +147,7 @@ struct DesktopFeedSurface: UIViewRepresentable {
     private func configure(_ view: DesktopCanvasUIView) {
         view.onInput = onInput
         view.onKeyboard = onKeyboard
+        view.onZoomChanged = onZoomChanged
         view.onAutoSwitchDisplay = onAutoSwitchDisplay
         view.onNeedsKeyframe = onNeedsKeyframe
         view.configure(
@@ -154,6 +157,7 @@ struct DesktopFeedSurface: UIViewRepresentable {
             displays: displays,
             mode: mode,
             acceptsInput: acceptsInput,
+            zoom: zoom,
             contentMode: contentMode,
             dragLocked: dragLocked,
             inertialScrolling: inertialScrolling

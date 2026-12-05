@@ -213,17 +213,19 @@ struct PairingSheetView: View {
         guard let raw = scannedValue else { return }
         scannedValue = nil
         draft.url = raw
-        submit()
+        submitParsed(draft.parse())
         if draft.errorMessage != nil { method = .paste }
     }
 
     private func submit() {
-        let link: RemoteLink?
         switch method {
         case .scan: return
-        case .paste: link = draft.parse()
-        case .manual: link = draft.parseManual()
+        case .paste: submitParsed(draft.parse())
+        case .manual: submitParsed(draft.parseManual())
         }
+    }
+
+    private func submitParsed(_ link: RemoteLink?) {
         guard let link else {
             failureCount += 1
             return

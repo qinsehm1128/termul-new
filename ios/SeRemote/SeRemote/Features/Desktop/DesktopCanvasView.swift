@@ -101,6 +101,7 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var inertialScrolling = true
     private var dragging = false
     private var pinching = false
+    private var lastPinchCenter = CGPoint.zero
     private var scrollTouching = false
     private var momentum = DesktopScrollMomentum()
     private var displayLink: CADisplayLink?
@@ -171,23 +172,17 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         let double = UITapGestureRecognizer(target: self, action: #selector(doubleTap(_:)))
         double.numberOfTapsRequired = 2
         single.require(toFail: double)
-        // T6: a two-finger double-tap toggles the pointer loupe without touching
-        // the host. It wins over quick-zoom (same finger count and taps), so the
-        // quick zoom becomes the fallback once the loupe is deliberately off.
-        let loupeToggle = UITapGestureRecognizer(target: self, action: #selector(loupeDoubleTap))
-        loupeToggle.numberOfTouchesRequired = 2
-        loupeToggle.numberOfTapsRequired = 2
+        // Two-finger double-tap toggles 1.0x <-> 2.2x so the single-finger
+        // double-tap stays the host's double-click. (The pointer loupe is
+        // toggled from More / Settings rather than competing for this gesture.)
         let right = UITapGestureRecognizer(target: self, action: #selector(rightTap(_:)))
         right.numberOfTouchesRequired = 2
         let keyboard = UITapGestureRecognizer(target: self, action: #selector(keyboardTap))
         keyboard.numberOfTouchesRequired = 3
         right.require(toFail: keyboard)
-        // Two-finger double-tap toggles 1.0x <-> 2.2x so the single-finger
-        // double-tap stays the host's double-click.
         let quickZoom = UITapGestureRecognizer(target: self, action: #selector(quickZoomTap(_:)))
         quickZoom.numberOfTouchesRequired = 2
         quickZoom.numberOfTapsRequired = 2
-        quickZoom.require(toFail: loupeToggle)
         right.require(toFail: quickZoom)
         let pan = UIPanGestureRecognizer(target: self, action: #selector(pan(_:)))
         pan.maximumNumberOfTouches = 1
@@ -202,7 +197,7 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         drag.minimumPressDuration = 0.15
         pan.require(toFail: drag)
         long.require(toFail: drag)
-        for recognizer in [single, double, right, keyboard, quickZoom, loupeToggle, pan, scroll, pinch, long, drag] {
+        for recognizer in [single, double, right, keyboard, quickZoom, pan, scroll, pinch, long, drag] {
             recognizer.delegate = self
             addGestureRecognizer(recognizer)
         }
@@ -269,6 +264,7 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         if let zoom, appliedZoom != zoom, displayID != nil {
             var state = viewport
             state.zoom = zoom
+            if zoom <= 1.001 { state.pan = .zero }
             state.constrain(in: bounds, imageSize: frameSize == .zero ? imageSize : frameSize)
             viewport = state
             appliedZoom = zoom
@@ -604,6 +600,13 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         let delta = gesture.translation(in: self)
         gesture.setTranslation(.zero, in: self)
         guard gesture.state == .changed, !pinching else { return }
+        // Whenever the canvas is zoomed or cropped, dragging directly on the
+        // screen pans the viewport so the user can inspect any corner; the
+        // dedicated trackpad below continues to drive the host pointer.
+        if allowsNavigation, viewport.canPan(in: bounds, imageSize: imageSize) {
+            localPan(delta)
+            return
+        }
         if acceptsInput, mode == .trackpad {
             let rect = viewport.imageRect(in: bounds, imageSize: imageSize)
             pointer = DesktopInteractionPolicy.relativePointer(pointer, delta: CGSize(width: delta.x, height: delta.y), renderedSize: rect.size)
@@ -721,14 +724,26 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
 
     @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
         guard allowsNavigation else { pinching = false; return }
-        pinching = gesture.state == .began || gesture.state == .changed
-        if pinching {
+        let center = gesture.location(in: self)
+        switch gesture.state {
+        case .began:
+            pinching = true
+            lastPinchCenter = center
+            stopMomentum()
+        case .changed:
+            pinching = true
             var state = viewport
-            state.magnify(by: gesture.scale, around: gesture.location(in: self), in: bounds, imageSize: imageSize)
+            state.pan.width += center.x - lastPinchCenter.x
+            state.pan.height += center.y - lastPinchCenter.y
+            state.magnify(by: gesture.scale, around: center, in: bounds, imageSize: imageSize)
             viewport = state
+            appliedZoom = state.zoom
+            lastPinchCenter = center
             gesture.scale = 1
             renderTransform()
             onZoomChanged?(viewport.zoom)
+        default:
+            pinching = false
         }
     }
 

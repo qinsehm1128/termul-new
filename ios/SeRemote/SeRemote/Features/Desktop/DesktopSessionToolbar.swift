@@ -59,7 +59,7 @@ struct DesktopSessionToolbarView: View {
     @Environment(\.seThemeMode) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    static let height: CGFloat = 64
+    static let height = DesktopSessionMetrics.toolbarHeight
 
     var body: some View {
         HStack(spacing: DesktopSessionToolbar.itemGap) {

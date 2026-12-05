@@ -11,70 +11,76 @@ struct DesktopTrackpadView: View {
     /// Enabled only while the device may send input; otherwise the surface is
     /// inert and never queues anything for later.
     let enabled: Bool
+    let canEnableControl: Bool
     /// True while a host system key may be sent (negotiated `systemKeys`).
     let systemKeysAvailable: Bool
     /// Current lock state owned by the feature view.
     @Binding var locked: Bool
+    /// Height of the recessed well. The prototype's 168 pt is the default; a
+    /// short phone shrinks it so the session fits one screen.
+    var height: CGFloat = DesktopTrackpadView.defaultHeight
     let onOutput: (DesktopTrackpadSequencer.Output) -> Void
+    let onRelease: (DesktopInputMessage) -> Void
 
     @Environment(\.sePalette) private var palette
     @Environment(\.seThemeMode) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var sequencer = DesktopTrackpadSequencer()
-    @State private var hint: String?
 
-    static let height: CGFloat = 168
+    /// Prototype 02's trackpad height.
+    static let defaultHeight = DesktopSessionMetrics.defaultTrackpadHeight
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: SeNocturneRadius.card, style: .continuous)
-                .fill(palette.surface)
-                .overlay(RoundedRectangle(cornerRadius: SeNocturneRadius.card, style: .continuous)
-                    .strokeBorder(locked ? palette.accent : palette.stroke, lineWidth: locked ? 1.5 : 1))
-            RoundedRectangle(cornerRadius: SeNocturneRadius.card - 4, style: .continuous)
-                .fill(theme.isNight ? Color(hex: 0x171420) : palette.canvas)
-                .padding(10)
-            DesktopTrackpadSurface(sequencer: $sequencer, enabled: enabled, locked: $locked,
-                                   onOutput: handleOutput)
-                .padding(10)
-            VStack {
-                Spacer()
-                Text(hintText)
-                    .font(SeNocturneType.font(10, mono: true))
-                    .foregroundStyle(locked ? palette.accent : palette.inkTertiary)
-                    .padding(.bottom, 14)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(theme.isNight ? Color(hex: 0x110E19) : palette.canvas)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(locked ? palette.accent : palette.stroke.opacity(0.85),
+                                      lineWidth: locked ? 1.5 : 1)
+                )
+            DesktopTrackpadSurface(displayID: displayID, enabled: enabled,
+                                   onOutput: handleOutput, onRelease: onRelease)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .accessibilityHidden(!enabled)
+            if !enabled {
+                Image(systemName: "lock")
+                    .font(.system(size: 20, weight: .regular))
+                    .foregroundStyle(palette.inkTertiary.opacity(0.65))
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
+            } else if locked {
+                VStack {
+                    Spacer()
+                    Text(String(localized: "轻点放下"))
+                        .font(SeNocturneType.font(10.5, weight: .medium, mono: true))
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(palette.accentSubtle.opacity(0.9), in: Capsule())
+                        .padding(.bottom, 10)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
             }
         }
-        .frame(height: Self.height)
+        .frame(height: height)
         .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: locked)
-        .accessibilityElement(children: .contain)
+        .accessibilityElement(children: enabled ? .contain : .ignore)
         .accessibilityLabel(Text("Trackpad"))
-        .accessibilityValue(Text(locked ? String(localized: "Drag locked. Tap to drop.") : String(localized: "Ready")))
+        .accessibilityValue(Text(statusText))
+        .accessibilityHint(Text(!enabled && canEnableControl ? String(localized: "Switch to Control to use the trackpad.") : ""))
         .accessibilityIdentifier("desktop.trackpad")
+        .allowsHitTesting(enabled)
         .onChange(of: enabled) { _, isEnabled in
-            if !isEnabled { revoke() }
+            if !isEnabled { locked = false }
         }
-        .onChange(of: displayID) { _, _ in
-            // A display switch releases the button before the pointer moves.
-            _ = sequencer.releaseLock()
-            locked = false
-        }
+        .onChange(of: displayID) { _, _ in locked = false }
+        .onDisappear { locked = false }
     }
 
-    private var hintText: String {
-        if let hint { return hint }
-        if locked { return String(localized: "轻点放下") }
-        return String(localized: "单指移动 · 双指滚动 · 三指切 Spaces")
-    }
-
-    /// Control was revoked or the view disappeared: release what is held and
-    /// forget the sequence so nothing is sent after the gate closes.
-    private func revoke() {
-        if !sequencer.revoke().isEmpty { onOutput(.lockReleased) }
-        locked = false
-        sequencer.resetSequence()
+    private var statusText: String {
+        if !enabled { return String(localized: "Trackpad paused") }
+        return locked ? String(localized: "Drag locked. Tap to drop.") : String(localized: "Ready")
     }
 
     private func handleOutput(_ output: DesktopTrackpadSequencer.Output) {
@@ -96,39 +102,55 @@ struct DesktopTrackpadView: View {
     }
 }
 
-/// UIKit surface: raw touches in, sequencer events out. The long-press
-/// recognizer is the same 0.5 s the on-feed canvas uses so both surfaces lock
-/// at the same rhythm; it never sends anything by itself.
+/// UIKit surface: raw touches in, sequencer events out. The coordinator owns
+/// the sequence so it can release a held button even at `dismantleUIView`.
 private struct DesktopTrackpadSurface: UIViewRepresentable {
-    @Binding var sequencer: DesktopTrackpadSequencer
+    let displayID: String?
     let enabled: Bool
-    @Binding var locked: Bool
     let onOutput: (DesktopTrackpadSequencer.Output) -> Void
+    let onRelease: (DesktopInputMessage) -> Void
+
+    @MainActor final class Coordinator {
+        var surface: DesktopTrackpadSurface
+        private var sequencer = DesktopTrackpadSequencer()
+
+        init(surface: DesktopTrackpadSurface) { self.surface = surface }
+
+        func handle(_ event: DesktopTrackpadSequencer.Event) {
+            guard surface.enabled else { return }
+            for output in sequencer.handle(event) { surface.onOutput(output) }
+        }
+
+        func release() {
+            for message in sequencer.revoke() { surface.onRelease(message) }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(surface: self) }
 
     func makeUIView(context: Context) -> DesktopTrackpadUIView {
         let view = DesktopTrackpadUIView()
-        view.onEvent = { event in
-            guard enabled else { return }
-            let outputs = sequencer.handle(event)
-            // Mirror the lock so the ring/hint follow the sequencer, not UIKit.
-            locked = sequencer.locked
-            for output in outputs { onOutput(output) }
-        }
+        view.isUserInteractionEnabled = enabled
+        view.onEvent = { [weak coordinator = context.coordinator] event in coordinator?.handle(event) }
         return view
     }
 
     func updateUIView(_ view: DesktopTrackpadUIView, context: Context) {
-        view.isUserInteractionEnabled = enabled
-        view.onEvent = { event in
-            guard enabled else { return }
-            let outputs = sequencer.handle(event)
-            locked = sequencer.locked
-            for output in outputs { onOutput(output) }
+        let coordinator = context.coordinator
+        if coordinator.surface.enabled && (!enabled || coordinator.surface.displayID != displayID) {
+            // Release using the old display context, before replacing it.
+            coordinator.release()
+            view.cancelTouch()
         }
-        if !enabled { view.cancelTouch() }
+        coordinator.surface = self
+        view.isUserInteractionEnabled = enabled
     }
 
-    static func dismantleUIView(_ view: DesktopTrackpadUIView, coordinator: ()) { view.cancelTouch() }
+    static func dismantleUIView(_ view: DesktopTrackpadUIView, coordinator: Coordinator) {
+        coordinator.release()
+        view.onEvent = nil
+        view.cancelTouch()
+    }
 }
 
 final class DesktopTrackpadUIView: UIView {
@@ -267,6 +289,12 @@ struct DesktopModifierBar: View {
     ]
 
     var body: some View {
+        // 4 modifiers + 6 paired keys cannot fit a 390 pt phone in one non-
+        // scrolling row (10 × 36 pt + gaps + divider ≈ 440 pt). Inside the
+        // session's vertical ScrollView an overflowing HStack inflates the whole
+        // VStack, which pushed the feed, caption and toolbar off the right edge.
+        // The paired keys therefore live in their own horizontal scroller, which
+        // proposes its container width instead of its content width.
         HStack(spacing: 6) {
             ForEach(modifiers, id: \.0) { kind, glyph, label in
                 cap(glyph, label: label, active: latch.isActive(kind)) {
@@ -275,18 +303,27 @@ struct DesktopModifierBar: View {
                 }
                 .accessibilityIdentifier("desktop.modifier.\(kind.rawValue)")
             }
-            Rectangle().fill(theme.hairline).frame(width: 1, height: 22).padding(.horizontal, 2)
-            ForEach(DesktopPairedKey.Key.allCases, id: \.self) { key in
-                cap(key.label, label: key.accessibilityLabel, active: false) {
-                    let messages = DesktopPairedKey.messages(for: key, modifiers: latch.modifiers)
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.6)
-                    for message in messages { onInput(message) }
+            Rectangle().fill(theme.hairline).frame(width: 1, height: 22)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(DesktopPairedKey.Key.allCases, id: \.self) { key in
+                        cap(key.label, label: key.accessibilityLabel, active: false) {
+                            let messages = DesktopPairedKey.messages(for: key, modifiers: latch.modifiers)
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.6)
+                            for message in messages { onInput(message) }
+                        }
+                        .accessibilityIdentifier("desktop.pairedKey.\(key.rawValue)")
+                    }
                 }
-                .accessibilityIdentifier("desktop.pairedKey.\(key.rawValue)")
             }
+            .frame(maxWidth: .infinity)
+            .frame(height: 34)
+            .accessibilityLabel(Text("Paired keys"))
         }
+        .frame(maxWidth: .infinity)
+        .frame(height: DesktopSessionMetrics.modifierBarHeight)
         .opacity(enabled ? 1 : 0.45)
-        .allowsHitTesting(enabled)
+        .disabled(!enabled)
         .onChange(of: enabled) { _, isEnabled in if !isEnabled { latch.clear() } }
         .onDisappear { latch.clear() }
         .accessibilityElement(children: .contain)
@@ -298,7 +335,7 @@ struct DesktopModifierBar: View {
             Text(glyph)
                 .font(SeNocturneType.font(12, weight: .medium, mono: true))
                 .foregroundStyle(active ? palette.ink : palette.inkSecondary)
-                .frame(minWidth: 36, minHeight: 34)
+                .frame(minWidth: 34, minHeight: 34)
                 .background(active ? (theme.isNight ? palette.cardAlt : palette.accentSubtle) : theme.insetFill,
                             in: RoundedRectangle(cornerRadius: SeRadius.tool, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: SeRadius.tool, style: .continuous)

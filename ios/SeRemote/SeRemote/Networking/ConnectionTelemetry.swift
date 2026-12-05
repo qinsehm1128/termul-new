@@ -81,10 +81,16 @@ final class ConnectionTelemetry {
     private(set) var terminalFramesPerSec: Int = 0
     private(set) var terminalBytesPerSec: Int = 0
     private(set) var desktopFPS: Int = 0
+    private(set) var desktopBytesPerSec: Int = 0
     private(set) var desktopCodec: DesktopCodec?
+
+    var desktopBitrateKbps: Int {
+        (desktopBytesPerSec * 8) / 1000
+    }
 
     @ObservationIgnored private var terminalWindow = SlidingRateWindow()
     @ObservationIgnored private var desktopWindow = SlidingRateWindow()
+    @ObservationIgnored private var desktopByteWindow = SlidingRateWindow()
     @ObservationIgnored private var lastTerminalPublish: ContinuousClock.Instant?
     @ObservationIgnored private var lastDesktopPublish: ContinuousClock.Instant?
     @ObservationIgnored private var decayTask: Task<Void, Never>?
@@ -205,7 +211,23 @@ final class ConnectionTelemetry {
         desktopWindow.record(bytes: 0, at: now)
         if lastDesktopPublish.map({ $0.duration(to: now) >= .milliseconds(450) }) ?? true {
             let snap = desktopWindow.snapshot(now: now)
+            let byteSnap = desktopByteWindow.snapshot(now: now)
             desktopFPS = snap.countPerSec
+            desktopBytesPerSec = byteSnap.bytesPerSec
+            lastDesktopPublish = now
+            scheduleRateDecay()
+        }
+    }
+
+    func recordDesktopBytes(_ bytes: Int) {
+        guard bytes > 0 else { return }
+        let now = ContinuousClock.now
+        desktopByteWindow.record(bytes: bytes, at: now)
+        if lastDesktopPublish.map({ $0.duration(to: now) >= .milliseconds(450) }) ?? true {
+            let snap = desktopWindow.snapshot(now: now)
+            let byteSnap = desktopByteWindow.snapshot(now: now)
+            desktopFPS = snap.countPerSec
+            desktopBytesPerSec = byteSnap.bytesPerSec
             lastDesktopPublish = now
             scheduleRateDecay()
         }
@@ -213,16 +235,20 @@ final class ConnectionTelemetry {
 
     func resetDesktopStream() {
         desktopWindow.reset()
+        desktopByteWindow.reset()
         desktopFPS = 0
+        desktopBytesPerSec = 0
         lastDesktopPublish = nil
     }
 
     func resetRates() {
         terminalWindow.reset()
         desktopWindow.reset()
+        desktopByteWindow.reset()
         terminalFramesPerSec = 0
         terminalBytesPerSec = 0
         desktopFPS = 0
+        desktopBytesPerSec = 0
         lastTerminalPublish = nil
         lastDesktopPublish = nil
         decayTask?.cancel()
@@ -241,8 +267,10 @@ final class ConnectionTelemetry {
             self.terminalFramesPerSec = termSnap.countPerSec
             self.terminalBytesPerSec = termSnap.bytesPerSec
             let deskSnap = self.desktopWindow.snapshot(now: now)
+            let deskByteSnap = self.desktopByteWindow.snapshot(now: now)
             self.desktopFPS = deskSnap.countPerSec
-            if termSnap.countPerSec > 0 || deskSnap.countPerSec > 0 {
+            self.desktopBytesPerSec = deskByteSnap.bytesPerSec
+            if termSnap.countPerSec > 0 || deskSnap.countPerSec > 0 || deskByteSnap.bytesPerSec > 0 {
                 self.scheduleRateDecay()
             } else {
                 self.decayTask = nil

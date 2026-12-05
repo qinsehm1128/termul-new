@@ -92,7 +92,10 @@ final class DesktopSocket {
     /// from the main actor without crossing isolation.
     @ObservationIgnored private let audioRelay = DesktopAudioPacketRelay()
     /// Fired each time a decoded frame is published to the canvas (for live FPS telemetry).
+    /// Latest 500 ms receive-side stats window (lost frames, jitter, queueMs).
+    private(set) var latestStats = DesktopReceiveStatsBox.Snapshot()
     var onFrameRendered: (@MainActor (DesktopCodec) -> Void)?
+    var onFrameWireBytes: (@MainActor (Int) -> Void)?
     /// Fired when streaming stops/closes so telemetry resets FPS cleanly.
     var onStreamStopped: (@MainActor () -> Void)?
     /// Latest smoothed transport RTT in ms (nil when unknown), fed to the
@@ -171,6 +174,39 @@ final class DesktopSocket {
 
     /// The current session fence, unchanged by hide/resume on a healthy channel.
     var transportGeneration: Int { generation }
+
+    #if DEBUG
+    // MARK: - DEBUG session preview fixture (`DesktopSessionPreviewScreen`)
+    //
+    // Deterministic, host-free state for screenshotting the real session
+    // layout. Compiled out of release builds; never used by production code.
+    func setPreviewFrame(_ preview: DesktopRenderedFrame?) {
+        activeCodec = .jpeg
+        publish(frame: preview)
+    }
+
+    func setPreviewState(_ preview: DesktopConnectionState) {
+        state = preview
+    }
+
+    func setPreviewDisplays(_ preview: [DesktopDisplay]) {
+        displays = preview
+        selectedDisplay = preview.first?.id
+    }
+
+    func setPreviewInfo(_ preview: DesktopInfo?) {
+        info = preview
+        controlEnabled = preview?.controlEnabled ?? false
+    }
+
+    func setPreviewCapabilities(_ preview: DesktopCapabilities.Model?) {
+        capabilities = preview
+    }
+
+    func setPreviewVisible(_ shown: Bool) {
+        isVisible = shown
+    }
+    #endif
 
     func setPairedUnlockPin(_ pin: String?) {
         pairedUnlockPin = pin
@@ -931,6 +967,9 @@ final class DesktopSocket {
             guard self.quicStream === stream, generation == epoch else { return }
             switch frame.type {
             case .binary:
+                if frame.payload.count > 0 {
+                    onFrameWireBytes?(frame.payload.count)
+                }
                 // Sample at transport receive (RV-005): the worker's coalescing
                 // queue may drop this frame before it is ever decoded.
                 frameWorker.recordArrival(frame.payload, atMs: Self.nowMs())
@@ -967,6 +1006,7 @@ final class DesktopSocket {
             self?.frameWorker.recordArrival(data, atMs: Self.nowMs())
             Task { @MainActor in
                 guard let self, self.isOnQuic, self.authenticated else { return }
+                if data.count > 0 { self.onFrameWireBytes?(data.count) }
                 self.frameWorker.submit(data, generation: self.frameGeneration)
             }
         }
@@ -1108,6 +1148,7 @@ final class DesktopSocket {
                 // the host ABR treat every loss-free window as "clean" and keep
                 // raising bitrate while hundreds of ms of queueing built up.
                 let snapshot = self.frameWorker.takeStatsWindow(rttMs: max(0, self.rttProvider?() ?? 0))
+                self.latestStats = snapshot
                 self.enqueue(DesktopReceiveStatsBox.payload(snapshot, features: self.streamFeatures))
             }
         }
@@ -1165,6 +1206,7 @@ final class DesktopSocket {
         guard generation == epoch, authenticated else { return }
         switch message {
         case .data(let data):
+            if data.count > 0 { onFrameWireBytes?(data.count) }
             // Feed after the fence: a meta that just reset the estimator must
             // not receive a sample from a frame of the previous stream.
             frameWorker.recordArrival(data, atMs: arrivalMs)

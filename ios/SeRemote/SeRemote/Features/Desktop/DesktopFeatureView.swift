@@ -26,6 +26,9 @@ struct DesktopFeatureView: View {
     @State private var hasCustomInteractionMode = false
     @State private var didApplyDefaultInteractionMode = false
     @State private var keyboardVisible = false
+    @State private var keyboardFunctionLayer = false
+    @State private var trackpadExpanded = true
+    @State private var deckCollapsed = false
     @AppStorage("se.desktop.keyboardMode") private var keyboardModeRaw = DesktopKeyboardMode.computer.rawValue
     @AppStorage(DesktopQualityPreset.storageKey) private var qualityPresetRaw = DesktopQualityPreset.balanced.rawValue
     @AppStorage("se.desktop.canvasFill") private var canvasFill = false
@@ -36,6 +39,7 @@ struct DesktopFeatureView: View {
     @AppStorage("se.desktop.dictationButtonVisible") private var dictationButtonVisible = true
     @State private var helpVisible = false
     @State private var moreVisible = false
+    @State private var statsPopoverVisible = false
     @State private var sleepConfirmVisible = false
     @State private var dictationVisible = false
     @State private var audioEnabled = false
@@ -52,6 +56,8 @@ struct DesktopFeatureView: View {
     @State private var fullscreenOptOut = false
     // Drag Lock (held by the inset trackpad)
     @State private var trackpadLocked = false
+    @State private var canvasZoom: CGFloat = 1
+    @State private var requestedZoom: CGFloat? = nil
     // Loupe visibility: the setting is the default; a double-tap toggles for
     // this session without rewriting the preference.
     @State private var loupeSessionOverride: Bool?
@@ -71,7 +77,10 @@ struct DesktopFeatureView: View {
     private var qualityPreset: DesktopQualityPreset {
         DesktopQualityPreset.stored(qualityPresetRaw)
     }
-    private var contentMode: DesktopCanvasContentMode { canvasFill ? .fill : .fit }
+    /// Portrait always opens fitted to the full Mac width (a 16:10 display in a
+    /// tall portrait stage would otherwise crop 60% of the screen if landscape
+    /// Fill was previously toggled). Pinching zooms freely and pans anywhere.
+    private var contentMode: DesktopCanvasContentMode { (canvasFill && isLandscape) ? .fill : .fit }
     private var isLandscape: Bool { verticalSizeClass == .compact }
     private var phoneKeyboardVisibleBinding: Binding<Bool> {
         Binding(
@@ -89,15 +98,9 @@ struct DesktopFeatureView: View {
     }
     private var allowsView: Bool { deviceLink?.allows("screen.view") ?? true }
     private var allowsControl: Bool { deviceLink?.allows("screen.control") ?? true }
-    private var streaming: Bool { isSelected && socket.state == .streaming && scenePhase == .active }
-    private var hostAllowsControl: Bool {
-        socket.controlEnabled && (socket.info?.permissions.accessibility ?? false)
-    }
-    private var canEnableControl: Bool { allowsView && allowsControl && hostAllowsControl && streaming }
-    private var acceptsInput: Bool {
-        DesktopInteractionPolicy.canControl(deviceAllowed: allowsView && allowsControl,
-            hostAllowed: hostAllowsControl, active: socket.controlActive, streaming: streaming)
-    }
+    private var streaming: Bool { socket.state == .streaming }
+    private var canEnableControl: Bool { controlSwitchModel.canEnable }
+    private var acceptsInput: Bool { controlSwitchModel.isOn }
     private var hostBlocksInput: Bool { socket.hostState?.blocksFrames == true }
     private var updatesFreshness: Bool {
         isSelected && isVisible && socket.isVisible && scenePhase == .active && !fullscreenPresented
@@ -134,41 +137,30 @@ struct DesktopFeatureView: View {
 
     private var sessionLayout: some View {
         GeometryReader { proxy in
-            let sideBySide = proxy.size.width >= 900 && !isLandscape
+            let size = proxy.size
+            let wideSideBySide = size.width >= 900 && !isLandscape
             VStack(spacing: 0) {
                 sessionChrome
-                ScrollView {
-                    VStack(spacing: 10) {
-                        if sideBySide {
-                            HStack(alignment: .top, spacing: 12) {
-                                feedBlock
-                                    .frame(maxWidth: .infinity)
-                                controlsBlock
-                                    .frame(width: max(300, proxy.size.width * 0.38))
-                            }
-                            .padding(.horizontal, 16)
-                        } else {
-                            feedBlock
-                            controlsBlock
-                                .padding(.horizontal, 16)
-                        }
+                if wideSideBySide {
+                    HStack(spacing: 0) {
+                        canvasStage
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        inputDeck(totalHeight: size.height, sideBySide: true)
+                            .frame(width: max(340, size.width * 0.38))
                     }
-                    .padding(.top, 10)
-                    .padding(.bottom, 8)
+                } else {
+                    canvasStage
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    inputDeck(totalHeight: size.height, sideBySide: false)
                 }
-                .scrollBounceBehavior(.basedOnSize)
-                keyboardDock
-                DesktopSessionToolbarView(
-                    layout: toolbarLayout(width: proxy.size.width),
-                    available: toolbarAvailable,
-                    isOn: { $0 == .keyboard && keyboardVisible || $0 == .systemKeys && showsShortcutBar },
-                    onTap: handleToolbar
-                )
             }
+            .frame(width: DesktopSessionMetrics.viewportHeight(size.width),
+                   height: DesktopSessionMetrics.viewportHeight(size.height))
+            .clipped()
         }
         .foregroundStyle(palette.ink)
         .tint(palette.accent)
-        .background(palette.canvas.ignoresSafeArea())
+        .background(Color.black.ignoresSafeArea())
         .onAppear {
             if !didApplyDefaultInteractionMode {
                 interactionMode = ShellPresentation.defaultDesktopInteractionMode(
@@ -302,10 +294,10 @@ struct DesktopFeatureView: View {
                 canvasFill: $canvasFill,
                 shortcutBarEnabled: $shortcutBarEnabled,
                 inertialScrollEnabled: $inertialScrollEnabled,
-                allowsView: allowsView,
-                allowsControl: allowsControl,
-                acceptsInput: acceptsInput,
-                canEnableControl: canEnableControl,
+                controlModel: { controlSwitchModel },
+                onRequestControl: requestControl,
+                onRetry: retryRemoteControl,
+                onKeyboard: toggleKeyboard,
                 onSend: send,
                 onExit: { exitFullscreen() }
             )
@@ -334,12 +326,39 @@ struct DesktopFeatureView: View {
         }
     }
 
-    // MARK: - Chrome (56 pt: back / product + host / one ghost control)
+    // MARK: - Chrome (56 pt: back / product + host / 观看-控制 switch)
 
     private var hostTitle: String { deviceLink?.title ?? String(localized: "Remote Desktop") }
 
+    private var controlSwitchModel: DesktopControlSwitch.Model {
+        DesktopControlSwitch.model(
+            deviceAllowed: allowsView && allowsControl,
+            hostControlEnabled: socket.controlEnabled,
+            accessibilityGranted: socket.info?.permissions.accessibility ?? false,
+            selected: isSelected,
+            foreground: scenePhase == .active,
+            visible: socket.isVisible,
+            streaming: streaming,
+            hostState: socket.hostState,
+            active: socket.controlActive
+        )
+    }
+
     private var sessionChrome: some View {
-        HStack(spacing: 0) {
+        let pathLabel = DesktopSessionCaption.pathLabel(for: socket.pathStats, nowMs: freshness.wallTimeMs)
+        let rttMs = DesktopSessionCaption.rttMs(pathSample: socket.pathStats, transportRttMs: session.telemetry.rttMs)
+        let fps = session.telemetry.desktopFPS
+        let kbps = session.telemetry.desktopBitrateKbps
+        let summaryParts: [String] = {
+            var items: [String] = []
+            if let pathLabel { items.append(pathLabel) }
+            if streaming { items.append("\(fps)fps") }
+            if let rttMs { items.append("\(rttMs)ms") }
+            if streaming && kbps > 0 { items.append("\(kbps)k") }
+            if items.isEmpty { items.append(qualityPreset.title) }
+            return items
+        }()
+        return HStack(spacing: 6) {
             Button(action: onBack) {
                 Image(systemName: "chevron.backward")
                     .font(.system(size: 17, weight: .semibold))
@@ -350,44 +369,96 @@ struct DesktopFeatureView: View {
             .buttonStyle(SePressable(scale: 0.94))
             .accessibilityLabel(String(localized: "My Macs"))
             .accessibilityIdentifier("desktop.backToMacs")
-            .frame(width: 56)
-            VStack(spacing: 1) {
-                Text("Termul")
-                    .font(SeNocturneType.font(10, weight: .medium))
-                    .foregroundStyle(palette.inkTertiary)
-                    .kerning(0.4)
-                Text(hostTitle)
-                    .font(SeNocturneType.font(15, weight: .semibold))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .accessibilityAddTraits(.isHeader)
+            .frame(width: 44)
+            Button {
+                statsPopoverVisible.toggle()
+            } label: {
+                VStack(spacing: 1) {
+                    Text(hostTitle)
+                        .font(SeNocturneType.font(14, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .accessibilityAddTraits(.isHeader)
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(streaming ? palette.live : palette.inkTertiary)
+                            .frame(width: 5, height: 5)
+                            .accessibilityHidden(true)
+                        Text(summaryParts.joined(separator: " · "))
+                            .font(SeNocturneType.font(10, mono: true))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.inkTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .accessibilityIdentifier("desktop.caption")
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
             }
-            .frame(maxWidth: .infinity)
-            // The one ghost control: gesture help.
-            Button { helpVisible = true } label: {
-                Image(systemName: "questionmark.circle")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(palette.ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(localized: "Desktop stream telemetry"))
+            .accessibilityIdentifier("desktop.statsButton")
+            .popover(isPresented: $statsPopoverVisible, arrowEdge: .top) {
+                desktopStatsPopover(pathLabel: pathLabel, rttMs: rttMs)
+                    .presentationCompactAdaptation(.popover)
             }
-            .buttonStyle(SePressable(scale: 0.94))
-            .accessibilityLabel(String(localized: "Desktop gesture help"))
-            .accessibilityIdentifier("desktop.help")
-            .frame(width: 56)
+            DesktopControlSwitchView(model: controlSwitchModel, onRequest: requestControl, onRetry: retryRemoteControl)
         }
         .padding(.horizontal, 6)
-        .frame(height: 56)
-        .overlay(alignment: .bottom) { Rectangle().fill(theme.hairline).frame(height: 0.5) }
+        .frame(height: 48)
+        .background(Color.black)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("desktop.chrome")
     }
 
-    // MARK: - Feed (18 pt rounded rectangle on black)
+    private func desktopStatsPopover(pathLabel: String?, rttMs: Int?) -> some View {
+        let stats = socket.latestStats
+        let codecName = socket.activeCodec.displayName
+        let resolution = socket.frameSize.width > 0 && socket.frameSize.height > 0
+            ? "\(Int(socket.frameSize.width))×\(Int(socket.frameSize.height))"
+            : "—"
+        let bitrateText = session.telemetry.desktopBitrateKbps > 0
+            ? "\(session.telemetry.desktopBitrateKbps) kbps (\(ConnectionTelemetry.formatByteRate(session.telemetry.desktopBytesPerSec)))"
+            : "0 kbps"
+        return VStack(alignment: .leading, spacing: 8) {
+            desktopStatRow(String(localized: "链路"), "\(pathLabel ?? "—") · \(session.telemetry.transport.rawValue)")
+            desktopStatRow(String(localized: "编码"), "\(codecName) · \(resolution)")
+            desktopStatRow(String(localized: "帧率"), "\(session.telemetry.desktopFPS) fps")
+            desktopStatRow(String(localized: "码率"), bitrateText)
+            desktopStatRow(String(localized: "延迟"), rttMs.map { "\($0) ms · 抖动 \(Int(stats.jitterMs.rounded())) ms" } ?? "—")
+            if let queueMs = stats.queueMs {
+                desktopStatRow(String(localized: "队列延迟"), "\(queueMs) ms")
+            }
+            desktopStatRow(String(localized: "丢帧"), "\(stats.lostFrames)")
+            desktopStatRow(String(localized: "画质"), qualityPreset.title)
+        }
+        .padding(14)
+        .frame(minWidth: 230)
+        .background(palette.card)
+        .accessibilityIdentifier("desktop.statsPopover")
+    }
 
-    private var feedBlock: some View {
+    private func desktopStatRow(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .font(SeNocturneType.font(11))
+                .foregroundStyle(palette.inkSecondary)
+            Spacer(minLength: 8)
+            Text(verbatim: value)
+                .font(SeNocturneType.font(11, weight: .medium, mono: true))
+                .monospacedDigit()
+                .foregroundStyle(palette.ink)
+        }
+    }
+
+    // MARK: - Zone 1: Pure Canvas Stage
+
+    private var canvasStage: some View {
         let sample = cursorSample
-        return VStack(spacing: 8) {
+        return ZStack {
+            Color.black
             DesktopFeedSurface(
                 frame: socket.frame,
                 displayID: socket.selectedDisplay,
@@ -402,85 +473,438 @@ struct DesktopFeatureView: View {
                 contentMode: contentMode,
                 dragLocked: trackpadLocked,
                 inertialScrolling: inertialScrollEnabled,
+                zoom: requestedZoom,
                 pointer: pointer,
                 onInput: send,
-                onKeyboard: { keyboardVisible.toggle() },
+                onKeyboard: toggleKeyboard,
                 onLoupeToggle: { loupeSessionOverride = !(loupeSessionOverride ?? loupeEnabled) },
+                onZoomChanged: { zoom in
+                    canvasZoom = zoom
+                    requestedZoom = nil
+                },
                 onAutoSwitchDisplay: autoSwitchDisplay,
                 onNeedsKeyframe: { if socket.isVisible { socket.requestKeyframe() } }
             )
-            .aspectRatio(16 / 10, contentMode: .fit)
-            .frame(maxWidth: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(palette.stroke, lineWidth: 1)
-            )
-            .overlay {
-                if socket.frame == nil { emptyState }
-                if socket.state == .reconnecting { reconnectingBadge }
-                if let state = socket.hostState, state.blocksFrames {
-                    DesktopHostStateView(state: state, session: session, socket: socket)
-                }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .clipped()
+        .overlay {
+            if socket.frame == nil { emptyState }
+            if socket.state == .reconnecting { reconnectingBadge }
+            if let state = socket.hostState, state.blocksFrames {
+                DesktopHostStateView(state: state, session: session, socket: socket)
             }
-            .overlay(alignment: .bottomLeading) {
-                if socket.frame != nil && !acceptsInput && socket.hostState?.blocksFrames != true {
-                    Text("View only")
-                        .font(SeNocturneType.font(11, mono: true))
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                        .background(theme.sheetSurface.opacity(0.92), in: Capsule())
-                        .padding(10)
-                        .allowsHitTesting(false)
+        }
+        .overlay(alignment: .topTrailing) {
+            if canvasZoom > 1.05 {
+                Button {
+                    requestedZoom = 1
+                    canvasZoom = 1
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(String(format: "%.1f×", canvasZoom))
+                            .font(SeNocturneType.font(11, weight: .semibold, mono: true))
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(palette.ink)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(theme.sheetSurface.opacity(0.9), in: Capsule())
+                    .overlay(Capsule().strokeBorder(palette.stroke, lineWidth: 1))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .padding(.trailing, 8)
+                .accessibilityLabel(String(localized: "重置画面缩放"))
+                .accessibilityIdentifier("desktop.canvas.resetZoom")
+                .transition(.opacity)
             }
-            .overlay(alignment: .bottom) {
+        }
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 6) {
                 if let notice = socket.clipboardNotice {
                     Label(notice, systemImage: "doc.on.doc")
                         .font(SeNocturneType.font(11, mono: true))
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(theme.sheetSurface.opacity(0.94), in: Capsule())
                         .overlay(Capsule().strokeBorder(theme.insetStroke, lineWidth: 1))
-                        .padding(.bottom, 10)
                         .transition(.opacity)
                         .allowsHitTesting(false)
                 }
-            }
-            .overlay(alignment: .bottom) {
-                if showsShortcutBar {
-                    DesktopShortcutBar(onInput: send)
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, socket.clipboardNotice == nil ? 8 : 44)
+                if let message = guidanceMessage {
+                    guidance(text: message)
+                        .padding(.horizontal, 12)
                 }
             }
-            .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: socket.clipboardNotice)
-            caption
+            .padding(.bottom, 8)
+        }
+        .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: socket.clipboardNotice)
+    }
+
+    // MARK: - Zone 2: Unified Nimvo-style Input Deck
+
+    private func inputDeck(totalHeight: CGFloat, sideBySide: Bool) -> some View {
+        let showTrackpad = !deckCollapsed && trackpadExpanded
+        let showKeyboard = !deckCollapsed && keyboardDocked
+        let trackpadHeight: CGFloat = {
+            if showKeyboard { return 118 }
+            if sideBySide { return 200 }
+            return min(192, max(124, totalHeight * 0.23))
+        }()
+        let deckShape = UnevenRoundedRectangle(
+            topLeadingRadius: sideBySide ? 0 : 22,
+            bottomLeadingRadius: 0,
+            bottomTrailingRadius: 0,
+            topTrailingRadius: sideBySide ? 0 : 22,
+            style: .continuous
+        )
+        let deckFill = theme.isNight ? Color(hex: 0x171422) : palette.surface
+
+        return VStack(spacing: 0) {
+            if !sideBySide {
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                        deckCollapsed.toggle()
+                    }
+                } label: {
+                    Capsule()
+                        .fill(palette.inkTertiary.opacity(0.38))
+                        .frame(width: 36, height: 4)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(deckCollapsed ? String(localized: "Expand input deck") : String(localized: "Collapse input deck")))
+                .accessibilityIdentifier("desktop.deckGrabber")
+            }
+
+            deckToolbar
+
+            // Always mounted inside the deck so toggling keyboard or collapsing
+            // the drawer never destroys a held drag lock (RV-008).
+            let displayID = socket.selectedDisplay
+            DesktopTrackpadView(
+                displayID: displayID,
+                enabled: acceptsInput,
+                canEnableControl: canEnableControl,
+                systemKeysAvailable: socket.capabilities?.systemKeys.isEmpty == false,
+                locked: $trackpadLocked,
+                height: showTrackpad ? trackpadHeight : DesktopSessionMetrics.minimumTrackpadHeight,
+                onOutput: handleTrackpadOutput,
+                onRelease: { message in
+                    guard displayID != nil, displayID == socket.selectedDisplay else { return }
+                    socket.send(message)
+                }
+            )
+            .padding(.horizontal, 10)
+            .padding(.bottom, showKeyboard ? 8 : 6)
+            .frame(height: showTrackpad ? (trackpadHeight + (showKeyboard ? 8 : 6)) : 0, alignment: .top)
+            .clipped()
+            .opacity(showTrackpad ? 1 : 0)
+            .allowsHitTesting(showTrackpad)
+            .accessibilityHidden(!showTrackpad)
+
+            if showKeyboard {
+                DesktopVirtualKeyboardView(
+                    enabled: acceptsInput,
+                    embeddedInDeck: true,
+                    externalFunctionLayer: $keyboardFunctionLayer,
+                    onInput: send,
+                    onSwitchToPhoneKeyboard: { switchKeyboardMode(to: .phone) },
+                    onHide: {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                            keyboardVisible = false
+                            trackpadExpanded = true
+                        }
+                    }
+                )
+                .padding(.top, 2)
+                .padding(.bottom, 4)
+            }
+
+            if sideBySide {
+                Spacer(minLength: 0)
+            }
+        }
+        .background(
+            deckShape
+                .fill(deckFill)
+                .ignoresSafeArea(.container, edges: .bottom)
+        )
+        .overlay(alignment: .top) {
+            deckShape
+                .strokeBorder(palette.stroke.opacity(0.9), lineWidth: 0.8)
+                .ignoresSafeArea(.container, edges: .bottom)
+                .allowsHitTesting(false)
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: showTrackpad)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: showKeyboard)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("desktop.inputDeck")
+    }
+
+    private var deckToolbar: some View {
+        let showDictation = (socket.capabilities?.dictation ?? false) && dictationButtonVisible
+        return HStack(spacing: 4) {
+            deckKeyboardControl
+            deckIconButton(
+                systemImage: "globe",
+                label: String(localized: "切换输入法"),
+                active: keyboardVisible && keyboardMode == .phone,
+                disabled: !canEnableControl && !acceptsInput,
+                id: "desktop.deck.globe"
+            ) {
+                if acceptsInput {
+                    var state = DesktopVirtualKeyboardState()
+                    for message in DesktopVirtualKeyboardCatalog.synthesizeInput(
+                        for: DesktopVirtualKeyboardCatalog.inputSourceSwitch,
+                        state: &state
+                    ) {
+                        send(message)
+                    }
+                } else {
+                    switchKeyboardMode(to: .phone)
+                }
+            }
+            Button {
+                Task { await takeScreenshot() }
+            } label: {
+                Image(systemName: "viewfinder")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(canTakeScreenshot ? palette.onAccent : palette.inkTertiary)
+                    .frame(width: 44, height: 34)
+                    .background(
+                        canTakeScreenshot ? palette.accent : theme.insetFill,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(SePressable(scale: 0.94))
+            .disabled(!canTakeScreenshot)
+            .accessibilityLabel(String(localized: "截图"))
+            .accessibilityIdentifier("desktop.toolbar.screenshot")
+
+            Spacer(minLength: 4)
+
+            Rectangle()
+                .fill(palette.stroke)
+                .frame(width: 1, height: 20)
+                .padding(.horizontal, 2)
+
+            deckSystemMenu
+
+            if showDictation {
+                deckIconButton(
+                    systemImage: "mic",
+                    label: String(localized: "听写"),
+                    active: dictationVisible,
+                    disabled: !acceptsInput || hostBlocksInput,
+                    id: "desktop.toolbar.dictation"
+                ) {
+                    dictationVisible = true
+                }
+            }
+
+            deckIconButton(
+                systemImage: "rectangle.and.hand.point.up.left",
+                label: String(localized: "触控板"),
+                active: !deckCollapsed && trackpadExpanded,
+                disabled: false,
+                id: "desktop.deck.trackpadToggle"
+            ) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                    if deckCollapsed {
+                        deckCollapsed = false
+                        trackpadExpanded = true
+                    } else {
+                        trackpadExpanded.toggle()
+                    }
+                }
+            }
+
+            deckIconButton(
+                systemImage: "ellipsis",
+                label: String(localized: "更多"),
+                active: false,
+                disabled: false,
+                id: "desktop.toolbar.more"
+            ) {
+                moreVisible = true
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 46)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("desktop.toolbar")
+    }
+
+    @ViewBuilder
+    private var deckKeyboardControl: some View {
+        let title = keyboardDocked ? (keyboardFunctionLayer ? "Fn" : "ABC") : "ABC"
+        if keyboardDocked {
+            Menu {
+                Button {
+                    keyboardFunctionLayer = false
+                    deckCollapsed = false
+                } label: {
+                    Label(String(localized: "电脑键盘"), systemImage: keyboardFunctionLayer ? "keyboard" : "checkmark")
+                }
+                Button {
+                    keyboardFunctionLayer = true
+                    deckCollapsed = false
+                } label: {
+                    Label(String(localized: "Fn 功能与方向键"), systemImage: keyboardFunctionLayer ? "checkmark" : "fn")
+                }
+                Button {
+                    switchKeyboardMode(to: .phone)
+                } label: {
+                    Label(String(localized: "输入法"), systemImage: "character.textbox")
+                }
+                Divider()
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                        keyboardVisible = false
+                        trackpadExpanded = true
+                    }
+                } label: {
+                    Label(String(localized: "收起键盘"), systemImage: "keyboard.chevron.compact.down")
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(title)
+                        .font(SeNocturneType.font(13, weight: .semibold, mono: true))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                .foregroundStyle(palette.accent)
+                .padding(.horizontal, 8)
+                .frame(height: 34)
+                .background(palette.accentSubtle, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel(String(localized: "键盘"))
+            .accessibilityIdentifier("desktop.toolbar.keyboard")
+        } else {
+            Button {
+                toggleKeyboard()
+            } label: {
+                HStack(spacing: 3) {
+                    Text(title)
+                        .font(SeNocturneType.font(13, weight: .medium, mono: true))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .medium))
+                }
+                .foregroundStyle(canEnableControl ? palette.ink : palette.inkTertiary)
+                .padding(.horizontal, 8)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(SePressable(scale: 0.94))
+            .disabled(!canEnableControl)
+            .accessibilityLabel(String(localized: "键盘"))
+            .accessibilityIdentifier("desktop.toolbar.keyboard")
         }
     }
 
-    private var caption: some View {
-        let parts = DesktopSessionCaption.Parts(
-            path: DesktopSessionCaption.pathLabel(for: socket.pathStats,
-                                                 nowMs: freshness.wallTimeMs),
-            rttMs: DesktopSessionCaption.rttMs(pathSample: socket.pathStats, transportRttMs: session.telemetry.rttMs),
-            width: Int(socket.frameSize.width),
-            height: Int(socket.frameSize.height),
-            quality: socket.state == .streaming ? qualityPreset.title : nil
-        )
-        return HStack(spacing: 6) {
-            Circle()
-                .fill(streaming ? palette.live : palette.inkTertiary)
-                .frame(width: 6, height: 6)
-                .accessibilityHidden(true)
-            Text(DesktopSessionCaption.text(parts))
-                .font(SeNocturneType.font(11, mono: true))
-                .foregroundStyle(palette.inkTertiary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .accessibilityIdentifier("desktop.caption")
+    private var deckSystemMenu: some View {
+        let controlReady = acceptsInput && !hostBlocksInput
+        return Menu {
+            if allowsSystemKey(.spotlight) {
+                Button { _ = socket.sendSystemKey(.spotlight) } label: {
+                    Label(String(localized: "Spotlight"), systemImage: "magnifyingglass")
+                }
+                .disabled(!controlReady)
+            }
+            if allowsSystemKey(.allWindows) {
+                Button { _ = socket.sendSystemKey(.allWindows) } label: {
+                    Label(String(localized: "所有窗口"), systemImage: "square.grid.2x2")
+                }
+                .disabled(!controlReady)
+            }
+            if allowsSystemKey(.spaceLeft) {
+                Button { _ = socket.sendSystemKey(.spaceLeft) } label: {
+                    Label(String(localized: "左侧桌面空间"), systemImage: "arrow.left.square")
+                }
+                .disabled(!controlReady)
+            }
+            if allowsSystemKey(.spaceRight) {
+                Button { _ = socket.sendSystemKey(.spaceRight) } label: {
+                    Label(String(localized: "右侧桌面空间"), systemImage: "arrow.right.square")
+                }
+                .disabled(!controlReady)
+            }
+            Divider()
+            ForEach(DesktopVirtualKeyboardCatalog.quickShortcuts.prefix(7)) { shortcut in
+                Button {
+                    var state = DesktopVirtualKeyboardState()
+                    for message in DesktopVirtualKeyboardCatalog.synthesizeInput(
+                        for: shortcut,
+                        state: &state
+                    ) {
+                        send(message)
+                    }
+                } label: {
+                    Text(shortcut.label)
+                }
+                .disabled(!controlReady)
+            }
+            if allowsSystemKey(.sleep) {
+                Divider()
+                Button(role: .destructive) {
+                    sleepConfirmVisible = true
+                } label: {
+                    Label(String(localized: "睡眠"), systemImage: "moon.zzz")
+                }
+                .disabled(!controlReady)
+            }
+        } label: {
+            Image(systemName: "command")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(controlReady ? palette.ink : palette.inkTertiary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .combine)
+        .disabled(!controlReady)
+        .accessibilityLabel(String(localized: "系统键"))
+        .accessibilityIdentifier("desktop.toolbar.systemKeys")
     }
+
+    private func deckIconButton(
+        systemImage: String,
+        label: String,
+        active: Bool,
+        disabled: Bool,
+        id: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 17, weight: active ? .semibold : .medium))
+                .foregroundStyle(
+                    disabled ? palette.inkTertiary.opacity(0.5)
+                        : (active ? palette.accent : palette.ink)
+                )
+                .frame(width: 38, height: 34)
+                .background(
+                    active ? palette.accentSubtle : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(SePressable(scale: 0.94))
+        .disabled(disabled)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(active ? [.isButton, .isSelected] : [.isButton])
+        .accessibilityIdentifier(id)
+    }
+
+    // MARK: - Feed overlays
 
     private var reconnectingBadge: some View {
         VStack {
@@ -508,31 +932,7 @@ struct DesktopFeatureView: View {
         .allowsHitTesting(false)
     }
 
-    // MARK: - Controls (trackpad + guidance)
-
-    private var controlsBlock: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("触控板")
-                    .font(SeNocturneType.font(12))
-                    .foregroundStyle(palette.inkTertiary)
-                Spacer()
-                if socket.displays.count >= 2 {
-                    displayMenu
-                }
-            }
-            .padding(.horizontal, 4)
-            DesktopTrackpadView(
-                displayID: socket.selectedDisplay,
-                enabled: acceptsInput && !hostBlocksInput,
-                systemKeysAvailable: socket.capabilities?.systemKeys.isEmpty == false,
-                locked: $trackpadLocked,
-                onOutput: handleTrackpadOutput
-            )
-            DesktopModifierBar(enabled: acceptsInput && !hostBlocksInput, onInput: send)
-            guidance
-        }
-    }
+    // MARK: - Display menu & guidance
 
     private var displayMenu: some View {
         Menu {
@@ -548,11 +948,23 @@ struct DesktopFeatureView: View {
                 }
             }
         } label: {
-            Label(selectedDisplayName, systemImage: "display.2")
-                .font(SeNocturneType.font(11, mono: true))
-                .lineLimit(1)
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
+            HStack(spacing: 8) {
+                Image(systemName: "display.2")
+                    .font(.system(size: 14, weight: .medium))
+                Text(selectedDisplayName)
+                    .font(SeNocturneType.font(13, mono: true))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.inkTertiary)
+            }
+            .foregroundStyle(palette.ink)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(theme.insetFill, in: RoundedRectangle(cornerRadius: SeNocturneRadius.control, style: .continuous))
+            .contentShape(Rectangle())
         }
         .accessibilityLabel(Text("Select display"))
         .accessibilityValue(selectedDisplayName)
@@ -561,35 +973,33 @@ struct DesktopFeatureView: View {
 
     @ViewBuilder private var guidance: some View {
         if let message = guidanceMessage {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "info.circle").accessibilityHidden(true)
-                Text(message).font(SeNocturneType.font(12)).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                if allowsView && socket.state != .connecting && socket.state != .revoked &&
-                    (socket.state != .streaming || socket.info?.permissions.accessibility == false) {
-                    Button("Retry") { Task { await session.retryRemoteControl() } }
-                        .frame(minWidth: 44, minHeight: 44)
-                        .accessibilityLabel(Text("Reconnect remote desktop"))
-                }
-            }
-            .foregroundStyle(palette.inkSecondary)
-            .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(theme.insetFill, in: RoundedRectangle(cornerRadius: SeNocturneRadius.control))
-            .accessibilityIdentifier("desktop.guidance")
+            guidance(text: message)
         }
     }
 
-    @ViewBuilder private var keyboardDock: some View {
-        if keyboardVisible && keyboardMode == .computer && acceptsInput {
-            DesktopVirtualKeyboardView(
-                enabled: acceptsInput,
-                onInput: send,
-                onSwitchToPhoneKeyboard: { switchKeyboardMode(to: .phone) },
-                onHide: { keyboardVisible = false }
-            )
-            .transition(.move(edge: .bottom).combined(with: .opacity))
+    private func guidance(text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "info.circle").accessibilityHidden(true)
+            Text(text).font(SeNocturneType.font(12)).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            if allowsView && socket.state != .connecting && socket.state != .revoked &&
+                (socket.state != .streaming || socket.info?.permissions.accessibility == false) {
+                Button("Retry", action: retryRemoteControl)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityLabel(Text("Reconnect remote desktop"))
+            }
         }
+        .foregroundStyle(palette.inkSecondary)
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(theme.insetFill, in: RoundedRectangle(cornerRadius: SeNocturneRadius.control))
+        .accessibilityIdentifier("desktop.guidance")
     }
+
+    private func retryRemoteControl() {
+        Task { await session.retryRemoteControl() }
+    }
+
+    private var keyboardDocked: Bool { keyboardVisible && keyboardMode == .computer && acceptsInput }
 
     // MARK: - Toolbar
 
@@ -623,12 +1033,20 @@ struct DesktopFeatureView: View {
     }
 
     private func toggleKeyboard() {
-        withAnimation(.easeOut(duration: 0.18)) {
-            if !keyboardVisible, canEnableControl, !socket.controlActive {
-                socket.setControlActive(true)
-            }
-            if acceptsInput || (canEnableControl && socket.controlActive) {
-                keyboardVisible.toggle()
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+            if keyboardVisible && acceptsInput {
+                keyboardVisible = false
+                trackpadExpanded = true
+            } else {
+                requestControl(true)
+                if acceptsInput {
+                    deckCollapsed = false
+                    keyboardModeRaw = DesktopKeyboardMode.computer.rawValue
+                    keyboardVisible = true
+                    if horizontalSizeClass == .compact {
+                        trackpadExpanded = false
+                    }
+                }
             }
         }
     }
@@ -636,10 +1054,8 @@ struct DesktopFeatureView: View {
     private func switchKeyboardMode(to mode: DesktopKeyboardMode) {
         withAnimation(.easeOut(duration: 0.18)) {
             keyboardModeRaw = mode.rawValue
-            if canEnableControl, !socket.controlActive {
-                socket.setControlActive(true)
-            }
-            if canEnableControl { keyboardVisible = true }
+            requestControl(true)
+            if acceptsInput { keyboardVisible = true }
         }
     }
 
@@ -658,6 +1074,9 @@ struct DesktopFeatureView: View {
                     }
                     Divider().overlay(theme.hairline)
                     DesktopMoreSectionTitle(String(localized: "显示"))
+                    if socket.displays.count >= 2 {
+                        displayMenu
+                    }
                     qualityMenuRows
                     Picker(String(localized: "画面"), selection: $canvasFill) {
                         ForEach(DesktopCanvasContentMode.allCases) { mode in
@@ -731,6 +1150,9 @@ struct DesktopFeatureView: View {
                     .onChange(of: interactionMode) { _, _ in keyboardVisible = false }
                     Divider().overlay(theme.hairline)
                     DesktopMoreSectionTitle(String(localized: "会话"))
+                    moreAction(String(localized: "手势帮助"), systemImage: "questionmark.circle", id: "help") {
+                        helpVisible = true
+                    }
                     moreAction(String(localized: "断开"), systemImage: "xmark.circle", id: "disconnect", role: .destructive) {
                         session.disconnectRemoteControl()
                         onBack()
@@ -940,9 +1362,6 @@ struct DesktopFeatureView: View {
             if !info.supported { return String(localized: "This host does not support remote desktop.") }
             if !info.viewEnabled { return String(localized: "Enable remote desktop viewing in the host’s settings.") }
             if !info.permissions.screenRecording { return String(localized: "On the Mac, allow Screen Recording in System Settings → Privacy & Security, then retry.") }
-            if !allowsControl { return String(localized: "View only: ask the host owner to grant this device screen control permission.") }
-            if !socket.controlEnabled { return String(localized: "View only: enable remote mouse and keyboard control on the host.") }
-            if !info.permissions.accessibility { return String(localized: "View only: on the Mac, allow Accessibility in System Settings → Privacy & Security.") }
         }
         return nil
     }
@@ -1052,6 +1471,15 @@ struct DesktopFeatureView: View {
         }
     }
 
+    private func requestControl(_ requested: Bool) {
+        guard let accepted = controlSwitchModel.acceptedRequest(requested) else { return }
+        if accepted {
+            socket.setControlActive(true)
+        } else {
+            relinquishControl()
+        }
+    }
+
     private func relinquishControl() {
         keyboardVisible = false
         trackpadLocked = false
@@ -1104,10 +1532,10 @@ private struct DesktopFullscreenOverlay: View {
     @Binding var canvasFill: Bool
     @Binding var shortcutBarEnabled: Bool
     @Binding var inertialScrollEnabled: Bool
-    let allowsView: Bool
-    let allowsControl: Bool
-    let acceptsInput: Bool
-    let canEnableControl: Bool
+    let controlModel: () -> DesktopControlSwitch.Model
+    let onRequestControl: (Bool) -> Void
+    let onRetry: () -> Void
+    let onKeyboard: () -> Void
     let onSend: (DesktopInputMessage) -> Void
     let onExit: () -> Void
 
@@ -1120,6 +1548,7 @@ private struct DesktopFullscreenOverlay: View {
     @State private var ballDragStart: CGPoint?
 
     private var socket: DesktopSocket { session.desktopSocket }
+    private var acceptsInput: Bool { controlModel().isOn }
     private var keyboardMode: DesktopKeyboardMode { DesktopKeyboardMode(rawValue: keyboardModeRaw) ?? .computer }
     private var contentMode: DesktopCanvasContentMode { canvasFill ? .fill : .fit }
 
@@ -1139,7 +1568,7 @@ private struct DesktopFullscreenOverlay: View {
                     dragLocked: false,
                     inertialScrolling: inertialScrollEnabled,
                     onInput: onSend,
-                    onKeyboard: { keyboardVisible.toggle() },
+                    onKeyboard: onKeyboard,
                     onAutoSwitchDisplay: { display, _ in socket.selectDisplay(display) },
                     onNeedsKeyframe: { if socket.isVisible { socket.requestKeyframe() } }
                 )
@@ -1159,7 +1588,7 @@ private struct DesktopFullscreenOverlay: View {
         // Top-leading compact status pill; never blocks the canvas center.
         VStack {
             HStack(spacing: 8) {
-                statusDot
+                DesktopControlSwitchView(model: controlModel(), onRequest: onRequestControl, onRetry: onRetry)
                 if socket.displays.count >= 2 {
                     displaySwitcher
                 }
@@ -1167,6 +1596,7 @@ private struct DesktopFullscreenOverlay: View {
                 if let notice = socket.clipboardNotice {
                     Label(notice, systemImage: "doc.on.doc")
                         .font(SeNocturneType.font(11, mono: true))
+                        .lineLimit(1)
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(.black.opacity(0.55), in: Capsule())
                         .foregroundStyle(.white)
@@ -1241,20 +1671,6 @@ private struct DesktopFullscreenOverlay: View {
             }
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
-    }
-
-    private var statusDot: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(socket.state == .streaming ? palette.live : palette.warning)
-                .frame(width: 7, height: 7)
-            Text(socket.state == .streaming ? (acceptsInput ? "控制中" : "观看中") : "连接中")
-                .font(SeNocturneType.font(10.5, mono: true))
-                .foregroundStyle(.white)
-        }
-        .padding(.horizontal, 9).padding(.vertical, 6)
-        .background(.black.opacity(0.45), in: Capsule())
-        .accessibilityElement(children: .combine)
     }
 
     private var displaySwitcher: some View {
@@ -1343,8 +1759,9 @@ private struct DesktopFullscreenOverlay: View {
             stripButton(icon: keyboardVisible ? "keyboard.chevron.compact.down" : keyboardMode.iconName,
                         label: keyboardVisible ? String(localized: "收起键盘") : keyboardMode.shortTitle,
                         active: keyboardVisible, id: "keyboard") {
-                toggleKeyboard()
+                onKeyboard()
             }
+            .disabled(!controlModel().canEnable)
             stripButton(icon: "computermouse", label: interactionMode.title, active: false, id: "mode") {
                 interactionMode = interactionMode == .trackpad ? .direct : .trackpad
             }
@@ -1416,15 +1833,6 @@ private struct DesktopFullscreenOverlay: View {
         .frame(minWidth: 44, minHeight: 40)
         .padding(.horizontal, 2)
         .contentShape(Rectangle())
-    }
-
-    private func toggleKeyboard() {
-        if !keyboardVisible, canEnableControl, !socket.controlActive {
-            socket.setControlActive(true)
-        }
-        if acceptsInput || (canEnableControl && socket.controlActive) {
-            keyboardVisible.toggle()
-        }
     }
 
     /// Keeps the ball fully on screen while the finger is down without snapping.

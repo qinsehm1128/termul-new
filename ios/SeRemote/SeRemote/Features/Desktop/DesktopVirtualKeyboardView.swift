@@ -272,12 +272,14 @@ nonisolated enum DesktopVirtualKeyboardCatalog {
             DesktopVirtualKey(id: "fn.F\(n)", label: "F\(n)", action: .key(code: "F\(n)"))
         }
         let symbolRow: [DesktopVirtualKey] = [
-            charKey("`", shifted: "~"),
+            charKey("-", shifted: "_"),
+            charKey("=", shifted: "+"),
             charKey("[", shifted: "{"),
             charKey("]", shifted: "}"),
             charKey("\\", shifted: "|"),
-            charKey(";", shifted: ":"),
             charKey("'", shifted: "\""),
+            charKey(",", shifted: "<"),
+            charKey(".", shifted: ">"),
             charKey("/", shifted: "?"),
             DesktopVirtualKey(
                 id: "fn.delete",
@@ -337,9 +339,91 @@ nonisolated enum DesktopVirtualKeyboardCatalog {
         ]
     }
 
-    /// All distinct keys across quick shortcuts, main rows (wide), and Fn rows for contract tests.
+    /// Compact physical MacBook layout for the unified bottom Input Deck:
+    /// dual-legend number row starting with backtick, inline Tab, wide Shift &
+    /// Backspace, and a roomy 6-key Mac modifier/space/return bottom row.
+    static func deckMainRows(isWide: Bool) -> [[DesktopVirtualKey]] {
+        var numberRow: [DesktopVirtualKey] = [
+            charKey("`", shifted: "~"),
+            charKey("1", shifted: "!"), charKey("2", shifted: "@"), charKey("3", shifted: "#"),
+            charKey("4", shifted: "$"), charKey("5", shifted: "%"), charKey("6", shifted: "^"),
+            charKey("7", shifted: "&"), charKey("8", shifted: "*"), charKey("9", shifted: "("),
+            charKey("0", shifted: ")"),
+        ]
+        if isWide {
+            numberRow.append(contentsOf: [charKey("-", shifted: "_"), charKey("=", shifted: "+")])
+        }
+
+        var qwertyRow: [DesktopVirtualKey] = [
+            DesktopVirtualKey(
+                id: "deck.tab",
+                label: "⇥",
+                systemImage: "arrow.right.to.line",
+                accessibilityLabel: "Tab",
+                widthWeight: 1.1,
+                action: .key(code: "Tab")
+            )
+        ] + ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"].map { letterKey($0) }
+        if isWide {
+            qwertyRow.append(contentsOf: [charKey("[", shifted: "{"), charKey("]", shifted: "}"), charKey("\\", shifted: "|")])
+        }
+
+        var homeRow = ["a", "s", "d", "f", "g", "h", "j", "k", "l"].map { letterKey($0) }
+        homeRow.append(charKey(";", shifted: ":"))
+        if isWide {
+            homeRow.append(charKey("'", shifted: "\""))
+        }
+
+        var bottomAlphaRow: [DesktopVirtualKey] = [
+            DesktopVirtualKey(
+                id: "deck.shift",
+                label: "⇧",
+                systemImage: "shift",
+                accessibilityLabel: "Shift",
+                widthWeight: 1.45,
+                action: .modifier(.shift)
+            ),
+            letterKey("z"), letterKey("x"), letterKey("c"), letterKey("v"),
+            letterKey("b"), letterKey("n"), letterKey("m"),
+        ]
+        if isWide {
+            bottomAlphaRow.append(contentsOf: [charKey(",", shifted: "<"), charKey(".", shifted: ">")])
+        }
+        bottomAlphaRow.append(
+            DesktopVirtualKey(
+                id: "deck.backspace",
+                label: "⌫",
+                systemImage: "delete.left",
+                accessibilityLabel: "Backspace",
+                widthWeight: 1.45,
+                action: .key(code: "Backspace", repeatable: true)
+            )
+        )
+
+        return [numberRow, qwertyRow, homeRow, bottomAlphaRow, deckBottomControlRow()]
+    }
+
+    static func deckBottomControlRow() -> [DesktopVirtualKey] {
+        [
+            DesktopVirtualKey(id: "deck.esc", label: "esc", accessibilityLabel: "Escape", widthWeight: 1.15, action: .key(code: "Escape")),
+            DesktopVirtualKey(id: "deck.ctrl", label: "⌃", accessibilityLabel: "Control", widthWeight: 1.0, action: .modifier(.control)),
+            DesktopVirtualKey(id: "deck.alt", label: "⌥", accessibilityLabel: "Option Alt", widthWeight: 1.0, action: .modifier(.alt)),
+            DesktopVirtualKey(id: "deck.meta", label: "⌘", accessibilityLabel: "Command Meta", widthWeight: 1.0, action: .modifier(.meta)),
+            DesktopVirtualKey(id: "deck.space", label: "space", accessibilityLabel: "Space", widthWeight: 2.85, action: .key(code: "Space", repeatable: true)),
+            DesktopVirtualKey(
+                id: "deck.return",
+                label: "return",
+                accessibilityLabel: "Enter",
+                widthWeight: 1.6,
+                isAccentKey: true,
+                action: .key(code: "Enter")
+            ),
+        ]
+    }
+
+    /// All distinct keys across quick shortcuts, main rows (wide), deck rows (wide), and Fn rows for contract tests.
     static var allKeys: [DesktopVirtualKey] {
-        shortcutBarKeys + mainRows(isWide: true).flatMap { $0 } + functionRows().flatMap { $0 }
+        shortcutBarKeys + mainRows(isWide: true).flatMap { $0 } + deckMainRows(isWide: true).flatMap { $0 } + functionRows().flatMap { $0 }
     }
 
     /// Synthesizes balanced wire events for a key tap and consumes one-shot sticky modifiers.
@@ -413,41 +497,65 @@ struct DesktopVirtualKeyboardView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     let enabled: Bool
+    var embeddedInDeck: Bool = false
+    var externalFunctionLayer: Binding<Bool>? = nil
     let onInput: (DesktopInputMessage) -> Void
     let onSwitchToPhoneKeyboard: () -> Void
     let onHide: () -> Void
 
     @State private var keyboardState = DesktopVirtualKeyboardState()
-    @State private var showFunctionLayer = false
+    @State private var localFunctionLayer = false
+
+    private var showFunctionLayer: Bool {
+        externalFunctionLayer?.wrappedValue ?? localFunctionLayer
+    }
+
+    private func toggleFunctionLayer() {
+        if let binding = externalFunctionLayer {
+            binding.wrappedValue.toggle()
+        } else {
+            localFunctionLayer.toggle()
+        }
+    }
 
     private var isCompactHeight: Bool { verticalSizeClass == .compact }
     private var isWide: Bool { horizontalSizeClass == .regular || isCompactHeight }
-    private var keyHeight: CGFloat { isCompactHeight ? 32 : 39 }
-    private var rowSpacing: CGFloat { isCompactHeight ? 4 : 5 }
+    private var keyHeight: CGFloat {
+        if isCompactHeight { return 32 }
+        return embeddedInDeck ? 42 : 39
+    }
+    private var rowSpacing: CGFloat { isCompactHeight ? 4 : (embeddedInDeck ? 6 : 5) }
 
     var body: some View {
         VStack(spacing: rowSpacing) {
-            uuModeHeaderBar
-            quickComboStrip
+            if !embeddedInDeck {
+                uuModeHeaderBar
+                quickComboStrip
+            }
             VStack(spacing: rowSpacing) {
                 let rows = showFunctionLayer
                     ? DesktopVirtualKeyboardCatalog.functionRows()
-                    : DesktopVirtualKeyboardCatalog.mainRows(isWide: isWide)
+                    : (embeddedInDeck
+                        ? DesktopVirtualKeyboardCatalog.deckMainRows(isWide: isWide)
+                        : DesktopVirtualKeyboardCatalog.mainRows(isWide: isWide))
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                     keyRow(row)
                 }
             }
-            .padding(.horizontal, 4)
-            .padding(.bottom, 6)
+            .padding(.horizontal, embeddedInDeck ? 6 : 4)
+            .padding(.bottom, embeddedInDeck ? 4 : 6)
         }
-        .background(theme.barSurface)
+        .background(embeddedInDeck ? Color.clear : theme.barSurface)
         .overlay(alignment: .top) {
-            Rectangle()
-                .fill(palette.inkSecondary.opacity(0.18))
-                .frame(height: 0.5)
+            if !embeddedInDeck {
+                Rectangle()
+                    .fill(palette.inkSecondary.opacity(0.18))
+                    .frame(height: 0.5)
+            }
         }
         .opacity(enabled ? 1 : 0.45)
         .allowsHitTesting(enabled)
+        .disabled(!enabled)
         .onChange(of: enabled) { _, isEnabled in
             if !isEnabled { keyboardState.resetAll() }
         }
@@ -550,7 +658,7 @@ struct DesktopVirtualKeyboardView: View {
 
             Button {
                 triggerSelectionHaptic()
-                showFunctionLayer.toggle()
+                toggleFunctionLayer()
             } label: {
                 Text(showFunctionLayer ? "ABC" : "Fn")
                     .font(SeNocturneType.font(12, weight: .semibold, mono: true))

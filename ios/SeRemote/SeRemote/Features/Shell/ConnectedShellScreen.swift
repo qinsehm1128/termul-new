@@ -352,9 +352,12 @@ struct ConnectedShellScreen: View {
         .sheet(isPresented: $showsRemotePairing) {
             ShellPairingView { scanned in
                 showsRemotePairing = false
-                // Same fold-into-saved-record path as the home screen; a scan
-                // of another host replaces the session, this Mac is untouched.
-                _ = store.connect(link: scanned)
+                // Exchange one-time `#pair=` codes for a device credential
+                // before opening the workspace (same path as HomeView).
+                Task {
+                    do { _ = try await store.connectScanned(scanned) }
+                    catch { store.errorMessage = error.localizedDescription }
+                }
             }
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
@@ -687,6 +690,7 @@ struct ConnectedShellScreen: View {
             }
             .navigationTitle(SidebarDestination.remoteControl.title)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(navigation.remoteShowsSession ? .hidden : .visible, for: .tabBar)
             .background(palette.canvas.ignoresSafeArea())
         }
     }

@@ -22,7 +22,10 @@ struct SeRemoteApp: App {
     @ViewBuilder
     private var root: some View {
         #if DEBUG
-        if TerminalHubPreviewScreen.isRequested {
+        if DesktopSessionPreviewScreen.isRequested {
+            DesktopSessionPreviewScreen()
+                .seResolvedThemeMode()
+        } else if TerminalHubPreviewScreen.isRequested {
             TerminalHubPreviewScreen()
                 .seResolvedThemeMode()
         } else {
