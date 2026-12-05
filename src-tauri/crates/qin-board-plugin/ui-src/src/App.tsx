@@ -2043,6 +2043,7 @@ export function App() {
           onOpenCommanderSettings={openCommanderSettings}
           onRestartService={() => void handleRestartService()}
           onRetry={handleRefresh}
+          onNotice={notify}
         />
       ) : (
         <React.Suspense fallback={<ChatLoadingSkeleton onBack={backToBoard} />}>

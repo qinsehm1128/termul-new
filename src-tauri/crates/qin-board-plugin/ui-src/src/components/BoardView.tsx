@@ -27,6 +27,7 @@ import {
 } from '@qb/core/board-model'
 import type { BoardSession, CommanderConfig } from '@qb/core/types'
 import { cn, relTime, stateInfo } from '@qb/core/utils'
+import { CopyResumeButton } from './CopyResumeButton'
 
 function StatusDot({ tone }: { tone: 'run' | 'wait' | 'done' | 'fail' | 'idle' }) {
   return (
@@ -83,65 +84,74 @@ function SubAgentRow({
   sub,
   now,
   muted,
-  onOpen
+  onOpen,
+  onNotice
 }: {
   sub: SubItem
   now: number
   muted: boolean
   onOpen: (s: BoardSession) => void
+  onNotice?: (message: string) => void
 }) {
   const subInfo = stateInfo(sub.session.state)
   const display = sessionDisplayInfo(sub.session)
   const showStatePill = subInfo.tone === 'run' || subInfo.tone === 'wait' || subInfo.tone === 'fail'
 
   return (
-    <button
-      type="button"
-      onClick={() => onOpen(sub.session)}
+    <div
       style={{ paddingLeft: `${14 + (sub.depth - 1) * 12}px` }}
       className={cn(
-        'flex w-full items-center gap-2 py-1.5 pr-3 text-left text-[12px] transition-colors hover:bg-secondary/35',
+        'flex w-full items-center gap-1 pr-2 transition-colors hover:bg-secondary/35',
         muted && 'text-muted-foreground'
       )}
     >
-      <StatusDot tone={subInfo.tone} />
-      <Bot className="size-3 shrink-0 text-muted-foreground/75" />
-      <span className={cn('max-w-[200px] shrink-0 truncate font-medium', muted ? 'text-foreground/80' : 'text-foreground')}>
-        {display.title}
-      </span>
-      {showStatePill ? (
-        <span
-          className={cn(
-            'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium',
-            subInfo.tone === 'run'
-              ? 'bg-[color-mix(in_srgb,var(--qb-run)_14%,transparent)] text-[var(--qb-run)]'
-              : subInfo.tone === 'wait'
-                ? 'bg-[color-mix(in_srgb,var(--qb-wait)_15%,transparent)] text-[var(--qb-wait)]'
-                : 'bg-destructive/15 text-destructive'
-          )}
-        >
-          {subInfo.label}
+      <button
+        type="button"
+        onClick={() => onOpen(sub.session)}
+        className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-1 text-left text-[12px]"
+      >
+        <StatusDot tone={subInfo.tone} />
+        <Bot className="size-3 shrink-0 text-muted-foreground/75" />
+        <span className={cn('max-w-[200px] shrink-0 truncate font-medium', muted ? 'text-foreground/80' : 'text-foreground')}>
+          {display.title}
         </span>
-      ) : null}
-      {sub.session.role && !muted ? (
-        <span className="hidden shrink-0 rounded-full bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground sm:inline">
-          {sub.session.role}
-        </span>
-      ) : null}
-      <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted-foreground/85">{display.subtitle}</span>
-      <span className="shrink-0 text-[10.5px] text-muted-foreground/80">{relTime(sub.session.last_active_ms, now)}</span>
-    </button>
+        {showStatePill ? (
+          <span
+            className={cn(
+              'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium',
+              subInfo.tone === 'run'
+                ? 'bg-[color-mix(in_srgb,var(--qb-run)_14%,transparent)] text-[var(--qb-run)]'
+                : subInfo.tone === 'wait'
+                  ? 'bg-[color-mix(in_srgb,var(--qb-wait)_15%,transparent)] text-[var(--qb-wait)]'
+                  : 'bg-destructive/15 text-destructive'
+            )}
+          >
+            {subInfo.label}
+          </span>
+        ) : null}
+        {sub.session.role && !muted ? (
+          <span className="hidden shrink-0 rounded-full bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground sm:inline">
+            {sub.session.role}
+          </span>
+        ) : null}
+        <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted-foreground/85">{display.subtitle}</span>
+        <span className="shrink-0 text-[10.5px] text-muted-foreground/80">{relTime(sub.session.last_active_ms, now)}</span>
+      </button>
+      <CopyResumeButton session={sub.session} onNotice={onNotice} size="xs" />
+    </div>
   )
 }
 
 function SessionCard({
   card,
   now,
-  onOpen
+  onOpen,
+  onNotice
 }: {
   card: BoardCard
   now: number
   onOpen: (s: BoardSession) => void
+  onNotice?: (message: string) => void
 }) {
   const [historyExpanded, setHistoryExpanded] = useState(false)
   const s = card.root
@@ -165,64 +175,67 @@ function SessionCard({
             : 'border-border/80 bg-card hover:border-border'
       )}
     >
-      <button
-        type="button"
-        onClick={() => onOpen(s)}
-        className="flex w-full flex-col gap-1 px-3.5 py-2.5 text-left transition-colors hover:bg-secondary/20"
-      >
-        <div className="flex items-center gap-2">
-          <StatusDot tone={info.tone} />
-          <span
-            className={cn(
-              'min-w-0 flex-1 truncate text-[13px] font-medium',
-              isOffline ? 'text-foreground/80' : 'text-foreground'
-            )}
-            title={`${display.title}\n${s.session_id}`}
-          >
-            {display.title}
-          </span>
-          {showStatePill ? (
+      <div className="flex items-center gap-1 pr-2 transition-colors hover:bg-secondary/20">
+        <button
+          type="button"
+          onClick={() => onOpen(s)}
+          className="flex min-w-0 flex-1 flex-col gap-1 py-2.5 pl-3.5 pr-1 text-left"
+        >
+          <div className="flex items-center gap-2">
+            <StatusDot tone={info.tone} />
             <span
               className={cn(
-                'shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium',
-                info.tone === 'run'
-                  ? 'bg-[color-mix(in_srgb,var(--qb-run)_14%,transparent)] text-[var(--qb-run)]'
-                  : info.tone === 'wait'
-                    ? 'bg-[color-mix(in_srgb,var(--qb-wait)_15%,transparent)] text-[var(--qb-wait)]'
-                    : info.tone === 'fail'
-                      ? 'bg-destructive/15 text-destructive'
-                      : 'bg-primary/12 text-primary'
+                'min-w-0 flex-1 truncate text-[13px] font-medium',
+                isOffline ? 'text-foreground/80' : 'text-foreground'
               )}
+              title={`${display.title}\n${s.session_id}`}
             >
-              {info.label}
+              {display.title}
             </span>
-          ) : null}
-          <PresenceBadge session={s} />
-          {s.kind === 'teammate' ? (
-            <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[10.5px] text-muted-foreground">
-              子代理
-            </span>
-          ) : null}
-          {s.model ? (
-            <span className="hidden max-w-[140px] shrink-0 truncate font-mono text-[11px] text-muted-foreground/85 sm:inline">
-              {s.model}
-            </span>
-          ) : null}
-          <span className="shrink-0 text-[11px] text-muted-foreground/80">{relTime(s.last_active_ms, now)}</span>
-        </div>
-
-        {display.subtitle || (s.todo_total || 0) > 0 ? (
-          <div className="flex items-center justify-between gap-3 pl-4">
-            <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted-foreground/85">{display.subtitle}</span>
-            <ProgressPill session={s} />
+            {showStatePill ? (
+              <span
+                className={cn(
+                  'shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium',
+                  info.tone === 'run'
+                    ? 'bg-[color-mix(in_srgb,var(--qb-run)_14%,transparent)] text-[var(--qb-run)]'
+                    : info.tone === 'wait'
+                      ? 'bg-[color-mix(in_srgb,var(--qb-wait)_15%,transparent)] text-[var(--qb-wait)]'
+                      : info.tone === 'fail'
+                        ? 'bg-destructive/15 text-destructive'
+                        : 'bg-primary/12 text-primary'
+                )}
+              >
+                {info.label}
+              </span>
+            ) : null}
+            <PresenceBadge session={s} />
+            {s.kind === 'teammate' ? (
+              <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[10.5px] text-muted-foreground">
+                子代理
+              </span>
+            ) : null}
+            {s.model ? (
+              <span className="hidden max-w-[140px] shrink-0 truncate font-mono text-[11px] text-muted-foreground/85 sm:inline">
+                {s.model}
+              </span>
+            ) : null}
+            <span className="shrink-0 text-[11px] text-muted-foreground/80">{relTime(s.last_active_ms, now)}</span>
           </div>
-        ) : null}
-      </button>
+
+          {display.subtitle || (s.todo_total || 0) > 0 ? (
+            <div className="flex items-center justify-between gap-3 pl-4">
+              <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted-foreground/85">{display.subtitle}</span>
+              <ProgressPill session={s} />
+            </div>
+          ) : null}
+        </button>
+        <CopyResumeButton session={s} onNotice={onNotice} size="xs" />
+      </div>
 
       {activeSubs.length > 0 || historySubs.length > 0 ? (
         <div className="divide-y divide-border/35 border-t border-border/45 bg-background/25">
           {activeSubs.map((sub) => (
-            <SubAgentRow key={sub.session.session_id} sub={sub} now={now} muted={false} onOpen={onOpen} />
+            <SubAgentRow key={sub.session.session_id} sub={sub} now={now} muted={false} onOpen={onOpen} onNotice={onNotice} />
           ))}
 
           {historySubs.length > 0 ? (
@@ -253,7 +266,7 @@ function SessionCard({
               {historyExpanded ? (
                 <div className="divide-y divide-border/30 border-t border-border/35 bg-background/20">
                   {historySubs.map((sub) => (
-                    <SubAgentRow key={sub.session.session_id} sub={sub} now={now} muted onOpen={onOpen} />
+                    <SubAgentRow key={sub.session.session_id} sub={sub} now={now} muted onOpen={onOpen} onNotice={onNotice} />
                   ))}
                 </div>
               ) : null}
@@ -268,11 +281,13 @@ function SessionCard({
 function GroupSection({
   group,
   now,
-  onOpenSession
+  onOpenSession,
+  onNotice
 }: {
   group: BoardGroup
   now: number
   onOpenSession: (s: BoardSession) => void
+  onNotice?: (message: string) => void
 }) {
   return (
     <section className="space-y-2">
@@ -291,7 +306,7 @@ function GroupSection({
       </div>
       <div className="space-y-2">
         {group.cards.map((c) => (
-          <SessionCard key={c.root.session_id} card={c} now={now} onOpen={onOpenSession} />
+          <SessionCard key={c.root.session_id} card={c} now={now} onOpen={onOpenSession} onNotice={onNotice} />
         ))}
       </div>
     </section>
@@ -345,7 +360,8 @@ export function BoardView({
   onOpenCommander,
   onOpenCommanderSettings,
   onRestartService,
-  onRetry
+  onRetry,
+  onNotice
 }: {
   model: BoardModel | null
   problem: { kind: string; text?: string | null } | null
@@ -357,6 +373,7 @@ export function BoardView({
   onOpenCommanderSettings: () => void
   onRestartService: () => void
   onRetry: () => void
+  onNotice?: (message: string) => void
 }) {
   const [tempSidebarOpen, setTempSidebarOpen] = useState(false)
   const [tempGroupsOpen, setTempGroupsOpen] = useState(false)
@@ -691,6 +708,7 @@ export function BoardView({
                 </button>
 
                 <div className="flex shrink-0 items-center gap-2">
+                  {cmd ? <CopyResumeButton session={cmd.root} onNotice={onNotice} size="md" /> : null}
                   <button
                     type="button"
                     onClick={onOpenCommanderSettings}
@@ -721,7 +739,7 @@ export function BoardView({
           ) : null}
 
           {primaryGroups.map((g) => (
-            <GroupSection key={g.path || '__unknown__'} group={g} now={now} onOpenSession={onOpenSession} />
+            <GroupSection key={g.path || '__unknown__'} group={g} now={now} onOpenSession={onOpenSession} onNotice={onNotice} />
           ))}
 
           {collapsedTempGroups.length > 0 ? (
@@ -748,7 +766,7 @@ export function BoardView({
               {tempGroupsOpen ? (
                 <div className="space-y-4">
                   {collapsedTempGroups.map((g) => (
-                    <GroupSection key={g.path} group={g} now={now} onOpenSession={onOpenSession} />
+                    <GroupSection key={g.path} group={g} now={now} onOpenSession={onOpenSession} onNotice={onNotice} />
                   ))}
                 </div>
               ) : null}

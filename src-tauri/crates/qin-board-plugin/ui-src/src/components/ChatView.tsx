@@ -23,6 +23,7 @@ import {
   Settings2,
   ShieldAlert,
   Sparkles,
+  Terminal,
   X
 } from 'lucide-react'
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -58,7 +59,9 @@ import type {
   SlashCatalogItem,
   TodoItem
 } from '@qb/core/types'
+import { triggerCopyResumeCommand } from '@qb/core/resume-command'
 import { basename, cn, errorMessage, stateInfo } from '@qb/core/utils'
+import { CopyResumeButton } from './CopyResumeButton'
 import { AskCard } from './ai/AskCard'
 import { ChainOfThought } from './ai/ChainOfThought'
 import { MessageItem } from './ai/MessageItem'
@@ -805,6 +808,18 @@ export function ChatView({
                   ) : null}
                   <button
                     type="button"
+                    onClick={(e) => {
+                      setHeaderMoreOpen(false)
+                      void triggerCopyResumeCommand(e, meta, { onNotice })
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] hover:bg-secondary"
+                    aria-label="复制终端恢复命令"
+                  >
+                    <Terminal className="size-3.5 text-muted-foreground" />
+                    <span>复制终端恢复命令</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       setHeaderMoreOpen(false)
                       copyTranscript()
@@ -960,6 +975,8 @@ export function ChatView({
                   <MoveHorizontal className="size-3.5" />
                 )}
               </button>
+
+              <CopyResumeButton session={meta} onNotice={onNotice} />
 
               <button
                 type="button"
