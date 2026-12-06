@@ -1052,6 +1052,35 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         }
     }
 
+    /// Default `content-type: application/json` for HTTP-over-QUIC requests
+    /// carrying a non-empty JSON-shaped body (`{` or `[` after leading ASCII
+    /// whitespace) when the caller did not already specify `Content-Type`
+    /// (case-insensitively). Explicit media types, binary/non-JSON payloads,
+    /// empty bodies, and non-mutation methods are left untouched.
+    nonisolated static func normalizedRpcHeaders(
+        method: String,
+        headers: [String: String],
+        body: Data?
+    ) -> [String: String] {
+        var normalized = headers
+        let hasContentType = headers.keys.contains {
+            $0.caseInsensitiveCompare("content-type") == .orderedSame
+        }
+        guard !hasContentType else { return normalized }
+        let upperMethod = method.uppercased()
+        guard upperMethod == "POST" || upperMethod == "PUT" || upperMethod == "PATCH" else {
+            return normalized
+        }
+        guard let body, !body.isEmpty else { return normalized }
+        let firstNonWhitespace = body.first { byte in
+            byte != 0x20 && byte != 0x09 && byte != 0x0A && byte != 0x0C && byte != 0x0D
+        }
+        if firstNonWhitespace == UInt8(ascii: "{") || firstNonWhitespace == UInt8(ascii: "[") {
+            normalized["content-type"] = "application/json"
+        }
+        return normalized
+    }
+
     private func httpRpcExchange(
         method: String,
         path: String,
@@ -1064,11 +1093,17 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             core.cancel()
             unregister(core)
         }
-        var requestHeaders = headers
-        if let bearer = credentials.bearer, !bearer.isEmpty, requestHeaders["authorization"] == nil {
+        var requestHeaders = Self.normalizedRpcHeaders(method: method, headers: headers, body: body)
+        let hasAuthorization = requestHeaders.keys.contains {
+            $0.caseInsensitiveCompare("authorization") == .orderedSame
+        }
+        if let bearer = credentials.bearer, !bearer.isEmpty, !hasAuthorization {
             requestHeaders["authorization"] = "Bearer \(bearer)"
         }
-        if requestHeaders["origin"] == nil {
+        let hasOrigin = requestHeaders.keys.contains {
+            $0.caseInsensitiveCompare("origin") == .orderedSame
+        }
+        if !hasOrigin {
             requestHeaders["origin"] = origin.originString
         }
         let meta = SeWireHttpRequestMeta(method: method, path: path, headers: requestHeaders)

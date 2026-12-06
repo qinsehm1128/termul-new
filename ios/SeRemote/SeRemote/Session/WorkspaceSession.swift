@@ -40,9 +40,15 @@ enum WorkspaceKind: Equatable {
 @MainActor
 @Observable
 final class WorkspaceSession {
-    let origin: URL
-    let credentials: HostCredentials
+    private(set) var origin: URL
+    private(set) var credentials: HostCredentials
     let http: HostHTTP
+    /// All known reachable endpoints for this host (`LAN > Tailnet > Relay`),
+    /// seeded from the saved `RemoteLink` and enriched from `/remote/transport`.
+    private(set) var knownEndpoints: [RemoteEndpoint] = []
+    /// Active route class (`LAN` / `Tailnet` / `P2P` / `Relay`) driving the
+    /// top-bar pill alongside QUIC vs HTTP/WS transport state.
+    private(set) var activeRouteKind: ConnectionTelemetry.RouteKind = .unknown
     let acp = AcpSocket()
     let terminalSocket = TerminalSocket()
     let desktopSocket = DesktopSocket()
@@ -114,11 +120,17 @@ final class WorkspaceSession {
     /// polled: the host does not push a terminal-started event to the phone.
     private var runningRefreshTask: Task<Void, Never>?
     private var quicUpgradeTask: Task<Void, Never>?
+    private var hybridPathRaceTask: Task<Void, Never>?
     /// Guards `recoverQuicIfDropped` against overlapping re-establish races.
     private var isRecoveringQuic = false
     /// Last QUIC descriptor this host advertised; reused when a later
     /// `/remote/transport` fetch times out.
     private var lastUsableDescriptor: SeWireTransportDescriptor?
+    /// Last origin whose failure should drive `PairingRecovery.needsRePairing`
+    /// when a multi-endpoint cold start exhausts every candidate.
+    private var lastRaceFailedOrigin: URL?
+    @ObservationIgnored private var revocationOrigins: Set<String> = []
+    @ObservationIgnored private let onEndpointsLearned: (@MainActor (SeWireTransportDescriptor?, URL?) -> Void)?
     private var bootstrapRefreshTask: Task<Void, Never>?
     // MARK: Phase 3B dual-path racing
     /// Persistent relay transport (`groupRelay`). Always kept warm and
@@ -156,12 +168,36 @@ final class WorkspaceSession {
     private let hostID: String?
     @ObservationIgnored nonisolated(unsafe) private var revocationObserver: NSObjectProtocol?
 
-    init(accessURL: URL, bearer: String? = nil, settings: AppSettings? = nil, hostID: String? = nil) {
-        credentials = HostCredentials(accessURL: accessURL, bearer: bearer)
-        origin = credentials.origin
-        http = HostHTTP(origin: origin, credentials: credentials)
+    init(
+        accessURL: URL,
+        bearer: String? = nil,
+        settings: AppSettings? = nil,
+        hostID: String? = nil,
+        endpoints: [RemoteEndpoint] = [],
+        initialDescriptor: SeWireTransportDescriptor? = nil,
+        onEndpointsLearned: (@MainActor (SeWireTransportDescriptor?, URL?) -> Void)? = nil
+    ) {
+        let initialCredentials = HostCredentials(accessURL: accessURL, bearer: bearer)
+        let initialOrigin = initialCredentials.origin
+        credentials = initialCredentials
+        origin = initialOrigin
+        http = HostHTTP(origin: initialOrigin, credentials: initialCredentials)
         notificationSettings = settings
         self.hostID = hostID
+        self.onEndpointsLearned = onEndpointsLearned
+        if let initialDescriptor, initialDescriptor.isUsable {
+            lastUsableDescriptor = initialDescriptor
+        }
+        let primaryEndpoint = RemoteEndpoint(
+            kind: RemoteEndpointKind.infer(from: initialOrigin),
+            originURL: initialOrigin,
+            quicHost: initialDescriptor?.quicHost ?? initialOrigin.host(),
+            quicPort: initialDescriptor?.quicPort
+        )
+        knownEndpoints = RemoteEndpoint.deduplicateAndSort(
+            endpoints + (initialDescriptor?.resolvedEndpoints ?? []) + [primaryEndpoint]
+        )
+        revocationOrigins = Set(knownEndpoints.map { $0.originURL.absoluteString } + [initialOrigin.absoluteString])
         chat.attach(socket: acp)
         chat.onHostConversationsChanged = { [weak self] in
             guard let self else { return }
@@ -196,12 +232,14 @@ final class WorkspaceSession {
         desktopSocket.rttProvider = { [weak self] in
             self?.telemetry.rttMs
         }
-        let originString = origin.absoluteString
         revocationObserver = NotificationCenter.default.addObserver(
             forName: .hostDeviceRevoked, object: nil, queue: .main
         ) { [weak self] notification in
-            guard notification.object as? String == originString else { return }
-            MainActor.assumeIsolated { self?.markDeviceRevoked() }
+            guard let revokedOrigin = notification.object as? String else { return }
+            MainActor.assumeIsolated {
+                guard let self, self.revocationOrigins.contains(revokedOrigin) else { return }
+                self.markDeviceRevoked()
+            }
         }
     }
 
@@ -289,32 +327,72 @@ final class WorkspaceSession {
             try Task.checkCancellation()
             guard startEpoch == epoch else { return }
 
-            // Parallelize health probe and QUIC transport discovery so cold
-            // connects save a full round-trip on high-latency Tailscale/cellular links.
-            let probeStarted = ContinuousClock.now
-            let descriptorOrigin = origin
-            let descriptorCredentials = credentials
-            async let healthProbe: Void = http.probeHealth()
-            async let descriptorFetch: SeWireTransportDescriptor? = HostTransportClient().fetch(
-                origin: descriptorOrigin,
-                credentials: descriptorCredentials,
-                timeout: 2.5
+            // Hybrid adaptive cold-start race (`LAN > Tailscale > Public Relay`):
+            // concurrently probe every known HTTP/HTTPS endpoint AND (when we
+            // already hold a pinned QUIC descriptor) every pinned QUIC target.
+            // - A winning QUIC connect bypasses a dead/localhost-only HTTP probe.
+            // - When 5G blocks UDP QUIC, HTTP/WS on the winning endpoint takes over.
+            lastRaceFailedOrigin = nil
+            let candidates = HybridEndpointRacer.orderedCandidates(
+                primaryOrigin: origin,
+                endpoints: knownEndpoints,
+                descriptor: lastUsableDescriptor
             )
-            try await healthProbe
-            telemetry.recordRTT(probeStarted.duration(to: .now))
-            let prefetchedDescriptor = await descriptorFetch
+            let quicTargets = HybridEndpointRacer.orderedQuicTargets(
+                primaryOrigin: origin,
+                endpoints: knownEndpoints,
+                descriptor: lastUsableDescriptor
+            )
+            let raceResult = await raceHybridEndpoints(
+                candidates: candidates,
+                quicTargets: quicTargets,
+                descriptor: lastUsableDescriptor
+            )
             try Task.checkCancellation()
             guard startEpoch == epoch else { return }
 
-            // Fast foreground QUIC race (1.2 s): wins immediately on LAN while
-            // never stalling "Connecting to host…" on slower links. If QUIC is
-            // still handshaking, continue in the background and bind seamlessly.
-            await establishQuicIfAvailable(
-                prefetchedDescriptor: prefetchedDescriptor,
-                fastTimeout: .milliseconds(1200),
-                epoch: epoch
-            )
-            guard startEpoch == epoch else { return }
+            switch raceResult {
+            case .terminalAuth(let authError):
+                throw authError
+            case .allFailed(let raceError, let failedOrigin):
+                lastRaceFailedOrigin = failedOrigin ?? origin
+                throw raceError ?? HostError.network(String(localized: "The phone could not reach the host."))
+            case .won(let winner):
+                let routeKind = Self.routeKind(for: winner.kind, directCandidate: winner.directCandidate)
+                applyWinningOrigin(winner.originURL, routeKind: routeKind)
+                telemetry.recordRTT(winner.rtt)
+
+                if winner.transport == .quic, let readyQuic = winner.quicHandle {
+                    // QUIC won directly (even if HTTP `/health` is unreachable or
+                    // slow on 5G / localhost-only tunnel host): bind immediately!
+                    readyQuic.setPingRTTHandler { [weak self] rtt in
+                        Task { @MainActor in
+                            self?.telemetry.recordRTT(rtt)
+                        }
+                    }
+                    bindReadyQuicTransport(readyQuic)
+                    scheduleBackgroundDescriptorRefresh(origin: winner.originURL, epoch: epoch)
+                } else {
+                    // HTTP won (first cold start without cached QUIC, or 5G UDP
+                    // blocked). Fetch `/remote/transport` on the winning origin,
+                    // merge newly advertised endpoints, and race a fast QUIC
+                    // upgrade with transparent HTTP/WS fallback.
+                    let prefetchedDescriptor = await HostTransportClient().fetch(
+                        origin: winner.originURL,
+                        credentials: credentials,
+                        timeout: 2.5
+                    )
+                    try Task.checkCancellation()
+                    guard startEpoch == epoch else { return }
+                    adoptDiscoveredDescriptor(prefetchedDescriptor, winningOrigin: winner.originURL)
+                    await establishQuicIfAvailable(
+                        prefetchedDescriptor: prefetchedDescriptor,
+                        fastTimeout: .milliseconds(1200),
+                        epoch: epoch
+                    )
+                    guard startEpoch == epoch else { return }
+                }
+            }
 
             // Open ACP and Terminal channels concurrently instead of serially.
             async let agentConnect: Void = connectAgent()
@@ -376,8 +454,10 @@ final class WorkspaceSession {
             HostLog.session.error("Host connect failed after restart-safe retries")
             telemetry.setTransport(.offline)
             // The origin is the classifier's evidence: a timeout on a private
-            // LAN address means the host moved, not that the Mac is slow.
-            needsRePairing = PairingRecovery.needsRePairing(error, origin: origin)
+            // LAN address means the host moved, not that the Mac is slow. When
+            // a multi-endpoint race failed across Relay/Tailnet, classify on
+            // the fallback origin so a 5G drop never triggers a false rescan.
+            needsRePairing = PairingRecovery.needsRePairing(error, origin: lastRaceFailedOrigin ?? origin)
             phase = .failed(error.localizedDescription)
         }
     }
@@ -430,7 +510,7 @@ final class WorkspaceSession {
         // failed handshake, which already falls back to HTTP/WS.
         let usable: SeWireTransportDescriptor?
         if let descriptor, descriptor.isUsable {
-            lastUsableDescriptor = descriptor
+            adoptDiscoveredDescriptor(descriptor, winningOrigin: origin)
             usable = descriptor
         } else if let cached = lastUsableDescriptor {
             HostLog.session.info("QUIC descriptor fetch failed; reusing last advertised descriptor")
@@ -535,24 +615,443 @@ final class WorkspaceSession {
     }
 
     private func refreshTransportTelemetry() {
-        if http.quicTransport?.isReady == true || terminalSocket.usingQuic {
+        let isQuicActive = http.quicTransport?.isReady == true || terminalSocket.usingQuic
+        if isQuicActive {
             telemetry.setTransport(.quic)
         } else if phase == .connected {
             telemetry.setTransport(.webSocket)
         } else {
             telemetry.setTransport(.offline)
         }
-        // Keep the live-path badge in step with the transport really bound.
+        // Keep both `activePathTelemetry` and `telemetry.activeRouteKind` in
+        // step with the active path (`LAN` / `Tailnet` / `P2P` / `Relay`).
+        let resolvedRoute: ConnectionTelemetry.RouteKind
         if let active = http.quicTransport, active === directQuicTransport, active.isReady {
             if case .direct(let kind, let idx, let rtt) = dualPath.activePath {
                 let addr = dualPath.candidate(at: idx)?.addr ?? ""
                 activePathTelemetry = .direct(kind: kind, addr: addr, rttUs: rtt)
-            }
-        } else if relayQuicTransport?.isReady == true || activePathTelemetry.isDirect == false {
-            if case .relay(let rtt) = activePathTelemetry {
-                activePathTelemetry = .relay(rttUs: rtt)
+                resolvedRoute = Self.routeKind(forCandidate: kind)
+            } else if let candidateKind = active.candidateKind {
+                resolvedRoute = Self.routeKind(forCandidate: candidateKind)
             } else {
+                resolvedRoute = Self.routeKind(for: RemoteEndpointKind.infer(from: origin), directCandidate: nil)
+            }
+        } else if let active = http.quicTransport, active.isReady {
+            if let candidateKind = active.candidateKind {
+                activePathTelemetry = .direct(kind: candidateKind, addr: "", rttUs: nil)
+                resolvedRoute = Self.routeKind(forCandidate: candidateKind)
+            } else if active === relayQuicTransport || active.descriptor.isRelayMode {
+                if case .relay(let rtt) = activePathTelemetry {
+                    activePathTelemetry = .relay(rttUs: rtt)
+                } else {
+                    activePathTelemetry = .relay(rttUs: nil)
+                }
+                resolvedRoute = .relay
+            } else {
+                let inferred = RemoteEndpointKind.infer(from: origin)
+                resolvedRoute = Self.routeKind(for: inferred, directCandidate: nil)
+                if inferred == .relay {
+                    activePathTelemetry = .relay(rttUs: activePathTelemetry.rttUs)
+                } else {
+                    let candKind: SeWireTransportCandidateKind = inferred == .lan ? .lan : .tailnet
+                    activePathTelemetry = .direct(kind: candKind, addr: origin.host() ?? "", rttUs: activePathTelemetry.rttUs)
+                }
+            }
+        } else if phase == .connected {
+            let inferred = RemoteEndpointKind.infer(from: origin)
+            resolvedRoute = activeRouteKind != .unknown
+                ? activeRouteKind
+                : Self.routeKind(for: inferred, directCandidate: nil)
+            if resolvedRoute == .relay {
                 activePathTelemetry = .relay(rttUs: nil)
+            }
+        } else {
+            resolvedRoute = .unknown
+        }
+        activeRouteKind = resolvedRoute
+        telemetry.setRoute(resolvedRoute)
+    }
+
+    // MARK: - Hybrid multi-endpoint racing helpers
+
+    private static func routeKind(
+        for kind: RemoteEndpointKind,
+        directCandidate: SeWireTransportCandidate?
+    ) -> ConnectionTelemetry.RouteKind {
+        if let directCandidate {
+            return routeKind(forCandidate: directCandidate.kind)
+        }
+        switch kind {
+        case .lan: return .lan
+        case .tailnet: return .tailnet
+        case .relay: return .relay
+        }
+    }
+
+    private static func routeKind(forCandidate kind: SeWireTransportCandidateKind) -> ConnectionTelemetry.RouteKind {
+        switch kind {
+        case .lan: return .lan
+        case .tailnet: return .tailnet
+        case .p2p: return .p2p
+        case .relay: return .relay
+        }
+    }
+
+    private var currentEndpointKind: RemoteEndpointKind {
+        switch activeRouteKind {
+        case .lan: return .lan
+        case .tailnet, .p2p: return .tailnet
+        case .relay: return .relay
+        case .unknown: return RemoteEndpointKind.infer(from: origin)
+        }
+    }
+
+    /// Switch the session's active origin and update every store + future
+    /// socket reconnect target WITHOUT killing live PTY streams.
+    private func applyWinningOrigin(_ newOrigin: URL, routeKind: ConnectionTelemetry.RouteKind) {
+        let normalized = RemoteEndpoint.normalizedOrigin(newOrigin)
+        activeRouteKind = routeKind
+        telemetry.setRoute(routeKind)
+        revocationOrigins.insert(normalized.absoluteString)
+        let endpointKind: RemoteEndpointKind = switch routeKind {
+        case .lan: .lan
+        case .tailnet, .p2p: .tailnet
+        case .relay: .relay
+        case .unknown: RemoteEndpointKind.infer(from: normalized)
+        }
+        knownEndpoints = RemoteEndpoint.deduplicateAndSort(
+            knownEndpoints + [RemoteEndpoint(kind: endpointKind, originURL: normalized)]
+        )
+        guard normalized != origin else { return }
+        HostLog.session.info("Switching active origin to \(routeKind.displayName, privacy: .public) (\(normalized.host() ?? "", privacy: .public))")
+        origin = normalized
+        credentials = HostCredentials(accessURL: normalized, bearer: credentials.bearer)
+        http.bindOrigin(normalized)
+        terminals.attach(socket: terminalSocket, origin: normalized, credentials: credentials)
+        onEndpointsLearned?(nil, normalized)
+    }
+
+    /// Merge newly discovered descriptor candidates and hybrid endpoints into
+    /// session memory and notify `ConnectionStore` to persist them.
+    private func adoptDiscoveredDescriptor(
+        _ descriptor: SeWireTransportDescriptor?,
+        winningOrigin: URL?
+    ) {
+        if let descriptor, descriptor.isUsable {
+            // Merge direct candidates so a LAN probe never erases saved relay
+            // or tailnet candidates under the same SPKI pin.
+            let mergedDescriptor: SeWireTransportDescriptor
+            if let existing = lastUsableDescriptor,
+               existing.normalizedPin == descriptor.normalizedPin {
+                let freshKinds = Set(descriptor.candidates.map(\.kind))
+                let retained = existing.candidates.filter { !freshKinds.contains($0.kind) && $0.isUsable }
+                let mergedEndpoints = RemoteEndpoint.merge(
+                    existing: existing.resolvedEndpoints + knownEndpoints,
+                    fresh: descriptor.resolvedEndpoints
+                )
+                mergedDescriptor = SeWireTransportDescriptor(
+                    quicPort: descriptor.quicPort,
+                    quicHost: descriptor.quicHost ?? existing.quicHost,
+                    spkiSha256: descriptor.spkiSha256,
+                    alpn: descriptor.alpn,
+                    mode: descriptor.mode,
+                    datagrams: descriptor.datagrams,
+                    candidates: descriptor.candidates + retained,
+                    endpoints: mergedEndpoints,
+                    httpOrigins: mergedEndpoints.map { $0.originURL.absoluteString }
+                )
+            } else {
+                mergedDescriptor = descriptor
+            }
+            lastUsableDescriptor = mergedDescriptor
+            let freshEndpoints = mergedDescriptor.resolvedEndpoints
+            if !freshEndpoints.isEmpty {
+                knownEndpoints = RemoteEndpoint.merge(existing: knownEndpoints, fresh: freshEndpoints)
+                for endpoint in knownEndpoints {
+                    revocationOrigins.insert(endpoint.originURL.absoluteString)
+                }
+            }
+            onEndpointsLearned?(mergedDescriptor, winningOrigin)
+        } else if let winningOrigin {
+            onEndpointsLearned?(nil, winningOrigin)
+        }
+    }
+
+    /// Background descriptor refresh after a QUIC-direct cold-start win so newly
+    /// added LAN/Tailnet/Relay endpoints still get persisted without delaying UI.
+    private func scheduleBackgroundDescriptorRefresh(origin targetOrigin: URL, epoch: Int) {
+        let currentCredentials = credentials
+        Task { @MainActor [weak self] in
+            let fetched = await HostTransportClient().fetch(
+                origin: targetOrigin,
+                credentials: currentCredentials,
+                timeout: 3.0
+            )
+            guard let self, !Task.isCancelled, self.startEpoch == epoch else { return }
+            self.adoptDiscoveredDescriptor(fetched, winningOrigin: targetOrigin)
+        }
+    }
+
+    /// Run a concurrent `LAN > Tailscale > Public Relay` race across HTTP `/health`
+    /// and (when `descriptor` is pinned) QUIC connect targets.
+    private func raceHybridEndpoints(
+        candidates: [HybridEndpointRacer.Candidate],
+        quicTargets: [HybridEndpointRacer.QuicTarget],
+        descriptor: SeWireTransportDescriptor?,
+        tuning: HybridEndpointRacer.Tuning = .default
+    ) async -> HybridEndpointRacer.RaceResult<SeQuicTransport> {
+        let bearer = credentials.bearer
+        let singleEndpointLegacyMode = candidates.count == 1 && quicTargets.isEmpty
+        let legacyMaxAttempts = LinkOpenRetry.maxAttempts
+        let quicProbeClosure: (@Sendable (HybridEndpointRacer.QuicTarget) async -> HybridEndpointRacer.ProbeOutcome<SeQuicTransport>)?
+        if let pinnedDescriptor = descriptor {
+            // Pre-build Sendable HostCredentials per target on MainActor so
+            // `probeQuicTarget` stays completely off-main.
+            let targetCredentials: [URL: HostCredentials] = Dictionary(
+                quicTargets.map { ($0.originURL, HostCredentials(accessURL: $0.originURL, bearer: bearer)) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            let fallbackCredentials = credentials
+            quicProbeClosure = { @Sendable target in
+                let creds = targetCredentials[target.originURL] ?? fallbackCredentials
+                return await Self.probeQuicTarget(
+                    target: target,
+                    descriptor: pinnedDescriptor,
+                    credentials: creds
+                )
+            }
+        } else {
+            quicProbeClosure = nil
+        }
+        return await HybridEndpointRacer.race(
+            candidates: candidates,
+            quicTargets: quicTargets,
+            tuning: tuning,
+            httpProbe: { @Sendable candidate in
+                await Self.probeEndpointHealth(
+                    candidate: candidate,
+                    bearer: bearer,
+                    timeout: tuning.httpTimeout(for: candidate.kind),
+                    retryBudget: singleEndpointLegacyMode ? .seconds(7) : nil,
+                    maxAttempts: singleEndpointLegacyMode ? legacyMaxAttempts : 2
+                )
+            },
+            quicProbe: quicProbeClosure,
+            onDiscardQuic: { @Sendable unused in
+                unused.cancel()
+            }
+        )
+    }
+
+    /// Probe one HTTP/HTTPS endpoint's `/health` route with its own `Origin`
+    /// header so multi-endpoint hosts validate Origin cleanly.
+    private nonisolated static func probeEndpointHealth(
+        candidate: HybridEndpointRacer.Candidate,
+        bearer: String?,
+        timeout: TimeInterval,
+        retryBudget: Duration?,
+        maxAttempts: Int
+    ) async -> HybridEndpointRacer.ProbeOutcome<SeQuicTransport> {
+        let started = ContinuousClock.now
+        let clock = ContinuousClock()
+        let deadline = retryBudget.map { clock.now.advanced(by: $0) }
+        var lastError: (any Error)?
+
+        for attempt in 0 ..< max(1, maxAttempts) {
+            if Task.isCancelled {
+                return .unreachable(CancellationError())
+            }
+            let effectiveTimeout: TimeInterval
+            if let deadline {
+                let remaining = clock.now.duration(to: deadline)
+                let remSec = TimeInterval(remaining.components.seconds) + TimeInterval(remaining.components.attoseconds) / 1e18
+                if remSec <= 0.1, lastError != nil { break }
+                effectiveTimeout = max(0.5, min(timeout, remSec))
+            } else {
+                effectiveTimeout = max(0.5, timeout)
+            }
+
+            var request = URLRequest(
+                url: candidate.originURL.appendingPathComponent("health"),
+                timeoutInterval: effectiveTimeout
+            )
+            request.httpMethod = "GET"
+            request.assumesHTTP3Capable = false
+            if let bearer, !bearer.isEmpty {
+                request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+            }
+            request.setValue(candidate.originURL.originString, forHTTPHeaderField: "Origin")
+
+            do {
+                let (data, response) = try await HostURLSession.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    lastError = HostError.network("Unexpected response from \(candidate.originURL.host() ?? "host")")
+                    continue
+                }
+                if http.statusCode == 401 || http.statusCode == 403,
+                   let failure = HostHTTP.responseError(statusCode: http.statusCode, data: data) {
+                    let failureOrigin = candidate.originURL
+                    await MainActor.run { failure.publishAccessFailure(origin: failureOrigin) }
+                    if case .deviceRevoked = failure {
+                        return .terminalAuth(failure)
+                    }
+                    if case .rePairingRequired = failure {
+                        return .terminalAuth(failure)
+                    }
+                    return .unreachable(failure)
+                }
+                let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if (200 ..< 300).contains(http.statusCode), text == "OK" || text.hasPrefix("OK") {
+                    return .reachable(rtt: started.duration(to: .now), quicHandle: nil)
+                }
+                lastError = HostError.network("HTTP \(http.statusCode)")
+            } catch is CancellationError {
+                return .unreachable(CancellationError())
+            } catch {
+                lastError = error
+                // Retry once on transient `-1004` / connection-lost stale sockets
+                // after a short settle pause; fail fast on non-transient errors.
+                guard attempt + 1 < maxAttempts,
+                      let urlError = error as? URLError,
+                      urlError.code == .cannotConnectToHost || urlError.code == .networkConnectionLost || urlError.code == .timedOut else {
+                    break
+                }
+                let delay: Duration
+                if retryBudget != nil {
+                    delay = attempt == 0 ? .milliseconds(300) : .milliseconds(700)
+                } else {
+                    delay = .milliseconds(250)
+                }
+                if let deadline, clock.now.advanced(by: delay) >= deadline { break }
+                try? await Task.sleep(for: delay)
+            }
+        }
+        return .unreachable(lastError ?? HostError.network("Endpoint unreachable"))
+    }
+
+    /// Probe one pinned QUIC target concurrently during cold-start or path-change
+    /// hybrid racing. A direct-candidate pin mismatch is treated as unreachable
+    /// (not terminal) so a relay-SPKI descriptor cleanly falls back to relay.
+    private nonisolated static func probeQuicTarget(
+        target: HybridEndpointRacer.QuicTarget,
+        descriptor: SeWireTransportDescriptor,
+        credentials: HostCredentials
+    ) async -> HybridEndpointRacer.ProbeOutcome<SeQuicTransport> {
+        let started = ContinuousClock.now
+        let transport: SeQuicTransport
+        if let direct = target.directCandidate {
+            transport = SeQuicTransport(
+                descriptor: descriptor,
+                origin: target.originURL,
+                credentials: credentials,
+                candidate: direct
+            )
+        } else {
+            transport = SeQuicTransport(
+                descriptor: descriptor,
+                origin: target.originURL,
+                credentials: credentials
+            )
+        }
+        do {
+            try await transport.connect()
+            if Task.isCancelled {
+                transport.cancel()
+                return .unreachable(CancellationError())
+            }
+            return .reachable(rtt: started.duration(to: .now), quicHandle: transport)
+        } catch let error as SeQuicTransport.TransportError {
+            transport.cancel()
+            if case .closed(let code, _) = error, code == "DEVICE_REVOKED" {
+                return .terminalAuth(HostError.deviceRevoked)
+            }
+            return .unreachable(error)
+        } catch {
+            transport.cancel()
+            return .unreachable(error)
+        }
+    }
+
+    /// Re-race all known endpoints after a `Wi-Fi <-> 5G` path change while
+    /// connected:
+    /// - Walking from 5G onto Wi-Fi promotes `Relay -> LAN` (or `Tailnet`)
+    ///   without dropping live PTYs.
+    /// - Walking from Wi-Fi onto 5G demotes `LAN -> Tailnet` or `Relay` (QUIC
+    ///   or HTTP/WS fallback) seamlessly.
+    private func reRaceEndpointsAfterPathChange() async {
+        guard phase == .connected, !isBackgrounded else { return }
+        let candidates = HybridEndpointRacer.orderedCandidates(
+            primaryOrigin: origin,
+            endpoints: knownEndpoints,
+            descriptor: lastUsableDescriptor
+        )
+        let quicTargets = HybridEndpointRacer.orderedQuicTargets(
+            primaryOrigin: origin,
+            endpoints: knownEndpoints,
+            descriptor: lastUsableDescriptor
+        )
+        guard candidates.count > 1 || quicTargets.count > 1 else { return }
+        let previousOrigin = origin
+        let previousKind = currentEndpointKind
+        let previousWasQuic = http.isQuicReady
+
+        let result = await raceHybridEndpoints(
+            candidates: candidates,
+            quicTargets: quicTargets,
+            descriptor: lastUsableDescriptor
+        )
+        guard !Task.isCancelled, phase == .connected, !isBackgrounded else { return }
+        switch result {
+        case .terminalAuth(let error):
+            if case HostError.deviceRevoked = error {
+                markDeviceRevoked()
+            }
+        case .allFailed:
+            break
+        case .won(let winner):
+            let routeKind = Self.routeKind(for: winner.kind, directCandidate: winner.directCandidate)
+            let isPromotion = HybridEndpointRacer.shouldPromote(
+                current: previousKind,
+                currentIsQuic: previousWasQuic,
+                to: winner.kind,
+                candidateIsQuic: winner.transport == .quic
+            )
+            let currentOriginStillMatches = winner.originURL == previousOrigin
+            if isPromotion || !currentOriginStillMatches {
+                HostLog.session.info("Path-change hybrid race selected \(routeKind.displayName, privacy: .public) via \(winner.transport.rawValue, privacy: .public)")
+                applyWinningOrigin(winner.originURL, routeKind: routeKind)
+                telemetry.recordRTT(winner.rtt)
+                if winner.transport == .quic, let readyQuic = winner.quicHandle {
+                    readyQuic.setPingRTTHandler { [weak self] rtt in
+                        Task { @MainActor in
+                            self?.telemetry.recordRTT(rtt)
+                        }
+                    }
+                    bindReadyQuicTransport(readyQuic)
+                } else {
+                    // HTTP/WS won on a different endpoint (e.g. walked onto 5G
+                    // where UDP 8443 is blocked): drop stale dead QUIC and
+                    // refresh sockets onto the new origin if needed.
+                    if let staleQuic = http.quicTransport, !staleQuic.isReady {
+                        staleQuic.cancel()
+                        http.bindQuic(nil)
+                        acp.attachQuic(nil)
+                        terminalSocket.attachQuic(nil)
+                        desktopSocket.attachQuic(nil)
+                    }
+                    await establishQuicIfAvailable(fastTimeout: .milliseconds(900), epoch: startEpoch)
+                }
+                if winner.originURL != previousOrigin {
+                    // Rebind ACP if it was pointed at the old origin; live PTYs
+                    // only move on next reconnect or if their socket died.
+                    try? await connectAgent()
+                    if !terminalSocket.isConnected {
+                        await rebuildTerminalTransport()
+                    }
+                }
+                refreshTransportTelemetry()
+            } else if let unused = winner.quicHandle {
+                unused.cancel()
             }
         }
     }
@@ -888,6 +1387,8 @@ final class WorkspaceSession {
         runningRefreshTask = nil
         quicUpgradeTask?.cancel()
         quicUpgradeTask = nil
+        hybridPathRaceTask?.cancel()
+        hybridPathRaceTask = nil
         bootstrapRefreshTask?.cancel()
         bootstrapRefreshTask = nil
         acp.stop()
@@ -940,12 +1441,16 @@ final class WorkspaceSession {
         runningRefreshTask = nil
         quicUpgradeTask?.cancel()
         quicUpgradeTask = nil
+        hybridPathRaceTask?.cancel()
+        hybridPathRaceTask = nil
         bootstrapRefreshTask?.cancel()
         bootstrapRefreshTask = nil
         acp.stop()
         terminalSocket.stop()
         disconnectRemoteControl()
         telemetry.setTransport(.offline)
+        telemetry.setRoute(.unknown)
+        activeRouteKind = .unknown
         stopDualPath()
         // Full teardown: release the shared transport and every channel.
         // (`retry()` keeps it bound so the reconnect can reuse a live QUIC.)
@@ -1179,6 +1684,9 @@ final class WorkspaceSession {
                     await rebuildTerminalTransport()
                 }
                 await recoverQuicIfDropped(reason: reason)
+                if reason == "path-change" {
+                    await reRaceEndpointsAfterPathChange()
+                }
                 await convergeAfterTransportRecovery()
                 return
             }

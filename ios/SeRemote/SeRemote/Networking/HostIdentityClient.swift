@@ -27,13 +27,30 @@ struct HostIdentityClient: Sendable {
     }
 
     /// `/info` and `/pair` may carry a `transport` object: the host's QUIC
-    /// descriptor. Absent on older hosts, and never a connection gate.
+    /// descriptor (including direct `candidates` and hybrid `endpoints`).
+    /// Absent on older hosts, and never a connection gate.
     nonisolated static func decodeTransport(_ data: Data) -> SeWireTransportDescriptor? {
         guard let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let raw = body["transport"] ?? body["transportDescriptor"] else { return nil }
         guard let payload = try? JSONSerialization.data(withJSONObject: raw) else { return nil }
         guard let descriptor = try? JSONDecoder().decode(SeWireTransportDescriptor.self, from: payload) else { return nil }
         return descriptor.isUsable ? descriptor : nil
+    }
+
+    /// Decode any hybrid endpoints advertised directly inside a `/info` or
+    /// `/remote/transport` payload even if QUIC itself is disabled.
+    nonisolated static func decodeEndpoints(_ data: Data) -> [RemoteEndpoint] {
+        if let descriptor = decodeTransport(data) {
+            return descriptor.resolvedEndpoints
+        }
+        guard let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [] }
+        let rawEndpoints = body["endpoints"] ?? (body["data"] as? [String: Any])?["endpoints"]
+        guard let rawEndpoints,
+              let payload = try? JSONSerialization.data(withJSONObject: rawEndpoints),
+              let decoded = try? JSONDecoder().decode([RemoteEndpoint].self, from: payload) else {
+            return []
+        }
+        return RemoteEndpoint.deduplicateAndSort(decoded)
     }
 }
 

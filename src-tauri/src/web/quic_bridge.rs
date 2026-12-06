@@ -1378,6 +1378,23 @@ async fn send_revoked_close(send: &mut SendStream, ctx: &Arc<StreamCtx>) {
     ctx.close_connection(APP_ERR_DEVICE_REVOKED, b"device revoked");
 }
 
+/// Defense-in-depth for HTTP-over-QUIC RPC requests whose caller omitted
+/// `content-type` (e.g. older iOS clients on v0.16.0–v0.16.2 sending JSON
+/// POSTs). Applies only to POST/PUT/PATCH with a non-empty JSON-shaped body
+/// (`{` or `[` after leading ASCII whitespace).
+fn should_default_json_content_type(method: &str, body: &[u8]) -> bool {
+    let is_mutation = method.eq_ignore_ascii_case("POST")
+        || method.eq_ignore_ascii_case("PUT")
+        || method.eq_ignore_ascii_case("PATCH");
+    if !is_mutation || body.is_empty() {
+        return false;
+    }
+    matches!(
+        body.iter().copied().find(|byte| !byte.is_ascii_whitespace()),
+        Some(b'{' | b'[')
+    )
+}
+
 async fn handle_http_rpc(
     mut send: SendStream,
     mut recv: RecvStream,
@@ -1441,6 +1458,7 @@ async fn handle_http_rpc(
         .method(meta.method.as_str())
         .uri(normalized_path.as_str());
     let mut has_host = false;
+    let mut has_content_type = false;
     for (key, value) in &meta.headers {
         if key.eq_ignore_ascii_case(DESKTOP_BRIDGE_PROOF) {
             continue;
@@ -1448,10 +1466,16 @@ async fn handle_http_rpc(
         if key.eq_ignore_ascii_case("host") {
             has_host = true;
         }
+        if key.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+        }
         builder = builder.header(key.as_str(), value.as_str());
     }
     if !has_host {
         builder = builder.header("host", ctx.http_addr.to_string());
+    }
+    if !has_content_type && should_default_json_content_type(&meta.method, &body) {
+        builder = builder.header("content-type", "application/json");
     }
     let mut request = builder
         .body(Body::from(body))
@@ -3857,5 +3881,169 @@ mod tests {
         // Malformed messages are ignored.
         apply_client_datagram_limit(&limits, serde_json::json!({"type": "client_datagram_limit"}));
         assert_eq!(limits.lock().len(), 1);
+    }
+
+    async fn rpc_exchange(
+        conn: &Connection,
+        method: &str,
+        path: &str,
+        headers: Vec<(String, String)>,
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
+        let (mut send, mut recv) = conn.open_bi().await.expect("rpc stream");
+        write_channel_header(&mut send, se_transport::ChannelKind::HttpRpc)
+            .await
+            .unwrap();
+        let meta = HttpRpcRequestMeta {
+            method: method.to_string(),
+            path: path.to_string(),
+            headers,
+            body_len: body.len() as u64,
+        };
+        let meta_json = serde_json::to_vec(&meta).unwrap();
+        write_frame(&mut send, &Frame::text(meta_json)).await.unwrap();
+        if !body.is_empty() {
+            write_frame(&mut send, &Frame::binary(body.to_vec()))
+                .await
+                .unwrap();
+        }
+        let _ = write_frame(
+            &mut send,
+            &Frame {
+                frame_type: FrameType::Close,
+                payload: Bytes::new(),
+            },
+        )
+        .await;
+        let _ = send.finish();
+
+        let meta_frame = read_frame_for(&mut recv, se_transport::ChannelKind::HttpRpc)
+            .await
+            .expect("rpc response meta");
+        let response_meta: HttpRpcResponseMeta = meta_frame.as_json().expect("meta json");
+        let mut response_body = Vec::new();
+        while (response_body.len() as u64) < response_meta.body_len {
+            let frame = read_frame_for(&mut recv, se_transport::ChannelKind::HttpRpc)
+                .await
+                .expect("rpc response body frame");
+            response_body.extend_from_slice(&frame.payload);
+        }
+        (response_meta.status, response_body)
+    }
+
+    #[test]
+    fn should_default_json_content_type_matches_only_json_mutations() {
+        assert!(should_default_json_content_type("POST", br#"{"id":1}"#));
+        assert!(should_default_json_content_type("post", b" \n\t [1, 2]"));
+        assert!(should_default_json_content_type("PUT", br#"{"name":"a"}"#));
+        assert!(should_default_json_content_type("PATCH", br#"[{"op":"add"}]"#));
+
+        assert!(!should_default_json_content_type("GET", br#"{"id":1}"#));
+        assert!(!should_default_json_content_type("DELETE", br#"{"id":1}"#));
+        assert!(!should_default_json_content_type("POST", b""));
+        assert!(!should_default_json_content_type("POST", b"   \r\n\t "));
+        assert!(!should_default_json_content_type(
+            "POST",
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        ));
+        assert!(!should_default_json_content_type("POST", b"plain text"));
+    }
+
+    #[tokio::test]
+    async fn http_rpc_json_content_type_defaulting_and_preservation() {
+        use axum::http::HeaderMap;
+        use axum::routing::post;
+
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        let (_device_id, token) = pair_device(&authority).await;
+        let app = Router::new()
+            .route(
+                "/echo-json",
+                post(|Json(payload): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({ "ok": true, "payload": payload }))
+                }),
+            )
+            .route(
+                "/echo-ct",
+                axum::routing::any(|headers: HeaderMap, body: Bytes| async move {
+                    let ct = headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    Json(serde_json::json!({
+                        "content_type": ct,
+                        "len": body.len(),
+                    }))
+                }),
+            );
+        let (handle, _shutdown, _dir) = start_test_host(authority.clone(), app).await;
+        let (client_endpoint, conn) = connect_client(&handle).await;
+        authenticate(&conn, &token).await;
+
+        // (a) POST JSON without content-type succeeds with 200 instead of 415.
+        let (status, body) = rpc_exchange(
+            &conn,
+            "POST",
+            "/echo-json",
+            vec![],
+            br#"  {"target":"shell","cwd":"/tmp"}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "missing content-type on JSON POST must not 415");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json response");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["payload"]["target"], "shell");
+
+        // (b) Explicit content-type (any casing) is preserved untouched.
+        let (status, body) = rpc_exchange(
+            &conn,
+            "POST",
+            "/echo-ct",
+            vec![("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())],
+            br#"{"looks":"like json"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json response");
+        assert_eq!(parsed["content_type"], "text/plain; charset=utf-8");
+
+        let (status, body) = rpc_exchange(
+            &conn,
+            "PUT",
+            "/echo-ct",
+            vec![("content-type".to_string(), "image/png".to_string())],
+            b"\x89PNG\r\n\x1a\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json response");
+        assert_eq!(parsed["content_type"], "image/png");
+
+        // (c) Non-JSON binary body without content-type is NOT stamped as JSON.
+        let (status, body) = rpc_exchange(
+            &conn,
+            "POST",
+            "/echo-ct",
+            vec![],
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json response");
+        assert!(
+            parsed["content_type"].is_null(),
+            "binary body must not be stamped as application/json: {parsed}"
+        );
+
+        // (d) GET without body does not get content-type.
+        let (status, body) = rpc_exchange(&conn, "GET", "/echo-ct", vec![], b"").await;
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json response");
+        assert!(
+            parsed["content_type"].is_null(),
+            "GET must not receive a content-type header: {parsed}"
+        );
+
+        client_endpoint.close(VarInt::from_u32(0), b"done");
     }
 }

@@ -36,6 +36,11 @@ struct RemoteLink: Identifiable, Hashable, Codable {
     /// launch without a fresh `/remote/transport` round trip. `nil`/empty on
     /// older links, which stay relay-only.
     var quicCandidates: [SeWireTransportCandidate]? = nil
+    /// Hybrid multi-endpoint list (`LAN > Tailnet > Relay`) persisted across
+    /// launches so a link paired on Wi-Fi can race Tailnet/Relay on 5G and vice
+    /// versa. Backward-compatible: absent on older links, where `hybridEndpoints`
+    /// synthesizes an entry from `accessURL` + `quicDescriptor`.
+    var endpoints: [RemoteEndpoint]? = nil
 
     init(id: UUID = UUID(), title: String? = nil, accessURL: URL, bearer: String? = nil, createdAt: Date = .now) {
         self.id = id
@@ -63,9 +68,25 @@ struct RemoteLink: Identifiable, Hashable, Codable {
             alpn: quicAlpn ?? SeWire.alpn,
             mode: quicMode ?? "direct",
             datagrams: true,
-            candidates: acceptedDirectCandidates
+            candidates: acceptedDirectCandidates,
+            endpoints: endpoints ?? []
         )
         return descriptor.isUsable ? descriptor : nil
+    }
+
+    /// Ordered, deduplicated hybrid endpoints (`LAN > Tailnet > Relay`) for
+    /// this host. Always includes at least the primary `originURL` synthesized
+    /// with any matching QUIC metadata so legacy single-origin links seamlessly
+    /// enter the hybrid racer.
+    var hybridEndpoints: [RemoteEndpoint] {
+        let primaryKind = RemoteEndpointKind.infer(from: originURL)
+        let primary = RemoteEndpoint(
+            kind: primaryKind,
+            originURL: originURL,
+            quicHost: quicHost ?? originURL.host(),
+            quicPort: quicPort
+        )
+        return RemoteEndpoint.deduplicateAndSort((endpoints ?? []) + [primary])
     }
 
     /// Phase 3B acceptance rule: LAN and Tailnet (and P2P) candidates advertised
@@ -87,14 +108,41 @@ struct RemoteLink: Identifiable, Hashable, Codable {
 
     /// Adopt a descriptor learned from `/remote/transport` (or `/pair`).
     /// Only a usable descriptor replaces what is saved.
+    ///
+    /// Multi-endpoint retention: merges advertised `endpoints` and direct
+    /// `candidates` without dropping previously learned Relay/Tailnet/LAN
+    /// endpoints for this host.
     mutating func adoptQuicDescriptor(_ descriptor: SeWireTransportDescriptor?) {
         guard let descriptor, descriptor.isUsable else { return }
+        let samePin = quicSpkiSha256 == nil || quicSpkiSha256 == descriptor.normalizedPin
         quicPort = descriptor.quicPort
         quicHost = descriptor.quicHost
         quicSpkiSha256 = descriptor.normalizedPin
         quicAlpn = descriptor.alpn
         quicMode = descriptor.mode
-        quicCandidates = descriptor.candidates.isEmpty ? nil : descriptor.candidates
+        let freshCandidates = descriptor.candidates.filter(\.isUsable)
+        if freshCandidates.isEmpty {
+            if !samePin { quicCandidates = nil }
+        } else if samePin, let existing = quicCandidates, !existing.isEmpty {
+            let freshKinds = Set(freshCandidates.map(\.kind))
+            let retained = existing.filter { !freshKinds.contains($0.kind) && $0.isUsable }
+            quicCandidates = freshCandidates + retained
+        } else {
+            quicCandidates = freshCandidates
+        }
+        let freshEndpoints = descriptor.resolvedEndpoints
+        if !freshEndpoints.isEmpty {
+            let merged = RemoteEndpoint.merge(existing: hybridEndpoints, fresh: freshEndpoints)
+            endpoints = merged.isEmpty ? nil : merged
+        }
+    }
+
+    /// Record an additional reachable origin (e.g. a winning endpoint discovered
+    /// during a hybrid race or rescan) without erasing existing endpoints of
+    /// other classes.
+    mutating func rememberEndpoint(_ endpoint: RemoteEndpoint) {
+        let merged = RemoteEndpoint.deduplicateAndSort(hybridEndpoints + [endpoint])
+        endpoints = merged.isEmpty ? nil : merged
     }
 
     var originHost: String {
@@ -194,6 +242,16 @@ struct RemoteLink: Identifiable, Hashable, Codable {
         merged.quicHost = fresh.quicHost ?? quicHost
         merged.quicSpkiSha256 = fresh.quicSpkiSha256 ?? quicSpkiSha256
         merged.quicAlpn = fresh.quicAlpn ?? quicAlpn
+        merged.quicMode = fresh.quicMode ?? quicMode
+        if let freshCandidates = fresh.quicCandidates, !freshCandidates.isEmpty {
+            let freshKinds = Set(freshCandidates.map(\.kind))
+            let retained = (quicCandidates ?? []).filter { !freshKinds.contains($0.kind) && $0.isUsable }
+            merged.quicCandidates = freshCandidates + retained
+        } else {
+            merged.quicCandidates = quicCandidates
+        }
+        let combinedEndpoints = RemoteEndpoint.merge(existing: hybridEndpoints, fresh: fresh.hybridEndpoints)
+        merged.endpoints = combinedEndpoints.isEmpty ? nil : combinedEndpoints
         return merged
     }
 
@@ -215,7 +273,7 @@ struct RemoteLink: Identifiable, Hashable, Codable {
 
     enum CodingKeys: String, CodingKey {
         case id, title, accessURL, accessURLString, bearer, createdAt, hostId, deviceId, deviceName, scopes, isRevoked
-        case quicPort, quicHost, quicSpkiSha256, quicAlpn, quicMode, quicCandidates
+        case quicPort, quicHost, quicSpkiSha256, quicAlpn, quicMode, quicCandidates, endpoints
     }
 
     init(from decoder: Decoder) throws {
@@ -248,6 +306,7 @@ struct RemoteLink: Identifiable, Hashable, Codable {
         // so it degrades to `nil` (relay-only) instead of throwing.
         quicMode = try container.decodeIfPresent(String.self, forKey: .quicMode)
         quicCandidates = (try? container.decodeIfPresent([SeWireTransportCandidate].self, forKey: .quicCandidates)) ?? nil
+        endpoints = (try? container.decodeIfPresent([RemoteEndpoint].self, forKey: .endpoints)) ?? nil
     }
 
     func encode(to encoder: Encoder) throws {
@@ -275,6 +334,7 @@ struct RemoteLink: Identifiable, Hashable, Codable {
         try container.encodeIfPresent(quicAlpn, forKey: .quicAlpn)
         try container.encodeIfPresent(quicMode, forKey: .quicMode)
         try container.encodeIfPresent(quicCandidates, forKey: .quicCandidates)
+        try container.encodeIfPresent(endpoints, forKey: .endpoints)
     }
 
     /// Deep-link schemes this build owns, read out of its own `CFBundleURLTypes`

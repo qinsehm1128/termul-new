@@ -9,11 +9,12 @@ struct TerminalHubIndexTests {
         projectId: String? = nil,
         title: String? = nil,
         cwd: String? = nil,
-        branch: String? = nil
+        branch: String? = nil,
+        shell: String = "/bin/zsh"
     ) -> LiveTerminalSummary {
         LiveTerminalSummary(
             id: id,
-            shell: "/bin/zsh",
+            shell: shell,
             cwd: cwd,
             pid: 1,
             cols: 80,
@@ -45,14 +46,15 @@ struct TerminalHubIndexTests {
         _ id: String,
         title: String,
         terminals: [String] = [],
-        projectId: String? = nil
+        projectId: String? = nil,
+        cwd: String = "/work"
     ) throws -> QuickTerminalRecordWire {
         let target = projectId.map {
             "{\"kind\":\"project_root\",\"projectId\":\"\($0)\",\"projectRoot\":\"/work/\($0)\"}"
         } ?? "{\"kind\":\"workspace\"}"
         let ids = terminals.map { "\"\($0)\"" }.joined(separator: ",")
         return try JSONDecoder().decode(QuickTerminalRecordWire.self, from: Data("""
-        {"schemaVersion":1,"id":"\(id)","title":"\(title)","target":\(target),"cwd":"/work",
+        {"schemaVersion":1,"id":"\(id)","title":"\(title)","target":\(target),"cwd":"\(cwd)",
          "createdAtUtc":"2026-11-10T00:00:00Z","updatedAtUtc":"2026-11-10T00:00:00Z",
          "terminalIds":[\(ids)],"origin":"created"}
         """.utf8))
@@ -92,24 +94,74 @@ struct TerminalHubIndexTests {
         )
     }
 
-    @Test("Shells group by host project group, then project, in host order")
-    func groupsInHostOrder() throws {
+    @Test("Project groups follow host order and strictly exclude quick-owned shells")
+    func groupsInHostOrderExcludeQuickShells() throws {
         let index = try fixture()
         #expect(index.showsGroupHeaders)
         #expect(index.groups.map(\.name) == ["Se", "Payments", TerminalHubIndex.ungroupedName])
-        #expect(index.groups[0].projects.map(\.name) == ["termul", "se-server-deploy"])
+        // deploy only has quick-owned shells (t-dmit-1, t-dmit-2), so it stays out of Projects.
+        #expect(index.groups[0].projects.map(\.name) == ["termul"])
+        #expect(index.groups[0].projects.first?.shells.map(\.id) == ["t-claude"])
         #expect(index.groups[1].projects.map(\.name) == ["dslpayment-portal"])
         #expect(index.groups[2].projects.map(\.id) == [TerminalHubIndex.workspaceSectionID])
+
+        // Zero overlap between projectShells and quick shells.
+        let projectIDs = Set(index.projectShells.map(\.id))
+        let quickIDs = Set(index.quick.flatMap(\.shells).map(\.id))
+        #expect(projectIDs.isDisjoint(with: quickIDs))
+        #expect(projectIDs == ["t-claude", "t-codex", "t-portal", "t-home"])
+        #expect(quickIDs == ["t-dev", "t-dmit-1", "t-dmit-2"])
+        // Combined shells property still returns every live shell without duplicates.
+        #expect(index.shells.count == 7)
     }
 
-    @Test("A quick terminal's shells stay in their project, marked pinned")
-    func quickShellsStayListed() throws {
-        let index = try fixture()
-        let termul = try #require(index.groups.first?.projects.first)
-        #expect(termul.shells.map(\.id) == ["t-dev", "t-claude"])
-        #expect(termul.shells.first?.isPinned == true)
-        #expect(termul.shells.first?.quickTitle == "Se dev")
-        #expect(index.shells.count == 7)
+    @Test("Workspace quick terminal excludes matching cwd and UUID shells even without terminalIds")
+    func workspaceQuickDeduplicatesByCwdAndHidesUUID() throws {
+        let uuid = "44502aae-bb84-4582-b5f0-b2a348c49214"
+        let wsDir = "/Users/qs/.se/workspaces/2026/08/\(uuid)"
+        let index = TerminalHubIndex.make(
+            summaries: [
+                summary("t-sync", projectId: nil, title: uuid, cwd: wsDir, shell: "/bin/zsh"),
+                summary("t-proj", projectId: "ns-req", title: "ns-req-go", cwd: "/Users/qs/ns-req-go", branch: "main"),
+            ],
+            projects: [try project("ns-req", "Ns-req-go", path: "/Users/qs/ns-req-go")],
+            projectGroups: [try group("g-ns", "ns公司开发聚合", ["ns-req"])],
+            quickRecords: [
+                // Empty terminalIds simulates host race; workspace cwd still binds ownership.
+                try quick(uuid, title: "数据库同步分析处理", terminals: [], projectId: nil, cwd: wsDir),
+            ],
+            allowsCreate: true
+        )
+
+        #expect(index.groups.map(\.name) == ["ns公司开发聚合"])
+        #expect(index.projectShells.map(\.id) == ["t-proj"])
+        #expect(index.quick.count == 1)
+
+        let sync = try #require(index.quick.first)
+        #expect(sync.title == "数据库同步分析处理")
+        #expect(sync.liveCount == 1)
+        #expect(sync.shells.map(\.id) == ["t-sync"])
+        #expect(sync.shells.first?.title == "zsh")
+        #expect(!sync.subtitle.contains(uuid))
+        #expect(TerminalHubIndex.displayPath(wsDir) == nil)
+    }
+
+    @Test("Shell whose projectId matches a quick record id is claimed by that quick terminal")
+    func quickRecordIdMatchedAsProjectId() throws {
+        let uuid = "9b12f3c4-7d21-4e90-8a11-7e55d0c812ab"
+        let index = TerminalHubIndex.make(
+            summaries: [
+                summary("t-1", projectId: uuid, title: "python3 sync.py", cwd: "/tmp/other"),
+            ],
+            projects: [],
+            projectGroups: [],
+            quickRecords: [
+                try quick(uuid, title: "数据清洗脚本", terminals: [], projectId: nil, cwd: "/Users/qs/.se/workspaces/\(uuid)"),
+            ]
+        )
+        #expect(index.groups.isEmpty)
+        #expect(index.quick.first?.shells.map(\.id) == ["t-1"])
+        #expect(index.quick.first?.subtitle.contains("python3 sync.py") == true)
     }
 
     @Test("Every owned shell is selectable under its quick terminal")
@@ -118,23 +170,35 @@ struct TerminalHubIndexTests {
         let dmit = try #require(index.quick.first(where: { $0.id == "q-dmit" }))
         #expect(dmit.shells.map(\.id) == ["t-dmit-1", "t-dmit-2"])
         #expect(dmit.liveCount == 2)
+        #expect(dmit.projectName == "se-server-deploy")
         let logs = try #require(index.quick.first(where: { $0.id == "q-logs" }))
         #expect(!logs.isRunning)
         #expect(logs.canOpen)
     }
 
-    @Test("Status counts cover running, agent and not started")
+    @Test("Status counts cover global and per-segment running, agent and not started")
     func counts() throws {
         let index = try fixture()
         #expect(index.count(.running) == 7)
         #expect(index.count(.agent) == 2)
         #expect(index.count(.idle) == 1)
         #expect(index.count(.all) == 8)
+
+        #expect(index.projectRunningCount == 4)
+        #expect(index.quickRunningCount == 3)
+        #expect(index.projectRunningCount + index.quickRunningCount == index.totalRunning)
+
+        #expect(index.count(.all, in: .projects) == 4)
+        #expect(index.count(.agent, in: .projects) == 2)
+        #expect(index.count(.all, in: .quick) == 3)
+        #expect(index.count(.running, in: .quick) == 2)
+        #expect(index.count(.idle, in: .quick) == 1)
     }
 
     @Test("Agent filter keeps only shells with a live agent")
     func agentFilter() throws {
         let index = try fixture(query: .init(status: .agent))
+        #expect(index.projectShells.map(\.id) == ["t-claude", "t-codex"])
         #expect(index.shells.map(\.id) == ["t-claude", "t-codex"])
         #expect(index.quick.isEmpty)
     }
@@ -142,6 +206,7 @@ struct TerminalHubIndexTests {
     @Test("Not-started filter lists only quick terminals without a shell")
     func idleFilter() throws {
         let index = try fixture(query: .init(status: .idle))
+        #expect(index.projectShells.isEmpty)
         #expect(index.shells.isEmpty)
         #expect(index.quick.map(\.id) == ["q-logs"])
     }
@@ -149,24 +214,25 @@ struct TerminalHubIndexTests {
     @Test("Group filter narrows shells, quick terminals and counts")
     func groupFilter() throws {
         let index = try fixture(query: .init(groupID: "g-pay"))
-        #expect(index.shells.map(\.id) == ["t-codex", "t-portal"])
+        #expect(index.projectShells.map(\.id) == ["t-codex", "t-portal"])
         #expect(index.quick.map(\.id) == ["q-logs"])
         #expect(index.count(.running) == 2)
         #expect(index.count(.agent) == 1)
         #expect(index.groupOptions.map(\.name) == ["Se", "Payments", TerminalHubIndex.ungroupedName])
-        #expect(index.groupOptions.map(\.runningCount) == [4, 2, 1])
+        // Group running counts reflect non-quick project shells in each group.
+        #expect(index.groupOptions.map(\.runningCount) == [1, 2, 1])
     }
 
     @Test("Search matches project, title, cwd, branch and group names")
     func search() throws {
         let pay = try fixture(query: .init(text: "PAY"))
-        #expect(pay.shells.map(\.id) == ["t-codex", "t-portal"])
+        #expect(pay.projectShells.map(\.id) == ["t-codex", "t-portal"])
         #expect(pay.projectHits.map(\.name) == ["dslpayment-portal", "ns-payment-control-client"])
         #expect(pay.projectHits.first?.runningCount == 2)
         #expect(pay.quick.map(\.id) == ["q-logs"])
 
         let branch = try fixture(query: .init(text: "login-split"))
-        #expect(branch.shells.map(\.id) == ["t-codex"])
+        #expect(branch.projectShells.map(\.id) == ["t-codex"])
 
         let group = try fixture(query: .init(text: "se"))
         #expect(group.projectHits.contains { $0.name == "termul" && $0.groupName == "Se" })
@@ -178,6 +244,7 @@ struct TerminalHubIndexTests {
         let dev = try #require(index.quick.first)
         #expect(dev.id == "q-dev")
         #expect(dev.shells.map(\.id) == ["t-dev"])
+        #expect(index.projectShells.isEmpty)
     }
 
     @Test("Archived projects never appear as search hits")
@@ -221,6 +288,8 @@ struct TerminalHubIndexTests {
     func empty() {
         let index = TerminalHubIndex.make(summaries: [], projects: [], projectGroups: [], quickRecords: [])
         #expect(index.isEmpty)
+        #expect(index.isProjectsEmpty)
+        #expect(index.isQuickEmpty)
         #expect(index.count(.all) == 0)
     }
 
@@ -236,24 +305,21 @@ struct TerminalHubIndexTests {
 
     // MARK: - Workbench strip
 
-    @Test("The strip lists every live shell across projects in index order")
+    @Test("The strip lists every live shell across projects and quick terminals without duplicates")
     func stripListsEveryShell() throws {
         let index = try fixture()
         let strip = index.strip(activeTerminalID: "t-claude")
 
-        #expect(strip.map(\.id) == ["t-dev", "t-claude", "t-dmit-1", "t-dmit-2", "t-codex", "t-portal", "t-home"])
-        #expect(strip.map(\.title) == ["pnpm tauri dev", "claude", "ssh dmit", "ssh dmit", "codex", "pnpm dev", "zsh"])
+        #expect(strip.map(\.id) == ["t-claude", "t-codex", "t-portal", "t-home", "t-dev", "t-dmit-1", "t-dmit-2"])
+        #expect(strip.map(\.title) == ["claude", "codex", "pnpm dev", "zsh", "pnpm tauri dev", "ssh dmit", "ssh dmit"])
         #expect(strip.map(\.projectLabel) == [
-            "termul", "termul", "se-server-deploy", "se-server-deploy", "dslpayment-portal", "dslpayment-portal", nil,
+            "termul", "dslpayment-portal", "dslpayment-portal", nil, "termul", "se-server-deploy", "se-server-deploy",
         ])
-        #expect(strip.map(\.isActive) == [false, true, false, false, false, false, false])
+        #expect(strip.map(\.isActive) == [true, false, false, false, false, false, false])
     }
 
     @Test("The strip is built from the index it is given; the shell passes an unfiltered one")
     func stripFollowsItsIndex() throws {
-        // A filtered index narrows its shells, so its strip narrows too: the
-        // workbench must project from the unfiltered index (as the shell does
-        // with `hubIndex()`), never from the hub's or switcher's query.
         let filtered = try fixture(query: .init(text: "codex", status: .agent))
         #expect(filtered.shells.map(\.id) == ["t-codex"])
         #expect(filtered.strip(activeTerminalID: "t-dev").map(\.id) == ["t-codex"])
@@ -267,12 +333,12 @@ struct TerminalHubIndexTests {
         let strip = try fixture().strip(activeTerminalID: nil)
         let shows = strip.indices.map { TerminalHubIndex.stripShowsProjectLabel(at: $0, items: strip) }
 
-        #expect(shows == [true, false, true, false, true, false, false])
+        #expect(shows == [true, true, false, false, true, true, false])
         #expect(TerminalHubIndex.stripShowsProjectLabel(at: strip.count, items: strip) == false)
     }
 
-    @Test("A shell with no title falls back to its directory name")
-    func stripTitleFallsBackToCwd() {
+    @Test("A shell with no title or UUID title falls back cleanly")
+    func stripTitleFallsBackToCwdOrQuickTitle() {
         let shell = TerminalHubIndex.Shell(
             id: "t1", title: "  ", cwd: "~/project/dsl/dslpayment-portal", branch: nil,
             projectID: "portal", projectName: "dslpayment-portal", groupID: "g", groupName: "Payments",
@@ -280,6 +346,23 @@ struct TerminalHubIndexTests {
         )
         #expect(TerminalHubIndex.stripTitle(shell) == "dslpayment-portal")
         #expect(TerminalHubIndex.stripTitle(shell.copyTitle("zsh")) == "zsh")
+
+        let uuidShell = TerminalHubIndex.Shell(
+            id: "t2",
+            title: "44502aae-bb84-4582-b5f0-b2a348c49214",
+            cwd: "/Users/qs/.se/workspaces/2026/08/44502aae-bb84-4582-b5f0-b2a348c49214",
+            branch: nil,
+            projectID: nil,
+            projectName: nil,
+            groupID: TerminalHubIndex.ungroupedID,
+            groupName: TerminalHubIndex.ungroupedName,
+            hasAgent: false,
+            quickID: "44502aae-bb84-4582-b5f0-b2a348c49214",
+            quickTitle: "数据库同步分析处理",
+            isLast: false
+        )
+        #expect(TerminalHubIndex.stripTitle(uuidShell) == "数据库同步分析处理")
+        #expect(TerminalHubIndex.stripProjectLabel(uuidShell) == "数据库同步分析处理")
     }
 
     @Test("A blank project name yields no strip label")

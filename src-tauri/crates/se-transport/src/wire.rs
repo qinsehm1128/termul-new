@@ -1037,6 +1037,131 @@ impl TransportCandidate {
     }
 }
 
+/// One reachable hybrid endpoint (HTTP/WS origin + optional QUIC endpoint)
+/// advertised alongside [`TransportDescriptor`] so clients can concurrently
+/// race `LAN > Tailnet > Relay` on cold start and network transitions.
+///
+/// Additive on the wire: older iOS/web clients ignore `endpoints` and
+/// `httpOrigins` safely.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransportEndpoint {
+    /// Endpoint class: `"lan"`, `"tailnet"`, or `"relay"`.
+    pub kind: String,
+    /// Reachable HTTP/HTTPS origin (e.g. `http://192.168.1.10:59048`,
+    /// `http://100.64.0.2:59048`, `http://45.119.99.93:8443`, `https://...`).
+    pub origin_url: String,
+    /// Optional QUIC host for this endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_host: Option<String>,
+    /// Optional QUIC UDP port for this endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
+    /// Optional resolvable DNS name (e.g. Tailscale MagicDNS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<String>,
+}
+
+impl TransportEndpoint {
+    /// Build an endpoint entry.
+    pub fn new(
+        kind: impl Into<String>,
+        origin_url: impl Into<String>,
+        quic_host: Option<String>,
+        quic_port: Option<u16>,
+        dns: Option<String>,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            origin_url: origin_url.into(),
+            quic_host,
+            quic_port,
+            dns,
+        }
+    }
+
+    /// Priority rank for hybrid racing: `lan` (0) < `tailnet` (1) < `relay` (2).
+    pub fn priority_rank(&self) -> u8 {
+        match self.kind.to_ascii_lowercase().as_str() {
+            "lan" => 0,
+            "tailnet" => 1,
+            "relay" => 2,
+            _ => 3,
+        }
+    }
+}
+
+/// CamelCase transport discovery payload combining [`TransportDescriptor`]
+/// with additive multi-endpoint advertisement (`endpoints` and `httpOrigins`).
+///
+/// Exposed via `/info`, `/pair`, and `/remote/transport`. Older clients ignore
+/// unknown fields (`candidates`, `endpoints`, `httpOrigins`) safely, and when
+/// empty those collections are omitted from JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HybridTransportDescriptor {
+    pub quic_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_host: Option<String>,
+    pub spki_sha256: String,
+    pub alpn: String,
+    pub mode: String,
+    pub datagrams: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<TransportCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<TransportEndpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http_origins: Vec<String>,
+}
+
+impl HybridTransportDescriptor {
+    /// Build a canonical camelCase hybrid descriptor from a base
+    /// [`TransportDescriptor`] and zero or more reachable endpoints.
+    ///
+    /// Endpoints are deduplicated by normalized `origin_url` and sorted in
+    /// strict hybrid priority order (`lan` -> `tailnet` -> `relay`).
+    pub fn from_descriptor(
+        descriptor: &TransportDescriptor,
+        endpoints: Vec<TransportEndpoint>,
+    ) -> Self {
+        let mut normalized: Vec<TransportEndpoint> = Vec::with_capacity(endpoints.len());
+        let mut seen_origins = std::collections::HashSet::new();
+        let mut sorted = endpoints;
+        sorted.sort_by(|a, b| {
+            a.priority_rank()
+                .cmp(&b.priority_rank())
+                .then_with(|| a.origin_url.cmp(&b.origin_url))
+        });
+        for mut ep in sorted {
+            let trimmed = ep.origin_url.trim().trim_end_matches('/').to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if seen_origins.insert(key) {
+                ep.origin_url = trimmed;
+                normalized.push(ep);
+            }
+        }
+        let http_origins: Vec<String> = normalized
+            .iter()
+            .map(|ep| ep.origin_url.clone())
+            .collect();
+        Self {
+            quic_port: descriptor.quic_port,
+            quic_host: descriptor.quic_host.clone(),
+            spki_sha256: descriptor.spki_sha256.clone(),
+            alpn: descriptor.alpn.clone(),
+            mode: descriptor.mode.clone(),
+            datagrams: descriptor.datagrams,
+            candidates: descriptor.candidates.clone(),
+            endpoints: normalized,
+            http_origins,
+        }
+    }
+}
+
 /// Transport discovery contract exposed via `/info`, `/pair` and
 /// `/remote/transport`.
 ///
@@ -1576,5 +1701,96 @@ mod tests {
         let s = serde_json::to_string(&meta).unwrap();
         assert!(!s.contains("\"headers\":[]"), "empty headers should be omitted: {s}");
         assert!(!s.contains("body_len"), "zero body_len should be omitted: {s}");
+    }
+
+    #[test]
+    fn hybrid_transport_descriptor_sorts_dedupes_and_stays_backward_compatible() {
+        let base = TransportDescriptor {
+            quic_port: 8443,
+            quic_host: Some("45.119.99.93".into()),
+            spki_sha256: "ab".repeat(32),
+            alpn: "se-wire/1".into(),
+            mode: "relay".into(),
+            datagrams: true,
+            candidates: vec![
+                TransportCandidate::new("lan", "192.168.1.10:59048", None),
+                TransportCandidate::new("tailnet", "100.64.0.2:59048", Some("mac.ts.net".into())),
+            ],
+        };
+        let hybrid = HybridTransportDescriptor::from_descriptor(
+            &base,
+            vec![
+                TransportEndpoint::new(
+                    "relay",
+                    "http://45.119.99.93:8443/",
+                    Some("45.119.99.93".into()),
+                    Some(8443),
+                    None,
+                ),
+                TransportEndpoint::new(
+                    "tailnet",
+                    "http://100.64.0.2:59048",
+                    Some("100.64.0.2".into()),
+                    Some(59048),
+                    Some("mac.ts.net".into()),
+                ),
+                TransportEndpoint::new(
+                    "lan",
+                    "http://192.168.1.10:59048",
+                    Some("192.168.1.10".into()),
+                    Some(59048),
+                    None,
+                ),
+                // Duplicate origin must be collapsed.
+                TransportEndpoint::new("lan", "http://192.168.1.10:59048/", None, None, None),
+            ],
+        );
+
+        let json = serde_json::to_value(&hybrid).unwrap();
+        assert_eq!(json["quicPort"], 8443);
+        assert_eq!(json["quicHost"], "45.119.99.93");
+        assert_eq!(json["spkiSha256"], "ab".repeat(32));
+        assert_eq!(json["candidates"].as_array().unwrap().len(), 2);
+        let endpoints = json["endpoints"].as_array().unwrap();
+        assert_eq!(endpoints.len(), 3);
+        assert_eq!(endpoints[0]["kind"], "lan");
+        assert_eq!(endpoints[0]["originUrl"], "http://192.168.1.10:59048");
+        assert_eq!(endpoints[1]["kind"], "tailnet");
+        assert_eq!(endpoints[1]["dns"], "mac.ts.net");
+        assert_eq!(endpoints[2]["kind"], "relay");
+        assert_eq!(endpoints[2]["originUrl"], "http://45.119.99.93:8443");
+        assert_eq!(
+            json["httpOrigins"],
+            serde_json::json!([
+                "http://192.168.1.10:59048",
+                "http://100.64.0.2:59048",
+                "http://45.119.99.93:8443"
+            ])
+        );
+
+        // Old clients that only know the legacy 6 camelCase fields still decode safely.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacyClientDescriptor {
+            quic_port: u16,
+            quic_host: Option<String>,
+            spki_sha256: String,
+            alpn: String,
+            mode: String,
+            datagrams: bool,
+        }
+        let legacy: LegacyClientDescriptor = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(legacy.quic_port, 8443);
+        assert_eq!(legacy.quic_host.as_deref(), Some("45.119.99.93"));
+        assert_eq!(legacy.spki_sha256, "ab".repeat(32));
+        assert_eq!(legacy.alpn, "se-wire/1");
+        assert_eq!(legacy.mode, "relay");
+        assert!(legacy.datagrams);
+
+        // Empty endpoints/httpOrigins are omitted on wire.
+        let minimal = HybridTransportDescriptor::from_descriptor(&base, Vec::new());
+        let minimal_json = serde_json::to_value(&minimal).unwrap();
+        assert!(minimal_json.get("endpoints").is_none());
+        assert!(minimal_json.get("httpOrigins").is_none());
     }
 }

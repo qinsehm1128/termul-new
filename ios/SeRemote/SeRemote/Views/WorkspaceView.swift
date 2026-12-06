@@ -22,7 +22,16 @@ struct WorkspaceView: View {
             accessURL: link.accessURL,
             bearer: link.pairingToken,
             settings: settings,
-            hostID: link.stableHostID
+            hostID: link.stableHostID,
+            endpoints: link.hybridEndpoints,
+            initialDescriptor: link.quicDescriptor,
+            onEndpointsLearned: { [weak store] descriptor, winningOrigin in
+                store?.rememberLearnedTransport(
+                    for: link.id,
+                    descriptor: descriptor,
+                    winningOrigin: winningOrigin
+                )
+            }
         ))
     }
 

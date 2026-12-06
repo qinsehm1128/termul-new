@@ -53,7 +53,10 @@ struct ConnectionTelemetryBadge: View {
 
     private var detailCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            metricRow(String(localized: "Transport"), value: telemetry.transport.rawValue)
+            if telemetry.activeRouteKind != .unknown {
+                metricRow(String(localized: "Channel"), value: telemetry.activeRouteKind.displayName)
+            }
+            metricRow(String(localized: "Transport"), value: telemetry.transportProtocolLabel)
             metricRow(
                 String(localized: "Latency"),
                 value: telemetry.rttMs.map { "\($0) ms" } ?? "—"

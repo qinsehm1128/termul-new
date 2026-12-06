@@ -281,6 +281,16 @@
         }
       }
     },
+    "No quick terminals": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有快捷终端"
+          }
+        }
+      }
+    },
     "No running terminals": {
       "localizations": {
         "zh-Hans": {
@@ -327,6 +337,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "快捷"
+          }
+        }
+      }
+    },
+    "Quick terminals": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "快捷终端"
           }
         }
       }

@@ -65,17 +65,26 @@ fn resolve_quic_handle(attached: Option<Extension<QuicHostHandle>>) -> Option<Qu
         .or_else(super::quic_bridge::global_handle)
 }
 
+#[allow(dead_code)]
 pub(crate) fn descriptor_json(descriptor: &se_transport::TransportDescriptor) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    map.insert("quicPort".into(), descriptor.quic_port.into());
-    if let Some(host) = &descriptor.quic_host {
-        map.insert("quicHost".into(), host.clone().into());
-    }
-    map.insert("spkiSha256".into(), descriptor.spki_sha256.clone().into());
-    map.insert("alpn".into(), descriptor.alpn.clone().into());
-    map.insert("mode".into(), descriptor.mode.clone().into());
-    map.insert("datagrams".into(), descriptor.datagrams.into());
-    serde_json::Value::Object(map)
+    descriptor_json_with_endpoints(descriptor, Vec::new())
+}
+
+pub(crate) fn descriptor_json_with_endpoints(
+    descriptor: &se_transport::TransportDescriptor,
+    endpoints: Vec<se_transport::TransportEndpoint>,
+) -> serde_json::Value {
+    let hybrid = se_transport::HybridTransportDescriptor::from_descriptor(descriptor, endpoints);
+    serde_json::to_value(hybrid).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+fn hybrid_descriptor_for_handle(handle: &QuicHostHandle) -> se_transport::HybridTransportDescriptor {
+    let descriptor = handle.descriptor();
+    let endpoints = crate::remote::host::advertised_transport_endpoints(
+        &descriptor,
+        Some(handle.local_quic_port),
+    );
+    se_transport::HybridTransportDescriptor::from_descriptor(&descriptor, endpoints)
 }
 
 /// Management routes carry their own capability gate because production
@@ -137,7 +146,8 @@ async fn host_info(
     respond(authority.host_id().map(|host_id| {
         let mut value = serde_json::json!({"hostId": host_id});
         if let Some(handle) = resolve_quic_handle(quic) {
-            value["transport"] = descriptor_json(&handle.descriptor());
+            value["transport"] =
+                serde_json::to_value(hybrid_descriptor_for_handle(&handle)).unwrap_or_default();
         }
         value
     }))
@@ -151,7 +161,7 @@ async fn remote_transport(
         return respond(Err(RemoteAuthError::Provisioning));
     };
     let host_id = authority.host_id().map_err(DeviceApiError)?;
-    let desc = descriptor_json(&handle.descriptor());
+    let desc = serde_json::to_value(hybrid_descriptor_for_handle(&handle)).unwrap_or_default();
     Ok(Json(serde_json::json!({
         "success": true,
         "data": desc.clone(),
@@ -171,7 +181,7 @@ async fn pair(
         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     let mut response = authority.pair_device_for_peer(request, peer).map_err(DeviceApiError)?;
     if let Some(handle) = resolve_quic_handle(quic) {
-        response.transport = Some(handle.descriptor());
+        response.transport = Some(hybrid_descriptor_for_handle(&handle));
     }
     Ok(Json(response))
 }
@@ -592,5 +602,113 @@ mod transport_tests {
         assert!(body["hostId"].is_string());
         assert_eq!(body["transport"]["quicPort"], 9555);
         assert_eq!(body["transport"]["mode"], "direct");
+    }
+
+    #[tokio::test]
+    async fn pair_and_remote_transport_preserve_candidates_and_endpoints() {
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        authority.adopt_or_issue_desktop_credential(None).unwrap();
+        let quic = QuicHostHandle::for_test(9666, &"c".repeat(64));
+        quic.set_active_descriptor(Some(se_transport::TransportDescriptor {
+            quic_port: 8443,
+            quic_host: Some("45.119.99.93".into()),
+            spki_sha256: "c".repeat(64),
+            alpn: "se-wire/1".into(),
+            mode: "relay".into(),
+            datagrams: true,
+            candidates: vec![
+                se_transport::TransportCandidate::new("lan", "192.168.1.10:9666", None),
+                se_transport::TransportCandidate::new(
+                    "tailnet",
+                    "100.64.0.2:9666",
+                    Some("mac.ts.net".into()),
+                ),
+            ],
+        }));
+
+        let code = authority.issue_pairing_code().unwrap().code;
+        let app = || {
+            Router::new()
+                .route("/pair", post(pair))
+                .merge(transport_route::<()>())
+                .layer(Extension(quic.clone()))
+                .layer(Extension(authority.clone()))
+        };
+
+        let paired_resp = app()
+            .oneshot(
+                Request::post("/pair")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"code": code, "name": "iPhone 5G", "platform": "ios"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paired_resp.status(), StatusCode::OK);
+        let paired_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(paired_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let token = paired_json["deviceToken"].as_str().unwrap().to_owned();
+        assert_eq!(paired_json["transport"]["quicPort"], 8443);
+        assert_eq!(paired_json["transport"]["quicHost"], "45.119.99.93");
+        assert_eq!(
+            paired_json["transport"]["candidates"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(paired_json["transport"]["candidates"][0]["kind"], "lan");
+        assert_eq!(paired_json["transport"]["candidates"][1]["kind"], "tailnet");
+
+        let transport_resp = app()
+            .oneshot(
+                Request::get("/remote/transport")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(transport_resp.status(), StatusCode::OK);
+        let transport_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(transport_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            transport_json["data"]["candidates"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            transport_json["transport"]["candidates"].as_array().unwrap().len(),
+            2
+        );
+
+        // Explicit multi-endpoint JSON shape test via `descriptor_json_with_endpoints`.
+        let json = descriptor_json_with_endpoints(
+            &quic.descriptor(),
+            vec![
+                se_transport::TransportEndpoint::new(
+                    "relay",
+                    "http://45.119.99.93:8443",
+                    Some("45.119.99.93".into()),
+                    Some(8443),
+                    None,
+                ),
+                se_transport::TransportEndpoint::new(
+                    "lan",
+                    "http://192.168.1.10:59048",
+                    Some("192.168.1.10".into()),
+                    Some(9666),
+                    None,
+                ),
+            ],
+        );
+        assert_eq!(json["endpoints"][0]["kind"], "lan");
+        assert_eq!(json["endpoints"][1]["kind"], "relay");
+        assert_eq!(
+            json["httpOrigins"],
+            serde_json::json!(["http://192.168.1.10:59048", "http://45.119.99.93:8443"])
+        );
     }
 }

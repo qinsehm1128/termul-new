@@ -194,6 +194,210 @@ pub fn advertised_transport_candidates(quic_port: u16) -> Vec<se_transport::Tran
     candidates
 }
 
+/// Process-wide snapshot of the running remote server's reachable HTTP origins
+/// so `/info`, `/pair`, and `/remote/transport` can advertise `LAN > Tailnet >
+/// Relay` endpoints without holding the Tauri state lock.
+#[derive(Debug, Clone)]
+struct PublishedRemoteSnapshot {
+    instance: u64,
+    http_port: u16,
+    bind_mode: RemoteBindMode,
+    tunnel_url: Option<String>,
+    tailnet: Option<TailnetPublish>,
+    /// Optional Tailnet endpoints discovered and admitted while bound to `All`
+    /// (`0.0.0.0`), where the socket already listens on `utun*` interfaces.
+    admitted_tailnet: Option<TailnetPublish>,
+}
+
+static PUBLISHED_REMOTE_SNAPSHOT: std::sync::LazyLock<
+    std::sync::RwLock<Option<PublishedRemoteSnapshot>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+
+fn publish_remote_snapshot(server: &RemoteServer) {
+    let snapshot = PublishedRemoteSnapshot {
+        instance: server.instance,
+        http_port: server.addr.port(),
+        bind_mode: server.bind_mode,
+        tunnel_url: server.tunnel_url.clone(),
+        tailnet: server.tailnet.clone(),
+        admitted_tailnet: server.admitted_tailnet.clone(),
+    };
+    if let Ok(mut guard) = PUBLISHED_REMOTE_SNAPSHOT.write() {
+        *guard = Some(snapshot);
+    }
+}
+
+fn clear_remote_snapshot_if_instance(instance: u64) {
+    if let Ok(mut guard) = PUBLISHED_REMOTE_SNAPSHOT.write() {
+        if guard.as_ref().is_some_and(|s| s.instance == instance) {
+            *guard = None;
+        }
+    }
+}
+
+fn candidate_host_port(
+    descriptor: &se_transport::TransportDescriptor,
+    kind: &str,
+) -> (Option<String>, Option<u16>, Option<String>) {
+    for candidate in &descriptor.candidates {
+        if !candidate.kind.eq_ignore_ascii_case(kind) {
+            continue;
+        }
+        if let Some((host, port_str)) = candidate.addr.rsplit_once(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                let host = host.trim_matches(|c| c == '[' || c == ']').to_string();
+                if !host.is_empty() && port > 0 {
+                    return (Some(host), Some(port), candidate.dns.clone());
+                }
+            }
+        }
+    }
+    (None, None, None)
+}
+
+/// Pure builder for reachable hybrid endpoints (`lan` -> `tailnet` -> `relay`).
+///
+/// Only advertises HTTP origins that the listener actually accepts for the
+/// active `bind_mode`:
+/// - `RemoteBindMode::All` (`0.0.0.0`): LAN HTTP+QUIC and (when admitted)
+///   Tailnet HTTP+QUIC.
+/// - `RemoteBindMode::Tailnet(_)`: Tailnet HTTP+QUIC (with MagicDNS if present).
+/// - `RemoteBindMode::Localhost` (`127.0.0.1`, e.g. tunnel-only): no direct
+///   LAN/Tailnet HTTP origin is advertised (direct QUIC candidates stay in
+///   `descriptor.candidates`).
+/// - Whenever a public `tunnel_url` or relay descriptor is active, the `relay`
+///   endpoint is advertised alongside any direct endpoints.
+pub fn build_advertised_endpoints(
+    descriptor: &se_transport::TransportDescriptor,
+    local_quic_port: Option<u16>,
+    http_port: Option<u16>,
+    bind_mode: Option<RemoteBindMode>,
+    lan_ip: Option<std::net::Ipv4Addr>,
+    tailnet: Option<&TailnetPublish>,
+    tunnel_url: Option<&str>,
+) -> Vec<se_transport::TransportEndpoint> {
+    let mut endpoints = Vec::new();
+    let direct_quic_port = local_quic_port.filter(|&p| p > 0);
+
+    // 1. LAN (highest priority)
+    if let (Some(RemoteBindMode::All), Some(port), Some(ip)) = (bind_mode, http_port, lan_ip) {
+        let (cand_host, cand_port, cand_dns) = candidate_host_port(descriptor, "lan");
+        endpoints.push(se_transport::TransportEndpoint::new(
+            "lan",
+            crate::remote::lan::lan_http_origin(ip, port),
+            cand_host.or_else(|| Some(ip.to_string())),
+            direct_quic_port.or(cand_port),
+            cand_dns,
+        ));
+    }
+
+    // 2. Tailnet (second priority)
+    let tailnet_reachable = matches!(
+        bind_mode,
+        Some(RemoteBindMode::Tailnet(_)) | Some(RemoteBindMode::All)
+    );
+    if tailnet_reachable {
+        if let Some(tn) = tailnet {
+            let (cand_host, cand_port, cand_dns) = candidate_host_port(descriptor, "tailnet");
+            let parsed_host = url::Url::parse(&tn.ip_origin)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string));
+            let dns_name = tn
+                .dns_origin
+                .as_deref()
+                .and_then(|o| url::Url::parse(o).ok())
+                .and_then(|u| u.host_str().map(str::to_string))
+                .or(cand_dns);
+            endpoints.push(se_transport::TransportEndpoint::new(
+                "tailnet",
+                tn.ip_origin.clone(),
+                cand_host.or(parsed_host),
+                direct_quic_port.or(cand_port),
+                dns_name,
+            ));
+        }
+    }
+
+    // 3. Public Relay / Tunnel (fallback)
+    let is_relay_mode = descriptor.mode.eq_ignore_ascii_case("relay");
+    let relay_quic_host = if is_relay_mode {
+        descriptor.quic_host.clone()
+    } else {
+        None
+    };
+    let relay_quic_port = if is_relay_mode && descriptor.quic_port > 0 {
+        Some(descriptor.quic_port)
+    } else {
+        None
+    };
+    if let Some(url) = tunnel_url.map(str::trim).filter(|u| !u.is_empty()) {
+        endpoints.push(se_transport::TransportEndpoint::new(
+            "relay",
+            url.trim_end_matches('/'),
+            relay_quic_host,
+            relay_quic_port,
+            None,
+        ));
+    } else if is_relay_mode {
+        if let Some(host) = descriptor
+            .quic_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            if descriptor.quic_port > 0 {
+                endpoints.push(se_transport::TransportEndpoint::new(
+                    "relay",
+                    format!("http://{host}:{}", descriptor.quic_port),
+                    Some(host.to_string()),
+                    Some(descriptor.quic_port),
+                    None,
+                ));
+            }
+        }
+    }
+
+    endpoints
+}
+
+/// Live hybrid endpoints for the running desktop server (if any) combined with
+/// `descriptor`. Safe to call from `/info`, `/pair`, and `/remote/transport`.
+pub fn advertised_transport_endpoints(
+    descriptor: &se_transport::TransportDescriptor,
+    local_quic_port: Option<u16>,
+) -> Vec<se_transport::TransportEndpoint> {
+    let snapshot = PUBLISHED_REMOTE_SNAPSHOT
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let Some(snapshot) = snapshot else {
+        return build_advertised_endpoints(
+            descriptor,
+            local_quic_port,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+    };
+    let lan_ip = if snapshot.bind_mode.is_lan_exposed() {
+        crate::remote::lan::discover_lan_ipv4()
+    } else {
+        None
+    };
+    let tailnet = snapshot.tailnet.as_ref().or(snapshot.admitted_tailnet.as_ref());
+    build_advertised_endpoints(
+        descriptor,
+        local_quic_port,
+        Some(snapshot.http_port),
+        Some(snapshot.bind_mode),
+        lan_ip,
+        tailnet,
+        snapshot.tunnel_url.as_deref(),
+    )
+}
+
 /// Status of the desktop-hosted web server, returned to the frontend.
 ///
 /// Field shape is preserved verbatim from the legacy PTY server so the renderer's
@@ -391,6 +595,10 @@ struct RemoteServer {
     publish_mode: crate::remote::PublishMode,
     /// Tailnet Origins admitted for a [`RemoteBindMode::Tailnet`] listener.
     tailnet: Option<TailnetPublish>,
+    /// Opportunistically discovered and admitted Tailnet Origins when bound to
+    /// [`RemoteBindMode::All`] (`0.0.0.0`), so hybrid clients can also reach
+    /// this host over Tailscale without changing `RemoteStatus.tailnet_url`.
+    admitted_tailnet: Option<TailnetPublish>,
 }
 
 impl RemoteServer {
@@ -445,6 +653,7 @@ impl RemoteServer {
 
 impl Drop for RemoteServer {
     fn drop(&mut self) {
+        clear_remote_snapshot_if_instance(self.instance);
         // Stop the LAN-Origin watchdog first: it must not re-admit an Origin
         // after `retire_credential` clears the set. Detaching it would also
         // keep polling interfaces after the server is gone.
@@ -859,17 +1068,45 @@ impl RemoteServerState {
             authority: Arc::clone(&self.authority),
             publish_mode: crate::remote::PublishMode::Tunnel,
             tailnet: None,
+            admitted_tailnet: None,
         });
         if bind_mode.is_lan_exposed() {
             // Admit the current LAN Origin before the QR can advertise it, then
             // keep following the address for as long as this listener lives.
             refresh_lan_origin(&self.authority, addr.port());
+            // When bound to `0.0.0.0`, the HTTP listener also accepts traffic
+            // on the Tailscale `utun*` interface. Admit the Tailnet Origin
+            // non-fatally so hybrid clients can switch seamlessly to Tailnet.
+            let admitted_tailnet = crate::remote::tailnet::discover_tailnet()
+                .ok()
+                .and_then(|info| {
+                    let publish = TailnetPublish {
+                        ip_origin: crate::remote::tailnet::http_origin(
+                            &info.ipv4.to_string(),
+                            addr.port(),
+                        ),
+                        dns_origin: info
+                            .dns_name
+                            .as_deref()
+                            .map(|name| crate::remote::tailnet::http_origin(name, addr.port())),
+                        flavor: info.flavor,
+                    };
+                    if register_tailnet_origins(&self.authority, &publish) {
+                        Some(publish)
+                    } else {
+                        None
+                    }
+                });
             if let Some(server) = slot.as_mut() {
+                server.admitted_tailnet = admitted_tailnet;
                 server.lan_watchdog = Some(spawn_lan_origin_watchdog(
                     Arc::clone(&self.authority),
                     addr.port(),
                 ));
             }
+        }
+        if let Some(server) = slot.as_ref() {
+            publish_remote_snapshot(server);
         }
         Ok(status)
     }
@@ -1066,6 +1303,7 @@ impl RemoteServerState {
             return Err("tailnet Origin was refused by the Origin policy".to_string());
         }
         server.tailnet = Some(publish);
+        publish_remote_snapshot(server);
         Ok(())
     }
 
@@ -1178,6 +1416,7 @@ impl RemoteServerState {
                     previous.stop();
                 }
                 server.tunnel_relay = relay;
+                publish_remote_snapshot(server);
                 log::info!(target: "se_manager::remote::host", "operation=shared_live_host stable_code=OK");
                 Ok(())
             }
@@ -1306,6 +1545,7 @@ impl RemoteServerState {
             previous.stop();
         }
         server.tunnel_relay = relay;
+        publish_remote_snapshot(server);
         Ok(())
     }
 }
@@ -1558,6 +1798,9 @@ fn reregister_published_origins(server: &RemoteServer) {
         refresh_lan_origin(&server.authority, port);
     }
     if let Some(tailnet) = server.tailnet.as_ref() {
+        register_tailnet_origins(&server.authority, tailnet);
+    }
+    if let Some(tailnet) = server.admitted_tailnet.as_ref() {
         register_tailnet_origins(&server.authority, tailnet);
     }
     if let Some(tunnel) = server.tunnel_url.as_deref() {
@@ -2909,5 +3152,78 @@ mod tests {
         let _ = state.stop().await;
         // dir_a / dir_b are removed by the TempDirGuard RAII guards on drop,
         // even if an assertion above panicked.
+    }
+
+    #[test]
+    fn advertised_endpoints_prioritize_lan_tailnet_relay_when_all_reachable() {
+        let descriptor = se_transport::TransportDescriptor {
+            quic_port: 8443,
+            quic_host: Some("45.119.99.93".into()),
+            spki_sha256: "ab".repeat(32),
+            alpn: "se-wire/1".into(),
+            mode: "relay".into(),
+            datagrams: true,
+            candidates: vec![
+                se_transport::TransportCandidate::new("lan", "192.168.1.10:59048", None),
+                se_transport::TransportCandidate::new(
+                    "tailnet",
+                    "100.64.0.9:59048",
+                    Some("mac.tailnet.ts.net".into()),
+                ),
+            ],
+        };
+        let tailnet = TailnetPublish {
+            ip_origin: "http://100.64.0.9:59048".into(),
+            dns_origin: Some("http://mac.tailnet.ts.net:59048".into()),
+            flavor: crate::remote::tailnet::TailnetFlavor::Official,
+        };
+        let endpoints = build_advertised_endpoints(
+            &descriptor,
+            Some(59048),
+            Some(59048),
+            Some(RemoteBindMode::All),
+            Some(std::net::Ipv4Addr::new(192, 168, 1, 10)),
+            Some(&tailnet),
+            Some("http://45.119.99.93:8443"),
+        );
+        assert_eq!(endpoints.len(), 3);
+        assert_eq!(endpoints[0].kind, "lan");
+        assert_eq!(endpoints[0].origin_url, "http://192.168.1.10:59048");
+        assert_eq!(endpoints[0].quic_port, Some(59048));
+        assert_eq!(endpoints[1].kind, "tailnet");
+        assert_eq!(endpoints[1].origin_url, "http://100.64.0.9:59048");
+        assert_eq!(endpoints[1].dns.as_deref(), Some("mac.tailnet.ts.net"));
+        assert_eq!(endpoints[2].kind, "relay");
+        assert_eq!(endpoints[2].origin_url, "http://45.119.99.93:8443");
+        assert_eq!(endpoints[2].quic_host.as_deref(), Some("45.119.99.93"));
+        assert_eq!(endpoints[2].quic_port, Some(8443));
+    }
+
+    #[test]
+    fn advertised_endpoints_omit_direct_http_when_bound_to_localhost_tunnel_only() {
+        let descriptor = se_transport::TransportDescriptor {
+            quic_port: 8443,
+            quic_host: Some("45.119.99.93".into()),
+            spki_sha256: "cd".repeat(32),
+            alpn: "se-wire/1".into(),
+            mode: "relay".into(),
+            datagrams: true,
+            candidates: vec![
+                se_transport::TransportCandidate::new("lan", "192.168.1.10:59048", None),
+                se_transport::TransportCandidate::new("tailnet", "100.64.0.9:59048", None),
+            ],
+        };
+        let endpoints = build_advertised_endpoints(
+            &descriptor,
+            Some(59048),
+            Some(59048),
+            Some(RemoteBindMode::Localhost),
+            Some(std::net::Ipv4Addr::new(192, 168, 1, 10)),
+            None,
+            Some("http://45.119.99.93:8443"),
+        );
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].kind, "relay");
+        assert_eq!(endpoints[0].origin_url, "http://45.119.99.93:8443");
     }
 }

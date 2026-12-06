@@ -7,9 +7,24 @@ import Foundation
 /// status filter and a group filter. Pure value: no host calls, no SwiftUI,
 /// so every rule is unit-testable.
 ///
-/// A shell a quick terminal owns is listed under that quick terminal *and* in
-/// its project, marked as pinned. It never disappears from either place.
+/// Quick-terminal-owned shells live exclusively in `quick` and are strictly
+/// excluded from `groups` (Project sections & Ungrouped/Workspace sections) so
+/// a shell can never appear duplicated in both places.
 nonisolated struct TerminalHubIndex: Equatable, Sendable {
+    enum Segment: String, CaseIterable, Identifiable, Sendable {
+        case projects
+        case quick
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .projects: hubText("Projects")
+            case .quick: hubText("Quick terminals")
+            }
+        }
+    }
+
     enum StatusFilter: String, CaseIterable, Identifiable, Sendable {
         case all
         case running
@@ -33,6 +48,7 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         var status: StatusFilter = .all
         /// `nil` shows every group.
         var groupID: String?
+        var segment: Segment = .projects
 
         var trimmedText: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
         var isFiltering: Bool { !trimmedText.isEmpty || status != .all || groupID != nil }
@@ -61,6 +77,8 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         let title: String
         let cwd: String
         let projectID: String?
+        let projectName: String?
+        let target: QuickTerminalTargetWire
         let groupID: String
         /// Live shells the record owns, filtered to the current query.
         let shells: [Shell]
@@ -69,6 +87,32 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         let canOpen: Bool
 
         var isRunning: Bool { liveCount > 0 }
+
+        /// Clean human-readable subtitle for a quick terminal card; never
+        /// exposes 36-char UUID workspace directory names.
+        var subtitle: String {
+            let cleanPath = TerminalHubIndex.displayPath(cwd)
+            let context: String = {
+                if let projectName, !projectName.isEmpty {
+                    return projectName
+                }
+                if let cleanPath, !cleanPath.isEmpty {
+                    return cleanPath
+                }
+                return QuickTerminalPresentation.targetLabel(target)
+            }()
+
+            if liveCount == 1, let shell = shells.first {
+                let command = shell.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !command.isEmpty, command.lowercased() != title.lowercased() {
+                    if context.lowercased() != command.lowercased() {
+                        return "\(command) · \(context)"
+                    }
+                    return command
+                }
+            }
+            return context
+        }
     }
 
     struct ProjectSection: Identifiable, Equatable, Sendable {
@@ -122,17 +166,53 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
     var groups: [GroupSection] = []
     var projectHits: [ProjectHit] = []
     var counts: [StatusFilter: Int] = [:]
+    var projectCounts: [StatusFilter: Int] = [:]
+    var quickCounts: [StatusFilter: Int] = [:]
+    var projectRunningCount = 0
+    var quickRunningCount = 0
+    var quickTotalCount = 0
     var groupOptions: [GroupOption] = []
     /// Group headers only help when the host actually defines groups.
     var showsGroupHeaders = false
     var canCreate = false
 
-    /// Every listed shell, in display order, without the quick duplicates.
-    var shells: [Shell] { groups.flatMap { $0.projects.flatMap(\.shells) } }
+    /// Project and non-quick shells in display order (mirrors `groups`).
+    var projectShells: [Shell] { groups.flatMap { $0.projects.flatMap(\.shells) } }
+
+    /// Every listed live shell across projects and quick terminals, in display
+    /// order without duplicates (used by the workbench strip and shell opener).
+    var shells: [Shell] {
+        var seen = Set<String>()
+        return (projectShells + quick.flatMap(\.shells)).filter { seen.insert($0.id).inserted }
+    }
+
+    var isProjectsEmpty: Bool { groups.isEmpty && projectHits.isEmpty }
+    var isQuickEmpty: Bool { quick.isEmpty }
     var isEmpty: Bool { quick.isEmpty && groups.isEmpty && projectHits.isEmpty }
     var totalRunning: Int { counts[.running] ?? 0 }
 
+    func isEmpty(in segment: Segment) -> Bool {
+        switch segment {
+        case .projects: isProjectsEmpty
+        case .quick: isQuickEmpty
+        }
+    }
+
     func count(_ filter: StatusFilter) -> Int { counts[filter] ?? 0 }
+
+    func count(_ filter: StatusFilter, in segment: Segment) -> Int {
+        switch segment {
+        case .projects: projectCounts[filter] ?? 0
+        case .quick: quickCounts[filter] ?? 0
+        }
+    }
+
+    func runningCount(for segment: Segment) -> Int {
+        switch segment {
+        case .projects: projectRunningCount
+        case .quick: quickRunningCount
+        }
+    }
 
     // MARK: - Strip
 
@@ -155,13 +235,24 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         }
     }
 
-    /// The chip shows the shell's own title; a title that is just a cwd falls
-    /// back to the directory name, which is what tells two shells apart.
+    /// The chip shows the shell's own title; a title that is just a cwd or UUID
+    /// falls back to a clean directory name or quick title.
     nonisolated static func stripTitle(_ shell: Shell) -> String {
         let title = shell.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !title.isEmpty { return title }
-        if let cwd = shell.cwd, let name = cwd.split(separator: "/").last, !name.isEmpty {
+        if !title.isEmpty,
+           !QuickTerminalPresentation.isUUID(title),
+           !QuickTerminalPresentation.containsUUIDSegment(title) {
+            return title
+        }
+        if let cwd = shell.cwd,
+           let name = cwd.split(separator: "/").last,
+           !name.isEmpty,
+           !QuickTerminalPresentation.isUUID(String(name)) {
             return String(name)
+        }
+        if let quickTitle = shell.quickTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !quickTitle.isEmpty {
+            return quickTitle
         }
         return hubText("Terminal")
     }
@@ -169,7 +260,10 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
     /// Shells of one project share a label, so the strip prints it once per
     /// run instead of on every chip (see `stripShowsProjectLabel`).
     nonisolated static func stripProjectLabel(_ shell: Shell) -> String? {
-        shell.projectName?.trimmingCharacters(in: .whitespacesAndNewlines).nilWhenBlank
+        if let project = shell.projectName?.trimmingCharacters(in: .whitespacesAndNewlines).nilWhenBlank {
+            return project
+        }
+        return shell.quickTitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilWhenBlank
     }
 
     /// Pure layout rule for the strip: a chip prints its project label only
@@ -200,11 +294,49 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
     ) -> TerminalHubIndex {
         let catalog = Catalog(projects: projects, groups: projectGroups)
 
-        // Quick ownership first, so every shell knows whether it is pinned.
+        // 1. Explicit quick ownership from record.terminalIds / record.terminalId.
         var ownerByShell: [String: QuickTerminalRecordWire] = [:]
+        var ownedShellIDsByRecord: [String: [String]] = [:]
         for record in quickRecords {
-            for id in QuickTerminalPresentation.liveTerminalIds(record) where ownerByShell[id] == nil {
-                ownerByShell[id] = record
+            for id in QuickTerminalPresentation.liveTerminalIds(record) {
+                if ownerByShell[id] == nil {
+                    ownerByShell[id] = record
+                }
+                if ownerByShell[id]?.id == record.id {
+                    ownedShellIDsByRecord[record.id, default: []].append(id)
+                }
+            }
+        }
+
+        // 2. Fallback ownership match: catch shells whose projectId matches a
+        // quick record id or whose cwd sits inside a workspace quick terminal's
+        // directory (even when host quick-record terminalIds lags behind).
+        let normalizedQuickCwds: [(record: QuickTerminalRecordWire, cwd: String)] = quickRecords.compactMap { record in
+            guard record.target == .workspace, let cwd = normalizedPath(record.cwd) else { return nil }
+            return (record, cwd)
+        }
+        let recordsByID = Dictionary(quickRecords.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        for summary in summaries where ownerByShell[summary.id] == nil {
+            let projectID = summary.projectId?.trimmingCharacters(in: .whitespacesAndNewlines).nilWhenBlank
+            let summaryCwd = normalizedPath(summary.cwd)
+            var matched: QuickTerminalRecordWire?
+
+            if let projectID, let byID = recordsByID[projectID] {
+                matched = byID
+            } else if let summaryCwd {
+                if let wsMatch = normalizedQuickCwds.first(where: { path(summaryCwd, isInside: $0.cwd) }) {
+                    matched = wsMatch.record
+                } else if projectID == nil,
+                          let tail = TerminalsHubPresentation.cwdTail(summaryCwd),
+                          let byTail = recordsByID[tail] {
+                    matched = byTail
+                }
+            }
+
+            if let matched {
+                ownerByShell[summary.id] = matched
+                ownedShellIDsByRecord[matched.id, default: []].append(summary.id)
             }
         }
 
@@ -240,23 +372,32 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
 
         // Text + group narrowing; counts are computed here, before status.
         let visibleShells = allShells.filter { inGroup($0.groupID) && matches($0, needle) }
+        // Project sections strictly exclude every quick-terminal-owned shell.
+        let visibleProjectShells = visibleShells.filter { !$0.isPinned }
 
         struct QuickCandidate {
             let record: QuickTerminalRecordWire
             let projectID: String?
+            let projectName: String?
             let groupID: String
             let liveShells: [Shell]
             let titleMatches: Bool
         }
         let quickCandidates: [QuickCandidate] = quickRecords.compactMap { record in
             let projectID = quickProjectID(record.target)
+            let projectName = projectID.map { catalog.projectName($0) }
             let group = catalog.group(for: projectID)
             guard inGroup(group.id) else { return nil }
-            let live = QuickTerminalPresentation.liveTerminalIds(record).compactMap { shellsByID[$0] }
+
+            var seenLive = Set<String>()
+            let live = (ownedShellIDsByRecord[record.id] ?? [])
+                .filter { seenLive.insert($0).inserted }
+                .compactMap { shellsByID[$0] }
+
             let titleMatches = needle.isEmpty || [
                 QuickTerminalPresentation.title(record),
-                record.cwd,
-                projectID.map { catalog.projectName($0) } ?? "",
+                displayPath(record.cwd) ?? "",
+                projectName ?? "",
                 group.name,
             ].contains { $0.lowercased().contains(needle) }
             let anyShellMatches = live.contains { matches($0, needle) }
@@ -264,6 +405,7 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
             return QuickCandidate(
                 record: record,
                 projectID: projectID,
+                projectName: projectName,
                 groupID: group.id,
                 liveShells: live,
                 titleMatches: titleMatches
@@ -275,6 +417,23 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         counts[.agent] = visibleShells.filter(\.hasAgent).count
         counts[.idle] = quickCandidates.filter { $0.liveShells.isEmpty }.count
         counts[.all] = (counts[.running] ?? 0) + (counts[.idle] ?? 0)
+
+        let projectCounts: [StatusFilter: Int] = [
+            .all: visibleProjectShells.count,
+            .running: visibleProjectShells.count,
+            .agent: visibleProjectShells.filter(\.hasAgent).count,
+            .idle: 0,
+        ]
+
+        let quickCounts: [StatusFilter: Int] = [
+            .all: quickCandidates.count,
+            .running: quickCandidates.filter { !$0.liveShells.isEmpty }.count,
+            .agent: quickCandidates.filter { $0.liveShells.contains(where: \.hasAgent) }.count,
+            .idle: quickCandidates.filter { $0.liveShells.isEmpty }.count,
+        ]
+
+        let projectRunningCount = visibleProjectShells.count
+        let quickRunningCount = quickCandidates.reduce(0) { $0 + $1.liveShells.count }
 
         // Status narrowing.
         let shellPasses: (Shell) -> Bool = { shell in
@@ -305,6 +464,8 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
                 title: QuickTerminalPresentation.title(candidate.record),
                 cwd: candidate.record.cwd,
                 projectID: candidate.projectID,
+                projectName: candidate.projectName,
+                target: candidate.record.target,
                 groupID: candidate.groupID,
                 shells: shown,
                 liveCount: candidate.liveShells.count,
@@ -312,7 +473,7 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
             )
         }
 
-        let listed = visibleShells.filter(shellPasses)
+        let listed = visibleProjectShells.filter(shellPasses)
         let groups = catalog.sections(for: listed)
 
         var projectHits: [ProjectHit] = []
@@ -323,7 +484,7 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
                 guard inGroup(group.id) else { return nil }
                 let haystack = [project.name, project.path ?? "", catalog.hasHostGroups ? group.name : ""]
                 guard haystack.contains(where: { $0.lowercased().contains(needle) }) else { return nil }
-                let running = allShells.filter { $0.projectID == project.id }.count
+                let running = allShells.filter { !$0.isPinned && $0.projectID == project.id }.count
                 return ProjectHit(
                     id: project.id,
                     name: catalog.projectName(project.id),
@@ -335,7 +496,7 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         }
 
         let groupOptions: [GroupOption] = catalog.orderedGroups.compactMap { group in
-            let running = allShells.filter { $0.groupID == group.id }.count
+            let running = allShells.filter { !$0.isPinned && $0.groupID == group.id }.count
             if group.id == ungroupedID && running == 0 && !catalog.hasUngroupedProjects {
                 return nil
             }
@@ -348,6 +509,11 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
             groups: groups,
             projectHits: projectHits,
             counts: counts,
+            projectCounts: projectCounts,
+            quickCounts: quickCounts,
+            projectRunningCount: projectRunningCount,
+            quickRunningCount: quickRunningCount,
+            quickTotalCount: quickCandidates.count,
             groupOptions: catalog.hasHostGroups ? groupOptions : [],
             showsGroupHeaders: catalog.hasHostGroups,
             canCreate: allowsCreate
@@ -364,25 +530,32 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         }
     }
 
-    /// A host path with the home directory folded to `~`, so rows show the
-    /// part that tells projects apart.
+    /// A host path with the home directory folded to `~` and 36-char UUID
+    /// workspace paths hidden.
     static func displayPath(_ path: String?) -> String? {
-        guard let path = path?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
+        QuickTerminalPresentation.displayPath(path)
+    }
+
+    private static func normalizedPath(_ path: String?) -> String? {
+        guard var value = path?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
             return nil
         }
-        for prefix in ["/Users/", "/home/"] where path.hasPrefix(prefix) {
-            let rest = path.dropFirst(prefix.count)
-            guard let slash = rest.firstIndex(of: "/") else { return "~" }
-            return "~" + rest[slash...]
+        while value.count > 1 && value.hasSuffix("/") {
+            value.removeLast()
         }
-        return path
+        return value
+    }
+
+    private static func path(_ path: String, isInside root: String) -> Bool {
+        guard root != "/", root != "~" else { return false }
+        return path == root || path.hasPrefix(root + "/")
     }
 
     private static func matches(_ shell: Shell, _ needle: String) -> Bool {
         guard !needle.isEmpty else { return true }
         return [
             shell.title,
-            shell.cwd ?? "",
+            displayPath(shell.cwd) ?? "",
             shell.branch ?? "",
             shell.projectName ?? "",
             shell.groupName,

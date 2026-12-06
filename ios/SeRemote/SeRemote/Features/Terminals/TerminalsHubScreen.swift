@@ -155,9 +155,9 @@ struct TerminalsHubScreen: View {
                 .padding(.top, 8)
             }
 
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
                 Text(verbatim: hubText("Terminals"))
-                    .font(SeNocturneType.font(28, weight: .semibold))
+                    .font(SeNocturneType.font(26, weight: .semibold))
                     .foregroundStyle(palette.ink)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
@@ -166,10 +166,17 @@ struct TerminalsHubScreen: View {
                 }
                 if index.totalRunning > 0 {
                     HStack(spacing: 6) {
-                        Circle().fill(palette.live).frame(width: 8, height: 8)
+                        Circle().fill(palette.live).frame(width: 7, height: 7)
                         Text(verbatim: "\(index.totalRunning)")
-                            .font(SeNocturneType.font(13, mono: true))
-                            .foregroundStyle(palette.inkSecondary)
+                            .font(SeNocturneType.font(12.5, weight: .semibold, mono: true))
+                            .foregroundStyle(palette.live)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(palette.liveSubtle, in: Capsule(style: .continuous))
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .strokeBorder(palette.live.opacity(0.28), lineWidth: 1)
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel(Text(hubText("\(index.totalRunning) running")))

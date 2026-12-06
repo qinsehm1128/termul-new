@@ -134,18 +134,9 @@ nonisolated enum TerminalsHubPresentation {
     }
 
     /// Display title: the host title, then the cwd tail, then the shell.
+    /// Canonical 36-char UUIDs are never surfaced as shell titles.
     static func title(hostTitle: String?, cwd: String?, shell: String?) -> String {
-        if let hostTitle = hostTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !hostTitle.isEmpty {
-            return hostTitle
-        }
-        if let tail = cwdTail(cwd) {
-            return tail
-        }
-        if let shell = shell?.trimmingCharacters(in: .whitespacesAndNewlines), !shell.isEmpty {
-            return shell
-        }
-        return String(localized: "Terminal")
+        QuickTerminalPresentation.sanitizedShellTitle(hostTitle: hostTitle, cwd: cwd, shell: shell)
     }
 
     /// The last path component, never the empty string and never `/`.

@@ -329,6 +329,185 @@ nonisolated enum SeWireRpc {
     }
 }
 
+// MARK: - Hybrid multi-endpoint advertisement
+
+/// Reachable endpoint class ordered by hybrid preference: `LAN > Tailnet > Relay`.
+nonisolated enum RemoteEndpointKind: String, Codable, Equatable, Hashable, Sendable {
+    case lan
+    case tailnet
+    case relay
+
+    /// Lower wins during hybrid racing (`LAN` = 0, `Tailnet` = 1, `Relay` = 2).
+    var priorityRank: Int {
+        switch self {
+        case .lan: return 0
+        case .tailnet: return 1
+        case .relay: return 2
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        guard let kind = RemoteEndpointKind(rawValue: raw.lowercased()) else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "unknown endpoint kind \(raw)")
+            )
+        }
+        self = kind
+    }
+
+    /// Infer endpoint class from a URL's host when synthesizing from legacy
+    /// single-origin links or bare `httpOrigins` lists.
+    static func infer(from url: URL) -> RemoteEndpointKind {
+        infer(host: url.host() ?? "")
+    }
+
+    static func infer(host rawHost: String) -> RemoteEndpointKind {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.isEmpty { return .relay }
+        if isTailnetHostNameOrIP(host) { return .tailnet }
+        if isPrivateLanHostNameOrIP(host) { return .lan }
+        return .relay
+    }
+
+    private static func isTailnetHostNameOrIP(_ host: String) -> Bool {
+        if host.hasSuffix(".ts.net") { return true }
+        let parts = host.split(separator: ".").compactMap { UInt8($0) }
+        return parts.count == 4 && parts[0] == 100 && (64 ... 127).contains(parts[1])
+    }
+
+    private static func isPrivateLanHostNameOrIP(_ host: String) -> Bool {
+        if host == "localhost" || host.hasSuffix(".local") || host == "::1" || host.hasPrefix("fe80:") {
+            return true
+        }
+        let parts = host.split(separator: ".").compactMap { UInt8($0) }
+        guard parts.count == 4 else { return false }
+        switch parts[0] {
+        case 10, 127: return true
+        case 169: return parts[1] == 254
+        case 172: return (16 ... 31).contains(parts[1])
+        case 192: return parts[1] == 168
+        default: return false
+        }
+    }
+}
+
+/// One reachable endpoint for a paired host (HTTP/WS origin + optional QUIC target).
+///
+/// Wire: `{"kind":"lan"|"tailnet"|"relay","originUrl":"http://...","quicHost":"...","quicPort":8443,"dns":"..."}`
+nonisolated struct RemoteEndpoint: Codable, Equatable, Hashable, Sendable {
+    let kind: RemoteEndpointKind
+    let originURL: URL
+    let quicHost: String?
+    let quicPort: UInt16?
+    let dns: String?
+
+    init(
+        kind: RemoteEndpointKind,
+        originURL: URL,
+        quicHost: String? = nil,
+        quicPort: UInt16? = nil,
+        dns: String? = nil
+    ) {
+        self.kind = kind
+        self.originURL = Self.normalizedOrigin(originURL)
+        self.quicHost = quicHost?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.quicPort = quicPort.flatMap { $0 > 0 ? $0 : nil }
+        self.dns = dns?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, originUrl, originURL, quicHost, quicPort, dns
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawOrigin = try container.decodeIfPresent(String.self, forKey: .originUrl)
+            ?? container.decodeIfPresent(String.self, forKey: .originURL)
+        guard let rawOrigin, let parsed = URL(string: rawOrigin.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = parsed.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              parsed.host()?.isEmpty == false else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .originUrl, in: container, debugDescription: "invalid endpoint originUrl"
+            )
+        }
+        let decodedKind = try container.decodeIfPresent(RemoteEndpointKind.self, forKey: .kind)
+        kind = decodedKind ?? RemoteEndpointKind.infer(from: parsed)
+        originURL = Self.normalizedOrigin(parsed)
+        quicHost = (try container.decodeIfPresent(String.self, forKey: .quicHost))?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let rawPort = try container.decodeIfPresent(UInt16.self, forKey: .quicPort)
+        quicPort = rawPort.flatMap { $0 > 0 ? $0 : nil }
+        dns = (try container.decodeIfPresent(String.self, forKey: .dns))?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(kind.rawValue, forKey: .kind)
+        try container.encode(originURL.absoluteString, forKey: .originUrl)
+        try container.encodeIfPresent(quicHost, forKey: .quicHost)
+        try container.encodeIfPresent(quicPort, forKey: .quicPort)
+        try container.encodeIfPresent(dns, forKey: .dns)
+    }
+
+    /// Normalize a URL down to `scheme://host[:port]` with no trailing slash or fragment.
+    static func normalizedOrigin(_ url: URL) -> URL {
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false) ?? URLComponents()
+        components.path = ""
+        components.query = nil
+        components.fragment = nil
+        return components.url ?? url
+    }
+
+    var normalizedKey: String {
+        originURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+    }
+
+    /// Merge newly discovered endpoints into an existing saved list.
+    ///
+    /// - Kinds advertised in `fresh` refresh stale entries of those same kinds
+    ///   (e.g. a Mac that got a new LAN DHCP IP replaces its old `.lan` entry).
+    /// - Kinds NOT present in `fresh` are retained from `existing` so a LAN
+    ///   probe never erases a saved Relay or Tailnet endpoint (and vice versa).
+    /// - Output is deduplicated and sorted strictly `LAN > Tailnet > Relay`.
+    static func merge(existing: [RemoteEndpoint], fresh: [RemoteEndpoint]) -> [RemoteEndpoint] {
+        let freshKinds = Set(fresh.map(\.kind))
+        let retained = existing.filter { !freshKinds.contains($0.kind) }
+        return deduplicateAndSort(fresh + retained)
+    }
+
+    static func deduplicateAndSort(_ endpoints: [RemoteEndpoint]) -> [RemoteEndpoint] {
+        var byKey: [String: RemoteEndpoint] = [:]
+        for endpoint in endpoints {
+            let key = endpoint.normalizedKey
+            if let existing = byKey[key] {
+                // Prefer the richer entry (carrying QUIC host/port or DNS).
+                let merged = RemoteEndpoint(
+                    kind: existing.kind.priorityRank <= endpoint.kind.priorityRank ? existing.kind : endpoint.kind,
+                    originURL: existing.originURL,
+                    quicHost: existing.quicHost ?? endpoint.quicHost,
+                    quicPort: existing.quicPort ?? endpoint.quicPort,
+                    dns: existing.dns ?? endpoint.dns
+                )
+                byKey[key] = merged
+            } else {
+                byKey[key] = endpoint
+            }
+        }
+        return byKey.values.sorted { lhs, rhs in
+            if lhs.kind.priorityRank != rhs.kind.priorityRank {
+                return lhs.kind.priorityRank < rhs.kind.priorityRank
+            }
+            return lhs.normalizedKey < rhs.normalizedKey
+        }
+    }
+}
+
+private extension String {
+    nonisolated var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
 // MARK: - Transport descriptor
 
 /// What a host advertises on `/info`, `/pair` and `/remote/transport`.
@@ -343,6 +522,13 @@ nonisolated struct SeWireTransportDescriptor: Codable, Equatable, Sendable {
     /// phone may try in parallel with the relay. Absent on older hosts, where
     /// it decodes as `[]` and the link stays relay-only.
     let candidates: [SeWireTransportCandidate]
+    /// Hybrid multi-endpoint advertisement (`LAN > Tailnet > Relay`) so the
+    /// client can race HTTP/WS and QUIC across every reachable network class.
+    /// Absent on older hosts, where it decodes as `[]`.
+    let endpoints: [RemoteEndpoint]
+    /// Optional flat list of reachable HTTP/HTTPS origin strings advertised
+    /// alongside `endpoints` for lightweight clients.
+    let httpOrigins: [String]
 
     init(
         quicPort: UInt16,
@@ -351,7 +537,9 @@ nonisolated struct SeWireTransportDescriptor: Codable, Equatable, Sendable {
         alpn: String = SeWire.alpn,
         mode: String = "direct",
         datagrams: Bool = true,
-        candidates: [SeWireTransportCandidate] = []
+        candidates: [SeWireTransportCandidate] = [],
+        endpoints: [RemoteEndpoint] = [],
+        httpOrigins: [String] = []
     ) {
         self.quicPort = quicPort
         self.quicHost = quicHost
@@ -360,10 +548,12 @@ nonisolated struct SeWireTransportDescriptor: Codable, Equatable, Sendable {
         self.mode = mode
         self.datagrams = datagrams
         self.candidates = candidates
+        self.endpoints = endpoints
+        self.httpOrigins = httpOrigins
     }
 
     enum CodingKeys: String, CodingKey {
-        case quicPort, quicHost, spkiSha256, alpn, mode, datagrams, candidates
+        case quicPort, quicHost, spkiSha256, alpn, mode, datagrams, candidates, endpoints, httpOrigins
     }
 
     init(from decoder: Decoder) throws {
@@ -378,6 +568,28 @@ nonisolated struct SeWireTransportDescriptor: Codable, Equatable, Sendable {
         // A malformed entry never poisons the whole descriptor: unusable
         // candidates are dropped rather than failing the decode.
         candidates = (try? container.decodeIfPresent([SeWireTransportCandidate].self, forKey: .candidates)) ?? []
+        endpoints = (try? container.decodeIfPresent([RemoteEndpoint].self, forKey: .endpoints)) ?? []
+        httpOrigins = (try? container.decodeIfPresent([String].self, forKey: .httpOrigins)) ?? []
+    }
+
+    /// Combined, deduplicated endpoints from both `endpoints` and `httpOrigins`,
+    /// ordered `LAN > Tailnet > Relay`.
+    var resolvedEndpoints: [RemoteEndpoint] {
+        var collected = endpoints
+        for raw in httpOrigins {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: trimmed),
+                  let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                  url.host()?.isEmpty == false else { continue }
+            let kind = RemoteEndpointKind.infer(from: url)
+            collected.append(RemoteEndpoint(
+                kind: kind,
+                originURL: url,
+                quicHost: kind == .relay ? quicHost : url.host(),
+                quicPort: kind == .relay ? quicPort : nil
+            ))
+        }
+        return RemoteEndpoint.deduplicateAndSort(collected)
     }
 
     /// Lowercased, whitespace-free pin. Empty or malformed pins are never usable.

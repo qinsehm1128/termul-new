@@ -25,20 +25,24 @@ struct DesktopTrackpadView: View {
     @Environment(\.sePalette) private var palette
     @Environment(\.seThemeMode) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dragging = false
+    @State private var surfaceBridge = DesktopTrackpadSurfaceBridge()
 
     /// Prototype 02's trackpad height.
     static let defaultHeight = DesktopSessionMetrics.defaultTrackpadHeight
 
     var body: some View {
+        let highlighted = locked || dragging
         ZStack {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(theme.isNight ? Color(hex: 0x110E19) : palette.canvas)
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(locked ? palette.accent : palette.stroke.opacity(0.85),
-                                      lineWidth: locked ? 1.5 : 1)
+                        .strokeBorder(highlighted ? palette.accent : palette.stroke.opacity(0.85),
+                                      lineWidth: highlighted ? 1.5 : 1)
                 )
-            DesktopTrackpadSurface(displayID: displayID, enabled: enabled,
+            DesktopTrackpadSurface(displayID: displayID, enabled: enabled, locked: locked,
+                                   bridge: surfaceBridge,
                                    onOutput: handleOutput, onRelease: onRelease)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .accessibilityHidden(!enabled)
@@ -48,23 +52,21 @@ struct DesktopTrackpadView: View {
                     .foregroundStyle(palette.inkTertiary.opacity(0.65))
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
-            } else if locked {
+            } else {
                 VStack {
                     Spacer()
-                    Text(String(localized: "轻点放下"))
-                        .font(SeNocturneType.font(10.5, weight: .medium, mono: true))
-                        .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(palette.accentSubtle.opacity(0.9), in: Capsule())
-                        .padding(.bottom, 10)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                    HStack {
+                        Spacer()
+                        dragLockPill
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
                 }
             }
         }
         .frame(height: height)
         .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: locked)
+        .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: dragging)
         .accessibilityElement(children: enabled ? .contain : .ignore)
         .accessibilityLabel(Text("Trackpad"))
         .accessibilityValue(Text(statusText))
@@ -72,10 +74,49 @@ struct DesktopTrackpadView: View {
         .accessibilityIdentifier("desktop.trackpad")
         .allowsHitTesting(enabled)
         .onChange(of: enabled) { _, isEnabled in
-            if !isEnabled { locked = false }
+            if !isEnabled {
+                locked = false
+                dragging = false
+            }
         }
-        .onChange(of: displayID) { _, _ in locked = false }
-        .onDisappear { locked = false }
+        .onChange(of: displayID) { _, _ in
+            locked = false
+            dragging = false
+        }
+        .onDisappear {
+            locked = false
+            dragging = false
+        }
+    }
+
+    private var dragLockPill: some View {
+        Button {
+            surfaceBridge.send?(.setDragLocked(!locked))
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: locked ? "lock.fill" : "hand.draw")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(locked ? String(localized: "轻点放下") : String(localized: "Drag Lock"))
+                    .font(SeNocturneType.font(10.5, weight: .medium, mono: true))
+            }
+            .foregroundStyle(locked ? palette.accent : palette.inkSecondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                locked ? palette.accentSubtle.opacity(0.92) : theme.insetFill.opacity(0.85),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(locked ? palette.accent.opacity(0.6) : palette.stroke.opacity(0.8),
+                                  lineWidth: 0.8)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(SePressable(scale: 0.94))
+        .accessibilityLabel(Text(String(localized: "Toggle drag lock")))
+        .accessibilityAddTraits(locked ? [.isButton, .isSelected] : [.isButton])
+        .accessibilityIdentifier("desktop.trackpad.dragLock")
     }
 
     private var statusText: String {
@@ -87,11 +128,20 @@ struct DesktopTrackpadView: View {
         switch output {
         case .lockEngaged:
             locked = true
+            dragging = false
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             onOutput(output)
         case .lockReleased:
             locked = false
+            dragging = false
             UISelectionFeedbackGenerator().selectionChanged()
+            onOutput(output)
+        case .dragBegan:
+            dragging = true
+            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.7)
+            onOutput(output)
+        case .dragEnded:
+            dragging = false
             onOutput(output)
         case .systemKey where !systemKeysAvailable:
             // Not negotiated: the gesture is consumed locally, nothing sent.
@@ -102,11 +152,18 @@ struct DesktopTrackpadView: View {
     }
 }
 
+@MainActor
+private final class DesktopTrackpadSurfaceBridge {
+    var send: ((DesktopTrackpadSequencer.Event) -> Void)?
+}
+
 /// UIKit surface: raw touches in, sequencer events out. The coordinator owns
 /// the sequence so it can release a held button even at `dismantleUIView`.
 private struct DesktopTrackpadSurface: UIViewRepresentable {
     let displayID: String?
     let enabled: Bool
+    let locked: Bool
+    let bridge: DesktopTrackpadSurfaceBridge
     let onOutput: (DesktopTrackpadSequencer.Output) -> Void
     let onRelease: (DesktopInputMessage) -> Void
 
@@ -115,6 +172,10 @@ private struct DesktopTrackpadSurface: UIViewRepresentable {
         private var sequencer = DesktopTrackpadSequencer()
 
         init(surface: DesktopTrackpadSurface) { self.surface = surface }
+
+        var isLocked: Bool { sequencer.locked }
+        var isActiveDrag: Bool { sequencer.activeDrag }
+        var isDoubleTapDragPending: Bool { sequencer.doubleTapDragPending }
 
         func handle(_ event: DesktopTrackpadSequencer.Event) {
             guard surface.enabled else { return }
@@ -130,17 +191,26 @@ private struct DesktopTrackpadSurface: UIViewRepresentable {
 
     func makeUIView(context: Context) -> DesktopTrackpadUIView {
         let view = DesktopTrackpadUIView()
+        let coordinator = context.coordinator
         view.isUserInteractionEnabled = enabled
-        view.onEvent = { [weak coordinator = context.coordinator] event in coordinator?.handle(event) }
+        view.onEvent = { [weak coordinator] event in coordinator?.handle(event) }
+        view.isLocked = { [weak coordinator] in coordinator?.isLocked ?? false }
+        view.isActiveDrag = { [weak coordinator] in coordinator?.isActiveDrag ?? false }
+        view.isDoubleTapDragPending = { [weak coordinator] in coordinator?.isDoubleTapDragPending ?? false }
+        bridge.send = { [weak coordinator] event in coordinator?.handle(event) }
         return view
     }
 
     func updateUIView(_ view: DesktopTrackpadUIView, context: Context) {
         let coordinator = context.coordinator
+        bridge.send = { [weak coordinator] event in coordinator?.handle(event) }
         if coordinator.surface.enabled && (!enabled || coordinator.surface.displayID != displayID) {
             // Release using the old display context, before replacing it.
             coordinator.release()
             view.cancelTouch()
+        } else if enabled && !locked && coordinator.isLocked {
+            // Parent forcibly cleared drag lock (e.g. host blocked input / display transition).
+            coordinator.release()
         }
         coordinator.surface = self
         view.isUserInteractionEnabled = enabled
@@ -149,18 +219,27 @@ private struct DesktopTrackpadSurface: UIViewRepresentable {
     static func dismantleUIView(_ view: DesktopTrackpadUIView, coordinator: Coordinator) {
         coordinator.release()
         view.onEvent = nil
+        view.isLocked = nil
+        view.isActiveDrag = nil
+        view.isDoubleTapDragPending = nil
         view.cancelTouch()
     }
 }
 
 final class DesktopTrackpadUIView: UIView {
     var onEvent: ((DesktopTrackpadSequencer.Event) -> Void)?
+    var isLocked: (() -> Bool)?
+    var isActiveDrag: (() -> Bool)?
+    var isDoubleTapDragPending: (() -> Bool)?
+
     private var lastLocations: [Int: CGPoint] = [:]
     private var lastCentroid: CGPoint?
     private var downAt: TimeInterval = 0
     private var moved: CGFloat = 0
+    private var peakFingers = 0
     private var longPressFired = false
     private var longPressTimer: Task<Void, Never>?
+    private var doubleTapHoldTimer: Task<Void, Never>?
     private var lockEngagedThisTouch = false
 
     override init(frame: CGRect) {
@@ -175,10 +254,10 @@ final class DesktopTrackpadUIView: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func cancelTouch() {
-        longPressTimer?.cancel()
-        longPressTimer = nil
+        cancelTimers()
         lastLocations.removeAll()
         lastCentroid = nil
+        peakFingers = 0
         longPressFired = false
         lockEngagedThisTouch = false
         onEvent?(.lifted)
@@ -186,23 +265,47 @@ final class DesktopTrackpadUIView: UIView {
 
     private var touchesCount: Int { lastLocations.count }
 
+    private func cancelTimers() {
+        longPressTimer?.cancel()
+        longPressTimer = nil
+        doubleTapHoldTimer?.cancel()
+        doubleTapHoldTimer = nil
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let wasEmpty = lastLocations.isEmpty
+        let previousCount = lastLocations.count
         for touch in touches { lastLocations[touch.hashValue] = touch.location(in: self) }
-        if lastCentroid == nil {
-            lastCentroid = centroid()
-            downAt = ProcessInfo.processInfo.systemUptime
+        let now = ProcessInfo.processInfo.systemUptime
+        let current = centroid()
+        if wasEmpty {
+            lastCentroid = current
+            downAt = now
             moved = 0
+            peakFingers = touchesCount
             longPressFired = false
             lockEngagedThisTouch = false
-            armLongPress(fingers: touchesCount, location: lastCentroid ?? .zero)
+            onEvent?(.began(fingers: touchesCount, location: current, at: now))
+            if touchesCount == 1 {
+                if isDoubleTapDragPending?() == true {
+                    armDoubleTapHold()
+                } else if isLocked?() != true {
+                    armLongPress(fingers: 1, location: current)
+                }
+            }
+        } else if touchesCount != previousCount {
+            // Re-anchor centroid immediately when finger 2 or 3 arrives so the
+            // next touchesMoved never injects a bogus jump delta.
+            lastCentroid = current
+            peakFingers = max(peakFingers, touchesCount)
+            onEvent?(.began(fingers: touchesCount, location: current, at: now))
         }
-        // Fingers landing together (two or three at once) begin a scroll/swipe
-        // sequence rather than a pointer move; the first moved event classifies.
-        if touchesCount >= 2 { longPressTimer?.cancel(); longPressTimer = nil }
+        // Multiple fingers cancel single-finger hold timers immediately.
+        if touchesCount >= 2 { cancelTimers() }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let before = lastCentroid ?? .zero
+        let before = lastCentroid ?? centroid()
         for touch in touches { lastLocations[touch.hashValue] = touch.location(in: self) }
         let now = centroid()
         let delta = CGSize(width: now.x - before.x, height: now.y - before.y)
@@ -210,9 +313,17 @@ final class DesktopTrackpadUIView: UIView {
         moved += hypot(delta.width, delta.height)
         // A single finger that moved before the long press fired is a plain
         // pointer move; cancel the timer so a late press cannot lock mid-drag.
-        if touchesCount == 1, !longPressFired, moved > 12 { longPressTimer?.cancel(); longPressTimer = nil }
-        // A second finger after the lock keeps dragging; it must not scroll.
-        if lockEngagedThisTouch, touchesCount >= 2 {
+        if touchesCount == 1, !longPressFired, moved > 12 {
+            longPressTimer?.cancel()
+            longPressTimer = nil
+        }
+        if moved >= DesktopTrackpadSequencer.doubleTapDragMoveThreshold {
+            doubleTapHoldTimer?.cancel()
+            doubleTapHoldTimer = nil
+        }
+        // Any finger added while a drag or drag-lock is active continues dragging
+        // rather than scrolling.
+        if lockEngagedThisTouch || isLocked?() == true || isActiveDrag?() == true {
             onEvent?(.moved(fingers: 1, location: now, delta: delta))
             return
         }
@@ -222,22 +333,31 @@ final class DesktopTrackpadUIView: UIView {
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches { lastLocations.removeValue(forKey: touch.hashValue) }
         if lastLocations.isEmpty {
-            longPressTimer?.cancel()
-            longPressTimer = nil
-            let duration = ProcessInfo.processInfo.systemUptime - downAt
-            let wasLocked = lockEngagedThisTouch
-            let wasTap = moved < 10 && duration < 0.4 && !longPressFired
+            cancelTimers()
+            let now = ProcessInfo.processInfo.systemUptime
+            let duration = now - downAt
+            let wasLockEngagedThisTouch = lockEngagedThisTouch
+            let wasLongPress = longPressFired
+            let wasActiveDrag = isActiveDrag?() == true
+            let maxFingers = peakFingers
             lastCentroid = nil
-            if wasTap, !wasLocked {
-                onEvent?(.tapped(location: .zero))
-            } else if wasLocked, moved < 10 {
-                // A tap (no drag) while locked drops the item.
-                onEvent?(.tapped(location: .zero))
+            peakFingers = 0
+            lockEngagedThisTouch = false
+            longPressFired = false
+
+            if wasLockEngagedThisTouch || wasLongPress || wasActiveDrag {
+                // Lifting after engaging long-press lock keeps the lock active
+                // ("lift and continue"); lifting after double-tap drag emits leftUp.
+                onEvent?(.lifted)
+            } else if maxFingers == 2, moved < 16, duration < 0.4 {
+                // Crisp two-finger tap -> right click.
+                onEvent?(.rightTapped(location: .zero))
+            } else if maxFingers == 1, moved < 10, duration < 0.4 {
+                // Single tap -> click (or drops an already-engaged drag lock).
+                onEvent?(.tappedAt(location: .zero, at: now))
             } else {
                 onEvent?(.lifted)
             }
-            lockEngagedThisTouch = false
-            longPressFired = false
         } else {
             lastCentroid = centroid()
         }
@@ -245,12 +365,16 @@ final class DesktopTrackpadUIView: UIView {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches { lastLocations.removeValue(forKey: touch.hashValue) }
-        longPressTimer?.cancel()
-        longPressTimer = nil
-        lastCentroid = lastLocations.isEmpty ? nil : centroid()
-        onEvent?(.lifted)
-        lockEngagedThisTouch = false
-        longPressFired = false
+        cancelTimers()
+        if lastLocations.isEmpty {
+            lastCentroid = nil
+            peakFingers = 0
+            lockEngagedThisTouch = false
+            longPressFired = false
+            onEvent?(.lifted)
+        } else {
+            lastCentroid = centroid()
+        }
     }
 
     private func armLongPress(fingers: Int, location: CGPoint) {
@@ -261,7 +385,16 @@ final class DesktopTrackpadUIView: UIView {
             guard let self, !Task.isCancelled, self.touchesCount == 1, self.moved < 12 else { return }
             self.longPressFired = true
             self.lockEngagedThisTouch = true
-            self.onEvent?(.longPressCompleted(fingers: 1, location: location))
+            self.onEvent?(.longPressCompleted(fingers: 1, location: self.lastCentroid ?? location))
+        }
+    }
+
+    private func armDoubleTapHold() {
+        doubleTapHoldTimer?.cancel()
+        doubleTapHoldTimer = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(DesktopTrackpadSequencer.doubleTapHoldDuration))
+            guard let self, !Task.isCancelled, self.touchesCount == 1 else { return }
+            self.onEvent?(.doubleTapHoldConfirmed)
         }
     }
 

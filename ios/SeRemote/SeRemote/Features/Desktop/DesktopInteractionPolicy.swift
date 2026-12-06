@@ -142,7 +142,7 @@ nonisolated enum DesktopCanvasContentMode: String, CaseIterable, Identifiable, S
     var toggled: DesktopCanvasContentMode { self == .fit ? .fill : .fit }
 }
 
-enum DesktopKeyboardPolicy {
+nonisolated enum DesktopKeyboardPolicy {
     static let hardwareShortcutInputs = "abcdefghijklmnopqrstuvwxyz0123456789-=[]\\;'`,./!@#$%^&*()_+{}|:\"<>?~ "
 
     static func committedKeyCode(_ text: String, hasModifiers: Bool) -> String? {
@@ -182,6 +182,133 @@ enum DesktopKeyboardPolicy {
               !CharacterSet.controlCharacters.contains(scalar) else { return nil }
         let lowered = input.lowercased()
         return lowered.unicodeScalars.count == 1 ? lowered : input
+    }
+}
+
+/// Pure buffer logic for `DesktopKeyboardTextView` (native iOS system IME /
+/// Chinese Pinyin composition). Keeps a zero-width sentinel so Backspace always
+/// fires even when the field is logically empty, never emits text while
+/// `markedTextRange` is active, and routes committed Enter/Tab or modified keys
+/// through `DesktopKeyboardPolicy`.
+nonisolated enum DesktopKeyboardCommitBuffer {
+    static let sentinel = "\u{200B}"
+
+    nonisolated struct ChangeResult: Equatable, Sendable {
+        let messages: [DesktopInputMessage]
+        let resetText: String?
+    }
+
+    nonisolated struct DeleteResult: Equatable, Sendable {
+        let shouldCallSuper: Bool
+        let messages: [DesktopInputMessage]
+        let ensureSentinel: Bool
+    }
+
+    static func processTextChange(
+        text: String,
+        hasMarkedText: Bool,
+        inputEnabled: Bool,
+        modifiers: DesktopModifiers
+    ) -> ChangeResult {
+        guard !hasMarkedText else {
+            return ChangeResult(messages: [], resetText: nil)
+        }
+        let committed = text.replacingOccurrences(of: sentinel, with: "")
+        if committed.isEmpty {
+            return ChangeResult(messages: [], resetText: text == sentinel ? nil : sentinel)
+        }
+        guard inputEnabled else {
+            return ChangeResult(messages: [], resetText: sentinel)
+        }
+        let hasModifiers = modifiers.shift || modifiers.control || modifiers.alt || modifiers.meta
+        if let code = DesktopKeyboardPolicy.committedKeyCode(committed, hasModifiers: hasModifiers) {
+            return ChangeResult(
+                messages: [
+                    .key(code: code, down: true, modifiers: modifiers),
+                    .key(code: code, down: false, modifiers: modifiers),
+                ],
+                resetText: sentinel
+            )
+        }
+        return ChangeResult(messages: [.text(committed)], resetText: sentinel)
+    }
+
+    static func processDeleteBackward(
+        hasMarkedText: Bool,
+        inputEnabled: Bool,
+        modifiers: DesktopModifiers
+    ) -> DeleteResult {
+        if hasMarkedText {
+            return DeleteResult(shouldCallSuper: true, messages: [], ensureSentinel: false)
+        }
+        guard inputEnabled else {
+            return DeleteResult(shouldCallSuper: false, messages: [], ensureSentinel: true)
+        }
+        return DeleteResult(
+            shouldCallSuper: false,
+            messages: [
+                .key(code: "Backspace", down: true, modifiers: modifiers),
+                .key(code: "Backspace", down: false, modifiers: modifiers),
+            ],
+            ensureSentinel: true
+        )
+    }
+}
+
+/// Pure gating rules for the native iOS system IME bridge so portrait and
+/// fullscreen bridges never fight for first responder, and switching to `.phone`
+/// always arms control before marking the keyboard visible.
+nonisolated enum DesktopKeyboardBridgePolicy {
+    static func portraitBridgeActive(
+        keyboardVisible: Bool,
+        mode: DesktopKeyboardMode,
+        acceptsInput: Bool,
+        fullscreenPresented: Bool
+    ) -> Bool {
+        keyboardVisible && mode == .phone && acceptsInput && !fullscreenPresented
+    }
+
+    static func fullscreenBridgeActive(
+        keyboardVisible: Bool,
+        mode: DesktopKeyboardMode,
+        acceptsInput: Bool
+    ) -> Bool {
+        keyboardVisible && mode == .phone && acceptsInput
+    }
+
+    /// Arms control via `armControl` first; only activates the requested
+    /// keyboard mode when control is actually accepted so `.onChange(of: acceptsInput)`
+    /// cannot immediately reset `keyboardVisible` back to `false`.
+    static func switchMode(
+        to mode: DesktopKeyboardMode,
+        armControl: () -> Bool
+    ) -> (mode: DesktopKeyboardMode, keyboardVisible: Bool)? {
+        guard armControl() else { return nil }
+        return (mode, true)
+    }
+}
+
+/// Accumulates sub-integer trackpad scroll deltas so slow 120 Hz two-finger
+/// gestures emit smooth integer host steps without dropping fractional motion.
+nonisolated struct DesktopTrackpadScrollAccumulator: Equatable, Sendable {
+    private var remainderX: CGFloat = 0
+    private var remainderY: CGFloat = 0
+
+    mutating func ingest(_ delta: CGSize) -> CGSize? {
+        guard delta.width.isFinite, delta.height.isFinite else { return nil }
+        remainderX += delta.width
+        remainderY += delta.height
+        let stepX = remainderX.rounded(.towardZero)
+        let stepY = remainderY.rounded(.towardZero)
+        remainderX -= stepX
+        remainderY -= stepY
+        guard stepX != 0 || stepY != 0 else { return nil }
+        return CGSize(width: stepX, height: stepY)
+    }
+
+    mutating func reset() {
+        remainderX = 0
+        remainderY = 0
     }
 }
 
@@ -626,35 +753,57 @@ nonisolated enum DesktopFloatingBallLayout {
 /// raw touch events; it decides what the host receives so the gesture rules
 /// are unit-testable without UIKit:
 ///
-/// - **Drag lock**: a long press that completes arms a lock exactly once (one
-///   haptic, accent ring, "tap to drop"). While locked, any finger movement is
-///   a drag (pointer moves only; the left button is already held). Lifting the
-///   finger keeps the lock ("lift and continue"); putting a second finger down
-///   after the long press drags instead of scrolling; a tap releases.
-/// - **Scroll**: two fingers landing together scroll (never a drag, never a
-///   click). The lock being armed takes nothing away from that.
+/// - **Drag lock**: a long press that completes (or the Drag Lock pill) arms a
+///   lock exactly once (one haptic, accent ring, "tap to drop"). While locked,
+///   any finger movement is a drag (pointer moves only; the left button is
+///   already held). Lifting the finger keeps the lock ("lift and continue");
+///   putting a second finger down after the long press drags instead of
+///   scrolling; a subsequent tap releases.
+/// - **Double-tap-and-hold drag**: a single tap followed within ~280 ms by a
+///   touch that moves past a tiny threshold (or holds briefly) engages an
+///   active drag (`dragBegan` / `left down`), streams relative moves, and
+///   releases (`dragEnded` / `left up`) on lift or cancellation.
+/// - **Scroll**: two fingers landing together—or staggered by a few
+///   milliseconds—scroll (never a drag, never a click).
+/// - **Two-finger tap**: crisp two-finger tap emits a right click.
 /// - **Three-finger swipe**: dominant axis ≥ 1.5× the other and ≥ 24 pt past
-///   the start fires one system key per gesture (left/right/up), never
-///   continuing into scroll.
+///   the start fires one system key per gesture (left/right/up), even when
+///   fingers arrive slightly staggered, never continuing into scroll.
 nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
     nonisolated enum Event: Equatable, Sendable {
+        /// One or more fingers touched down (or an additional finger joined an
+        /// active touch sequence).
+        case began(fingers: Int, location: CGPoint, at: TimeInterval)
         /// Fingers moved. `delta` is the translation since the last event of
-        /// the active finger set; `location` is the first finger's position.
+        /// the active finger set; `location` is the centroid position.
         case moved(fingers: Int, location: CGPoint, delta: CGSize)
         /// A long press completed while `fingers` were down.
         case longPressCompleted(fingers: Int, location: CGPoint)
-        /// All fingers lifted.
+        /// The second touch after a recent tap was held long enough without
+        /// moving to engage double-tap-and-hold drag.
+        case doubleTapHoldConfirmed
+        /// All fingers lifted (or touch sequence cancelled).
         case lifted
         /// A single-finger tap (no drag, no long press).
         case tapped(location: CGPoint)
+        /// A single-finger tap with monotonic timestamp (arms double-tap-and-hold drag).
+        case tappedAt(location: CGPoint, at: TimeInterval)
+        /// A crisp two-finger tap (right click).
+        case rightTapped(location: CGPoint)
+        /// Explicit Drag-Lock pill toggle.
+        case setDragLocked(Bool)
     }
 
     nonisolated enum Output: Equatable, Sendable {
         /// Lock engaged: the caller sends `left down` once, fires one haptic
         /// and shows the ring/hint.
         case lockEngaged
-        /// Lock released by a tap: the caller sends `left up`.
+        /// Lock released by a tap or toggle: the caller sends `left up`.
         case lockReleased
+        /// Double-tap-and-hold drag engaged: the caller sends `left down` once.
+        case dragBegan
+        /// Double-tap-and-hold drag ended on lift/cancel: the caller sends `left up`.
+        case dragEnded
         /// Relative pointer movement in **points of the rendered image**.
         case pointerDelta(CGSize)
         /// Two-finger scroll in trackpad points (already sign-flipped).
@@ -670,45 +819,69 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
     /// The long-press duration the canvas configures; the sequencer only
     /// reacts to the completion event so the timing stays in one place.
     static let longPressDuration: TimeInterval = 0.5
+    /// Max gap between tap-up and second touch-down to arm double-tap-and-hold drag.
+    static let doubleTapDragWindow: TimeInterval = 0.28
+    /// Brief hold duration on the second touch to confirm double-tap-and-hold drag
+    /// even before the finger starts moving.
+    static let doubleTapHoldDuration: TimeInterval = 0.12
+    /// Minimum movement in points to promote a pending double-tap touch into an
+    /// active drag (filters 1-3 pt jitter during a crisp double-click).
+    static let doubleTapDragMoveThreshold: CGFloat = 4
     /// Three-finger swipe threshold in points and the dominant-axis ratio.
     static let swipeThreshold: CGFloat = 24
     static let swipeDominance: CGFloat = 1.5
 
     private(set) var locked = false
+    /// True while a MacBook-style double-tap-and-hold drag is holding the left button.
+    private(set) var activeDrag = false
+    /// True after a second single-finger touch landed within `doubleTapDragWindow`
+    /// of a prior tap and has not yet crossed the drag threshold or lifted.
+    private(set) var doubleTapDragPending = false
     /// True once the long press fired during the current touch sequence.
     private(set) var longPressArmed = false
     /// Number of fingers currently down.
     private(set) var fingers = 0
-    /// Whether the current sequence started with two fingers landing together.
+    /// Whether the current sequence has entered two-finger scroll.
     private(set) var scrolling = false
+    private var threeFingerActive = false
     private var threeFingerStart: CGPoint?
     private var threeFingerFired = false
     private var moved: CGFloat = 0
     private var tapStart: CGPoint?
+    private var lastSingleTapAt: TimeInterval?
+    private var pendingDragDelta: CGSize = .zero
+
+    /// True whenever the remote left mouse button is currently held down.
+    var isButtonHeld: Bool { locked || activeDrag }
 
     /// Whether a drag (pointer movement with the button held) is active.
-    var isDragging: Bool { locked && fingers > 0 }
+    var isDragging: Bool { activeDrag || (locked && fingers > 0) }
 
     /// Called when control is revoked, the view disappears or the display
     /// changes: nothing may remain held. Returns the messages the caller must
     /// still send (the `left up`) in order; after this the sequencer is idle.
     mutating func revoke() -> [DesktopInputMessage] {
         let release = releaseLock()
+        lastSingleTapAt = nil
         resetSequence()
         return release
     }
 
-    /// Release a held lock (display switch, suspend, explicit drop).
+    /// Release any held left button (drag lock or double-tap-and-hold drag).
     mutating func releaseLock() -> [DesktopInputMessage] {
-        guard locked else { return [] }
+        guard locked || activeDrag else { return [] }
         locked = false
+        activeDrag = false
         return [.button(button: DesktopMouseButton.left.wire, down: false)]
     }
 
     mutating func resetSequence() {
         longPressArmed = false
+        doubleTapDragPending = false
+        pendingDragDelta = .zero
         fingers = 0
         scrolling = false
+        threeFingerActive = false
         threeFingerStart = nil
         threeFingerFired = false
         moved = 0
@@ -719,54 +892,183 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
     /// the host; an empty array means the event was consumed locally.
     mutating func handle(_ event: Event) -> [Output] {
         switch event {
+        case let .began(count, location, at):
+            return beganEvent(fingers: count, location: location, at: at)
         case let .moved(count, location, delta):
             return movedEvent(fingers: count, location: location, delta: delta)
         case let .longPressCompleted(count, location):
-            // Only a single-finger press arms the lock; two fingers together
-            // are a scroll and must never become a drag.
-            guard count == 1, !scrolling else { return [] }
+            // Only a single-finger press arms the lock; two/three fingers
+            // or an active double-tap drag must never arm a second lock.
+            guard count == 1, !scrolling, !threeFingerActive, !activeDrag else { return [] }
             if locked {
                 // Pressing again while locked does not re-engage; keep dragging.
                 return []
             }
+            doubleTapDragPending = false
+            pendingDragDelta = .zero
+            lastSingleTapAt = nil
             longPressArmed = true
             fingers = max(fingers, 1)
             tapStart = location
             locked = true
             return [.lockEngaged]
-        case .lifted:
-            defer { resetSequence() }
-            if locked {
-                // Lift and continue: the button stays held for the next finger.
+        case .doubleTapHoldConfirmed:
+            guard doubleTapDragPending, !isButtonHeld, !scrolling, !threeFingerActive else { return [] }
+            doubleTapDragPending = false
+            activeDrag = true
+            let carry = pendingDragDelta
+            pendingDragDelta = .zero
+            if carry != .zero {
+                return [.dragBegan, .pointerDelta(carry)]
+            }
+            return [.dragBegan]
+        case let .setDragLocked(desired):
+            if desired {
+                if locked { return [] }
+                if activeDrag {
+                    // Promote active drag to locked without double-sending left down.
+                    activeDrag = false
+                    locked = true
+                    return []
+                }
+                doubleTapDragPending = false
+                pendingDragDelta = .zero
+                lastSingleTapAt = nil
+                locked = true
+                return [.lockEngaged]
+            } else {
+                if locked {
+                    locked = false
+                    return [.lockReleased]
+                }
+                if activeDrag {
+                    activeDrag = false
+                    return [.dragEnded]
+                }
                 return []
             }
-            if longPressArmed { return [] }
+        case .lifted:
+            let wasActiveDrag = activeDrag
+            activeDrag = false
+            resetSequence()
+            if wasActiveDrag {
+                return [.dragEnded]
+            }
             return []
         case let .tapped(location):
+            return handleTap(location: location, at: nil)
+        case let .tappedAt(location, at):
+            return handleTap(location: location, at: at)
+        case .rightTapped:
+            lastSingleTapAt = nil
             if locked {
                 locked = false
                 resetSequence()
                 return [.lockReleased]
             }
-            tapStart = nil
-            _ = location
-            return [.click]
+            if activeDrag {
+                activeDrag = false
+                resetSequence()
+                return [.dragEnded]
+            }
+            resetSequence()
+            return [.rightClick]
         }
     }
 
+    private mutating func beganEvent(fingers count: Int, location: CGPoint, at: TimeInterval) -> [Output] {
+        let wasIdle = self.fingers == 0
+        self.fingers = count
+        if wasIdle {
+            tapStart = location
+            moved = 0
+            pendingDragDelta = .zero
+            scrolling = !isButtonHeld && count == 2
+            threeFingerActive = !isButtonHeld && count >= 3
+            threeFingerStart = threeFingerActive ? location : nil
+            threeFingerFired = false
+            if count == 1, !isButtonHeld,
+               let lastTap = lastSingleTapAt,
+               at >= lastTap,
+               at - lastTap <= Self.doubleTapDragWindow {
+                doubleTapDragPending = true
+                lastSingleTapAt = nil
+            } else {
+                doubleTapDragPending = false
+                if count != 1 { lastSingleTapAt = nil }
+            }
+        } else if !isButtonHeld {
+            if count >= 2 {
+                doubleTapDragPending = false
+                pendingDragDelta = .zero
+                lastSingleTapAt = nil
+            }
+            if count >= 3 {
+                threeFingerActive = true
+                scrolling = false
+                if threeFingerStart == nil {
+                    threeFingerStart = location
+                }
+            } else if count == 2, !threeFingerActive {
+                scrolling = true
+            }
+        }
+        return []
+    }
+
+    private mutating func handleTap(location: CGPoint, at: TimeInterval?) -> [Output] {
+        _ = location
+        if locked {
+            locked = false
+            lastSingleTapAt = nil
+            resetSequence()
+            return [.lockReleased]
+        }
+        if activeDrag {
+            activeDrag = false
+            lastSingleTapAt = nil
+            resetSequence()
+            return [.dragEnded]
+        }
+        resetSequence()
+        lastSingleTapAt = at
+        return [.click]
+    }
+
     private mutating func movedEvent(fingers count: Int, location: CGPoint, delta: CGSize) -> [Output] {
+        guard delta.width.isFinite, delta.height.isFinite else { return [] }
         let first = self.fingers == 0
         self.fingers = count
         if first {
             tapStart = location
             moved = 0
-            scrolling = count == 2
-            threeFingerStart = count == 3 ? location : nil
+            pendingDragDelta = .zero
+            scrolling = !isButtonHeld && count == 2
+            threeFingerActive = !isButtonHeld && count >= 3
+            threeFingerStart = threeFingerActive
+                ? CGPoint(x: location.x - delta.width, y: location.y - delta.height)
+                : nil
             threeFingerFired = false
         }
-        guard delta.width.isFinite, delta.height.isFinite else { return [] }
         moved += hypot(delta.width, delta.height)
+
+        // Drag Lock or active double-tap drag wins: once the left button is
+        // held, every finger drags. A second finger landing after the lock or
+        // drag began must never turn into a scroll.
+        if isButtonHeld {
+            return [.pointerDelta(delta)]
+        }
+
+        // Three-finger swipe: supports staggered arrival (1 -> 2 -> 3 fingers)
+        // and swallows trailing touches until lift so it never becomes scroll.
         if count >= 3 {
+            doubleTapDragPending = false
+            pendingDragDelta = .zero
+            scrolling = false
+            threeFingerActive = true
+            if threeFingerStart == nil {
+                threeFingerStart = CGPoint(x: location.x - delta.width, y: location.y - delta.height)
+            }
             guard let start = threeFingerStart, !threeFingerFired else { return [] }
             let dx = location.x - start.x
             let dy = location.y - start.y
@@ -782,14 +1084,36 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
             // Swipe up → Mission Control (⌃↑). Down is not a system action.
             return dy <= 0 ? [.systemKey(.allWindows)] : []
         }
-        // Drag Lock wins: once the button is held, every finger drags. A second
-        // finger landing after the long press must never turn into a scroll.
-        if locked {
-            return [.pointerDelta(delta)]
+        if threeFingerActive {
+            return []
         }
-        if scrolling || count == 2 {
+
+        // Two-finger scroll: smoothly transitions even when finger 2 arrives
+        // 15-40 ms after finger 1, and suppresses trailing 1-finger lift jitter.
+        if count == 2 {
+            doubleTapDragPending = false
+            pendingDragDelta = .zero
+            scrolling = true
             return [.scroll(CGSize(width: -delta.width, height: -delta.height))]
         }
+        if scrolling {
+            return []
+        }
+
+        // Pending double-tap-and-hold drag: engage once motion clears tap jitter.
+        if doubleTapDragPending {
+            pendingDragDelta.width += delta.width
+            pendingDragDelta.height += delta.height
+            if hypot(pendingDragDelta.width, pendingDragDelta.height) >= Self.doubleTapDragMoveThreshold {
+                doubleTapDragPending = false
+                activeDrag = true
+                let carry = pendingDragDelta
+                pendingDragDelta = .zero
+                return [.dragBegan, .pointerDelta(carry)]
+            }
+            return []
+        }
+
         if longPressArmed {
             return []
         }

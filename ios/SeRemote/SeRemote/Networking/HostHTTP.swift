@@ -7,21 +7,35 @@ struct IpcResult<T: Decodable>: Decodable {
     let code: String?
 }
 
-/// Shared, mutable binding for a session's QUIC transport. Every `HostHTTP`
-/// copy handed to a store holds the same box, so when the session wins the
-/// 3 s QUIC connect race every store starts using QUIC without being rebuilt.
+/// Shared, mutable binding for a session's QUIC transport and active HTTP
+/// origin. Every `HostHTTP` copy handed to a store holds the same box, so when
+/// the session wins the 3 s QUIC connect race or switches active endpoints,
+/// every store updates without being rebuilt.
 nonisolated final class HostQuicBinding: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: SeQuicTransport?
+    private var storedOrigin: URL
+
+    init(origin: URL, transport: SeQuicTransport? = nil) {
+        self.storedOrigin = origin
+        self.stored = transport
+    }
 
     var transport: SeQuicTransport? {
         get { lock.withLock { stored } }
         set { lock.withLock { stored = newValue } }
     }
+
+    var origin: URL {
+        get { lock.withLock { storedOrigin } }
+        set { lock.withLock { storedOrigin = newValue } }
+    }
 }
 
 struct HostHTTP: Sendable {
-    let origin: URL
+    /// Active HTTP origin backed by the shared binding so every store copy
+    /// automatically follows active-origin switches.
+    nonisolated var origin: URL { quicBinding.origin }
     let credentials: HostCredentials
     /// When set and connected, envelope/desktop requests ride one multiplexed
     /// QUIC connection. Any transport failure before the response falls back
@@ -31,17 +45,15 @@ struct HostHTTP: Sendable {
     private var quic: SeQuicTransport? { quicBinding.transport }
 
     init(origin: URL, credentials: HostCredentials, quic: SeQuicTransport? = nil) {
-        self.origin = origin
         self.credentials = credentials
-        self.quicBinding = HostQuicBinding()
-        self.quicBinding.transport = quic
+        self.quicBinding = HostQuicBinding(origin: origin, transport: quic)
     }
 
     /// Build a client that shares an existing binding (all stores see one
-    /// transport).
+    /// transport and active origin).
     init(origin: URL, credentials: HostCredentials, binding: HostQuicBinding) {
-        self.origin = origin
         self.credentials = credentials
+        binding.origin = origin
         self.quicBinding = binding
     }
 
@@ -56,6 +68,12 @@ struct HostHTTP: Sendable {
     /// calls this once after the QUIC race; all stores see it at once.
     nonisolated func bindQuic(_ transport: SeQuicTransport?) {
         quicBinding.transport = transport
+    }
+
+    /// Switch the active HTTP origin for every copy of this client. All stores
+    /// holding a copy of `HostHTTP` see the new endpoint immediately.
+    nonisolated func bindOrigin(_ newOrigin: URL) {
+        quicBinding.origin = newOrigin
     }
 
     /// The live QUIC transport, if any (for channel owners to attach to).
@@ -130,9 +148,15 @@ struct HostHTTP: Sendable {
 
     /// Run one HTTP-over-QUIC exchange and classify its access failures the
     /// same way the HTTP path does.
-    private func quicRpcData(method: String, path: String, body: Data? = nil, timeout: Duration = .seconds(20)) async throws -> Data {
+    private func quicRpcData(
+        method: String,
+        path: String,
+        headers: [String: String] = [:],
+        body: Data? = nil,
+        timeout: Duration = .seconds(20)
+    ) async throws -> Data {
         guard let quic else { throw HostError.unexpected("QUIC transport is not attached") }
-        let response = try await quic.httpRpc(method: method, path: path, body: body, timeout: timeout)
+        let response = try await quic.httpRpc(method: method, path: path, headers: headers, body: body, timeout: timeout)
         if let failure = Self.responseError(statusCode: response.status, data: response.body) {
             failure.publishAccessFailure(origin: origin)
             throw failure
@@ -335,7 +359,12 @@ struct HostHTTP: Sendable {
         // transport was not ready or dropped before the stream opened).
         if let quic, quic.isReady {
             do {
-                let data = try await quicRpcData(method: method, path: path, body: payload)
+                let data = try await quicRpcData(
+                    method: method,
+                    path: path,
+                    headers: ["content-type": "application/json"],
+                    body: payload
+                )
                 return try decodeEnvelope(data, status: 200)
             } catch let error as SeQuicTransport.TransportError {
                 guard error == .notReady || error == .cancelled else {

@@ -56,6 +56,7 @@ struct DesktopFeatureView: View {
     @State private var fullscreenOptOut = false
     // Drag Lock (held by the inset trackpad)
     @State private var trackpadLocked = false
+    @State private var trackpadScrollAccumulator = DesktopTrackpadScrollAccumulator()
     @State private var canvasZoom: CGFloat = 1
     @State private var requestedZoom: CGFloat? = nil
     // Loupe visibility: the setting is the default; a double-tap toggles for
@@ -84,13 +85,24 @@ struct DesktopFeatureView: View {
     private var isLandscape: Bool { verticalSizeClass == .compact }
     private var phoneKeyboardVisibleBinding: Binding<Bool> {
         Binding(
-            get: { keyboardVisible && keyboardMode == .phone },
+            get: {
+                DesktopKeyboardBridgePolicy.portraitBridgeActive(
+                    keyboardVisible: keyboardVisible,
+                    mode: keyboardMode,
+                    acceptsInput: acceptsInput,
+                    fullscreenPresented: fullscreenPresented
+                )
+            },
             set: { desired in
                 if desired {
-                    keyboardModeRaw = DesktopKeyboardMode.phone.rawValue
-                    keyboardVisible = true
-                } else if keyboardMode == .phone {
-                    // Ignore resignFirstResponder callbacks triggered while switching to `.computer`.
+                    requestControl(true)
+                    if acceptsInput {
+                        keyboardModeRaw = DesktopKeyboardMode.phone.rawValue
+                        keyboardVisible = true
+                    }
+                } else if keyboardMode == .phone, !fullscreenPresented {
+                    // Ignore resignFirstResponder callbacks triggered while switching to `.computer`
+                    // or while handing off to fullscreen.
                     keyboardVisible = false
                 }
             }
@@ -161,6 +173,20 @@ struct DesktopFeatureView: View {
         .foregroundStyle(palette.ink)
         .tint(palette.accent)
         .background(Color.black.ignoresSafeArea())
+        .background(alignment: .bottomLeading) {
+            // Native iOS system IME bridge in portrait/side-by-side mode. Lives
+            // inside the active window hierarchy with a non-zero frame and
+            // `point(inside:) == false` so `becomeFirstResponder()` always
+            // succeeds on iOS 26 without intercepting any touches.
+            DesktopKeyboardBridge(
+                visible: phoneKeyboardVisibleBinding,
+                enabled: acceptsInput && !fullscreenPresented,
+                onInput: send,
+                onSwitchToComputerKeyboard: { switchKeyboardMode(to: .computer) }
+            )
+            .frame(width: 32, height: 32)
+            .accessibilityHidden(!phoneKeyboardVisibleBinding.wrappedValue)
+        }
         .onAppear {
             if !didApplyDefaultInteractionMode {
                 interactionMode = ShellPresentation.defaultDesktopInteractionMode(
@@ -209,6 +235,7 @@ struct DesktopFeatureView: View {
             if !enabled {
                 keyboardVisible = false
                 trackpadLocked = false
+                trackpadScrollAccumulator.reset()
             }
         }
         .onChange(of: canEnableControl) { _, allowed in
@@ -588,7 +615,7 @@ struct DesktopFeatureView: View {
             let displayID = socket.selectedDisplay
             DesktopTrackpadView(
                 displayID: displayID,
-                enabled: acceptsInput,
+                enabled: acceptsInput && !hostBlocksInput,
                 canEnableControl: canEnableControl,
                 systemKeysAvailable: socket.capabilities?.systemKeys.isEmpty == false,
                 locked: $trackpadLocked,
@@ -652,18 +679,14 @@ struct DesktopFeatureView: View {
             deckKeyboardControl
             deckIconButton(
                 systemImage: "globe",
-                label: String(localized: "切换输入法"),
-                active: keyboardVisible && keyboardMode == .phone,
+                label: String(localized: "输入法"),
+                active: keyboardVisible && keyboardMode == .phone && acceptsInput,
                 disabled: !canEnableControl && !acceptsInput,
                 id: "desktop.deck.globe"
             ) {
-                if acceptsInput {
-                    var state = DesktopVirtualKeyboardState()
-                    for message in DesktopVirtualKeyboardCatalog.synthesizeInput(
-                        for: DesktopVirtualKeyboardCatalog.inputSourceSwitch,
-                        state: &state
-                    ) {
-                        send(message)
+                if keyboardVisible && keyboardMode == .phone && acceptsInput {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                        keyboardVisible = false
                     }
                 } else {
                     switchKeyboardMode(to: .phone)
@@ -744,25 +767,49 @@ struct DesktopFeatureView: View {
 
     @ViewBuilder
     private var deckKeyboardControl: some View {
-        let title = keyboardDocked ? (keyboardFunctionLayer ? "Fn" : "ABC") : "ABC"
-        if keyboardDocked {
+        let keyboardActive = keyboardVisible && acceptsInput
+        let title: String = {
+            if keyboardActive, keyboardMode == .phone { return "IME" }
+            return keyboardDocked ? (keyboardFunctionLayer ? "Fn" : "ABC") : "ABC"
+        }()
+        if keyboardActive {
             Menu {
                 Button {
                     keyboardFunctionLayer = false
-                    deckCollapsed = false
+                    switchKeyboardMode(to: .computer)
                 } label: {
-                    Label(String(localized: "电脑键盘"), systemImage: keyboardFunctionLayer ? "keyboard" : "checkmark")
+                    Label(
+                        String(localized: "电脑键盘"),
+                        systemImage: (keyboardMode == .computer && !keyboardFunctionLayer) ? "checkmark" : "keyboard"
+                    )
                 }
                 Button {
                     keyboardFunctionLayer = true
-                    deckCollapsed = false
+                    switchKeyboardMode(to: .computer)
                 } label: {
-                    Label(String(localized: "Fn 功能与方向键"), systemImage: keyboardFunctionLayer ? "checkmark" : "fn")
+                    Label(
+                        String(localized: "Fn 功能与方向键"),
+                        systemImage: (keyboardMode == .computer && keyboardFunctionLayer) ? "checkmark" : "fn"
+                    )
                 }
                 Button {
                     switchKeyboardMode(to: .phone)
                 } label: {
-                    Label(String(localized: "输入法"), systemImage: "character.textbox")
+                    Label(
+                        String(localized: "输入法"),
+                        systemImage: keyboardMode == .phone ? "checkmark" : "character.textbox"
+                    )
+                }
+                Button {
+                    var state = DesktopVirtualKeyboardState()
+                    for message in DesktopVirtualKeyboardCatalog.synthesizeInput(
+                        for: DesktopVirtualKeyboardCatalog.inputSourceSwitch,
+                        state: &state
+                    ) {
+                        send(message)
+                    }
+                } label: {
+                    Label(String(localized: "Switch Mac input source"), systemImage: "globe")
                 }
                 Divider()
                 Button {
@@ -940,6 +987,7 @@ struct DesktopFeatureView: View {
                 Button {
                     // Keeps the active control session: the host carries the controller.
                     trackpadLocked = false
+                    trackpadScrollAccumulator.reset()
                     socket.selectDisplay(display.id)
                 } label: {
                     if display.id == socket.selectedDisplay {
@@ -1052,10 +1100,19 @@ struct DesktopFeatureView: View {
     }
 
     private func switchKeyboardMode(to mode: DesktopKeyboardMode) {
-        withAnimation(.easeOut(duration: 0.18)) {
-            keyboardModeRaw = mode.rawValue
+        guard let next = DesktopKeyboardBridgePolicy.switchMode(to: mode, armControl: {
             requestControl(true)
-            if acceptsInput { keyboardVisible = true }
+            return acceptsInput
+        }) else { return }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+            keyboardModeRaw = next.mode.rawValue
+            if next.mode == .computer {
+                deckCollapsed = false
+                if horizontalSizeClass == .compact {
+                    trackpadExpanded = false
+                }
+            }
+            keyboardVisible = next.keyboardVisible
         }
     }
 
@@ -1437,6 +1494,7 @@ struct DesktopFeatureView: View {
     private func autoSwitchDisplay(_ display: String, _ landing: CGPoint) {
         guard display != socket.selectedDisplay else { return }
         trackpadLocked = false
+        trackpadScrollAccumulator.reset()
         pointer.set(landing, for: display)
         socket.selectDisplay(display)
     }
@@ -1449,22 +1507,31 @@ struct DesktopFeatureView: View {
     private func handleTrackpadOutput(_ output: DesktopTrackpadSequencer.Output) {
         guard acceptsInput, let display = socket.selectedDisplay else { return }
         switch output {
-        case .lockEngaged:
+        case .lockEngaged, .dragBegan:
+            trackpadScrollAccumulator.reset()
+            let point = pointer.pointer(for: display)
+            send(.pointer(display: display, u: Double(point.x), v: Double(point.y)))
             send(.button(button: DesktopMouseButton.left.wire, down: true))
-        case .lockReleased:
+        case .lockReleased, .dragEnded:
+            trackpadScrollAccumulator.reset()
             send(.button(button: DesktopMouseButton.left.wire, down: false))
         case .pointerDelta(let delta):
             let point = pointer.move(delta: delta, for: display)
             send(.pointer(display: display, u: Double(point.x), v: Double(point.y)))
         case .scroll(let delta):
-            send(.scroll(display: display, dx: Double(delta.width), dy: Double(delta.height)))
+            if let step = trackpadScrollAccumulator.ingest(delta) {
+                send(.scroll(display: display, dx: Double(step.width), dy: Double(step.height)))
+            }
         case .systemKey(let key):
+            trackpadScrollAccumulator.reset()
             _ = socket.sendSystemKey(key)
         case .click:
+            trackpadScrollAccumulator.reset()
             let point = pointer.pointer(for: display)
             send(.pointer(display: display, u: Double(point.x), v: Double(point.y)))
             send(.click(display: display, button: DesktopMouseButton.left.wire, count: 1))
         case .rightClick:
+            trackpadScrollAccumulator.reset()
             let point = pointer.pointer(for: display)
             send(.pointer(display: display, u: Double(point.x), v: Double(point.y)))
             send(.click(display: display, button: DesktopMouseButton.right.wire, count: 1))
@@ -1483,6 +1550,7 @@ struct DesktopFeatureView: View {
     private func relinquishControl() {
         keyboardVisible = false
         trackpadLocked = false
+        trackpadScrollAccumulator.reset()
         socket.setControlActive(false)
     }
 
@@ -1640,7 +1708,13 @@ private struct DesktopFullscreenOverlay: View {
             Spacer()
             DesktopKeyboardBridge(
                 visible: Binding(
-                    get: { keyboardVisible && keyboardMode == .phone },
+                    get: {
+                        DesktopKeyboardBridgePolicy.fullscreenBridgeActive(
+                            keyboardVisible: keyboardVisible,
+                            mode: keyboardMode,
+                            acceptsInput: acceptsInput
+                        )
+                    },
                     set: { desired in
                         if desired {
                             keyboardModeRaw = DesktopKeyboardMode.phone.rawValue
@@ -1652,10 +1726,12 @@ private struct DesktopFullscreenOverlay: View {
                 ),
                 enabled: acceptsInput,
                 onInput: onSend,
-                onSwitchToComputerKeyboard: { keyboardModeRaw = DesktopKeyboardMode.computer.rawValue }
+                onSwitchToComputerKeyboard: {
+                    keyboardModeRaw = DesktopKeyboardMode.computer.rawValue
+                    keyboardVisible = true
+                }
             )
-            .frame(width: 1, height: 1)
-            .opacity(0.01)
+            .frame(width: 32, height: 32)
             .accessibilityHidden(!(keyboardVisible && keyboardMode == .phone))
         }
 
@@ -1665,7 +1741,10 @@ private struct DesktopFullscreenOverlay: View {
                 DesktopVirtualKeyboardView(
                     enabled: acceptsInput,
                     onInput: onSend,
-                    onSwitchToPhoneKeyboard: { keyboardModeRaw = DesktopKeyboardMode.phone.rawValue },
+                    onSwitchToPhoneKeyboard: {
+                        keyboardModeRaw = DesktopKeyboardMode.phone.rawValue
+                        keyboardVisible = true
+                    },
                     onHide: { keyboardVisible = false }
                 )
             }

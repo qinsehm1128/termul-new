@@ -35,30 +35,18 @@ struct DesktopKeyboardBridge: UIViewRepresentable {
         view.applyTheme(background: UIColor(theme.barSurface), foreground: UIColor(palette.ink),
                         accent: UIColor(palette.accent), night: theme.isNight)
         if enabled && visible {
-            if !view.isFirstResponder {
-                DispatchQueue.main.async { [weak view] in
-                    guard let view, view.inputEnabled, view.wantsKeyboard, view.window != nil else { return }
-                    view.becomeFirstResponder()
-                }
-            }
+            view.requestFocusIfNeeded()
         } else {
+            view.cancelFocusRetry()
             view.releaseModifiers()
-            if view.isFirstResponder {
-                DispatchQueue.main.async { [weak view] in
-                    guard let view, !(view.inputEnabled && view.wantsKeyboard), view.isFirstResponder else { return }
-                    view.resignFirstResponder()
-                }
-            }
+            view.resignFocusIfNeeded()
         }
     }
 
     static func dismantleUIView(_ view: DesktopKeyboardTextView, coordinator: ()) {
+        view.cancelFocusRetry()
         view.releaseModifiers()
-        if view.isFirstResponder {
-            DispatchQueue.main.async { [weak view] in
-                view?.resignFirstResponder()
-            }
-        }
+        view.resignFocusIfNeeded()
     }
 }
 
@@ -70,6 +58,8 @@ final class DesktopKeyboardTextView: UITextView, UITextViewDelegate {
     var wantsKeyboard = false
     private var sticky = DesktopModifiers()
     private var consumedHardwarePresses = Set<UIPress>()
+    private var isResettingBuffer = false
+    private var focusTask: Task<Void, Never>?
     private var imeTabButton: UIButton?
     private var imeUnderline: UIView?
     private var computerTabButton: UIButton?
@@ -86,18 +76,23 @@ final class DesktopKeyboardTextView: UITextView, UITextViewDelegate {
         closeButton?.tintColor = foreground.withAlphaComponent(0.85)
         topDivider?.backgroundColor = foreground.withAlphaComponent(0.14)
     }
-    private let sentinel = "\u{200B}"
 
     init() {
         super.init(frame: .zero, textContainer: nil)
         delegate = self
-        text = sentinel
+        isEditable = true
+        isSelectable = true
+        isScrollEnabled = false
+        text = DesktopKeyboardCommitBuffer.sentinel
         selectedRange = NSRange(location: 1, length: 0)
         autocorrectionType = .no
         autocapitalizationType = .none
         smartQuotesType = .no
         smartDashesType = .no
         spellCheckingType = .no
+        if #available(iOS 17.0, *) {
+            inlinePredictionType = .no
+        }
         backgroundColor = .clear
         textColor = .clear
         tintColor = .clear
@@ -107,32 +102,111 @@ final class DesktopKeyboardTextView: UITextView, UITextViewDelegate {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    /// Never intercept touches anywhere on screen while staying interactive
+    /// (`isUserInteractionEnabled == true`, `alpha == 1`, `isHidden == false`)
+    /// so UIKit always allows `becomeFirstResponder()` on iOS 26.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        false
+    }
+
+    override var canBecomeFirstResponder: Bool {
+        inputEnabled && wantsKeyboard && window != nil && super.canBecomeFirstResponder
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil, inputEnabled, wantsKeyboard, !isFirstResponder {
+            requestFocusIfNeeded()
+        }
+    }
+
+    func requestFocusIfNeeded() {
+        guard inputEnabled, wantsKeyboard else { return }
+        if isFirstResponder {
+            cancelFocusRetry()
+            return
+        }
+        if window != nil, becomeFirstResponder() {
+            cancelFocusRetry()
+            return
+        }
+        // Retry briefly across menu / sheet dismissal transitions where UIKit's
+        // transient popover window temporarily refuses `becomeFirstResponder()`.
+        focusTask?.cancel()
+        focusTask = Task { @MainActor [weak self] in
+            for delayMs in [30, 90, 180, 320] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard let self, !Task.isCancelled else { return }
+                guard self.inputEnabled, self.wantsKeyboard else { return }
+                if self.isFirstResponder { return }
+                if self.window != nil, self.becomeFirstResponder() {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            if self.inputEnabled, self.wantsKeyboard, !self.isFirstResponder {
+                self.onVisibility?(false)
+            }
+        }
+    }
+
+    func cancelFocusRetry() {
+        focusTask?.cancel()
+        focusTask = nil
+    }
+
+    func resignFocusIfNeeded() {
+        guard isFirstResponder else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !(self.inputEnabled && self.wantsKeyboard), self.isFirstResponder else { return }
+            self.resignFirstResponder()
+        }
+    }
+
     func textViewDidChange(_ textView: UITextView) {
-        guard markedTextRange == nil else { return } // preserve CJK composition
-        let committed = text.replacingOccurrences(of: sentinel, with: "")
-        if inputEnabled, !committed.isEmpty { sendCommitted(committed) }
-        text = sentinel
-        selectedRange = NSRange(location: 1, length: 0)
+        guard !isResettingBuffer else { return }
+        let result = DesktopKeyboardCommitBuffer.processTextChange(
+            text: text ?? "",
+            hasMarkedText: markedTextRange != nil,
+            inputEnabled: inputEnabled,
+            modifiers: sticky
+        )
+        for message in result.messages {
+            onInput?(message)
+        }
+        if let resetText = result.resetText {
+            isResettingBuffer = true
+            text = resetText
+            selectedRange = NSRange(location: (resetText as NSString).length, length: 0)
+            isResettingBuffer = false
+        }
     }
 
     override func deleteBackward() {
-        if markedTextRange != nil { super.deleteBackward(); return }
-        sendKey("Backspace")
+        let result = DesktopKeyboardCommitBuffer.processDeleteBackward(
+            hasMarkedText: markedTextRange != nil,
+            inputEnabled: inputEnabled,
+            modifiers: sticky
+        )
+        if result.shouldCallSuper {
+            super.deleteBackward()
+            return
+        }
+        for message in result.messages {
+            onInput?(message)
+        }
+        if result.ensureSentinel, text != DesktopKeyboardCommitBuffer.sentinel {
+            isResettingBuffer = true
+            text = DesktopKeyboardCommitBuffer.sentinel
+            selectedRange = NSRange(location: 1, length: 0)
+            isResettingBuffer = false
+        }
     }
 
     func textViewDidEndEditing(_ textView: UITextView) {
+        cancelFocusRetry()
         releaseModifiers()
         onVisibility?(false)
-    }
-
-    private func sendCommitted(_ text: String) {
-        guard inputEnabled else { return }
-        let hasModifiers = sticky.shift || sticky.control || sticky.meta || sticky.alt
-        if let code = DesktopKeyboardPolicy.committedKeyCode(text, hasModifiers: hasModifiers) {
-            sendKey(code)
-        } else {
-            onInput?(.text(text))
-        }
     }
 
     private func sendKey(_ code: String, modifiers: DesktopModifiers? = nil) {
@@ -186,6 +260,7 @@ final class DesktopKeyboardTextView: UITextView, UITextViewDelegate {
         pcBtn.accessibilityIdentifier = "desktop.phoneKeyboard.switchToComputer"
         pcBtn.addAction(UIAction { [weak self] _ in
             guard let self, self.inputEnabled else { return }
+            self.cancelFocusRetry()
             self.releaseModifiers()
             UISelectionFeedbackGenerator().selectionChanged()
             self.onSwitchToComputerKeyboard?()
@@ -199,6 +274,7 @@ final class DesktopKeyboardTextView: UITextView, UITextViewDelegate {
         closeBtn.accessibilityLabel = String(localized: "Hide keyboard")
         closeBtn.accessibilityIdentifier = "desktop.phoneKeyboard.hide"
         closeBtn.addAction(UIAction { [weak self] _ in
+            self?.cancelFocusRetry()
             self?.resignFirstResponder()
         }, for: .touchUpInside)
         closeButton = closeBtn

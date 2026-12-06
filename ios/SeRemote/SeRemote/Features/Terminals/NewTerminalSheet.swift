@@ -240,7 +240,7 @@ struct NewTerminalSheet: View {
             rowLabel(
                 icon: .bolt,
                 title: QuickTerminalPresentation.title(record),
-                meta: TerminalHubIndex.displayPath(record.cwd) ?? record.cwd,
+                meta: TerminalHubIndex.displayPath(record.cwd) ?? QuickTerminalPresentation.targetLabel(record.target),
                 running: QuickTerminalPresentation.liveTerminalIds(record).count,
                 busy: startingID == record.id
             )

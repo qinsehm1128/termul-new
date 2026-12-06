@@ -19,6 +19,11 @@ struct SavedLinkRecord: Codable {
     var quicHost: String? = nil
     var quicSpkiSha256: String? = nil
     var quicAlpn: String? = nil
+    /// Phase 3B + hybrid multi-endpoint persistence. All optional so pre-hybrid
+    /// records decode unchanged.
+    var quicMode: String? = nil
+    var quicCandidates: [SeWireTransportCandidate]? = nil
+    var endpoints: [RemoteEndpoint]? = nil
 }
 
 @MainActor
@@ -153,6 +158,33 @@ final class ConnectionStore {
         savedLinks[index].hostId = hostID
         if activeLink?.id == opened.id, activeLink?.originURL == opened.originURL {
             activeLink = savedLinks[index]
+        }
+        persist()
+    }
+
+    /// Persist freshly discovered transport descriptors / endpoints learned by
+    /// a live session without mutating `sessionIdentity` (so the mounted
+    /// workspace is never torn down or remounted).
+    func rememberLearnedTransport(
+        for linkID: UUID,
+        descriptor: SeWireTransportDescriptor?,
+        winningOrigin: URL?
+    ) {
+        guard let index = savedLinks.firstIndex(where: { $0.id == linkID && !$0.isRevoked }) else { return }
+        var updated = savedLinks[index]
+        if let descriptor {
+            updated.adoptQuicDescriptor(descriptor)
+        }
+        if let winningOrigin {
+            updated.rememberEndpoint(RemoteEndpoint(
+                kind: RemoteEndpointKind.infer(from: winningOrigin),
+                originURL: winningOrigin
+            ))
+        }
+        guard updated != savedLinks[index] else { return }
+        savedLinks[index] = updated
+        if activeLink?.id == linkID, activeLink?.sessionIdentity == updated.sessionIdentity {
+            activeLink = updated
         }
         persist()
     }
@@ -335,7 +367,9 @@ final class ConnectionStore {
                 hostId: link.stableHostID, deviceId: link.deviceId, deviceName: link.deviceName,
                 scopes: link.scopes, isRevoked: link.isRevoked,
                 quicPort: link.quicPort, quicHost: link.quicHost,
-                quicSpkiSha256: link.quicSpkiSha256, quicAlpn: link.quicAlpn
+                quicSpkiSha256: link.quicSpkiSha256, quicAlpn: link.quicAlpn,
+                quicMode: link.quicMode, quicCandidates: link.quicCandidates,
+                endpoints: link.endpoints
             )
         }
         guard let data = try? JSONEncoder().encode(records) else { return }
@@ -366,6 +400,9 @@ final class ConnectionStore {
                 link.quicHost = record.quicHost
                 link.quicSpkiSha256 = record.quicSpkiSha256
                 link.quicAlpn = record.quicAlpn
+                link.quicMode = record.quicMode
+                link.quicCandidates = record.quicCandidates
+                link.endpoints = record.endpoints
                 return link
             }
         }
@@ -395,7 +432,9 @@ private enum ConnectionStorePlaceholder {
                 hostId: $0.stableHostID, deviceId: $0.deviceId, deviceName: $0.deviceName,
                 scopes: $0.scopes, isRevoked: $0.isRevoked,
                 quicPort: $0.quicPort, quicHost: $0.quicHost,
-                quicSpkiSha256: $0.quicSpkiSha256, quicAlpn: $0.quicAlpn
+                quicSpkiSha256: $0.quicSpkiSha256, quicAlpn: $0.quicAlpn,
+                quicMode: $0.quicMode, quicCandidates: $0.quicCandidates,
+                endpoints: $0.endpoints
             )
         }
     }

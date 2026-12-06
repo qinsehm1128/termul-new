@@ -12,9 +12,94 @@ nonisolated enum QuickTerminalPresentation {
         return [.workspace, .projectRoot(projectId: projectId, projectRoot: projectRoot)]
     }
 
+    /// True when `value` is a canonical 36-character UUID (`8-4-4-4-12` hex).
+    static func isUUID(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.count == 36 && UUID(uuidString: trimmed) != nil
+    }
+
+    /// True when any path component of `value` is a 36-character UUID.
+    static func containsUUIDSegment(_ value: String) -> Bool {
+        value
+            .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            .contains { isUUID(String($0)) }
+    }
+
     static func title(_ record: QuickTerminalRecordWire) -> String {
         let title = record.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return title.isEmpty ? String(localized: "Untitled quick terminal") : title
+        guard !title.isEmpty, !isUUID(title), !containsUUIDSegment(title) else {
+            return String(localized: "Untitled quick terminal")
+        }
+        return title
+    }
+
+    /// A host path with the home directory folded to `~` and 36-char UUID
+    /// workspace directories hidden.
+    ///
+    /// If the path contains a UUID segment with meaningful child folders after
+    /// it (e.g. `.../<uuid>/scripts`), only the child tail is returned; if the
+    /// UUID is the terminal segment (e.g. `.../<uuid>`), returns `nil`.
+    static func displayPath(_ path: String?) -> String? {
+        guard let raw = path?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        guard !isUUID(raw) else { return nil }
+
+        var folded = raw
+        for prefix in ["/Users/", "/home/"] where folded.hasPrefix(prefix) {
+            let rest = folded.dropFirst(prefix.count)
+            if let slash = rest.firstIndex(of: "/") {
+                folded = "~" + rest[slash...]
+            } else {
+                folded = "~"
+            }
+            break
+        }
+
+        let segments = folded.split(whereSeparator: { $0 == "/" || $0 == "\\" }).map(String.init)
+        if let lastUUIDIndex = segments.lastIndex(where: { isUUID($0) }) {
+            let tail = segments.dropFirst(lastUUIDIndex + 1)
+            guard !tail.isEmpty else { return nil }
+            return tail.joined(separator: "/")
+        }
+        return folded
+    }
+
+    /// Display title for a live shell: host title, then cwd tail, then shell
+    /// executable name, then `"Terminal"`. Canonical 36-char UUIDs (and paths
+    /// containing UUID workspace segments) are never surfaced as titles.
+    static func sanitizedShellTitle(hostTitle: String?, cwd: String?, shell: String?) -> String {
+        if let hostTitle = hostTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hostTitle.isEmpty,
+           !isUUID(hostTitle),
+           !containsUUIDSegment(hostTitle) {
+            return hostTitle
+        }
+        if let tail = cwdTail(cwd), !isUUID(tail) {
+            return tail
+        }
+        if let shell = shell?.trimmingCharacters(in: .whitespacesAndNewlines), !shell.isEmpty {
+            let name = (shell as NSString).lastPathComponent
+            if !name.isEmpty, name != "/", !isUUID(name) {
+                return name
+            }
+            if !isUUID(shell) {
+                return shell
+            }
+        }
+        return String(localized: "Terminal")
+    }
+
+    private static func cwdTail(_ cwd: String?) -> String? {
+        guard var path = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
+            return nil
+        }
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        let tail = (path as NSString).lastPathComponent
+        guard !tail.isEmpty, tail != "/" else { return nil }
+        return tail
     }
 
     static func targetLabel(_ target: QuickTerminalTargetWire) -> String {

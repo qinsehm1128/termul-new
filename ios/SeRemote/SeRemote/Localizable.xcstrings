@@ -16159,6 +16159,46 @@
           }
         }
       }
+    },
+    "Drag Lock" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拖拽锁"
+          }
+        }
+      }
+    },
+    "Toggle drag lock" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换拖拽锁"
+          }
+        }
+      }
+    },
+    "Switch Mac input source" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换 Mac 输入法"
+          }
+        }
+      }
+    },
+    "Channel" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通道"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

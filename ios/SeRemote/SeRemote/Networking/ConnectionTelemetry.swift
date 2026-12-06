@@ -74,7 +74,28 @@ final class ConnectionTelemetry {
         case unknown
     }
 
+    /// Active network route class for the top-bar badge (`LAN`, `Tailnet`,
+    /// `P2P`, `Relay`). `.unknown` preserves legacy `QUIC`/`WS`-only labels.
+    nonisolated enum RouteKind: String, Sendable, Equatable {
+        case lan = "LAN"
+        case tailnet = "Tailnet"
+        case p2p = "P2P"
+        case relay = "Relay"
+        case unknown = ""
+
+        var displayName: String {
+            switch self {
+            case .lan: return "LAN"
+            case .tailnet: return "Tailnet"
+            case .p2p: return "P2P"
+            case .relay: return "Relay"
+            case .unknown: return "Direct"
+            }
+        }
+    }
+
     private(set) var transport: TransportKind = .offline
+    private(set) var activeRouteKind: RouteKind = .unknown
     private(set) var rttMs: Int?
     private(set) var connectDurationMs: Int?
     private(set) var reconnectCount: Int = 0
@@ -113,28 +134,54 @@ final class ConnectionTelemetry {
         }
     }
 
-    /// Minimalist pill text for top bar & terminal toolbar, e.g. `QUIC 38ms`.
+    /// Minimalist pill text for top bar & terminal toolbar, e.g. `LAN 4ms`,
+    /// `Tailnet 28ms`, `Relay 86ms`, `Relay·WS 120ms`, or `QUIC 38ms` when the
+    /// route class is not yet known.
     var compactLabel: String {
-        Self.formatCompactLabel(transport: transport, rttMs: rttMs)
+        Self.formatCompactLabel(transport: transport, rttMs: rttMs, route: activeRouteKind)
     }
 
-    nonisolated static func formatCompactLabel(transport: TransportKind, rttMs: Int?) -> String {
+    /// Human-readable protocol name for the telemetry detail popover.
+    var transportProtocolLabel: String {
+        switch transport {
+        case .quic: return "QUIC"
+        case .webSocket: return "HTTP/WS"
+        case .connecting: return String(localized: "Connecting")
+        case .offline: return String(localized: "Offline")
+        }
+    }
+
+    nonisolated static func formatCompactLabel(
+        transport: TransportKind,
+        rttMs: Int?,
+        route: RouteKind = .unknown
+    ) -> String {
         switch transport {
         case .offline:
             return String(localized: "Offline")
         case .connecting:
             return "…"
-        case .quic, .webSocket:
+        case .quic:
+            let prefix = route == .unknown ? transport.rawValue : route.rawValue
             if let rttMs {
-                return "\(transport.rawValue) \(rttMs)ms"
+                return "\(prefix) \(rttMs)ms"
             }
-            return transport.rawValue
+            return prefix
+        case .webSocket:
+            let prefix = route == .unknown ? transport.rawValue : "\(route.rawValue)·WS"
+            if let rttMs {
+                return "\(prefix) \(rttMs)ms"
+            }
+            return prefix
         }
     }
 
-    /// Compact HUD line for remote desktop streaming, e.g. `QUIC · H.264 29fps · 38ms`.
+    /// Compact HUD line for remote desktop streaming, e.g. `LAN · QUIC · H.264 29fps · 4ms`.
     func desktopCompactLabel(codec: DesktopCodec, isStreaming: Bool) -> String {
         var parts: [String] = []
+        if activeRouteKind != .unknown, transport == .quic || transport == .webSocket {
+            parts.append(activeRouteKind.rawValue)
+        }
         if transport == .quic || transport == .webSocket {
             parts.append(transport.rawValue)
         }
@@ -171,6 +218,12 @@ final class ConnectionTelemetry {
         }
         if next == .offline {
             resetRates()
+        }
+    }
+
+    func setRoute(_ next: RouteKind) {
+        if activeRouteKind != next {
+            activeRouteKind = next
         }
     }
 

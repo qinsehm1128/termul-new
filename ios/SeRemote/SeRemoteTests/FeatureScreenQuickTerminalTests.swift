@@ -47,10 +47,37 @@ struct FeatureScreenQuickTerminalTests {
         #expect(QuickTerminalPresentation.liveTerminalIds(try fixture()).isEmpty)
     }
 
-    @Test func absentAndWhitespaceTitleGetReadableFallback() throws {
+    @Test func absentWhitespaceAndUuidTitlesGetReadableFallback() throws {
         let absent = QuickTerminalPresentation.title(try fixture())
         #expect(!absent.isEmpty)
         #expect(QuickTerminalPresentation.title(try fixture(title: " \n\t")) == absent)
+        #expect(QuickTerminalPresentation.title(try fixture(title: "44502aae-bb84-4582-b5f0-b2a348c49214")) == absent)
+        #expect(QuickTerminalPresentation.title(try fixture(title: "/Users/qs/.se/workspaces/44502aae-bb84-4582-b5f0-b2a348c49214")) == absent)
+    }
+
+    @Test func uuidPathsAndShellTitlesAreSanitized() {
+        let uuid = "44502aae-bb84-4582-b5f0-b2a348c49214"
+        #expect(QuickTerminalPresentation.isUUID(uuid))
+        #expect(QuickTerminalPresentation.isUUID(uuid.uppercased()))
+        #expect(!QuickTerminalPresentation.isUUID("ns-req-go"))
+        #expect(QuickTerminalPresentation.containsUUIDSegment("/Users/qs/.se/workspaces/2026/08/\(uuid)"))
+        #expect(!QuickTerminalPresentation.containsUUIDSegment("/Users/qs/project/me/termul"))
+
+        #expect(QuickTerminalPresentation.displayPath("/Users/qs/.se/workspaces/2026/08/\(uuid)") == nil)
+        #expect(QuickTerminalPresentation.displayPath(uuid) == nil)
+        #expect(QuickTerminalPresentation.displayPath("/Users/qs/.se/workspaces/2026/08/\(uuid)/scripts/sync") == "scripts/sync")
+        #expect(QuickTerminalPresentation.displayPath("/Users/qs/project/me/termul") == "~/project/me/termul")
+
+        #expect(QuickTerminalPresentation.sanitizedShellTitle(
+            hostTitle: uuid,
+            cwd: "/Users/qs/.se/workspaces/2026/08/\(uuid)",
+            shell: "/bin/zsh"
+        ) == "zsh")
+        #expect(QuickTerminalPresentation.sanitizedShellTitle(
+            hostTitle: "python3 sync.py",
+            cwd: "/Users/qs/.se/workspaces/2026/08/\(uuid)",
+            shell: "/bin/zsh"
+        ) == "python3 sync.py")
     }
 
     @Test func existingWorktreeAndUnknownKindsAreDisplayOnly() {

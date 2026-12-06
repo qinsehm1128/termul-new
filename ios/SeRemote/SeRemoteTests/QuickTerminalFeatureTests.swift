@@ -274,6 +274,20 @@ struct QuickTerminalFeatureTests {
         #expect(store.records.isEmpty)
     }
 
+    @Test("UUID workspace directories never leak into quick terminal titles or display paths")
+    func uuidHidingInPresentation() throws {
+        let uuid = "44502aae-bb84-4582-b5f0-b2a348c49214"
+        let json = """
+        {"schemaVersion":2,"id":"\(uuid)","title":"数据库同步分析处理","target":{"kind":"workspace"},
+         "cwd":"/Users/qs/.se/workspaces/2026/08/\(uuid)","createdAtUtc":"2026-11-08T12:00:00Z",
+         "updatedAtUtc":"2026-11-08T12:01:00Z","terminalIds":["pty-1"],"origin":"created"}
+        """
+        let value = try decode(QuickTerminalRecordWire.self, json)
+        #expect(QuickTerminalPresentation.title(value) == "数据库同步分析处理")
+        #expect(QuickTerminalPresentation.displayPath(value.cwd) == nil)
+        #expect(QuickTerminalPresentation.sanitizedShellTitle(hostTitle: uuid, cwd: value.cwd, shell: "/bin/zsh") == "zsh")
+    }
+
     private func requireSendable<T: Sendable>(_: T) {}
 }
 
