@@ -2296,19 +2296,53 @@ export default function WorkspaceLayout(): React.JSX.Element {
     setTerminateConfirmTerminal({ terminalId, tabId })
   }, [])
 
+  const markProjectTerminalDismissedIfEmpty = useCallback(() => {
+    const projectId = useProjectStore.getState().activeProjectId
+    if (!projectId) return
+    const stillHasVisibleProjectTab = getAllLeafPanes(useWorkspaceStore.getState().root).some(
+      (leaf) =>
+        leaf.tabs.some((tab) => {
+          if (tab.type !== 'terminal') return false
+          const record = useTerminalStore
+            .getState()
+            .terminals.find((terminal) => terminal.id === tab.terminalId)
+          return record?.projectId === projectId && isOpenTerminalView(record)
+        })
+    )
+    if (!stillHasVisibleProjectTab) {
+      projectTerminalDismissedRef.current = true
+    }
+  }, [])
+
   const terminateTerminalByRecordId = useCallback(
     async (terminalId: string): Promise<boolean> => {
-      const didTerminate = await terminateTerminalResource(terminalId)
-      if (!didTerminate) {
-        toast.error(
-          runtimeT('terminal', 'lifecycle.terminateFailed', 'Failed to terminate terminal process.')
-        )
-        return false
+      if (closingTerminalIdsRef.current.includes(terminalId)) return false
+      setClosingTerminalIds((current) => [...current, terminalId])
+      try {
+        const record = useTerminalStore
+          .getState()
+          .terminals.find((candidate) => candidate.id === terminalId)
+        if (!record) {
+          // Orphan tab whose record is already gone: drop the tab cleanly.
+          useWorkspaceStore.getState().closeTerminalView(terminalId)
+          markProjectTerminalDismissedIfEmpty()
+          return true
+        }
+        const didTerminate = await terminateTerminalResource(terminalId)
+        if (!didTerminate) {
+          toast.error(
+            runtimeT('terminal', 'lifecycle.terminateFailed', 'Failed to terminate terminal process.')
+          )
+          return false
+        }
+        useWorkspaceStore.getState().closeTerminalView(terminalId)
+        markProjectTerminalDismissedIfEmpty()
+        return true
+      } finally {
+        setClosingTerminalIds((current) => current.filter((id) => id !== terminalId))
       }
-      useWorkspaceStore.getState().closeTerminalView(terminalId)
-      return true
     },
-    [terminateTerminalResource]
+    [markProjectTerminalDismissedIfEmpty, terminateTerminalResource]
   )
 
   const closeTerminalViewByRecordId = useCallback(
@@ -2328,26 +2362,13 @@ export default function WorkspaceLayout(): React.JSX.Element {
           return false
         }
         useWorkspaceStore.getState().closeTerminalView(terminalRecordId)
-        const projectId = useProjectStore.getState().activeProjectId
-        const stillHasVisibleProjectTab = getAllLeafPanes(useWorkspaceStore.getState().root).some(
-          (leaf) =>
-            leaf.tabs.some((tab) => {
-              if (tab.type !== 'terminal') return false
-              const record = useTerminalStore
-                .getState()
-                .terminals.find((terminal) => terminal.id === tab.terminalId)
-              return record?.projectId === projectId && isOpenTerminalView(record)
-            })
-        )
-        if (!stillHasVisibleProjectTab) {
-          projectTerminalDismissedRef.current = true
-        }
+        markProjectTerminalDismissedIfEmpty()
         return true
       } finally {
         setClosingTerminalIds((current) => current.filter((id) => id !== terminalRecordId))
       }
     },
-    [closeTerminalView]
+    [closeTerminalView, markProjectTerminalDismissedIfEmpty]
   )
 
   const handleCloseTerminal = useCallback(
@@ -2356,6 +2377,18 @@ export default function WorkspaceLayout(): React.JSX.Element {
       const terminal = useTerminalStore
         .getState()
         .terminals.find((candidate) => candidate.id === id)
+      // An orphan tab or an already-disconnected/crashed/exited terminal has no
+      // live process to guard or keep running in the background: always retire
+      // it in one click without stranding it behind a confirmation dialog.
+      if (
+        !terminal ||
+        terminal.healthStatus === 'disconnected' ||
+        terminal.healthStatus === 'crashed' ||
+        terminal.healthStatus === 'exited'
+      ) {
+        void terminateTerminalByRecordId(id)
+        return
+      }
       // Project shells are not conversation resources. Closing the tab must
       // stop the PTY; otherwise the process keeps consuming memory with no tab.
       //

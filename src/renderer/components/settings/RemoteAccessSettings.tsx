@@ -421,11 +421,14 @@ export function RemoteAccessSettings(): React.JSX.Element {
 
   if (tunnelError && !tunnel) {
     return (
-      <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
-        {t('remoteAccess.loadFailed')}
+      <div
+        role="alert"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-xs text-destructive"
+      >
+        <span>{t('remoteAccess.loadFailed')}</span>
         <button
           type="button"
-          className="underline"
+          className="rounded-md border border-border/80 px-2.5 py-1 text-xs font-medium text-foreground hover:bg-secondary"
           onClick={() => void useRemoteAccessModel.getState().refresh('tunnel')}
         >
           重试
@@ -435,11 +438,15 @@ export function RemoteAccessSettings(): React.JSX.Element {
   }
 
   if (!tunnel) {
-    return <p className="text-sm text-muted-foreground">{t('remoteAccess.loading')}</p>
+    return (
+      <div className="rounded-xl border border-border/70 bg-card/40 px-4 py-6 text-center text-xs text-muted-foreground">
+        {t('remoteAccess.loading')}
+      </div>
+    )
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4 rounded-xl border border-border/70 bg-card/40 p-4">
       {reviewNotice && (
         <p role="alert" className="text-xs text-amber-600">
           {t('remoteAccess.credentialDestinationChanged')}

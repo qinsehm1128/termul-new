@@ -6,6 +6,7 @@ import {
   type RemoteDevicePathObservation,
   type RemoteDeviceScope
 } from '@shared/remote-devices'
+import { History, QrCode, RefreshCw, Trash2 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
@@ -18,8 +19,10 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger
 } from '@/components/ui/alert-dialog'
+import { Button } from '@/components/ui/button'
 import { remoteAccessHref } from '@/lib/remote-access-navigation'
 import { remoteDevicesApi } from '@/lib/remote-devices-api'
+import { cn } from '@/lib/utils'
 import { useProjectStore } from '@/stores/project-store'
 
 const scopeLabels: Record<RemoteDeviceScope, string> = {
@@ -33,8 +36,6 @@ const scopeLabels: Record<RemoteDeviceScope, string> = {
   'screen.control': '控制屏幕',
   'plugins.use': '使用插件'
 }
-const buttonClass =
-  'rounded border border-border px-2 py-1 text-2xs hover:bg-secondary disabled:opacity-50'
 const auditLabels: Record<string, string> = {
   device_pair: '设备配对',
   device_revoke: '撤销配对',
@@ -51,7 +52,7 @@ const pathLabels: Record<RemoteDevicePathObservation['kind'], string> = {
   unknown: '未知'
 }
 const pathBadgeClass =
-  'rounded-full border border-border bg-secondary px-2 py-0.5 font-mono text-2xs text-muted-foreground'
+  'rounded-full border border-border/70 bg-secondary/50 px-2 py-0.5 font-mono text-2xs text-muted-foreground'
 
 function DevicePathBadges({
   observation
@@ -111,13 +112,29 @@ function DeviceRow({
   useEffect(() => setName(device.name), [device.name])
   const revoked = device.revokedAt != null
   const editable = !busy && !revoked && !device.legacy
+  const online = !revoked && device.connectionCount > 0
   return (
-    <li className="space-y-2 rounded-md border border-border p-2" aria-label={device.name}>
+    <li
+      className="space-y-2.5 rounded-xl border border-border/70 bg-card/40 px-4 py-3"
+      aria-label={device.name}
+    >
       <div className="flex items-center justify-between gap-2">
-        <span className="truncate text-xs font-medium" title={device.platform}>
+        <span className="truncate text-sm font-medium text-foreground" title={device.platform}>
           {device.name}
         </span>
-        <span className="shrink-0 text-2xs text-muted-foreground">
+        <span
+          className={cn(
+            'inline-flex shrink-0 items-center gap-1.5 text-2xs',
+            online ? 'text-emerald-400' : 'text-muted-foreground'
+          )}
+        >
+          <span
+            aria-hidden="true"
+            className={cn(
+              'size-1.5 rounded-full',
+              online ? 'bg-emerald-400' : 'bg-muted-foreground/40'
+            )}
+          />
           {revoked
             ? '已撤销'
             : device.connectionCount > 0
@@ -131,16 +148,18 @@ function DeviceRow({
           旧版主机凭据 · 不可单独撤销
         </div>
       )}
-      <details className="text-2xs">
-        <summary className="cursor-pointer text-muted-foreground">设备与权限</summary>
-        <div className="mt-2 space-y-2">
-          <div className="text-muted-foreground">
+      <details className="text-xs">
+        <summary className="w-fit cursor-pointer text-muted-foreground hover:text-foreground">
+          设备与权限
+        </summary>
+        <div className="mt-2.5 space-y-2.5 rounded-lg border border-border/60 bg-secondary/20 p-3">
+          <div className="text-2xs text-muted-foreground">
             {device.platform} · 最近活跃 {timeLabel(device.lastSeen)}
           </div>
-          <div className="text-muted-foreground">配对于 {timeLabel(device.createdAt)}</div>
+          <div className="text-2xs text-muted-foreground">配对于 {timeLabel(device.createdAt)}</div>
           {!device.legacy && (
             <form
-              className="flex gap-1"
+              className="flex gap-1.5"
               onSubmit={(event) => {
                 event.preventDefault()
                 if (editable && name.trim())
@@ -149,28 +168,29 @@ function DeviceRow({
             >
               <input
                 aria-label={`${device.name} 名称`}
-                className="min-w-0 flex-1 rounded border border-border bg-background px-2 py-1"
+                className="h-7 min-w-0 flex-1 rounded-md border border-input/80 bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring/70 focus-visible:ring-1 focus-visible:ring-ring/35"
                 value={name}
                 disabled={!editable}
                 maxLength={128}
                 onChange={(event) => setName(event.target.value)}
               />
-              <button
+              <Button
                 type="submit"
-                className={buttonClass}
+                variant="outline"
+                size="sm"
                 disabled={!editable || !name.trim() || name.trim() === device.name}
               >
                 保存
-              </button>
+              </Button>
             </form>
           )}
           <fieldset
             disabled={!editable}
-            className="grid grid-cols-2 gap-2"
+            className="grid grid-cols-2 gap-2 text-2xs"
             aria-label={`${device.name} 权限`}
           >
             {REMOTE_DEVICE_SCOPES.map((scope) => (
-              <label key={scope} className="flex items-center gap-1.5">
+              <label key={scope} className="flex items-center gap-1.5 text-foreground">
                 <input
                   type="checkbox"
                   checked={device.scopes.includes(scope)}
@@ -186,38 +206,42 @@ function DeviceRow({
             ))}
           </fieldset>
           {!device.legacy && (
-            <button
+            <Button
               type="button"
-              className={buttonClass}
+              variant="outline"
+              size="xs"
               disabled={!editable}
               title="授予全部设备权限，不含主机管理"
               onClick={() => void run(() => remoteDevicesApi.grantAll(device.id))}
             >
               全部授权
-            </button>
+            </Button>
           )}
         </div>
       </details>
       <div className="flex flex-wrap gap-2">
-        <button
+        <Button
           type="button"
-          className={buttonClass}
+          variant="outline"
+          size="xs"
           disabled={busy || revoked || device.connectionCount === 0}
           title="仅关闭当前连接，设备可重新连接"
           onClick={() => void run(() => remoteDevicesApi.disconnect(device.id))}
         >
           断开连接
-        </button>
+        </Button>
         {!device.legacy && (
-          <button
+          <Button
             type="button"
-            className={`${buttonClass} text-destructive`}
+            variant="outline"
+            size="xs"
+            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
             disabled={busy || revoked}
             title="撤销凭据，设备必须重新配对"
             onClick={() => void run(() => remoteDevicesApi.revoke(device.id))}
           >
             撤销配对
-          </button>
+          </Button>
         )}
       </div>
     </li>
@@ -247,6 +271,7 @@ export function DeviceManagementPanel({
   const projectId = useProjectStore((state) => state.activeProjectId)
   const [allProjects, setAllProjects] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [manualRefreshing, setManualRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [showAudit, setShowAudit] = useState(false)
   const pendingMutation = useRef(false)
@@ -269,20 +294,28 @@ export function DeviceManagementPanel({
       await operation()
       await invalidateDevices()
     })
+  const handleManualRefresh = async () => {
+    setManualRefreshing(true)
+    try {
+      await refresh('manual')
+    } finally {
+      setManualRefreshing(false)
+    }
+  }
   const devices = list?.devices ?? []
   const visible = devices.filter(
     (device) => allProjects || projectId == null || device.projectId === projectId
   )
   return (
     <section className="space-y-3" aria-label="设备管理">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Link
-          to={remoteAccessHref('connection')}
-          className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
-        >
-          前往连接设置配对设备
-        </Link>
-        <label className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-card/40 px-4 py-2.5">
+        <Button variant="outline" size="sm" asChild>
+          <Link to={remoteAccessHref('connection')} replace state={{ remoteTabSwitch: true }}>
+            <QrCode aria-hidden="true" />
+            前往连接设置配对设备
+          </Link>
+        </Button>
+        <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <input
             type="checkbox"
             aria-label="全部设备"
@@ -293,25 +326,30 @@ export function DeviceManagementPanel({
         </label>
       </div>
       {error && (
-        <div role="alert" className="text-2xs text-destructive">
+        <div role="alert" className="text-xs text-destructive">
           {error}
         </div>
       )}
       {devicesError && (
-        <div role="alert" className="text-2xs text-destructive">
+        <div role="alert" className="text-xs text-destructive">
           设备列表加载失败，请刷新重试
         </div>
       )}
       {list === null ? (
         !devicesError && (
-          <div role="status" className="text-2xs text-muted-foreground">
+          <div
+            role="status"
+            className="rounded-xl border border-border/70 bg-card/40 px-4 py-6 text-center text-xs text-muted-foreground"
+          >
             加载中…
           </div>
         )
       ) : visible.length === 0 ? (
-        <div className="text-2xs text-muted-foreground">暂无设备</div>
+        <div className="rounded-xl border border-border/70 bg-card/40 px-4 py-6 text-center text-xs text-muted-foreground">
+          暂无设备
+        </div>
       ) : (
-        <ul className="space-y-2">
+        <ul className="space-y-2.5">
           {visible.map((device) => (
             <DeviceRow
               key={device.id}
@@ -324,33 +362,40 @@ export function DeviceManagementPanel({
       )}
       <AlertDialog>
         <div className="flex flex-wrap items-center gap-2">
-          <button
+          <Button
             type="button"
-            className={buttonClass}
-            disabled={busy || refreshing}
-            onClick={() => void refresh('manual')}
+            variant="outline"
+            size="sm"
+            disabled={busy || manualRefreshing}
+            onClick={() => void handleManualRefresh()}
           >
+            <RefreshCw aria-hidden="true" className={cn(manualRefreshing && 'animate-spin')} />
             刷新设备
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
-            className={buttonClass}
+            variant="outline"
+            size="sm"
             aria-expanded={showAudit}
             onClick={() => {
               setShowAudit(!showAudit)
               if (!showAudit) void refresh('devices')
             }}
           >
+            <History aria-hidden="true" />
             {showAudit ? '收起记录' : '操作记录'}
-          </button>
+          </Button>
           <AlertDialogTrigger asChild>
-            <button
+            <Button
               type="button"
-              className={`${buttonClass} ml-auto text-destructive`}
+              variant="outline"
+              size="sm"
+              className="ml-auto text-destructive hover:bg-destructive/10 hover:text-destructive"
               disabled={busy}
             >
+              <Trash2 aria-hidden="true" />
               撤销所有设备配对
-            </button>
+            </Button>
           </AlertDialogTrigger>
         </div>
         <AlertDialogContent>
@@ -373,7 +418,7 @@ export function DeviceManagementPanel({
         (audit?.length ? (
           <ul
             aria-label="操作记录"
-            className="max-h-48 space-y-1 overflow-y-auto text-xs text-muted-foreground"
+            className="max-h-48 space-y-1 overflow-y-auto rounded-xl border border-border/70 bg-card/40 px-4 py-3 text-xs text-muted-foreground"
           >
             {audit
               .slice()

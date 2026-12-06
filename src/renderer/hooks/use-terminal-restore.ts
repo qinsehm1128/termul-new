@@ -31,6 +31,7 @@ import type {
   PersistedTerminal,
   PersistedTerminalLayout
 } from '../../shared/types/persistence.types'
+import { getAgentHookRuntimeState } from '../stores/agent-hook-state-store'
 import { useAppSettingsStore } from '../stores/app-settings-store'
 import { useProjectStore } from '../stores/project-store'
 import { useTerminalStore } from '../stores/terminal-store'
@@ -989,6 +990,7 @@ async function restoreFromLayout(
     const resumeAgentSessions = useAppSettingsStore.getState().settings.resumeAgentSessionsOnRestore
     const resumedSessionKeys = new Set<string>()
     const pendingResumeWrites: PendingResumeWrite[] = []
+    let hasHostResumedTerminal = false
 
     // Map old IDs to new IDs for active terminal selection and pane remapping
     const idMap = new Map<string, string>()
@@ -1109,7 +1111,22 @@ async function restoreFromLayout(
 
         // The process is gone. If it was running an agent session, reopen that
         // session where it ran instead of only replaying its old screen.
-        const trustedRef = persistedTerminal.agentSession?.descriptor_ref
+        const runtimeHook = persistedTerminal.ptyId
+          ? getAgentHookRuntimeState(persistedTerminal.ptyId)
+          : undefined
+        const runtimeTrustedRef =
+          runtimeHook &&
+          runtimeHook.state !== 'ended' &&
+          (runtimeHook.restore_state === 'confirmed' ||
+            runtimeHook.restore_state === 'interrupted') &&
+          runtimeHook.identity.source === 'hook' &&
+          runtimeHook.identity.descriptor_id
+            ? {
+                descriptor_id: runtimeHook.identity.descriptor_id,
+                generation: runtimeHook.generation
+              }
+            : undefined
+        const trustedRef = persistedTerminal.agentSession?.descriptor_ref ?? runtimeTrustedRef
         if (resumeAgentSessions && trustedRef) {
           // Display argv in the layout is never executable authority.
           const facade = agentHooksApi
@@ -1133,6 +1150,7 @@ async function restoreFromLayout(
               await cleanupSpawnedPtys(newTerminals, restoreId, 'cancelled-trusted-resume')
               return { status: 'cancelled', path: 'persisted-replay' }
             }
+            hasHostResumedTerminal = true
             idMap.set(persistedTerminal.id, newId)
             newTerminals.push({
               id: newId,
@@ -1141,6 +1159,7 @@ async function restoreFromLayout(
               shell: normalizedShell,
               cwd: persistedTerminal.cwd,
               output: [],
+              healthStatus: 'running',
               viewState: 'visible',
               ptyId: restored.pty_id,
               adopted: true,
@@ -1394,7 +1413,11 @@ async function restoreFromLayout(
     // its quit flush (crash, forced kill), the next restore finds the old dead
     // ptyId, spawns yet another shell and leaves this one running with no tab.
     // Record the result now — also when duplicate records were dropped.
-    if (newTerminals.some((terminal) => !terminal.adopted) || layout !== persistedLayout) {
+    if (
+      hasHostResumedTerminal ||
+      newTerminals.some((terminal) => !terminal.adopted) ||
+      layout !== persistedLayout
+    ) {
       void saveTerminalLayout(projectId)
     }
 

@@ -59,7 +59,8 @@
     "reconnect": "Reconnect Session",
     "exitedTitle": "Process Ended",
     "exitedDescription": "The shell exited normally. The output above stays scrollable and selectable; restart to run a new session.",
-    "restart": "Restart Session"
+    "restart": "Restart Session",
+    "close": "Close terminal"
   },
   "links": {
     "openFileFailed": "Failed to open file from terminal output.",
@@ -79,7 +80,8 @@
     "disconnectedTitle": "Terminal is disconnected",
     "disconnectedDescription": "The saved terminal is unavailable or could not be authorized. Its tab is preserved; retry reconnecting without starting a replacement process.",
     "retry": "Retry connection",
-    "retrying": "Retrying…"
+    "retrying": "Retrying…",
+    "closeTerminal": "Close terminal"
   },
   "cleanup": {
     "title": "Terminal cleanup needs attention",

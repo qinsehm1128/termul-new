@@ -17,7 +17,8 @@ const mocks = vi.hoisted(() => ({
   refresh: vi.fn(),
   revoke: vi.fn(),
   pair: vi.fn(),
-  setServiceEnabled: vi.fn()
+  setServiceEnabled: vi.fn(),
+  setPublishMode: vi.fn()
 }))
 vi.mock('@/lib/tauri-runtime', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/tauri-runtime')>()),
@@ -67,7 +68,8 @@ beforeEach(() => {
     refresh: mocks.refresh,
     revokeAll: mocks.revoke,
     issuePairing: mocks.pair,
-    setServiceEnabled: mocks.setServiceEnabled
+    setServiceEnabled: mocks.setServiceEnabled,
+    setPublishMode: mocks.setPublishMode
   })
 })
 afterEach(() => {
@@ -261,5 +263,55 @@ describe('RemoteAccessCenter', () => {
     expect(JSON.stringify(data)).not.toContain('sentinel')
     expect(JSON.stringify(data)).not.toContain('https://')
     expect(remoteAccessDiagnostics('0.16.0/secret-sentinel').appVersion).toBeNull()
+  })
+
+  it('switches tabs in-place without calling scrollIntoView', () => {
+    const original = window.HTMLElement.prototype.scrollIntoView
+    const scrollIntoView = vi.fn()
+    window.HTMLElement.prototype.scrollIntoView = scrollIntoView
+    try {
+      show('screen')
+      const navigation = screen.getByRole('navigation', { name: '远程访问设置' })
+      fireEvent.click(within(navigation).getByRole('link', { name: '连接' }))
+      expect(screen.getByRole('switch', { name: '远程服务' })).toBeInTheDocument()
+      fireEvent.click(within(navigation).getByRole('link', { name: '安全' }))
+      expect(screen.getByRole('button', { name: '重置配对' })).toBeInTheDocument()
+      expect(scrollIntoView).not.toHaveBeenCalled()
+    } finally {
+      window.HTMLElement.prototype.scrollIntoView = original
+    }
+  })
+
+  it('offers hybrid mode selection and displays live LAN / Tailscale / tunnel channel pills', async () => {
+    mocks.confirm.mockResolvedValue(true)
+    useRemoteAccessModel.setState({
+      status: {
+        ...service,
+        running: true,
+        lanUrl: 'http://192.168.1.20:1234',
+        tailnetUrl: 'http://100.64.0.9:1234',
+        tunnelUrl: null
+      },
+      publishMode: 'lan'
+    })
+    show('connection')
+
+    const hybridButton = screen.getByRole('button', { name: /混合模式/ })
+    expect(hybridButton).toHaveTextContent('推荐')
+    expect(hybridButton).toHaveAttribute('aria-pressed', 'false')
+
+    const channels = screen.getByLabelText('通道状态')
+    expect(channels.querySelector('[data-channel="lan"]')).toHaveAttribute('data-active', 'true')
+    expect(channels.querySelector('[data-channel="tailnet"]')).toHaveAttribute(
+      'data-active',
+      'true'
+    )
+    expect(channels.querySelector('[data-channel="tunnel"]')).toHaveAttribute(
+      'data-active',
+      'false'
+    )
+
+    fireEvent.click(hybridButton)
+    await waitFor(() => expect(mocks.setPublishMode).toHaveBeenCalledWith('hybrid'))
   })
 })

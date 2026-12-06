@@ -797,7 +797,7 @@ export type TunnelProviderKind =
   | 'sshReverse'
   | 'seRelay'
 
-export type RemotePublishMode = 'lan' | 'tunnel' | 'tailnet'
+export type RemotePublishMode = 'hybrid' | 'lan' | 'tailnet' | 'tunnel'
 
 /** Tailnet control plane: official Tailscale or a self-hosted Headscale. */
 export type RemoteTailnetFlavor = 'official' | 'selfHosted' | 'unknown'

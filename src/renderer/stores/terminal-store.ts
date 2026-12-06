@@ -669,11 +669,33 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   terminateTerminalResource: async (id: string): Promise<boolean> => {
     const terminal = get().terminals.find((candidate) => candidate.id === id)
     if (!terminal) return false
+    const isAlreadyGoneCode = (code: string | undefined): boolean =>
+      code === 'TERMINAL_GONE' ||
+      code === 'TERMINAL_NOT_FOUND' ||
+      code === 'NOT_FOUND' ||
+      code === 'PTY_NOT_FOUND'
+    const isDeadHealth =
+      terminal.healthStatus === 'disconnected' ||
+      terminal.healthStatus === 'crashed' ||
+      terminal.healthStatus === 'exited'
     if (terminal.ptyId) {
-      const result = await terminalApi.terminate(terminal.ptyId)
+      let result: IpcResult<void>
+      try {
+        result = await terminalApi.terminate(terminal.ptyId)
+      } catch {
+        result = { success: false, error: 'Terminal terminate failed', code: 'NETWORK_ERROR' }
+      }
       if (!result.success) {
-        get().recordTerminalCleanupFailure(result)
-        return false
+        if (isAlreadyGoneCode(result.code) || isDeadHealth) {
+          void logFrontendError({
+            level: 'warn',
+            source: 'terminal-store.terminate',
+            message: `retiring dead terminal after terminate failure code=${result.code ?? 'UNKNOWN'} health=${terminal.healthStatus ?? 'unknown'} terminalRecordId=${id}`
+          })
+        } else {
+          get().recordTerminalCleanupFailure(result)
+          return false
+        }
       }
       set((state) => {
         if (!(terminal.ptyId! in state.cleanupRecoveries)) return state
@@ -1585,34 +1607,60 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 
   restartTerminalResource: async (id: string): Promise<boolean> => {
     const terminal = get().terminals.find((candidate) => candidate.id === id)
-    if (!terminal?.ptyId) return false
+    if (!terminal) return false
+    const isAlreadyGoneCode = (code: string | undefined): boolean =>
+      code === 'TERMINAL_GONE' ||
+      code === 'TERMINAL_NOT_FOUND' ||
+      code === 'NOT_FOUND' ||
+      code === 'PTY_NOT_FOUND'
+    const isDeadHealth =
+      terminal.healthStatus === 'disconnected' ||
+      terminal.healthStatus === 'crashed' ||
+      terminal.healthStatus === 'exited'
+    if (!terminal.ptyId && !isDeadHealth) return false
 
-    const terminated = await terminalApi.terminate(terminal.ptyId)
-    if (!terminated.success) {
-      get().recordTerminalCleanupFailure(terminated)
-      return false
-    }
-
-    const previousPtyId = terminal.ptyId
-    forgetTranscriptRing(previousPtyId)
-    set((state) => {
-      const nextIndex = new Map(state.ptyIdIndex)
-      nextIndex.delete(previousPtyId)
-      return {
-        terminals: state.terminals.map((candidate) =>
-          candidate.id === id
-            ? {
-                ...candidate,
-                ptyId: undefined,
-                claim: undefined,
-                resumeCursor: undefined,
-                healthStatus: 'crashed'
-              }
-            : candidate
-        ),
-        ptyIdIndex: nextIndex
+    if (terminal.ptyId) {
+      const terminated = await terminalApi.terminate(terminal.ptyId)
+      if (!terminated.success) {
+        if (isAlreadyGoneCode(terminated.code) || isDeadHealth) {
+          void logFrontendError({
+            level: 'warn',
+            source: 'terminal-store.restart',
+            message: `continuing restart after dead terminal terminate failure code=${terminated.code ?? 'UNKNOWN'} health=${terminal.healthStatus ?? 'unknown'} terminalRecordId=${id}`
+          })
+          set((state) => {
+            if (!(terminal.ptyId! in state.cleanupRecoveries)) return state
+            const cleanupRecoveries = { ...state.cleanupRecoveries }
+            delete cleanupRecoveries[terminal.ptyId!]
+            return { cleanupRecoveries }
+          })
+        } else {
+          get().recordTerminalCleanupFailure(terminated)
+          return false
+        }
       }
-    })
+
+      const previousPtyId = terminal.ptyId
+      forgetTranscriptRing(previousPtyId)
+      set((state) => {
+        const nextIndex = new Map(state.ptyIdIndex)
+        nextIndex.delete(previousPtyId)
+        return {
+          terminals: state.terminals.map((candidate) =>
+            candidate.id === id
+              ? {
+                  ...candidate,
+                  ptyId: undefined,
+                  claim: undefined,
+                  resumeCursor: undefined,
+                  healthStatus: 'crashed'
+                }
+              : candidate
+          ),
+          ptyIdIndex: nextIndex
+        }
+      })
+    }
 
     const spawned = await terminalApi.spawn({
       ...(terminal.conversationId ? { conversationId: terminal.conversationId } : {}),

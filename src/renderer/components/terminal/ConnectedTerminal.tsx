@@ -12,7 +12,8 @@ import {
   PanelRight,
   PanelTop,
   RefreshCcw,
-  SplitSquareHorizontal
+  SplitSquareHorizontal,
+  X
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -571,6 +572,8 @@ export interface ConnectedTerminalProps {
    * Absent (e.g. the mobile surface) the split items are omitted.
    */
   onSplit?: (position: 'left' | 'right' | 'top' | 'bottom') => void
+  /** Close/retire this terminal tab cleanly (e.g. from the crashed/exited banner). */
+  onClose?: () => void
 }
 
 function getInstrumentationProjectId(spawnOptions?: TerminalSpawnOptions): string | undefined {
@@ -741,7 +744,8 @@ function ConnectedTerminalComponent({
   initialModes,
   searchRef,
   isVisible = true,
-  onSplit
+  onSplit,
+  onClose
 }: ConnectedTerminalProps): React.JSX.Element {
   const { t } = useTranslation('terminal')
   const tRef = useRef(t)
@@ -3239,7 +3243,7 @@ function ConnectedTerminalComponent({
                   <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
                     {isCrashed ? t('crash.description') : t('crash.exitedDescription')}
                   </p>
-                  <div className="mt-3 flex items-center gap-3">
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={(e) => {
@@ -3250,6 +3254,20 @@ function ConnectedTerminalComponent({
                     >
                       <RefreshCcw size={14} />{' '}
                       {isCrashed ? t('crash.reconnect') : t('crash.restart')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        if (onClose) {
+                          onClose()
+                        } else if (targetId) {
+                          retireTerminalRecord(targetId)
+                        }
+                      }}
+                      className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-border/70 bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-secondary focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      <X size={14} aria-hidden="true" /> {t('crash.close')}
                     </button>
                     <div className="font-mono text-3xs text-muted-foreground/60">
                       REF::{targetId?.slice(0, 8)}

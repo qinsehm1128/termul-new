@@ -456,6 +456,13 @@ export default function AppPreferences(): React.JSX.Element {
   const query = new URLSearchParams(location.search)
   const initialSectionId = query.get('section') ?? undefined
   const remoteSection = normalizeRemoteAccessSection(query.get('remoteSection'))
+  const isRemoteTabSwitch =
+    typeof location.state === 'object' &&
+    location.state !== null &&
+    'remoteTabSwitch' in location.state &&
+    Boolean((location.state as { remoteTabSwitch?: unknown }).remoteTabSwitch)
+  const scrollSectionId = isRemoteTabSwitch ? undefined : initialSectionId
+  const sectionRequestKey = isRemoteTabSwitch ? undefined : location.key
   const { t: tSettings } = useTranslation('settings')
   const { t: tShell } = useTranslation('shell')
   const { t: tCommon } = useTranslation('common')
@@ -968,8 +975,8 @@ export default function AppPreferences(): React.JSX.Element {
         <SettingsLayout
           categories={categories}
           searchIndex={searchIndex}
-          initialSectionId={initialSectionId}
-          sectionRequestKey={location.key}
+          initialSectionId={scrollSectionId}
+          sectionRequestKey={sectionRequestKey}
         >
           {/* Terminal Appearance Section */}
           <SettingsSection id="appearance">
@@ -2066,7 +2073,11 @@ export default function AppPreferences(): React.JSX.Element {
               <div className="w-full lg:w-2/3">
                 <RemoteAccessCenter
                   section={remoteSection}
-                  requestKey={initialSectionId === 'remote-access' ? location.key : undefined}
+                  requestKey={
+                    !isRemoteTabSwitch && initialSectionId === 'remote-access'
+                      ? location.key
+                      : undefined
+                  }
                 />
               </div>
             </div>

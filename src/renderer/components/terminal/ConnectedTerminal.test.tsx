@@ -967,6 +967,21 @@ describe('ConnectedTerminal', () => {
     expect(banner.className).not.toContain('inset-0')
   })
 
+  it.each([
+    ['crashed'],
+    ['exited']
+  ])('renders a Close terminal button on the %s banner that invokes onClose', async (status) => {
+    const onClose = vi.fn()
+    mockTerminalStoreState.terminals = [
+      { id: 'terminal-ended', ptyId: 'terminal-ended', healthStatus: status }
+    ]
+    render(<ConnectedTerminal terminalId="terminal-ended" onClose={onClose} />)
+
+    const closeButton = await screen.findByRole('button', { name: /close terminal|关闭终端/i })
+    fireEvent.click(closeButton)
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
   it('should not respawn the terminal or re-register listeners when the terminal PTY changes via restart', async () => {
     const { rerender } = render(<ConnectedTerminal />)
 

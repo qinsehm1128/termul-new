@@ -59,7 +59,8 @@
     "reconnect": "重新连接会话",
     "exitedTitle": "进程已结束",
     "exitedDescription": "Shell 已正常退出。上方输出仍可滚动和选取；如需新会话请重新启动。",
-    "restart": "重新启动会话"
+    "restart": "重新启动会话",
+    "close": "关闭终端"
   },
   "links": {
     "openFileFailed": "无法打开终端输出中的文件。",
@@ -79,7 +80,8 @@
     "disconnectedTitle": "终端连接已断开",
     "disconnectedDescription": "保存的终端不可用或无法通过授权。此标签页会保留；你可以重试连接，而不会启动替代进程。",
     "retry": "重试连接",
-    "retrying": "正在重试…"
+    "retrying": "正在重试…",
+    "closeTerminal": "关闭终端"
   },
   "cleanup": {
     "title": "终端清理需要处理",

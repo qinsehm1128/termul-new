@@ -14,9 +14,11 @@ import { useConversationStore } from '@/features/agent-session/stores/conversati
 import { useAddCommand } from '@/hooks/use-command-history'
 import { useMobileWebShell } from '@/hooks/use-mobile-web-shell'
 import { usePaneDnd } from '@/hooks/use-pane-dnd'
+import { agentHooksApi } from '@/lib/agent-hooks-api'
 import { resolveConversationSessionId } from '@/lib/conversation-binding'
 import { logFrontendError } from '@/lib/log-api'
 import { cn } from '@/lib/utils'
+import { useProjectStore } from '@/stores/project-store'
 import { useTerminalActions, useTerminalStore } from '@/stores/terminal-store'
 import type { AgentChatTab, WorkspaceTab } from '@/stores/workspace-store'
 import { getAllLeafPanes, retireTerminalRecord, useWorkspaceStore } from '@/stores/workspace-store'
@@ -186,6 +188,21 @@ export function PaneContent({
    * re-render also skips the ref update and would leave a stale closure (e.g.
    * command history filed under a terminal's previous name).
    */
+  const closeDeadTerminal = useCallback(
+    (terminalId: string, tabId: string) => {
+      if (onCloseTerminal) {
+        onCloseTerminal(terminalId, tabId)
+        return
+      }
+      retireTerminalRecord(terminalId)
+      const workspace = useWorkspaceStore.getState?.()
+      if (workspace?.closeTab) {
+        workspace.closeTab(pane.id, tabId)
+      }
+    },
+    [onCloseTerminal, pane.id]
+  )
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: terminalPropsKey is the value-identity of terminalsInPane; depending on the array itself would rebuild on activity churn
   const stableTerminalProps = useMemo(() => {
     const byTerminalId = new Map<
@@ -194,10 +211,12 @@ export function PaneContent({
         spawnOptions: TerminalSpawnOptions
         onBoundToStoreTerminal: (ptyId: string) => void
         onCommand: (command: string) => void
+        onClose: () => void
       }
     >()
 
     for (const terminal of terminalsInPane) {
+      const tabId = `term-${terminal.id}`
       byTerminalId.set(terminal.id, {
         spawnOptions: {
           conversationId: terminal.conversationId,
@@ -215,12 +234,15 @@ export function PaneContent({
           // has nowhere to be filed.
           if (!terminal.projectId) return
           void addCommandToHistory(command, terminal.name, terminal.id, terminal.projectId)
+        },
+        onClose: () => {
+          closeDeadTerminal(terminal.id, tabId)
         }
       })
     }
 
     return byTerminalId
-  }, [terminalPropsKey, setTerminalPtyId, addCommandToHistory])
+  }, [terminalPropsKey, setTerminalPtyId, addCommandToHistory, closeDeadTerminal])
 
   // Agent loading: show pulsing icon for a minimum duration after the terminal
   // is first seen. The xterm renderer attaches almost instantly (same frame),
@@ -293,20 +315,127 @@ export function PaneContent({
   const retryDisconnectedTerminal = useCallback(async (terminalId: string): Promise<void> => {
     setRetryingTerminalIds((current) => new Set(current).add(terminalId))
     try {
-      const result = await useTerminalStore.getState().resumeTerminalResource(terminalId)
-      if (!result.success) {
+      const store = useTerminalStore.getState()
+      const terminal = store.terminals.find((candidate) => candidate.id === terminalId)
+      if (!terminal) return
+
+      let ptyGone = false
+      if (terminal.conversationId) {
+        const result = await store.resumeTerminalResource(terminalId)
+        if (result.success) return
         void logFrontendError({
           level: 'warn',
           source: 'pane-content.terminal-resume',
           message: `code=${result.code} terminalRecordId=${terminalId}`
         })
-        // Retrying a terminal the host reports as gone can never succeed. Retire
-        // it instead of leaving the user on a placeholder whose only action is
-        // the button they just pressed. Unlike the cold-load path there is no
-        // topology rebuild here, so the tab has to go with the record — the
-        // missing-terminal branch below would otherwise render the same
-        // "disconnected" copy minus the retry button.
-        if (result.code === 'TERMINAL_GONE') retireTerminalRecord(terminalId)
+        if (result.code === 'TERMINAL_GONE' || result.code === 'TERMINAL_NOT_FOUND') {
+          ptyGone = true
+        } else {
+          return
+        }
+      } else if (terminal.ptyId) {
+        const acquired = await store.acquireTerminalClaim(terminal.ptyId)
+        if (acquired.status === 'acquired') return
+        void logFrontendError({
+          level: 'warn',
+          source: 'pane-content.terminal-resume',
+          message: `code=CLAIM_${acquired.status.toUpperCase()} terminalRecordId=${terminalId}`
+        })
+        ptyGone = true
+      } else {
+        ptyGone = true
+      }
+
+      if (!ptyGone) return
+
+      // Try host-authorized hook resume when the terminal carries a trusted
+      // hook descriptor reference. Resume argv is resolved strictly on the host.
+      const descriptorRef = terminal.agentDescriptor
+        ? {
+            descriptorId: terminal.agentDescriptor.descriptorId,
+            generation: terminal.agentDescriptor.generation
+          }
+        : terminal.agentSession?.descriptor_ref
+          ? {
+              descriptorId: terminal.agentSession.descriptor_ref.descriptor_id,
+              generation: terminal.agentSession.descriptor_ref.generation
+            }
+          : null
+      const projectId = terminal.projectId || useProjectStore.getState?.()?.activeProjectId || ''
+      if (
+        descriptorRef &&
+        projectId &&
+        typeof agentHooksApi?.resumePlan === 'function' &&
+        typeof agentHooksApi?.resumeSpawn === 'function'
+      ) {
+        try {
+          const plan = await agentHooksApi.resumePlan({
+            descriptor_id: descriptorRef.descriptorId,
+            project_id: projectId,
+            expected_generation: descriptorRef.generation
+          })
+          const restored = await agentHooksApi.resumeSpawn({
+            plan_id: plan.plan_id,
+            descriptor_id: descriptorRef.descriptorId,
+            expected_generation: descriptorRef.generation
+          })
+          const oldPtyId = terminal.ptyId
+          useTerminalStore.setState((state) => {
+            const nextIndex = new Map(state.ptyIdIndex)
+            if (oldPtyId) nextIndex.delete(oldPtyId)
+            nextIndex.set(restored.pty_id, terminalId)
+            return {
+              terminals: state.terminals.map((candidate) =>
+                candidate.id === terminalId
+                  ? {
+                      ...candidate,
+                      ptyId: restored.pty_id,
+                      claim: undefined,
+                      resumeCursor: 0,
+                      healthStatus: 'running',
+                      agentDescriptor: {
+                        descriptorId: descriptorRef.descriptorId,
+                        generation: restored.generation
+                      },
+                      ...(candidate.agentSession
+                        ? {
+                            agentSession: {
+                              ...candidate.agentSession,
+                              descriptor_ref: {
+                                descriptor_id: descriptorRef.descriptorId,
+                                generation: restored.generation
+                              }
+                            }
+                          }
+                        : {})
+                    }
+                  : candidate
+              ),
+              ptyIdIndex: nextIndex
+            }
+          })
+          if (terminal.conversationId) {
+            await useTerminalStore.getState().resumeTerminalResource(terminalId)
+          }
+          return
+        } catch (error) {
+          void logFrontendError({
+            level: 'warn',
+            source: 'pane-content.terminal-resume',
+            message: `hook resume refused terminalRecordId=${terminalId} reason=${error instanceof Error ? error.message : String(error)}`
+          })
+        }
+      }
+
+      // Plain shell or ineligible hook session: cleanly respawn in place in the
+      // same project, cwd, and shell so the tab becomes usable again.
+      const restarted = await useTerminalStore.getState().restartTerminalResource(terminalId)
+      if (!restarted) {
+        void logFrontendError({
+          level: 'warn',
+          source: 'pane-content.terminal-resume',
+          message: `respawn failed for disconnected terminalRecordId=${terminalId}`
+        })
       }
     } finally {
       setRetryingTerminalIds((current) => {
@@ -455,6 +584,16 @@ export function PaneContent({
                             {t('resume.disconnectedDescription', { ns: 'terminal' })}
                           </p>
                         </div>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            className="inline-flex min-h-9 items-center justify-center gap-1.5 border border-border/60 bg-background px-3 py-1.5 text-sm font-medium text-foreground transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                            onClick={() => closeDeadTerminal(tab.terminalId, tab.id)}
+                          >
+                            <X className="h-4 w-4" aria-hidden="true" />
+                            {t('resume.closeTerminal', { ns: 'terminal' })}
+                          </button>
+                        </div>
                       </div>
                     </section>
                   )
@@ -488,20 +627,30 @@ export function PaneContent({
                             {t('resume.disconnectedDescription', { ns: 'terminal' })}
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          className="inline-flex min-h-9 items-center justify-center gap-2 bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
-                          disabled={isRetrying}
-                          onClick={() => void retryDisconnectedTerminal(terminal.id)}
-                        >
-                          <RefreshCcw
-                            className={cn('h-4 w-4', isRetrying && 'animate-spin')}
-                            aria-hidden="true"
-                          />
-                          {isRetrying
-                            ? t('resume.retrying', { ns: 'terminal' })
-                            : t('resume.retry', { ns: 'terminal' })}
-                        </button>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            className="inline-flex min-h-9 items-center justify-center gap-2 bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+                            disabled={isRetrying}
+                            onClick={() => void retryDisconnectedTerminal(terminal.id)}
+                          >
+                            <RefreshCcw
+                              className={cn('h-4 w-4', isRetrying && 'animate-spin')}
+                              aria-hidden="true"
+                            />
+                            {isRetrying
+                              ? t('resume.retrying', { ns: 'terminal' })
+                              : t('resume.retry', { ns: 'terminal' })}
+                          </button>
+                          <button
+                            type="button"
+                            className="inline-flex min-h-9 items-center justify-center gap-1.5 border border-border/60 bg-background px-3 py-1.5 text-sm font-medium text-foreground transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                            onClick={() => closeDeadTerminal(terminal.id, tab.id)}
+                          >
+                            <X className="h-4 w-4" aria-hidden="true" />
+                            {t('resume.closeTerminal', { ns: 'terminal' })}
+                          </button>
+                        </div>
                       </div>
                     </section>
                   )
@@ -575,6 +724,7 @@ export function PaneContent({
                             className="w-full h-full"
                             isVisible={terminalVisible}
                             onSplit={handleSplitTerminalForPane}
+                            onClose={stableProps?.onClose}
                           />
                         )}
                       </TerminalAgentSurface>
@@ -685,10 +835,7 @@ export function PaneContent({
               })}
 
             {(() => {
-              const hasRenderableContent = pane.tabs.some((tab) => {
-                if (tab.type !== 'terminal') return true
-                return terminalsInPane.some((terminal) => terminal.id === tab.terminalId)
-              })
+              const hasRenderableContent = pane.tabs.length > 0
               if (hasRenderableContent) return null
               if (isConversationWorkspace) {
                 return (

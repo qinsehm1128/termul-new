@@ -26,7 +26,7 @@ import { isTauriContext } from '@/lib/tauri-runtime'
 import { useProjectStore } from '@/stores/project-store'
 
 const bindModeFor = (mode: RemotePublishMode): RemoteBindMode =>
-  mode === 'lan' ? 'all' : mode === 'tailnet' ? 'tailnet' : 'localhost'
+  mode === 'lan' || mode === 'hybrid' ? 'all' : mode === 'tailnet' ? 'tailnet' : 'localhost'
 
 class ServiceOperationError extends Error {}
 
@@ -43,6 +43,36 @@ function publishError(code?: string): string {
   }
 }
 
+function parseHttpOrigin(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  try {
+    const url = new URL(raw)
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null
+  } catch {
+    return null
+  }
+}
+
+export interface RemoteChannelAvailability {
+  lan: boolean
+  tailnet: boolean
+  relay: boolean
+}
+
+/** Pure channel liveness snapshot derived from the host's reported status URLs. */
+export function remoteChannelAvailability(status: RemoteStatus | null): RemoteChannelAvailability {
+  if (!status?.running) {
+    return { lan: false, tailnet: false, relay: false }
+  }
+  return {
+    lan: parseHttpOrigin(status.lanUrl ?? status.lanAccessUrl) !== null,
+    tailnet:
+      parseHttpOrigin(status.tailnetUrl ?? status.tailnetAccessUrl ?? status.tailnetDnsUrl) !==
+      null,
+    relay: parseHttpOrigin(status.tunnelUrl ?? status.tunnelAccessUrl) !== null
+  }
+}
+
 /** An origin can be displayed; legacy bearer fragments, query and userinfo cannot. */
 export function pairingOrigin(status: RemoteStatus | null, mode: RemotePublishMode): string | null {
   if (!status?.running) return null
@@ -51,14 +81,17 @@ export function pairingOrigin(status: RemoteStatus | null, mode: RemotePublishMo
       ? (status.lanUrl ?? status.lanAccessUrl)
       : mode === 'tailnet'
         ? (status.tailnetUrl ?? status.tailnetAccessUrl ?? status.tailnetDnsUrl)
-        : (status.tunnelUrl ?? status.tunnelAccessUrl ?? status.accessUrl)
-  if (!raw) return null
-  try {
-    const url = new URL(raw)
-    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null
-  } catch {
-    return null
-  }
+        : mode === 'hybrid'
+          ? (status.tunnelUrl ??
+            status.tunnelAccessUrl ??
+            status.tailnetUrl ??
+            status.tailnetAccessUrl ??
+            status.tailnetDnsUrl ??
+            status.lanUrl ??
+            status.lanAccessUrl ??
+            status.accessUrl)
+          : (status.tunnelUrl ?? status.tunnelAccessUrl ?? status.accessUrl)
+  return parseHttpOrigin(raw)
 }
 
 function isOptInKey(key: keyof RemoteDesktopSettingsUpdate): boolean {
@@ -367,7 +400,13 @@ export function createRemoteAccessModel() {
     }
 
     const start = async (mode: RemotePublishMode) => {
-      const result = await remoteServerApi.start({ bindMode: bindModeFor(mode) })
+      // Hybrid shares the `0.0.0.0` (`all`) socket with LAN, so omit `bindMode`
+      // and let `remote_server_start` load the persisted `hybrid` intent instead
+      // of narrowing `bindMode: 'all'` back to `lan`.
+      const result =
+        mode === 'hybrid'
+          ? await remoteServerApi.start()
+          : await remoteServerApi.start({ bindMode: bindModeFor(mode) })
       if (!result.success) throw new ServiceOperationError(publishError(result.code))
       get().setStatus(result.data)
       await seedProjects()
@@ -417,7 +456,18 @@ export function createRemoteAccessModel() {
         return Promise.all(applicable.map(load)).then(() => {})
       },
       setServiceEnabled: (enabled) =>
-        serviceOperation(() => (enabled ? start(get().publishMode) : stop())),
+        serviceOperation(async () => {
+          if (!enabled) {
+            await stop()
+            return
+          }
+          const mode = get().publishMode
+          if (mode === 'hybrid') {
+            const intent = await remoteServerApi.setIntent({ publishMode: 'hybrid' })
+            if (!intent.success) throw new ServiceOperationError(publishError(intent.code))
+          }
+          await start(mode)
+        }),
       setPublishMode: (mode) =>
         serviceOperation(async () => {
           const result = await remoteServerApi.setIntent({ publishMode: mode })

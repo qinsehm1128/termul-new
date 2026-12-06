@@ -338,9 +338,14 @@ async function reconcileTerminalResources(
           if (isCurrent()) {
             try {
               replacement = await resumeOwnedAgent(descriptor, conversationId)
-            } catch {
+            } catch (error) {
               // The host rejects ended/stale/unconfirmed/non-owned identities.
               // No client retry loop and no fallback to layout-supplied argv.
+              void logFrontendError({
+                level: 'warn',
+                source: 'session-workspace-sync.agent-resume',
+                message: `agent resume refused conversationId=${conversationId} reason=${error instanceof Error ? error.message : String(error)}`
+              })
             }
           }
           if (replacement) {
@@ -372,7 +377,14 @@ async function reconcileTerminalResources(
                 }
               })
             }
-            await useTerminalStore.getState().resumeTerminalResource(recordId)
+            const rebound = await useTerminalStore.getState().resumeTerminalResource(recordId)
+            if (!rebound.success) {
+              void logFrontendError({
+                level: 'warn',
+                source: 'session-workspace-sync.agent-resume',
+                message: `rebound resume failed code=${rebound.code} conversationId=${conversationId} terminalId=${replacement.pty_id}`
+              })
+            }
           } else retireTerminalRecord(recordId)
         }
       }

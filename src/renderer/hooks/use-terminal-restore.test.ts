@@ -1481,4 +1481,23 @@ describe('restore reopens remembered agent sessions', () => {
     await settle()
     expect(mockTerminalWrite).not.toHaveBeenCalled()
   })
+
+  it('persists layout after host-authorized resume so the new ptyId and generation survive restart', async () => {
+    trustedResumeMocks.resumePlan.mockResolvedValue({ plan_id: 'plan-persist' })
+    trustedResumeMocks.resumeSpawn.mockResolvedValue({
+      pty_id: 'trusted-pty-2',
+      generation: 3,
+      attempt_id: 'attempt-2',
+      pending_confirmation: true
+    })
+    mockSaveTerminalLayout.mockClear()
+    restoreWith([
+      shellTerminal('t-persist', {
+        ...claudeSession,
+        descriptor_ref: { descriptor_id: 'descriptor-persist', generation: 2 }
+      })
+    ])
+    await waitFor(() => expect(trustedResumeMocks.resumeSpawn).toHaveBeenCalled())
+    await waitFor(() => expect(mockSaveTerminalLayout).toHaveBeenCalledWith('project-a'))
+  })
 })

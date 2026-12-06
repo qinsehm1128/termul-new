@@ -811,6 +811,30 @@ describe('AppPreferences update component diff and forced install', () => {
     }
   })
 
+  it('does not scroll the page when switching tabs inside RemoteAccessCenter', async () => {
+    const original = window.HTMLElement.prototype.scrollIntoView
+    const scrollIntoView = vi.fn()
+    window.HTMLElement.prototype.scrollIntoView = scrollIntoView
+    try {
+      render(
+        <MemoryRouter initialEntries={['/preferences?section=remote-access&remoteSection=screen']}>
+          <AppPreferences />
+        </MemoryRouter>
+      )
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalled())
+      scrollIntoView.mockClear()
+
+      const remoteNav = screen.getByRole('navigation', { name: '远程访问设置' })
+      fireEvent.click(within(remoteNav).getByRole('link', { name: '连接' }))
+      fireEvent.click(within(remoteNav).getByRole('link', { name: '安全' }))
+
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)))
+      expect(scrollIntoView).not.toHaveBeenCalled()
+    } finally {
+      window.HTMLElement.prototype.scrollIntoView = original
+    }
+  })
+
   it('enables both install choices once the update is downloaded', () => {
     renderPage()
 

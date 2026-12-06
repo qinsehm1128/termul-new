@@ -1163,4 +1163,21 @@ describe('plugin menu target wiring', () => {
       .find((item) => item.dataset.location === 'agentSession.context')
     expect(JSON.parse(session?.textContent ?? '{}')).toEqual({ sessionId: 'clicked-session' })
   })
+
+  it('renders a closeable fallback tab when a terminal record is missing', async () => {
+    const onCloseTerminal = vi.fn()
+    render(
+      <WorkspaceTabBar
+        paneId="pane-a"
+        tabs={[{ id: 'term-orphan', type: 'terminal', terminalId: 'orphan-id' }]}
+        activeTabId="term-orphan"
+        onCloseTerminal={onCloseTerminal}
+      />
+    )
+    await flushShellEffect()
+
+    const closeBtn = screen.getByRole('button', { name: /close terminal/i })
+    fireEvent.click(closeBtn)
+    expect(onCloseTerminal).toHaveBeenCalledWith('orphan-id', 'term-orphan')
+  })
 })

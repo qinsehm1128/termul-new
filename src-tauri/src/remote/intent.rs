@@ -17,6 +17,8 @@ pub enum PublishMode {
     Lan,
     /// Tailscale or self-hosted Headscale tailnet address.
     Tailnet,
+    /// Simultaneous LAN + Tailnet + Public Relay/Tunnel adaptive mode.
+    Hybrid,
 }
 
 impl PublishMode {
@@ -26,6 +28,7 @@ impl PublishMode {
             Self::Tunnel => "tunnel",
             Self::Lan => "lan",
             Self::Tailnet => "tailnet",
+            Self::Hybrid => "hybrid",
         }
     }
 
@@ -35,6 +38,7 @@ impl PublishMode {
             "tunnel" => Some(Self::Tunnel),
             "lan" => Some(Self::Lan),
             "tailnet" => Some(Self::Tailnet),
+            "hybrid" => Some(Self::Hybrid),
             _ => None,
         }
     }
@@ -156,5 +160,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = RemoteAccessIntentStore::for_path(dir.path().join("missing.json"));
         assert_eq!(store.load().unwrap(), RemoteAccessIntent::default());
+    }
+
+    #[test]
+    fn hybrid_publish_mode_parses_and_persists_cleanly() {
+        assert_eq!(PublishMode::Hybrid.as_str(), "hybrid");
+        assert_eq!(PublishMode::parse("hybrid"), Some(PublishMode::Hybrid));
+        assert_eq!(PublishMode::parse("  HYBRID "), Some(PublishMode::Hybrid));
+        assert_eq!(PublishMode::parse("unknown"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-access.json");
+        let store = RemoteAccessIntentStore::for_path(path.clone());
+        let intent = RemoteAccessIntent {
+            wanted: true,
+            publish_mode: PublishMode::Hybrid,
+            lan_port: Some(54321),
+        };
+        store.save(&intent).unwrap();
+        assert_eq!(store.load().unwrap(), intent);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("\"publishMode\": \"hybrid\""), "{written}");
+        assert!(written.contains("\"lanPort\": 54321"), "{written}");
     }
 }

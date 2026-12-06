@@ -1,7 +1,7 @@
 //! First-party desktop facade. Hook mutations remain manage-only; no plugin grant flow.
 use super::{contract::*, install};
 use std::path::PathBuf;
-use tauri::State;
+use tauri::{Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 pub(crate) fn home() -> Result<PathBuf, HookErrorDto> {
@@ -91,6 +91,7 @@ pub fn agent_hooks_state_cmd(
 }
 #[tauri::command]
 pub async fn agent_hooks_resume_plan_cmd(
+    app: tauri::AppHandle,
     request: ResumePlanRequest,
     terminal: State<'_, crate::core::TerminalServiceHandle>,
     projects: State<'_, std::sync::Arc<crate::web::ProjectRegistry>>,
@@ -102,18 +103,21 @@ pub async fn agent_hooks_resume_plan_cmd(
         Some(&request.project_id),
         &projects,
     )?;
-    let context = restore_context(&home, &project, &owner, &terminal);
+    let auto_resume_enabled = auto_resume_enabled_for_app(&app);
+    let context = restore_context(&home, &project, &owner, &terminal, auto_resume_enabled);
     crate::cli_session::restore_service::resume_plan(&context, request).await
 }
 #[tauri::command]
 pub async fn agent_hooks_resume_spawn_cmd(
+    app: tauri::AppHandle,
     request: ResumeSpawnRequest,
     terminal: State<'_, crate::core::TerminalServiceHandle>,
     projects: State<'_, std::sync::Arc<crate::web::ProjectRegistry>>,
 ) -> Result<ResumeSpawnResult, HookErrorDto> {
     let home = home()?;
     let (project, owner) = restore_ownership(&home, &request.descriptor_id, None, &projects)?;
-    let context = restore_context(&home, &project, &owner, &terminal);
+    let auto_resume_enabled = auto_resume_enabled_for_app(&app);
+    let context = restore_context(&home, &project, &owner, &terminal, auto_resume_enabled);
     crate::cli_session::restore_service::resume_spawn(&context, request).await
 }
 /// This is a binding check, not an authentication check. HTTP callers must have
@@ -136,19 +140,111 @@ pub(crate) fn restore_ownership(
     }
     Ok((project, owner))
 }
+
+fn auto_resume_enabled_for_app(app: &tauri::AppHandle) -> bool {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join("termul-data.json"))
+        .map(|path| read_auto_resume_enabled_from_file(&path))
+        .unwrap_or(true)
+}
+
+/// Parses the persisted `settings/app` value (`{ "_version": 1, "data": { ... } }` or flat object).
+/// Defaults to `true` when absent, matching `DEFAULT_APP_SETTINGS.resumeAgentSessionsOnRestore`.
+pub(crate) fn read_auto_resume_enabled_from_value(value: Option<&serde_json::Value>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    value
+        .get("data")
+        .and_then(|data| data.get("resumeAgentSessionsOnRestore"))
+        .or_else(|| value.get("resumeAgentSessionsOnRestore"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+}
+
+pub(crate) fn read_auto_resume_enabled_from_file(path: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return true;
+    };
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return true;
+    };
+    read_auto_resume_enabled_from_value(root.get("settings/app"))
+}
+
 pub(crate) fn restore_context<'a>(
     home: &'a std::path::Path,
     project_id: &'a str,
     owner_session_id: &'a str,
     terminal: &'a crate::core::TerminalServiceHandle,
+    auto_resume_enabled: bool,
 ) -> crate::cli_session::restore_service::RestoreContext<'a> {
     crate::cli_session::restore_service::RestoreContext {
         home,
         host_instance_id: super::state::instance_id(),
         project_id,
         owner_session_id,
-        automatic: false,
-        auto_resume_enabled: false,
+        automatic: true,
+        auto_resume_enabled,
         terminal_service: terminal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_auto_resume_enabled_defaults_true_and_honors_persisted_preference() {
+        assert!(read_auto_resume_enabled_from_value(None));
+        assert!(read_auto_resume_enabled_from_value(Some(&serde_json::json!({}))));
+        assert!(!read_auto_resume_enabled_from_value(Some(
+            &serde_json::json!({ "resumeAgentSessionsOnRestore": false })
+        )));
+        assert!(!read_auto_resume_enabled_from_value(Some(
+            &serde_json::json!({ "_version": 1, "data": { "resumeAgentSessionsOnRestore": false } })
+        )));
+        assert!(read_auto_resume_enabled_from_value(Some(
+            &serde_json::json!({ "_version": 1, "data": { "resumeAgentSessionsOnRestore": true } })
+        )));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("termul-data.json");
+        assert!(read_auto_resume_enabled_from_file(&file));
+
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&serde_json::json!({
+                "settings/app": { "_version": 1, "data": { "resumeAgentSessionsOnRestore": false } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!read_auto_resume_enabled_from_file(&file));
+
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&serde_json::json!({
+                "settings/app": { "_version": 1, "data": { "resumeAgentSessionsOnRestore": true } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(read_auto_resume_enabled_from_file(&file));
+    }
+
+    #[test]
+    fn restore_context_enables_automatic_enforcement_with_resolved_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let terminal = crate::core::TerminalServiceHandle::in_process(se_pty::test_pty_manager());
+        let enabled = restore_context(dir.path(), "proj-1", "owner-1", &terminal, true);
+        assert!(enabled.automatic);
+        assert!(enabled.auto_resume_enabled);
+
+        let disabled = restore_context(dir.path(), "proj-1", "owner-1", &terminal, false);
+        assert!(disabled.automatic);
+        assert!(!disabled.auto_resume_enabled);
     }
 }

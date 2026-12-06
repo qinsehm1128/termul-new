@@ -189,9 +189,32 @@ describe('RemoteDesktopSettings · Screen section', () => {
     expect(rows).toEqual(['screenRecording-state', 'accessibility-state'])
     expect(screen.getByTestId('screenRecording-state').textContent).toBe('未授权')
     expect(screen.getByTestId('accessibility-state').textContent).toBe('未授权')
+    expect(screen.getByText('未授权时只能保持连接，无法查看画面。')).toBeTruthy()
+    expect(screen.getByText('未授权时仅可观看，无法控制鼠标和键盘。')).toBeTruthy()
     expect(
-      screen.getByText('已配对设备可操作这台电脑。随时可以关闭，正在进行的控制会立即停止。')
-    ).toBeTruthy()
+      screen.queryByText('已配对设备可操作这台电脑。随时可以关闭，正在进行的控制会立即停止。')
+    ).toBeNull()
+  })
+
+  it('hides permission explanation paragraphs when permissions are already granted', async () => {
+    setModel({ settings: allGranted({ ...modern, controlEnabled: true }) })
+    renderScreen()
+    await loaded()
+    expect(screen.getByTestId('screenRecording-state')).toHaveTextContent('已授权')
+    expect(screen.getByTestId('accessibility-state')).toHaveTextContent('已授权')
+    expect(screen.queryByText('未授权时只能保持连接，无法查看画面。')).toBeNull()
+    expect(screen.queryByText('未授权时仅可观看，无法控制鼠标和键盘。')).toBeNull()
+  })
+
+  it('does not disable already-loaded switches during a background refresh', async () => {
+    setModel({ settings: allGranted({ ...modern, controlEnabled: true }), refreshing: true })
+    renderScreen()
+    expect(screen.getByRole('switch', { name: '允许查看桌面' })).toBeEnabled()
+    expect(screen.getByRole('switch', { name: '允许控制鼠标键盘' })).toBeEnabled()
+    cleanup()
+    renderSecurity()
+    expect(screen.getByRole('switch', { name: '允许同一网络唤醒' })).toBeEnabled()
+    expect(screen.getByRole('switch', { name: '断线即锁屏' })).toBeEnabled()
   })
 
   it('hides Accessibility and shows no permission block when nothing is shared', async () => {

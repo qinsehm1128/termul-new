@@ -4847,21 +4847,14 @@ pub async fn remote_server_start(
     tunnel_store: State<'_, Arc<remote::TunnelConfigStore>>,
     intent_store: State<'_, Arc<remote::RemoteAccessIntentStore>>,
     bind_mode: Option<String>,
+    publish_mode: Option<String>,
 ) -> Result<IpcResult<remote::RemoteStatus>, String> {
     let stored_intent = intent_store.load().unwrap_or_default();
-    let requested_mode = match bind_mode.as_deref() {
-        None => stored_intent.publish_mode,
-        Some(s) if s.trim().eq_ignore_ascii_case("tailnet") => remote::PublishMode::Tailnet,
-        Some(s) => match remote::RemoteBindMode::parse(s) {
-            Some(remote::RemoteBindMode::All) => remote::PublishMode::Lan,
-            Some(_) => remote::PublishMode::Tunnel,
-            None => {
-                return Err(format!(
-                    "invalid bind mode '{s}': use 'localhost', 'all', or 'tailnet'"
-                ))
-            }
-        },
-    };
+    let requested_mode = resolve_requested_publish_mode(
+        bind_mode.as_deref(),
+        publish_mode.as_deref(),
+        stored_intent.publish_mode,
+    )?;
     // Tailnet mode binds the node's Tailscale / Headscale IPv4 only, so the
     // address must be discovered before the listener exists. A restored
     // session may start before `tailscaled` connects; give it a short grace.
@@ -4883,6 +4876,7 @@ pub async fn remote_server_start(
     };
     let (bind_mode, publish_mode) = match requested_mode {
         remote::PublishMode::Lan => (remote::RemoteBindMode::All, remote::PublishMode::Lan),
+        remote::PublishMode::Hybrid => (remote::RemoteBindMode::All, remote::PublishMode::Hybrid),
         remote::PublishMode::Tunnel => (
             remote::RemoteBindMode::Localhost,
             remote::PublishMode::Tunnel,
@@ -4938,10 +4932,16 @@ pub async fn remote_server_start(
         Ok(start) => start,
         Err(e) => return Ok(IpcResult::error(e, "TUNNEL_CONFIG_INVALID")),
     };
-    if !start_tunnel && publish_mode == remote::PublishMode::Lan {
+    if !start_tunnel
+        && matches!(
+            publish_mode,
+            remote::PublishMode::Lan | remote::PublishMode::Hybrid
+        )
+    {
         log::warn!(
             target: "se_manager::remote::host",
-            "operation=tunnel_skip lifecycle_phase=start publish_mode=lan stable_code=TUNNEL_CONFIG_INVALID"
+            "operation=tunnel_skip lifecycle_phase=start publish_mode={} stable_code=TUNNEL_CONFIG_INVALID",
+            publish_mode.as_str()
         );
     }
     let acp_host =
@@ -5038,7 +5038,9 @@ pub async fn remote_server_start(
             }
             if matches!(
                 publish_mode,
-                remote::PublishMode::Lan | remote::PublishMode::Tailnet
+                remote::PublishMode::Lan
+                    | remote::PublishMode::Tailnet
+                    | remote::PublishMode::Hybrid
             ) {
                 log::info!(
                     target: "se_manager::remote::host",
@@ -5071,10 +5073,14 @@ pub async fn remote_server_start(
                     if let Err(e) =
                         remote_state.attach_tunnel_as(tunnel.url, tunnel.child, tunnel.relay, &provider)
                     {
-                        if publish_mode == remote::PublishMode::Lan {
+                        if matches!(
+                            publish_mode,
+                            remote::PublishMode::Lan | remote::PublishMode::Hybrid
+                        ) {
                             log::warn!(
                                 target: "se_manager::remote::host",
-                                "operation=tunnel_attach lifecycle_phase=start stable_code=REMOTE_TUNNEL_FAILED"
+                                "operation=tunnel_attach lifecycle_phase=start publish_mode={} stable_code=REMOTE_TUNNEL_FAILED",
+                                publish_mode.as_str()
                             );
                             return Ok(IpcResult::success(remote_state.status()));
                         }
@@ -5100,10 +5106,14 @@ pub async fn remote_server_start(
                     Ok(IpcResult::success(remote_state.status()))
                 }
                 Err(e) => {
-                    if publish_mode == remote::PublishMode::Lan {
+                    if matches!(
+                        publish_mode,
+                        remote::PublishMode::Lan | remote::PublishMode::Hybrid
+                    ) {
                         log::warn!(
                             target: "se_manager::remote::host",
-                            "operation=tunnel_start lifecycle_phase=start stable_code=REMOTE_TUNNEL_FAILED"
+                            "operation=tunnel_start lifecycle_phase=start publish_mode={} stable_code=REMOTE_TUNNEL_FAILED",
+                            publish_mode.as_str()
                         );
                         return Ok(IpcResult::success(remote_state.status()));
                     }
@@ -5116,16 +5126,46 @@ pub async fn remote_server_start(
     }
 }
 
+/// Resolve the requested [`remote::PublishMode`] from optional `publish_mode`
+/// and `bind_mode` IPC arguments, falling back to the stored operator intent.
+fn resolve_requested_publish_mode(
+    bind_mode: Option<&str>,
+    publish_mode: Option<&str>,
+    stored_fallback: remote::PublishMode,
+) -> Result<remote::PublishMode, String> {
+    if let Some(raw) = publish_mode {
+        return remote::PublishMode::parse(raw).ok_or_else(|| {
+            format!("invalid publish mode '{raw}': use 'hybrid', 'lan', 'tunnel', or 'tailnet'")
+        });
+    }
+    match bind_mode {
+        None => Ok(stored_fallback),
+        Some(s) => {
+            if let Some(mode) = remote::PublishMode::parse(s) {
+                return Ok(mode);
+            }
+            match remote::RemoteBindMode::parse(s) {
+                Some(remote::RemoteBindMode::All) => Ok(remote::PublishMode::Lan),
+                Some(_) => Ok(remote::PublishMode::Tunnel),
+                None => Err(format!(
+                    "invalid bind mode '{s}': use 'localhost', 'all', 'tailnet', or 'hybrid'"
+                )),
+            }
+        }
+    }
+}
+
 /// Decide which port the shared-live listener should ask the OS for.
 ///
 /// `None` asks for an OS-assigned ephemeral port. Two things override that:
 ///
 /// * A named Cloudflare tunnel needs the loopback port its remotely managed
 ///   ingress targets.
-/// * LAN publishing must keep the port a paired phone already saved. The phone
-///   stores the scanned origin verbatim (`http://{lan-ip}:{port}`), so a new
-///   random port on every launch leaves that saved host dialing a closed port:
-///   no host request, no host log, no way back except rescanning the QR.
+/// * LAN, Tailnet, and Hybrid publishing must keep the port a paired phone
+///   already saved. The phone stores the scanned origin verbatim
+///   (`http://{lan-ip}:{port}`), so a new random port on every launch leaves
+///   that saved host dialing a closed port: no host request, no host log, no
+///   way back except rescanning the QR.
 fn listener_port_plan(
     publish_mode: remote::PublishMode,
     named_tunnel_port: Option<u16>,
@@ -5135,21 +5175,22 @@ fn listener_port_plan(
         return Some(port);
     }
     match publish_mode {
-        remote::PublishMode::Lan | remote::PublishMode::Tailnet => {
-            remembered_lan_port.filter(|port| *port != 0)
-        }
+        remote::PublishMode::Lan
+        | remote::PublishMode::Tailnet
+        | remote::PublishMode::Hybrid => remembered_lan_port.filter(|port| *port != 0),
         remote::PublishMode::Tunnel => None,
     }
 }
 
 /// Decide whether a remote start also starts the configured tunnel.
 ///
-/// Tunnel mode needs a valid tunnel, so an invalid config is an error. LAN
-/// mode only adds the tunnel as an extra public URL: an incomplete tunnel
-/// setup (for example an SSH provider with no host yet) must not block
-/// LAN access, so the tunnel is skipped instead. Tailnet mode never starts a
-/// tunnel: its listener is bound to the tailnet address, which a loopback
-/// tunnel sidecar cannot reach, and the tailnet itself is the transport.
+/// Tunnel mode needs a valid tunnel, so an invalid config is an error. LAN and
+/// Hybrid modes expose direct LAN/Tailnet interfaces on `0.0.0.0` and add the
+/// tunnel as an extra public URL: an incomplete tunnel setup (for example an
+/// SSH provider with no host yet) must not block local/tailnet access, so the
+/// tunnel is skipped instead. Tailnet mode never starts a tunnel: its listener
+/// is bound to the tailnet address, which a loopback tunnel sidecar cannot
+/// reach, and the tailnet itself is the transport.
 fn tunnel_start_plan(
     publish_mode: remote::PublishMode,
     config: &remote::tunnel::TunnelConfig,
@@ -5157,7 +5198,7 @@ fn tunnel_start_plan(
     match (config.validate_for_start(), publish_mode) {
         (_, remote::PublishMode::Tailnet) => Ok(false),
         (Ok(()), _) => Ok(true),
-        (Err(_), remote::PublishMode::Lan) => Ok(false),
+        (Err(_), remote::PublishMode::Lan | remote::PublishMode::Hybrid) => Ok(false),
         (Err(e), remote::PublishMode::Tunnel) => Err(e),
     }
 }
@@ -5207,6 +5248,63 @@ mod listener_port_tests {
         assert_eq!(
             listener_port_plan(remote::PublishMode::Tailnet, None, Some(52953)),
             Some(52953)
+        );
+    }
+
+    #[test]
+    fn hybrid_start_reuses_remembered_port_and_respects_named_tunnel_port() {
+        assert_eq!(
+            listener_port_plan(remote::PublishMode::Hybrid, None, Some(52953)),
+            Some(52953)
+        );
+        assert_eq!(
+            listener_port_plan(remote::PublishMode::Hybrid, Some(8080), Some(52953)),
+            Some(8080)
+        );
+        assert_eq!(
+            listener_port_plan(remote::PublishMode::Hybrid, None, Some(0)),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod requested_publish_mode_tests {
+    use super::{remote, resolve_requested_publish_mode};
+
+    #[test]
+    fn supports_hybrid_in_both_bind_mode_and_publish_mode_and_stored_fallback() {
+        assert_eq!(
+            resolve_requested_publish_mode(None, None, remote::PublishMode::Hybrid),
+            Ok(remote::PublishMode::Hybrid)
+        );
+        assert_eq!(
+            resolve_requested_publish_mode(Some("hybrid"), None, remote::PublishMode::Tunnel),
+            Ok(remote::PublishMode::Hybrid)
+        );
+        assert_eq!(
+            resolve_requested_publish_mode(Some("all"), Some("hybrid"), remote::PublishMode::Lan),
+            Ok(remote::PublishMode::Hybrid)
+        );
+        assert_eq!(
+            resolve_requested_publish_mode(Some("all"), None, remote::PublishMode::Hybrid),
+            Ok(remote::PublishMode::Lan)
+        );
+        assert_eq!(
+            resolve_requested_publish_mode(Some("localhost"), None, remote::PublishMode::Hybrid),
+            Ok(remote::PublishMode::Tunnel)
+        );
+        assert_eq!(
+            resolve_requested_publish_mode(Some("tailnet"), None, remote::PublishMode::Tunnel),
+            Ok(remote::PublishMode::Tailnet)
+        );
+        assert!(
+            resolve_requested_publish_mode(Some("bogus"), None, remote::PublishMode::Tunnel)
+                .is_err()
+        );
+        assert!(
+            resolve_requested_publish_mode(None, Some("bogus"), remote::PublishMode::Tunnel)
+                .is_err()
         );
     }
 }
@@ -5259,6 +5357,18 @@ mod tunnel_start_plan_tests {
         assert_eq!(
             tunnel_start_plan(remote::PublishMode::Tunnel, &quick),
             Ok(true)
+        );
+        assert_eq!(
+            tunnel_start_plan(remote::PublishMode::Hybrid, &quick),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn hybrid_start_skips_incomplete_tunnel_instead_of_blocking_lan_and_tailnet() {
+        assert_eq!(
+            tunnel_start_plan(remote::PublishMode::Hybrid, &incomplete_ssh()),
+            Ok(false)
         );
     }
 }
@@ -5348,7 +5458,7 @@ pub async fn remote_access_intent_set(
     if let Some(raw) = update.publish_mode.as_deref() {
         let Some(mode) = remote::PublishMode::parse(raw) else {
             return Ok(IpcResult::error(
-                "publish mode must be lan, tunnel, or tailnet".to_string(),
+                "publish mode must be hybrid, lan, tunnel, or tailnet".to_string(),
                 "REMOTE_INTENT_INVALID",
             ));
         };

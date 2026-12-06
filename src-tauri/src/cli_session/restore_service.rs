@@ -222,6 +222,30 @@ fn resume_argv(home: &Path, identity: &StoredIdentity) -> Result<Vec<String>, Ho
     Ok(argv)
 }
 
+async fn is_terminal_live(
+    service: &TerminalServiceHandle,
+    terminal_id: &str,
+) -> Result<bool, HookErrorDto> {
+    if let Some(pty) = service.in_process_pty() {
+        return Ok(pty.get(terminal_id).is_some());
+    }
+    if let Some(client) = service.core_client() {
+        let statuses = client.list().await.map_err(|_| {
+            error(
+                HookErrorCode::InternalError,
+                "terminal liveness check unavailable",
+            )
+        })?;
+        return Ok(statuses
+            .into_iter()
+            .any(|status| status.id == terminal_id && status.active));
+    }
+    Err(error(
+        HookErrorCode::UnsupportedPlatform,
+        "restore requires a terminal manager",
+    ))
+}
+
 pub async fn resume_plan(
     context: &RestoreContext<'_>,
     request: ResumePlanRequest,
@@ -236,6 +260,12 @@ pub async fn resume_plan(
     if context.automatic
         && (!context.auto_resume_enabled || identity.identity.source != HookIdentitySource::Hook)
     {
+        log::warn!(
+            target: "se_manager::agent_hooks",
+            "operation=resume_plan outcome=forbidden auto_resume_enabled={} source={:?}",
+            context.auto_resume_enabled,
+            identity.identity.source
+        );
         return Err(error(
             HookErrorCode::Forbidden,
             "automatic restore is not authorized",
@@ -247,18 +277,7 @@ pub async fn resume_plan(
             "identity generation changed",
         ));
     }
-    if context
-        .terminal_service
-        .in_process_pty()
-        .ok_or_else(|| {
-            error(
-                HookErrorCode::UnsupportedPlatform,
-                "restore requires an in-process terminal manager",
-            )
-        })?
-        .get(&identity.terminal_id)
-        .is_some()
-    {
+    if is_terminal_live(context.terminal_service, &identity.terminal_id).await? {
         return Err(error(
             HookErrorCode::Conflict,
             "identity already has a live terminal",
@@ -338,13 +357,20 @@ pub async fn resume_plan(
             owner_session_id: context.owner_session_id.into(),
             instance_id: context.host_instance_id.into(),
             project_id: request.project_id,
-            conversation_id: Some(context.owner_session_id.into()),
+            conversation_id: (!context.owner_session_id.is_empty())
+                .then(|| context.owner_session_id.into()),
             descriptor: identity,
             argv,
             cwd,
             consumed: false,
         },
     )?;
+    log::info!(
+        target: "se_manager::agent_hooks",
+        "operation=resume_plan outcome=planned adapter={} automatic={}",
+        dto.expected_identity.adapter_id.as_str(),
+        context.automatic
+    );
     Ok(dto)
 }
 fn result(claim: &ResumeClaim) -> Result<ResumeSpawnResult, HookErrorDto> {
@@ -413,12 +439,18 @@ pub async fn resume_spawn(
             "restore generation mismatch",
         ));
     }
-    let pty = context.terminal_service.in_process_pty().ok_or_else(|| {
-        error(
+    let in_process_pty = context.terminal_service.in_process_pty();
+    let core_client = if in_process_pty.is_none() {
+        context.terminal_service.core_client()
+    } else {
+        None
+    };
+    if in_process_pty.is_none() && core_client.is_none() {
+        return Err(error(
             HookErrorCode::UnsupportedPlatform,
-            "restore requires an in-process terminal manager",
-        )
-    })?;
+            "restore requires a terminal manager",
+        ));
+    }
     let claim_file = claim_path(&context.home, &plan.dto.descriptor_id);
     if claim_file.exists() {
         let mut claim: ResumeClaim = store::read_json(&claim_file)?;
@@ -443,19 +475,26 @@ pub async fn resume_spawn(
                 ));
             }
             if claim.newpty.is_none() {
-                if let Some(spawned) = pty
-                    .resume_attempt_terminal(
-                        &claim.descriptor_id,
-                        claim.previous_generation,
-                        &claim.attempt_id,
-                    )
-                    .await
-                {
-                    crate::agent_hooks::server::register_owned_terminal(&spawned.info.id);
-                    claim.generation = pty.claim_generation(&spawned.info.id);
-                    claim.resume_grant = Some(spawned.claim);
-                    claim.newpty = Some(spawned.info.id);
-                    store::atomic_json(&claim_file, &claim)?;
+                if let Some(pty) = in_process_pty.as_ref() {
+                    if let Some(spawned) = pty
+                        .resume_attempt_terminal(
+                            &claim.descriptor_id,
+                            claim.previous_generation,
+                            &claim.attempt_id,
+                        )
+                        .await
+                    {
+                        crate::agent_hooks::server::register_owned_terminal(&spawned.info.id);
+                        claim.generation = pty.claim_generation(&spawned.info.id);
+                        claim.resume_grant = Some(spawned.claim);
+                        claim.newpty = Some(spawned.info.id);
+                        store::atomic_json(&claim_file, &claim)?;
+                    } else {
+                        return Err(error(
+                            HookErrorCode::Conflict,
+                            "prior spawn outcome is unproven",
+                        ));
+                    }
                 } else {
                     return Err(error(
                         HookErrorCode::Conflict,
@@ -475,7 +514,9 @@ pub async fn resume_spawn(
     }
     let identity = store::load(&context.home, &plan.dto.descriptor_id)?;
     descriptor_owner(context, &identity, &plan.project_id)?;
-    if identity != plan.descriptor || pty.get(&identity.terminal_id).is_some() {
+    if identity != plan.descriptor
+        || is_terminal_live(context.terminal_service, &identity.terminal_id).await?
+    {
         return Err(error(
             HookErrorCode::IdentityStale,
             "restore identity changed",
@@ -504,42 +545,85 @@ pub async fn resume_spawn(
     store::atomic_json(&claim_file, &claim)?;
     plan.consumed = true;
     store::atomic_json(&plan_path(&context.home, &plan.dto.plan_id), &plan)?;
-    let spawned = pty
-        .spawn_resume_idempotent(
-            &claim.descriptor_id,
-            claim.previous_generation,
-            &claim.attempt_id,
-            SpawnOptions {
-                cwd: Some(plan.cwd),
-                project_id: Some(plan.project_id),
-                env: Some(crate::agent_hooks::server::receiver_environment()),
-                conversation_id: plan
-                    .conversation_id
-                    .map(|id| serde_json::from_value(serde_json::Value::String(id)))
-                    .transpose()
-                    .map_err(|_| {
-                        error(
-                            HookErrorCode::IdentityStale,
-                            "invalid stored terminal owner",
-                        )
-                    })?,
-                program: plan.argv.first().cloned(),
-                args: Some(plan.argv[1..].to_vec()),
-                ..SpawnOptions::default()
-            },
-        )
-        .await
-        .map_err(|_| {
+    let spawn_options = SpawnOptions {
+        cwd: Some(plan.cwd),
+        project_id: Some(plan.project_id),
+        env: Some(crate::agent_hooks::server::receiver_environment()),
+        conversation_id: plan
+            .conversation_id
+            .filter(|id| !id.is_empty())
+            .map(|id| serde_json::from_value(serde_json::Value::String(id)))
+            .transpose()
+            .map_err(|_| {
+                error(
+                    HookErrorCode::IdentityStale,
+                    "invalid stored terminal owner",
+                )
+            })?,
+        program: plan.argv.first().cloned(),
+        args: Some(plan.argv[1..].to_vec()),
+        ..SpawnOptions::default()
+    };
+    let (spawned, generation) = if let Some(pty) = in_process_pty.as_ref() {
+        let spawned = pty
+            .spawn_resume_idempotent(
+                &claim.descriptor_id,
+                claim.previous_generation,
+                &claim.attempt_id,
+                spawn_options,
+            )
+            .await
+            .map_err(|_| {
+                log::warn!(
+                    target: "se_manager::agent_hooks",
+                    "operation=resume_spawn transport=in_process outcome=failed"
+                );
+                error(
+                    HookErrorCode::InternalError,
+                    "resume spawn failed; outcome requires inspection",
+                )
+            })?;
+        let generation = pty.claim_generation(&spawned.info.id);
+        (spawned, generation)
+    } else if let Some(client) = core_client.as_ref() {
+        let spawned = client.spawn(spawn_options).await.map_err(|_| {
+            log::warn!(
+                target: "se_manager::agent_hooks",
+                "operation=resume_spawn transport=terminal_core outcome=failed"
+            );
             error(
                 HookErrorCode::InternalError,
                 "resume spawn failed; outcome requires inspection",
             )
         })?;
+        let generation = client
+            .status(&spawned.info.id)
+            .await
+            .ok()
+            .and_then(|status| status.claim_generation)
+            .or(Some(0));
+        (spawned, generation)
+    } else {
+        return Err(error(
+            HookErrorCode::UnsupportedPlatform,
+            "restore requires a terminal manager",
+        ));
+    };
     crate::agent_hooks::server::register_owned_terminal(&spawned.info.id);
-    claim.generation = pty.claim_generation(&spawned.info.id);
+    claim.generation = generation;
     claim.newpty = Some(spawned.info.id);
     claim.resume_grant = Some(spawned.claim);
     store::atomic_json(&claim_file, &claim)?;
+    log::info!(
+        target: "se_manager::agent_hooks",
+        "operation=resume_spawn outcome=spawned transport={} adapter={}",
+        if in_process_pty.is_some() {
+            "in_process"
+        } else {
+            "terminal_core"
+        },
+        identity.identity.adapter_id.as_str()
+    );
     // A very fast hook may have arrived before newpty was persisted. Its trusted start
     // receipt closes that window while we still hold the same descriptor lock.
     if let Ok(start) = store::read_json::<VerifiedStart>(&start_path(
@@ -1029,5 +1113,154 @@ mod tests {
             );
             assert_eq!(saved.newpty.as_deref(), Some("pty-two"));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_restart_project_terminal_hook_resume_plans_spawns_and_rejects_ineligible() {
+        use std::os::unix::process::CommandExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let mut state = crate::cli_session::restore_tests::state();
+        state.instance_id = "host-before-restart".into();
+        state.adapter_install_id = uuid::Uuid::new_v4().to_string();
+        state.identity.cwd = Some(home.to_string_lossy().into_owned());
+        state.identity.adapter_id = "claude-code".to_owned().try_into().unwrap();
+        state.agent_session_id = "sess-restart-123".into();
+        state.identity.agent_session_id = "sess-restart-123".into();
+
+        // Install a frozen snapshot whose resume binary is `echo` (matching cli.binaries) so spawn succeeds cleanly.
+        let mut manifest: crate::agent_hooks::adapter::AdapterManifest = toml::from_str(
+            include_str!("../../resources/agent-hook-adapters/claude-code/adapter.toml"),
+        )
+        .unwrap();
+        manifest.cli.binaries = vec!["echo".into()];
+        manifest.resume.as_mut().unwrap().variants[0].binary = "echo".into();
+        let snapshot = serde_json::json!({
+            "schema_version": 3,
+            "adapter_id": "claude-code",
+            "install_id": state.adapter_install_id,
+            "revision": 1,
+            "adapter_version": "1.0.0",
+            "origin": "builtin",
+            "source_digest": "test",
+            "manifest": manifest,
+            "effective_events": [],
+            "probe_version": null,
+            "targets": []
+        });
+        let installed = home.join(".se-manager/agent-hooks/installed/claude-code");
+        fs::create_dir_all(installed.join("snapshots")).unwrap();
+        store::atomic_json(&installed.join("receipt.json"), &snapshot).unwrap();
+        store::atomic_json(
+            &installed
+                .join("snapshots")
+                .join(format!("{}-1.json", state.adapter_install_id)),
+            &snapshot,
+        )
+        .unwrap();
+
+        // Scope-less project terminal under Terminal Core has empty owner_session_id.
+        let identity = store::upsert_verified_identity(
+            &home,
+            "",
+            &state,
+            &format!("{}:1", state.adapter_install_id),
+            "default",
+        )
+        .unwrap();
+        let descriptor_id = identity.descriptor_id.unwrap();
+
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg0("claude")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        capture_process_evidence(&home, &descriptor_id, child.id()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let handle = TerminalServiceHandle::in_process(se_pty::test_pty_manager());
+        let after_restart = RestoreContext {
+            home: &home,
+            host_instance_id: "host-after-restart",
+            project_id: "project-one",
+            owner_session_id: "",
+            automatic: true,
+            auto_resume_enabled: true,
+            terminal_service: &handle,
+        };
+        let plan_req = ResumePlanRequest {
+            descriptor_id: descriptor_id.clone(),
+            project_id: "project-one".into(),
+            expected_generation: 1,
+        };
+
+        // Disabled preference is refused.
+        let disabled = RestoreContext {
+            auto_resume_enabled: false,
+            ..after_restart
+        };
+        assert_eq!(
+            resume_plan(&disabled, plan_req.clone())
+                .await
+                .unwrap_err()
+                .code,
+            HookErrorCode::Forbidden
+        );
+
+        // Enabled preference plans and spawns cleanly after restart.
+        let plan = resume_plan(&after_restart, plan_req.clone()).await.unwrap();
+        assert_eq!(
+            plan.display_argv,
+            vec!["echo", "--resume", "sess-restart-123"]
+        );
+        let spawned = resume_spawn(
+            &after_restart,
+            ResumeSpawnRequest {
+                plan_id: plan.plan_id,
+                descriptor_id: descriptor_id.clone(),
+                expected_generation: 1,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!spawned.pty_id.is_empty());
+        assert_eq!(spawned.restore_state, RestoreState::PendingConfirmation);
+
+        // Ended and unconfirmed identities are rejected.
+        let mut stored = store::load(&home, &descriptor_id).unwrap();
+        stored.restore_state = RestoreState::Ended;
+        store::save(&home, &stored).unwrap();
+        assert_eq!(
+            resume_plan(&after_restart, plan_req.clone())
+                .await
+                .unwrap_err()
+                .code,
+            HookErrorCode::IdentityStale
+        );
+
+        stored.restore_state = RestoreState::Unconfirmed;
+        store::save(&home, &stored).unwrap();
+        assert_eq!(
+            resume_plan(&after_restart, plan_req.clone())
+                .await
+                .unwrap_err()
+                .code,
+            HookErrorCode::IdentityStale
+        );
+
+        // Non-hook identity source is rejected on automatic restore.
+        stored.restore_state = RestoreState::Confirmed;
+        stored.identity.source = HookIdentitySource::Process;
+        store::save(&home, &stored).unwrap();
+        assert_eq!(
+            resume_plan(&after_restart, plan_req)
+                .await
+                .unwrap_err()
+                .code,
+            HookErrorCode::Forbidden
+        );
     }
 }

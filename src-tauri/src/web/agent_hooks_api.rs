@@ -67,6 +67,11 @@ pub async fn sync(
     })))
     .into_response()
 }
+fn auto_resume_enabled_from_store(store: Option<&crate::web::WebStore>) -> bool {
+    let settings = store.and_then(|s| s.read("settings/app").ok().flatten());
+    commands::read_auto_resume_enabled_from_value(settings.as_ref())
+}
+
 pub async fn resume_plan(
     State(app): State<AppState>,
     Json(request): Json<ResumePlanRequest>,
@@ -84,7 +89,8 @@ pub async fn resume_plan(
         Ok(value) => value,
         Err(error) => return result::<ResumePlanDto>(Err(error)),
     };
-    let context = commands::restore_context(&home, &project, &owner, &app.terminal);
+    let auto_resume = auto_resume_enabled_from_store(app.store.as_deref());
+    let context = commands::restore_context(&home, &project, &owner, &app.terminal, auto_resume);
     result(crate::cli_session::restore_service::resume_plan(&context, request).await)
 }
 pub async fn resume_spawn(
@@ -100,7 +106,8 @@ pub async fn resume_spawn(
             Ok(value) => value,
             Err(error) => return result::<ResumeSpawnResult>(Err(error)),
         };
-    let context = commands::restore_context(&home, &project, &owner, &app.terminal);
+    let auto_resume = auto_resume_enabled_from_store(app.store.as_deref());
+    let context = commands::restore_context(&home, &project, &owner, &app.terminal, auto_resume);
     result(crate::cli_session::restore_service::resume_spawn(&context, request).await)
 }
 
@@ -121,5 +128,31 @@ mod tests {
             }));
             assert_eq!(response.status().as_u16(), status);
         }
+    }
+
+    #[test]
+    fn auto_resume_enabled_reads_web_store_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::web::WebStore::open(dir.path().join("store.json"));
+        assert!(auto_resume_enabled_from_store(Some(&store)));
+        assert!(auto_resume_enabled_from_store(None));
+
+        store
+            .write(
+                "settings/app",
+                serde_json::json!({ "resumeAgentSessionsOnRestore": false }),
+                None,
+            )
+            .unwrap();
+        assert!(!auto_resume_enabled_from_store(Some(&store)));
+
+        store
+            .write(
+                "settings/app",
+                serde_json::json!({ "_version": 1, "data": { "resumeAgentSessionsOnRestore": true } }),
+                None,
+            )
+            .unwrap();
+        assert!(auto_resume_enabled_from_store(Some(&store)));
     }
 }

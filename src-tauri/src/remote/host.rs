@@ -360,12 +360,72 @@ pub fn build_advertised_endpoints(
     endpoints
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct TestPublishedSnapshotOverride {
+    pub(crate) http_port: u16,
+    pub(crate) bind_mode: RemoteBindMode,
+    pub(crate) lan_ip: Option<std::net::Ipv4Addr>,
+    pub(crate) tailnet: Option<TailnetPublish>,
+    pub(crate) tunnel_url: Option<String>,
+}
+
+#[cfg(test)]
+static TEST_SNAPSHOT_OVERRIDE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+#[cfg(test)]
+static TEST_SNAPSHOT_OVERRIDE: std::sync::LazyLock<
+    std::sync::RwLock<Option<TestPublishedSnapshotOverride>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+
+#[cfg(test)]
+pub(crate) struct TestPublishedSnapshotGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for TestPublishedSnapshotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = TEST_SNAPSHOT_OVERRIDE.write() {
+            *guard = None;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn install_test_published_snapshot(
+    snapshot: TestPublishedSnapshotOverride,
+) -> TestPublishedSnapshotGuard {
+    let lock = TEST_SNAPSHOT_OVERRIDE_LOCK.lock().await;
+    if let Ok(mut guard) = TEST_SNAPSHOT_OVERRIDE.write() {
+        *guard = Some(snapshot);
+    }
+    TestPublishedSnapshotGuard { _lock: lock }
+}
+
 /// Live hybrid endpoints for the running desktop server (if any) combined with
 /// `descriptor`. Safe to call from `/info`, `/pair`, and `/remote/transport`.
 pub fn advertised_transport_endpoints(
     descriptor: &se_transport::TransportDescriptor,
     local_quic_port: Option<u16>,
 ) -> Vec<se_transport::TransportEndpoint> {
+    #[cfg(test)]
+    if let Some(override_snapshot) = TEST_SNAPSHOT_OVERRIDE
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+    {
+        return build_advertised_endpoints(
+            descriptor,
+            local_quic_port,
+            Some(override_snapshot.http_port),
+            Some(override_snapshot.bind_mode),
+            override_snapshot.lan_ip,
+            override_snapshot.tailnet.as_ref(),
+            override_snapshot.tunnel_url.as_deref(),
+        );
+    }
     let snapshot = PUBLISHED_REMOTE_SNAPSHOT
         .read()
         .ok()
@@ -432,7 +492,7 @@ pub struct RemoteStatus {
     pub tailnet_flavor: Option<String>,
     /// Credentialed tailnet URL (`#access_token=`).
     pub tailnet_access_url: Option<String>,
-    /// `lan`, `tunnel`, or `tailnet` — which URL `access_url` currently represents.
+    /// `hybrid`, `lan`, `tunnel`, or `tailnet` — which URL `access_url` currently represents.
     pub publish_mode: Option<String>,
 }
 
@@ -539,6 +599,11 @@ impl RemoteStatus {
             crate::remote::PublishMode::Lan => self.lan_access_url.clone(),
             crate::remote::PublishMode::Tunnel => self.tunnel_access_url.clone(),
             crate::remote::PublishMode::Tailnet => self.tailnet_access_url.clone(),
+            crate::remote::PublishMode::Hybrid => self
+                .tunnel_access_url
+                .clone()
+                .or_else(|| self.tailnet_access_url.clone())
+                .or_else(|| self.lan_access_url.clone()),
         };
         self
     }
@@ -1268,6 +1333,7 @@ impl RemoteServerState {
             );
             server.tunnel_url = None;
             server.tunnel_provider = None;
+            publish_remote_snapshot(server);
         }
         compose_running_status(server)
     }
@@ -1275,6 +1341,7 @@ impl RemoteServerState {
     pub fn set_publish_mode(&self, mode: crate::remote::PublishMode) {
         if let Some(server) = self.inner.lock().unwrap().as_mut() {
             server.publish_mode = mode;
+            publish_remote_snapshot(server);
         }
     }
 
@@ -1361,13 +1428,28 @@ impl RemoteServerState {
         provider: &str,
     ) -> Result<(), String> {
         let mut child = child;
+        let keep_server_on_tunnel_error = {
+            let slot = self.inner.lock().unwrap();
+            slot.as_ref().is_some_and(|server| {
+                !server.task_finished()
+                    && matches!(
+                        server.publish_mode,
+                        crate::remote::PublishMode::Lan | crate::remote::PublishMode::Hybrid
+                    )
+            })
+        };
         let parsed_origin = match url::Url::parse(&url) {
             Ok(origin) => origin,
             Err(_) => {
                 if let Some(child) = child.as_mut() {
                     let _ = child.start_kill();
                 }
-                self.fail_active_server("attach_invalid_origin");
+                if let Some(relay) = relay {
+                    relay.stop();
+                }
+                if !keep_server_on_tunnel_error {
+                    self.fail_active_server("attach_invalid_origin");
+                }
                 return Err("cloudflared returned an invalid public Origin".to_string());
             }
         };
@@ -1376,6 +1458,9 @@ impl RemoteServerState {
             if slot.as_ref().is_none_or(RemoteServer::task_finished) {
                 if let Some(child) = child.as_mut() {
                     let _ = child.start_kill();
+                }
+                if let Some(relay) = relay {
+                    relay.stop();
                 }
                 drop(slot);
                 self.fail_active_server("attach_missing_server");
@@ -1386,7 +1471,12 @@ impl RemoteServerState {
             if let Some(child) = child.as_mut() {
                 let _ = child.start_kill();
             }
-            self.fail_active_server("attach_origin_policy");
+            if let Some(relay) = relay {
+                relay.stop();
+            }
+            if !keep_server_on_tunnel_error {
+                self.fail_active_server("attach_origin_policy");
+            }
             return Err(format!("failed to register public Origin: {error}"));
         }
         let public_origin = published_origin(parsed_origin);
@@ -1671,6 +1761,12 @@ fn compose_running_status(server: &RemoteServer) -> RemoteStatus {
     } else {
         None
     };
+    let tailnet = match server.publish_mode {
+        crate::remote::PublishMode::Hybrid => {
+            server.tailnet.as_ref().or(server.admitted_tailnet.as_ref())
+        }
+        _ => server.tailnet.as_ref(),
+    };
     RemoteStatus::running(
         server.addr,
         server.bind_mode,
@@ -1679,7 +1775,7 @@ fn compose_running_status(server: &RemoteServer) -> RemoteStatus {
     )
     .with_provider(server.tunnel_provider.clone())
     .with_lan(lan_url, server.credential_lease.as_ref())
-    .with_tailnet(server.tailnet.as_ref(), server.credential_lease.as_ref())
+    .with_tailnet(tailnet, server.credential_lease.as_ref())
     .with_publish_mode(server.publish_mode)
 }
 
@@ -3225,5 +3321,110 @@ mod tests {
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0].kind, "relay");
         assert_eq!(endpoints[0].origin_url, "http://45.119.99.93:8443");
+    }
+
+    #[test]
+    fn hybrid_status_populates_all_channels_and_falls_back_tunnel_tailnet_lan() {
+        let addr: SocketAddr = "0.0.0.0:59048".parse().unwrap();
+        let tailnet = TailnetPublish {
+            ip_origin: "http://100.64.0.9:59048".to_string(),
+            dns_origin: Some("http://mac.tailnet.ts.net:59048".to_string()),
+            flavor: crate::remote::tailnet::TailnetFlavor::Official,
+        };
+        let authority = RemoteAccessAuthority::desktop_memory();
+        let (lease, _) = authority.adopt_or_issue_desktop_credential(None).unwrap();
+
+        // All 3 channels active: tunnel wins for access_url, all 3 URLs populated.
+        let full = RemoteStatus::running(
+            addr,
+            RemoteBindMode::All,
+            Some("https://relay.example.com".to_string()),
+            Some(&lease),
+        )
+        .with_lan(Some("http://192.168.1.10:59048".to_string()), Some(&lease))
+        .with_tailnet(Some(&tailnet), Some(&lease))
+        .with_publish_mode(crate::remote::PublishMode::Hybrid);
+        assert_eq!(full.publish_mode.as_deref(), Some("hybrid"));
+        assert_eq!(full.bind_mode.as_deref(), Some("all"));
+        assert_eq!(full.lan_url.as_deref(), Some("http://192.168.1.10:59048"));
+        assert_eq!(full.tailnet_url.as_deref(), Some("http://100.64.0.9:59048"));
+        assert_eq!(
+            full.tailnet_dns_url.as_deref(),
+            Some("http://mac.tailnet.ts.net:59048")
+        );
+        assert_eq!(full.tunnel_url.as_deref(), Some("https://relay.example.com"));
+        assert!(full
+            .access_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("https://relay.example.com/#access_token=")));
+
+        // Tunnel absent: tailnet wins for access_url while LAN remains populated.
+        let no_tunnel = RemoteStatus::running(addr, RemoteBindMode::All, None, Some(&lease))
+            .with_lan(Some("http://192.168.1.10:59048".to_string()), Some(&lease))
+            .with_tailnet(Some(&tailnet), Some(&lease))
+            .with_publish_mode(crate::remote::PublishMode::Hybrid);
+        assert!(no_tunnel.tunnel_url.is_none());
+        assert!(no_tunnel
+            .access_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("http://100.64.0.9:59048/#access_token=")));
+
+        // Tunnel and tailnet absent: LAN wins for access_url.
+        let lan_only = RemoteStatus::running(addr, RemoteBindMode::All, None, Some(&lease))
+            .with_lan(Some("http://192.168.1.10:59048".to_string()), Some(&lease))
+            .with_tailnet(None, Some(&lease))
+            .with_publish_mode(crate::remote::PublishMode::Hybrid);
+        assert!(lan_only
+            .access_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("http://192.168.1.10:59048/#access_token=")));
+    }
+
+    #[tokio::test]
+    async fn hybrid_mode_keeps_local_server_running_when_tunnel_attach_fails() {
+        let (acp, pty, relay, registry) = lifecycle_fixtures();
+        let state = RemoteServerState::new();
+        state
+            .start(
+                crate::core::AcpWebHostHandle::in_process(acp, Arc::clone(&relay)),
+                pty.clone(),
+                crate::core::TerminalServiceHandle::in_process(Arc::clone(&pty)),
+                relay,
+                registry,
+                RemoteBindMode::All,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        state.set_publish_mode(crate::remote::PublishMode::Hybrid);
+        let (_, bearer) = active_credential(&state);
+        let mut command = quick_exit_command();
+        command.kill_on_drop(true);
+        let child = command.spawn().unwrap();
+        assert!(state
+            .attach_tunnel("not a public origin".into(), child)
+            .is_err());
+
+        let status = state.status();
+        assert!(
+            status.running,
+            "hybrid mode must keep LAN/Tailnet listener running when tunnel attach fails"
+        );
+        assert_eq!(status.publish_mode.as_deref(), Some("hybrid"));
+        assert_eq!(status.bind_mode.as_deref(), Some("all"));
+        assert!(status.tunnel_url.is_none());
+        assert!(
+            state.authority.verify_bearer(&bearer).is_ok(),
+            "active credential must remain valid when tunnel attach fails in hybrid mode"
+        );
+        let _ = state.stop().await;
     }
 }

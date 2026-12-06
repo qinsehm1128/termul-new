@@ -5,7 +5,11 @@ import {
   setRemoteAccessCredential
 } from '@/lib/remote-access-credential'
 import type { RemoteDesktopSettings, RemoteDesktopState } from '@/lib/remote-desktop-api'
-import { createRemoteAccessModel, pairingOrigin } from './remote-access-model'
+import {
+  createRemoteAccessModel,
+  pairingOrigin,
+  remoteChannelAvailability
+} from './remote-access-model'
 
 const api = vi.hoisted(() => ({
   getSettings: vi.fn(),
@@ -502,5 +506,259 @@ describe('remote access model', () => {
     expect(api.getSettings).toHaveBeenCalledTimes(2)
     expect(model.getState().settingsError).toBe(true)
     expect(model.getState().settings).toBeNull()
+  })
+
+  it('resolves hybrid pairingOrigin with tunnel -> tailnet -> lan fallback and strips credentials', () => {
+    expect(pairingOrigin(null, 'hybrid')).toBeNull()
+    expect(pairingOrigin({ ...hostStatus, running: false }, 'hybrid')).toBeNull()
+
+    expect(
+      pairingOrigin(
+        {
+          ...hostStatus,
+          tunnelUrl: 'https://relay.example.com:8443/path?x=1#access_token=secret',
+          tailnetUrl: 'http://100.64.0.9:59048',
+          lanUrl: 'http://192.168.1.10:59048'
+        },
+        'hybrid'
+      )
+    ).toBe('https://relay.example.com:8443')
+
+    expect(
+      pairingOrigin(
+        {
+          ...hostStatus,
+          tunnelUrl: null,
+          tunnelAccessUrl: 'https://user:pass@relay-fallback.example/a#access_token=secret',
+          tailnetUrl: 'http://100.64.0.9:59048',
+          lanUrl: 'http://192.168.1.10:59048'
+        },
+        'hybrid'
+      )
+    ).toBe('https://relay-fallback.example')
+
+    expect(
+      pairingOrigin(
+        {
+          ...hostStatus,
+          tunnelUrl: null,
+          tunnelAccessUrl: null,
+          tailnetUrl: 'http://100.64.0.9:59048',
+          lanUrl: 'http://192.168.1.10:59048'
+        },
+        'hybrid'
+      )
+    ).toBe('http://100.64.0.9:59048')
+
+    expect(
+      pairingOrigin(
+        {
+          ...hostStatus,
+          tunnelUrl: null,
+          tunnelAccessUrl: null,
+          tailnetUrl: null,
+          tailnetDnsUrl: 'http://mac.tailnet.ts.net:59048',
+          lanUrl: 'http://192.168.1.10:59048'
+        },
+        'hybrid'
+      )
+    ).toBe('http://mac.tailnet.ts.net:59048')
+
+    expect(
+      pairingOrigin(
+        {
+          ...hostStatus,
+          tunnelUrl: null,
+          tunnelAccessUrl: null,
+          tailnetUrl: null,
+          tailnetAccessUrl: null,
+          tailnetDnsUrl: null,
+          lanUrl: 'http://192.168.1.10:59048'
+        },
+        'hybrid'
+      )
+    ).toBe('http://192.168.1.10:59048')
+
+    expect(
+      pairingOrigin(
+        {
+          ...hostStatus,
+          tunnelUrl: null,
+          tunnelAccessUrl: null,
+          tailnetUrl: null,
+          tailnetAccessUrl: null,
+          tailnetDnsUrl: null,
+          lanUrl: null,
+          lanAccessUrl: null
+        },
+        'hybrid'
+      )
+    ).toBe('https://safe.example')
+
+    expect(
+      pairingOrigin(
+        {
+          ...hostStatus,
+          tunnelUrl: 'javascript:alert(1)'
+        },
+        'hybrid'
+      )
+    ).toBeNull()
+  })
+
+  it('computes live channel availability independently for lan, tailnet, and relay', () => {
+    expect(remoteChannelAvailability(null)).toEqual({
+      lan: false,
+      tailnet: false,
+      relay: false
+    })
+    expect(
+      remoteChannelAvailability({
+        ...hostStatus,
+        running: false,
+        lanUrl: 'http://192.168.1.10:59048',
+        tailnetUrl: 'http://100.64.0.9:59048',
+        tunnelUrl: 'https://relay.example.com'
+      })
+    ).toEqual({
+      lan: false,
+      tailnet: false,
+      relay: false
+    })
+    expect(
+      remoteChannelAvailability({
+        ...hostStatus,
+        lanUrl: 'http://192.168.1.10:59048',
+        tailnetUrl: 'http://100.64.0.9:59048',
+        tunnelUrl: 'https://relay.example.com'
+      })
+    ).toEqual({
+      lan: true,
+      tailnet: true,
+      relay: true
+    })
+    expect(
+      remoteChannelAvailability({
+        ...hostStatus,
+        lanUrl: 'http://192.168.1.10:59048',
+        tailnetDnsUrl: 'http://mac.tailnet.ts.net:59048',
+        tunnelUrl: null,
+        tunnelAccessUrl: null
+      })
+    ).toEqual({
+      lan: true,
+      tailnet: true,
+      relay: false
+    })
+    expect(
+      remoteChannelAvailability({
+        ...hostStatus,
+        lanUrl: null,
+        lanAccessUrl: null,
+        tailnetUrl: null,
+        tunnelUrl: null,
+        tunnelAccessUrl: null
+      })
+    ).toEqual({
+      lan: false,
+      tailnet: false,
+      relay: false
+    })
+  })
+
+  it('switches to hybrid mode cleanly without narrowing bindMode back to lan', async () => {
+    const stopped = { ...hostStatus, running: false }
+    const hybridStarted = {
+      ...hostStatus,
+      bindMode: 'all' as const,
+      bindHost: '0.0.0.0',
+      publishMode: 'hybrid' as const,
+      lanUrl: 'http://192.168.1.10:59048',
+      tailnetUrl: 'http://100.64.0.9:59048',
+      tunnelUrl: 'https://relay.example.com'
+    }
+    api.setIntent.mockResolvedValueOnce({
+      success: true,
+      data: { wanted: true, publishMode: 'hybrid' }
+    })
+    api.stop.mockResolvedValueOnce({ success: true, data: stopped })
+    api.start.mockResolvedValueOnce({ success: true, data: hybridStarted })
+    api.status.mockResolvedValueOnce({ success: true, data: hybridStarted })
+    api.intent.mockResolvedValueOnce({
+      success: true,
+      data: { wanted: true, publishMode: 'hybrid' }
+    })
+
+    const model = createRemoteAccessModel()
+    model.setState({ status: { ...hostStatus, bindMode: 'localhost' }, publishMode: 'tunnel' })
+    await model.getState().setPublishMode('hybrid')
+
+    expect(api.setIntent).toHaveBeenCalledWith({ publishMode: 'hybrid' })
+    expect(api.stop).toHaveBeenCalledOnce()
+    expect(api.start).toHaveBeenCalledWith()
+    expect(api.syncProjects).toHaveBeenCalledOnce()
+    expect(model.getState().publishMode).toBe('hybrid')
+    expect(model.getState().status).toEqual(hybridStarted)
+  })
+
+  it('starts hybrid mode from setServiceEnabled by persisting hybrid intent before starting', async () => {
+    const stopped = { ...hostStatus, running: false }
+    const hybridStarted = {
+      ...hostStatus,
+      bindMode: 'all' as const,
+      bindHost: '0.0.0.0',
+      publishMode: 'hybrid' as const,
+      lanUrl: 'http://192.168.1.10:59048',
+      tailnetUrl: null,
+      tunnelUrl: null
+    }
+    api.setIntent.mockResolvedValueOnce({
+      success: true,
+      data: { wanted: false, publishMode: 'hybrid' }
+    })
+    api.start.mockResolvedValueOnce({ success: true, data: hybridStarted })
+    api.status.mockResolvedValueOnce({ success: true, data: hybridStarted })
+    api.intent.mockResolvedValueOnce({
+      success: true,
+      data: { wanted: true, publishMode: 'hybrid' }
+    })
+
+    const model = createRemoteAccessModel()
+    model.setState({ status: stopped, publishMode: 'hybrid' })
+    await model.getState().setServiceEnabled(true)
+
+    expect(api.setIntent).toHaveBeenCalledWith({ publishMode: 'hybrid' })
+    expect(api.start).toHaveBeenCalledWith()
+    expect(model.getState().status).toEqual(hybridStarted)
+  })
+
+  it('does not restart when switching between lan and hybrid because both bind all interfaces', async () => {
+    const hybridStatus = {
+      ...hostStatus,
+      bindMode: 'all' as const,
+      publishMode: 'hybrid' as const,
+      lanUrl: 'http://192.168.1.10:59048'
+    }
+    api.setIntent.mockResolvedValueOnce({
+      success: true,
+      data: { wanted: true, publishMode: 'hybrid' }
+    })
+    api.status.mockResolvedValueOnce({ success: true, data: hybridStatus })
+    api.intent.mockResolvedValueOnce({
+      success: true,
+      data: { wanted: true, publishMode: 'hybrid' }
+    })
+
+    const model = createRemoteAccessModel()
+    model.setState({
+      status: { ...hostStatus, bindMode: 'all', publishMode: 'lan' },
+      publishMode: 'lan'
+    })
+    await model.getState().setPublishMode('hybrid')
+
+    expect(api.setIntent).toHaveBeenCalledWith({ publishMode: 'hybrid' })
+    expect(api.stop).not.toHaveBeenCalled()
+    expect(api.start).not.toHaveBeenCalled()
+    expect(model.getState().publishMode).toBe('hybrid')
   })
 })

@@ -1027,7 +1027,57 @@ export function WorkspaceTabBar({
                   {tab.type === 'terminal' ? (
                     (() => {
                       const terminal = terminalsById.get(tab.terminalId)
-                      if (!terminal) return null
+                      if (!terminal) {
+                        const isClosingOrphan = closingTerminalIds.includes(tab.terminalId)
+                        const closeOrphan = () => {
+                          if (onCloseTerminal) {
+                            onCloseTerminal(tab.terminalId, tab.id)
+                          } else {
+                            useWorkspaceStore.getState().closeTab(paneId, tab.id)
+                          }
+                        }
+                        return (
+                          <div
+                            onClick={() => {
+                              setActiveTab(paneId, tab.id)
+                              setActivePane(paneId)
+                            }}
+                            onAuxClick={(e) => {
+                              if (e.button !== 1) return
+                              e.preventDefault()
+                              e.stopPropagation()
+                              if (!isClosingOrphan) closeOrphan()
+                            }}
+                            data-terminal-tab="missing"
+                            className={cn(
+                              tabToneClass(tab.id === activeTabId, dragging),
+                              'border-r border-border/50'
+                            )}
+                          >
+                            <TerminalIcon
+                              size={14}
+                              className="mr-2 text-muted-foreground"
+                              aria-hidden="true"
+                            />
+                            <span className="max-w-[120px] truncate text-2xs font-medium text-muted-foreground">
+                              {t('resume.disconnectedTitle', {
+                                ns: 'terminal',
+                                defaultValue: 'Disconnected terminal'
+                              })}
+                            </span>
+                            <TabCloseButton
+                              onClose={closeOrphan}
+                              disabled={isClosingOrphan}
+                              isActive={tab.id === activeTabId}
+                              spinning={isClosingOrphan}
+                              ariaLabel={t('resume.closeTerminal', {
+                                ns: 'terminal',
+                                defaultValue: 'Close terminal'
+                              })}
+                            />
+                          </div>
+                        )
+                      }
                       return (
                         <TerminalTabInline
                           terminal={terminal}

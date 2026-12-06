@@ -711,4 +711,102 @@ mod transport_tests {
             serde_json::json!(["http://192.168.1.10:59048", "http://45.119.99.93:8443"])
         );
     }
+
+    #[tokio::test]
+    async fn hybrid_mode_pair_and_remote_transport_advertise_lan_tailnet_and_relay() {
+        let _snapshot = crate::remote::host::install_test_published_snapshot(
+            crate::remote::host::TestPublishedSnapshotOverride {
+                http_port: 59048,
+                bind_mode: crate::remote::host::RemoteBindMode::All,
+                lan_ip: Some(std::net::Ipv4Addr::new(192, 168, 1, 10)),
+                tailnet: Some(crate::remote::host::TailnetPublish {
+                    ip_origin: "http://100.64.0.9:59048".to_string(),
+                    dns_origin: Some("http://mac.tailnet.ts.net:59048".to_string()),
+                    flavor: crate::remote::tailnet::TailnetFlavor::Official,
+                }),
+                tunnel_url: Some("https://relay.example.com".to_string()),
+            },
+        )
+        .await;
+
+        let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
+        authority.adopt_or_issue_desktop_credential(None).unwrap();
+        let quic = QuicHostHandle::for_test(59048, &"e".repeat(64));
+        quic.set_active_descriptor(Some(se_transport::TransportDescriptor {
+            quic_port: 8443,
+            quic_host: Some("relay.example.com".into()),
+            spki_sha256: "e".repeat(64),
+            alpn: "se-wire/1".into(),
+            mode: "relay".into(),
+            datagrams: true,
+            candidates: vec![
+                se_transport::TransportCandidate::new("lan", "192.168.1.10:59048", None),
+                se_transport::TransportCandidate::new(
+                    "tailnet",
+                    "100.64.0.9:59048",
+                    Some("mac.tailnet.ts.net".into()),
+                ),
+            ],
+        }));
+
+        let code = authority.issue_pairing_code().unwrap().code;
+        let app = || {
+            Router::new()
+                .route("/pair", post(pair))
+                .route("/info", get(host_info))
+                .merge(transport_route::<()>())
+                .layer(Extension(quic.clone()))
+                .layer(Extension(authority.clone()))
+        };
+
+        let paired_resp = app()
+            .oneshot(
+                Request::post("/pair")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"code": code, "name": "iPhone Hybrid", "platform": "ios"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paired_resp.status(), StatusCode::OK);
+        let paired_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(paired_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let token = paired_json["deviceToken"].as_str().unwrap().to_owned();
+
+        let expected_origins = serde_json::json!([
+            "http://192.168.1.10:59048",
+            "http://100.64.0.9:59048",
+            "https://relay.example.com"
+        ]);
+        assert_eq!(paired_json["transport"]["endpoints"].as_array().unwrap().len(), 3);
+        assert_eq!(paired_json["transport"]["endpoints"][0]["kind"], "lan");
+        assert_eq!(paired_json["transport"]["endpoints"][1]["kind"], "tailnet");
+        assert_eq!(paired_json["transport"]["endpoints"][2]["kind"], "relay");
+        assert_eq!(paired_json["transport"]["httpOrigins"], expected_origins);
+
+        let transport_resp = app()
+            .oneshot(
+                Request::get("/remote/transport")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(transport_resp.status(), StatusCode::OK);
+        let transport_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(transport_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(transport_json["data"]["endpoints"].as_array().unwrap().len(), 3);
+        assert_eq!(transport_json["data"]["endpoints"][0]["kind"], "lan");
+        assert_eq!(transport_json["data"]["endpoints"][1]["kind"], "tailnet");
+        assert_eq!(transport_json["data"]["endpoints"][2]["kind"], "relay");
+        assert_eq!(transport_json["data"]["httpOrigins"], expected_origins);
+        assert_eq!(transport_json["transport"]["httpOrigins"], expected_origins);
+    }
 }
