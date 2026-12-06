@@ -67,6 +67,15 @@ pub async fn sync(
     })))
     .into_response()
 }
+pub async fn infer_permission_answered(
+    State(app): State<AppState>,
+    Json(request): Json<commands::InferPermissionAnsweredRequest>,
+) -> Response {
+    result(commands::infer_permission_answered_for_projects(
+        request,
+        &|project| app.registry.find_path(project).is_some(),
+    ))
+}
 fn auto_resume_enabled_from_store(store: Option<&crate::web::WebStore>) -> bool {
     let settings = store.and_then(|s| s.read("settings/app").ok().flatten());
     commands::read_auto_resume_enabled_from_value(settings.as_ref())

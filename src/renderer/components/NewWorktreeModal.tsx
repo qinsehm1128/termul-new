@@ -1,24 +1,65 @@
 import { brandCanonical } from '@shared/brand'
 import type { BranchInfo } from '@shared/types/ipc.types'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
-import { AlertTriangle, GitBranch, Link2, Loader2, Search, Terminal, X } from 'lucide-react'
-import { type KeyboardEvent, useCallback, useEffect, useState } from 'react'
+import {
+  AlertTriangle,
+  Bot,
+  Check,
+  GitBranch,
+  Link2,
+  Loader2,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  X
+} from 'lucide-react'
+import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from '@/hooks/use-toast'
+import { launchAgentInPane } from '@/lib/agent-launch'
+import { BUILT_IN_AGENTS, type TerminalAgentDefinition } from '@/lib/agents/agent-registry'
 import { worktreeApi } from '@/lib/api'
 import { activateAndOpenTerminal } from '@/lib/terminal-spawn'
 import { cn } from '@/lib/utils'
 import { randomUUID } from '@/lib/uuid'
+import {
+  type ConfigLoadResponse,
+  type ParsedWorkItem,
+  type WorkItemMetadata,
+  worktreeOpsApi
+} from '@/lib/worktree-ops-api'
+import { useAppSettingsStore } from '@/stores/app-settings-store'
 import { useProjectActions, useProjectStore } from '@/stores/project-store'
+import { useWorkspaceStore } from '@/stores/workspace-store'
+import { useWorktreePromptQueueStore } from '@/stores/worktree-prompt-queue-store'
 import type { Worktree } from '@/types/project'
 
-interface NewWorktreeModalProps {
+export interface NewWorktreeModalProps {
   isOpen: boolean
   onClose: () => void
   projectId: string
+  /** Optional pre-filled worktree name (e.g. from CommandPalette fallback). */
+  initialName?: string
 }
 
-export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModalProps) {
+const WORK_ITEM_URL_RE = /^https?:\/\/\S+/i
+
+interface ResolvedWorkItemHint {
+  provider: string
+  kind: string
+  id: string
+  title?: string
+  url: string
+}
+
+export function NewWorktreeModal({
+  isOpen,
+  onClose,
+  projectId,
+  initialName
+}: NewWorktreeModalProps) {
   const { t } = useTranslation('agents')
   const reducedMotion = useReducedMotion() ?? false
   const project = useProjectStore((state) => state.projects.find((p) => p.id === projectId))
@@ -31,6 +72,23 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
   const [newBranchName, setNewBranchName] = useState('')
   const [startRef, setStartRef] = useState('')
   const [worktreeName, setWorktreeName] = useState('')
+
+  // P1-5: Optional startup prompt (Zero-Wait Typing queue)
+  const [startupPrompt, setStartupPrompt] = useState('')
+
+  // P1-5: Smart Issue/PR URL naming
+  const [workItemHint, setWorkItemHint] = useState<ResolvedWorkItemHint | null>(null)
+  const [resolvingUrl, setResolvingUrl] = useState(false)
+  const urlResolveSeqRef = useRef(0)
+  const userEditedNameAfterPasteRef = useRef(false)
+
+  // P1-2: Declarative `.se-manager.yaml` / `orca.yaml` trust banner
+  const [configState, setConfigState] = useState<ConfigLoadResponse | null>(null)
+  const [approvingTrust, setApprovingTrust] = useState(false)
+
+  // P2-2: Multi-agent fan-out
+  const [fanOutEnabled, setFanOutEnabled] = useState(false)
+  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([])
 
   // Branches state
   const [branches, setBranches] = useState<BranchInfo[]>([])
@@ -60,14 +118,29 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
       .replace(/^-|-$/g, '')
   }, [])
 
+  const sanitizeWorktreeSlug = useCallback((name: string): string => {
+    return name
+      .replace(/[^a-zA-Z0-9_.-]/g, '-')
+      .replace(/--+/g, '-')
+      .replace(/^-|-$/g, '')
+  }, [])
+
+  const selectedAgents: TerminalAgentDefinition[] = useMemo(
+    () =>
+      selectedAgentIds
+        .map((id) => BUILT_IN_AGENTS.find((agent) => agent.id === id))
+        .filter((agent): agent is TerminalAgentDefinition => Boolean(agent)),
+    [selectedAgentIds]
+  )
+
+  const isMultiFanOut = fanOutEnabled && selectedAgents.length > 1
+
   // Auto-fill worktree name from branch ONLY when the user hasn't named it yet.
-  // Name is the primary field now; never clobber a user-entered name.
   useEffect(() => {
     if (worktreeName.trim()) return
     if (branchType === 'new' && newBranchName) {
       setWorktreeName(sanitizeBranchName(newBranchName))
     } else if (branchType === 'existing' && selectedBranch) {
-      // Extract branch name after last /
       const name = selectedBranch.split('/').pop() ?? selectedBranch
       setWorktreeName(name)
     }
@@ -80,7 +153,16 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
       setSelectedBranch('')
       setNewBranchName('')
       setStartRef('')
-      setWorktreeName('')
+      setWorktreeName(initialName ?? '')
+      setStartupPrompt('')
+      setWorkItemHint(null)
+      setResolvingUrl(false)
+      urlResolveSeqRef.current += 1
+      userEditedNameAfterPasteRef.current = false
+      setConfigState(null)
+      setApprovingTrust(false)
+      setFanOutEnabled(false)
+      setSelectedAgentIds([])
       setBranchSearch('')
       setShowRemoteBranches(false)
       setValidationError(null)
@@ -88,11 +170,10 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
       setShowSymlinkSection(false)
       setShowAdvanced(false)
 
-      // Initialize symlink dirs from project settings
       const projectSymlinkDirs = project?.symlinkDirs ?? []
       setEnabledSymlinkDirs(new Set(projectSymlinkDirs))
     }
-  }, [isOpen, project?.symlinkDirs])
+  }, [initialName, isOpen, project?.symlinkDirs])
 
   // Keep symlink dirs in sync with project settings without resetting the form
   useEffect(() => {
@@ -100,26 +181,41 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
     setEnabledSymlinkDirs(new Set(dirs))
   }, [project?.symlinkDirs])
 
-  // Fetch branches when modal opens
+  // Fetch branches & worktree config trust state when modal opens
   useEffect(() => {
     if (!isOpen || !projectPath) return
+    let cancelled = false
 
     const fetchBranches = async () => {
       setBranchesLoading(true)
       try {
         const result = await worktreeApi.branches(projectPath)
-        if (result.success && result.data) {
-          setBranches(result.data)
-        } else {
-          setBranches([])
+        if (!cancelled) {
+          setBranches(result.success && result.data ? result.data : [])
         }
       } catch {
-        setBranches([])
+        if (!cancelled) setBranches([])
       } finally {
-        setBranchesLoading(false)
+        if (!cancelled) setBranchesLoading(false)
       }
     }
+
+    const fetchConfig = async () => {
+      try {
+        const result = await worktreeOpsApi.loadWorktreeConfig(projectPath)
+        if (!cancelled && result.success && result.data) {
+          setConfigState(result.data)
+        }
+      } catch {
+        // Non-blocking: config is optional.
+      }
+    }
+
     void fetchBranches()
+    void fetchConfig()
+    return () => {
+      cancelled = true
+    }
   }, [isOpen, projectPath])
 
   // Handle Escape key
@@ -135,28 +231,162 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
     return () => window.removeEventListener('keydown', handleEscape)
   }, [isOpen, onClose])
 
+  // Smart Issue/PR URL paste & naming handler
+  const resolveWorkItemFromUrl = useCallback(
+    async (rawUrl: string) => {
+      const url = rawUrl.trim()
+      if (!WORK_ITEM_URL_RE.test(url)) return
+      const seq = ++urlResolveSeqRef.current
+      userEditedNameAfterPasteRef.current = false
+      setResolvingUrl(true)
+
+      try {
+        const parsedRes = await worktreeOpsApi.parseWorkItemUrl(url)
+        if (urlResolveSeqRef.current !== seq) return
+
+        const parsed: ParsedWorkItem | null =
+          parsedRes.success && parsedRes.data ? parsedRes.data : null
+        if (!parsed) {
+          setResolvingUrl(false)
+          return
+        }
+
+        setBranchType('new')
+        setWorktreeName(parsed.suggestedWorktree)
+        setNewBranchName(parsed.suggestedBranch)
+        setWorkItemHint({
+          provider: parsed.provider,
+          kind: parsed.kind,
+          id: parsed.id,
+          url: parsed.url
+        })
+
+        // Fetch richer metadata (title, exact PR branch) asynchronously
+        const metaRes = await worktreeOpsApi.fetchWorkItemMetadata(url, projectPath || undefined)
+        if (urlResolveSeqRef.current !== seq) return
+        const meta: WorkItemMetadata | undefined =
+          metaRes.success && metaRes.data?.available ? metaRes.data.data : undefined
+        if (meta) {
+          setWorkItemHint({
+            provider: meta.provider,
+            kind: meta.kind,
+            id: meta.id,
+            title: meta.title,
+            url: meta.url
+          })
+          if (!userEditedNameAfterPasteRef.current) {
+            if (meta.suggestedWorktree) setWorktreeName(meta.suggestedWorktree)
+            if (meta.branch || meta.suggestedBranch) {
+              setNewBranchName(meta.branch || meta.suggestedBranch)
+            }
+          }
+        }
+      } catch {
+        // Non-blocking: user can still name manually.
+      } finally {
+        if (urlResolveSeqRef.current === seq) {
+          setResolvingUrl(false)
+        }
+      }
+    },
+    [projectPath]
+  )
+
+  const handleNameChange = useCallback(
+    (value: string) => {
+      if (WORK_ITEM_URL_RE.test(value.trim())) {
+        setWorktreeName(value)
+        void resolveWorkItemFromUrl(value)
+        return
+      }
+      userEditedNameAfterPasteRef.current = true
+      setWorktreeName(value)
+    },
+    [resolveWorkItemFromUrl]
+  )
+
+  const handleApproveTrust = useCallback(async () => {
+    const sha256 = configState?.trust?.sha256
+    if (!projectPath || !sha256) return
+    setApprovingTrust(true)
+    try {
+      const result = await worktreeOpsApi.approveWorktreeConfigTrust(projectPath, sha256)
+      if (result.success) {
+        setConfigState((current) =>
+          current?.trust
+            ? {
+                ...current,
+                trust: { ...current.trust, status: 'trusted', previouslyTrusted: true }
+              }
+            : current
+        )
+        toast({
+          title: 'Worktree config approved',
+          description: configState.loaded?.sourceFile ?? '.se-manager.yaml'
+        })
+      } else {
+        toast({
+          title: 'Failed to approve config',
+          description: result.error,
+          variant: 'destructive'
+        })
+      }
+    } finally {
+      setApprovingTrust(false)
+    }
+  }, [configState, projectPath])
+
+  const toggleAgentSelection = useCallback((agentId: string) => {
+    setSelectedAgentIds((current) =>
+      current.includes(agentId) ? current.filter((id) => id !== agentId) : [...current, agentId]
+    )
+  }, [])
+
+  // Compute planned worktree targets (1 for standard/single-agent, N for multi-agent fan-out)
+  const plannedTargets = useMemo(() => {
+    const baseName = worktreeName.trim()
+    const baseBranch =
+      branchType === 'existing'
+        ? selectedBranch
+        : sanitizeBranchName(newBranchName.trim() || baseName)
+
+    if (isMultiFanOut) {
+      return selectedAgents.map((agent) => {
+        const suffix = sanitizeWorktreeSlug(agent.id)
+        const name = baseName ? sanitizeWorktreeSlug(`${baseName}-${suffix}`) : ''
+        const branch = baseBranch ? sanitizeBranchName(`${baseBranch}-${suffix}`) : ''
+        return { name, branch, isNewBranch: true, agent }
+      })
+    }
+
+    return [
+      {
+        name: baseName,
+        branch: baseBranch,
+        isNewBranch: branchType === 'new',
+        agent: fanOutEnabled ? selectedAgents[0] : undefined
+      }
+    ]
+  }, [
+    branchType,
+    fanOutEnabled,
+    isMultiFanOut,
+    newBranchName,
+    sanitizeBranchName,
+    sanitizeWorktreeSlug,
+    selectedAgents,
+    selectedBranch,
+    worktreeName
+  ])
+
   // Validate form
   const validate = useCallback((): string | null => {
     if (!isGitRepo) return t('newWorktree.notGitRepo')
     if (isWorktreeOperationLocked) return t('newWorktree.operationInProgress')
 
-    // Simple path: when creating a new branch and the Advanced branch field is empty,
-    // derive the branch from the worktree name.
     const effectiveNewBranch = newBranchName.trim() || worktreeName.trim()
-
-    // Check if branch already has a worktree
-    const branch =
-      branchType === 'existing' ? selectedBranch : sanitizeBranchName(effectiveNewBranch)
-    const existingWorktree = project?.worktrees?.find(
-      (w: Worktree) => w.branch === branch || w.name === worktreeName
-    )
-    if (existingWorktree) {
-      return t('newWorktree.worktreeExists', { branch })
-    }
-
-    if (branchType === 'new') {
+    if (branchType === 'new' || isMultiFanOut) {
       if (!effectiveNewBranch) return t('newWorktree.nameRequired')
-      // A name was entered but sanitized to nothing (e.g. "---") — it's invalid, not missing.
       if (!sanitizeBranchName(effectiveNewBranch).trim()) return t('newWorktree.nameUnusable')
     } else {
       if (!selectedBranch) return t('newWorktree.selectBranch')
@@ -164,28 +394,33 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
 
     if (!worktreeName.trim()) return t('newWorktree.nameRequired')
 
-    // Check for path length (Windows MAX_PATH = 260). The directory name comes
-    // from the brand seam because the backend builds the real target from the
-    // same seam — a literal here would measure, and preview, a path the app
-    // does not create.
-    const targetPath = `${projectPath}/${brandCanonical().workspaceDir}/worktrees/${worktreeName}/`
-    if (targetPath.length > 240) return t('newWorktree.pathTooLong')
+    for (const target of plannedTargets) {
+      const existingWorktree = project?.worktrees?.find(
+        (w: Worktree) => w.branch === target.branch || w.name === target.name
+      )
+      if (existingWorktree) {
+        return t('newWorktree.worktreeExists', { branch: target.branch })
+      }
+      const targetPath = `${projectPath}/${brandCanonical().workspaceDir}/worktrees/${target.name}/`
+      if (targetPath.length > 240) return t('newWorktree.pathTooLong')
+    }
 
     return null
   }, [
     isGitRepo,
     isWorktreeOperationLocked,
     branchType,
+    isMultiFanOut,
     selectedBranch,
     newBranchName,
     worktreeName,
+    plannedTargets,
     project,
     sanitizeBranchName,
     projectPath,
     t
   ])
 
-  // Pre-check before modal can proceed
   const canProceed = isGitRepo && !isWorktreeOperationLocked
 
   // Filter branches for search
@@ -203,6 +438,128 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
     return a.name.localeCompare(b.name)
   })
 
+  const createOneTarget = useCallback(
+    async (target: {
+      name: string
+      branch: string
+      isNewBranch: boolean
+      agent?: TerminalAgentDefinition
+    }): Promise<{ ok: boolean; name: string; branch: string; error?: string }> => {
+      const promptStore = useWorktreePromptQueueStore.getState()
+      const trimmedPrompt = startupPrompt.trim()
+      const pendingKey = `pending:${projectId}:${target.name}:${randomUUID()}`
+
+      // Zero-Wait Typing: enqueue before worktree creation starts so prompt is durable immediately.
+      const enqueued =
+        trimmedPrompt.length > 0
+          ? promptStore.enqueue(pendingKey, {
+              text: startupPrompt,
+              agentId: target.agent?.id
+            })
+          : null
+
+      const result = await worktreeApi.create({
+        projectPath,
+        name: target.name,
+        branch: target.branch,
+        isNewBranch: target.isNewBranch,
+        startRef: startRef || undefined
+      })
+
+      if (!result.success || !result.data) {
+        const errorMsg = !result.success ? result.error : t('newWorktree.failedToCreate')
+        if (enqueued) {
+          useWorktreePromptQueueStore.getState().failAndHandBack(pendingKey, enqueued.id, errorMsg)
+        }
+        return { ok: false, name: target.name, branch: target.branch, error: errorMsg }
+      }
+
+      const worktreePath = result.data.path
+      const newWorktree: Worktree = {
+        id: randomUUID(),
+        name: result.data.name,
+        branch: result.data.branch,
+        path: worktreePath,
+        createdAt: new Date().toISOString()
+      }
+      addWorktree(projectId, newWorktree)
+
+      // Rebind queued prompt from temporary pending key to the real worktree path.
+      if (enqueued) {
+        useWorktreePromptQueueStore.getState().rebindWorktreeKey(pendingKey, worktreePath)
+      }
+
+      // Create symlinks for enabled directories (best-effort)
+      const enabledDirs = Array.from(enabledSymlinkDirs)
+      if (enabledDirs.length > 0) {
+        try {
+          await worktreeApi.createSymlinks(projectPath, worktreePath, enabledDirs)
+        } catch {
+          // Symlink failure is non-blocking.
+        }
+      }
+
+      // Launch agent directly when selected, claiming and acknowledging queued prompt;
+      // otherwise open a normal shell terminal in the new worktree.
+      if (target.agent) {
+        useProjectStore.getState().setActiveWorktree(projectId, newWorktree.id)
+        const paneId = useWorkspaceStore.getState().activePaneId
+        const claimed = enqueued
+          ? useWorktreePromptQueueStore.getState().claimNext(worktreePath)
+          : null
+
+        if (!paneId) {
+          if (claimed) {
+            useWorktreePromptQueueStore
+              .getState()
+              .failAndHandBack(worktreePath, claimed.id, 'No active workspace pane')
+          }
+          return { ok: true, name: result.data.name, branch: result.data.branch }
+        }
+
+        const maxTerminalsPerProject =
+          useAppSettingsStore.getState().settings.maxTerminalsPerProject
+        const launchResult = await launchAgentInPane(
+          paneId,
+          projectId,
+          worktreePath,
+          target.agent,
+          claimed?.text,
+          { maxTerminalsPerProject }
+        )
+        if (launchResult.success) {
+          if (claimed) {
+            useWorktreePromptQueueStore.getState().acknowledgeSent(worktreePath, claimed.id)
+          }
+        } else if (claimed) {
+          useWorktreePromptQueueStore
+            .getState()
+            .failAndHandBack(
+              worktreePath,
+              claimed.id,
+              launchResult.error ?? 'Failed to launch agent'
+            )
+        }
+      } else {
+        const outcome = await activateAndOpenTerminal(projectId, newWorktree.id, worktreePath)
+        if (outcome.status === 'no-pane') {
+          toast({
+            title: t('newWorktree.readyNoTerminal'),
+            description: t('newWorktree.noPaneDesc')
+          })
+        } else if (outcome.status === 'spawn-failed') {
+          toast({
+            title: t('newWorktree.readyNoTerminal'),
+            description: outcome.error || t('newWorktree.openTerminalFailed')
+          })
+        }
+      }
+
+      return { ok: true, name: result.data.name, branch: result.data.branch }
+    },
+    [addWorktree, enabledSymlinkDirs, projectId, projectPath, startRef, startupPrompt, t]
+  )
+
   const handleCreate = useCallback(async () => {
     const error = validate()
     if (error) {
@@ -215,108 +572,41 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
     setWorktreeOperationLock(true)
 
     try {
-      const branch =
-        branchType === 'existing'
-          ? selectedBranch
-          : sanitizeBranchName(newBranchName.trim() || worktreeName.trim())
+      const outcomes = await Promise.all(plannedTargets.map((target) => createOneTarget(target)))
+      const succeeded = outcomes.filter((item) => item.ok)
+      const failed = outcomes.filter((item) => !item.ok)
 
-      const result = await worktreeApi.create({
-        projectPath,
-        name: worktreeName,
-        branch,
-        isNewBranch: branchType === 'new',
-        startRef: startRef || undefined
-      })
-
-      if (result.success && result.data) {
-        const newWorktree: Worktree = {
-          id: randomUUID(),
-          name: result.data.name,
-          branch: result.data.branch,
-          path: result.data.path,
-          createdAt: new Date().toISOString()
-        }
-        addWorktree(projectId, newWorktree)
-
-        // Create symlinks for enabled directories
-        const enabledDirs = Array.from(enabledSymlinkDirs)
-        if (enabledDirs.length > 0) {
-          try {
-            const symlinkResult = await worktreeApi.createSymlinks(
-              projectPath,
-              result.data.path,
-              enabledDirs
-            )
-            if (symlinkResult.success && symlinkResult.data) {
-              const created = symlinkResult.data.filter((r) => r.status === 'created').length
-              const skipped = symlinkResult.data.filter((r) => r.status === 'skipped').length
-              const failed = symlinkResult.data.filter((r) => r.status === 'failed').length
-              if (failed > 0) {
-                toast({
-                  title: t('newWorktree.symlinkWarnings'),
-                  description: t('newWorktree.symlinkWarningsDesc', { created, skipped, failed })
-                })
-              } else {
-                toast({
-                  title: t('newWorktree.created'),
-                  description: t('newWorktree.createdWithSymlinks', {
-                    name: result.data.name,
-                    branch: result.data.branch,
-                    created
-                  })
-                })
-              }
-            } else {
-              // Symlink creation failed but worktree was created successfully
-              toast({
-                title: t('newWorktree.created'),
-                description: t('newWorktree.createdSymlinkIssues', {
-                  name: result.data.name,
-                  branch: result.data.branch
-                })
-              })
-            }
-          } catch {
-            // Symlink failure is non-blocking
-            toast({
-              title: t('newWorktree.created'),
-              description: t('newWorktree.createdSymlinkSkipped', {
-                name: result.data.name,
-                branch: result.data.branch
-              })
-            })
-          }
+      if (succeeded.length > 0 && failed.length === 0) {
+        if (succeeded.length > 1) {
+          toast({
+            title: `Created ${succeeded.length} fan-out worktrees`,
+            description: succeeded.map((s) => s.name).join(', ')
+          })
         } else {
+          const single = succeeded[0]
           toast({
             title: t('newWorktree.created'),
             description: t('newWorktree.createdDesc', {
-              name: result.data.name,
-              branch: result.data.branch
+              name: single.name,
+              branch: single.branch
             })
           })
         }
-
-        // Land the user inside the new worktree: activate it and open a terminal there.
-        // Best-effort — a spawn failure must not block the (already successful) creation.
-        const outcome = await activateAndOpenTerminal(projectId, newWorktree.id, result.data.path)
-        if (outcome.status === 'no-pane') {
-          toast({
-            title: t('newWorktree.readyNoTerminal'),
-            description: t('newWorktree.noPaneDesc')
-          })
-        } else if (outcome.status === 'spawn-failed') {
-          toast({
-            title: t('newWorktree.readyNoTerminal'),
-            description: outcome.error || t('newWorktree.openTerminalFailed')
-          })
-        }
-
         onClose()
+      } else if (succeeded.length > 0 && failed.length > 0) {
+        const errText = failed.map((f) => `${f.name}: ${f.error ?? 'failed'}`).join('; ')
+        setValidationError(errText)
+        toast({
+          title: `Created ${succeeded.length}/${outcomes.length} worktrees`,
+          description: errText,
+          variant: 'destructive'
+        })
       } else {
-        setValidationError(!result.success ? result.error : t('newWorktree.failedToCreate'))
+        const firstError = failed[0]?.error ?? t('newWorktree.failedToCreate')
+        setValidationError(firstError)
         toast({
           title: t('newWorktree.failedToCreate'),
-          description: !result.success ? result.error : t('newWorktree.unknownError'),
+          description: firstError,
           variant: 'destructive'
         })
       }
@@ -332,26 +622,17 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
       setIsCreating(false)
       setWorktreeOperationLock(false)
     }
-  }, [
-    validate,
-    branchType,
-    selectedBranch,
-    newBranchName,
-    worktreeName,
-    startRef,
-    projectPath,
-    projectId,
-    addWorktree,
-    setWorktreeOperationLock,
-    onClose,
-    enabledSymlinkDirs,
-    sanitizeBranchName,
-    t
-  ])
+  }, [createOneTarget, onClose, plannedTargets, setWorktreeOperationLock, t, validate])
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLDivElement>) => {
-      if (e.key === 'Enter' && canProceed && worktreeName.trim()) {
+      const isTextarea = (e.target as HTMLElement | null)?.tagName === 'TEXTAREA'
+      if (
+        e.key === 'Enter' &&
+        (!isTextarea || e.metaKey || e.ctrlKey) &&
+        canProceed &&
+        worktreeName.trim()
+      ) {
         e.preventDefault()
         void handleCreate()
       } else if (e.key === 'Escape') {
@@ -365,11 +646,23 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
   // Path preview
   const pathPreview = projectPath
     ? `${projectPath}/${brandCanonical().workspaceDir}/worktrees/${
-        worktreeName || t('newWorktree.pathNamePlaceholder')
+        plannedTargets[0]?.name || t('newWorktree.pathNamePlaceholder')
       }/`
     : t('newWorktree.pathSelectProject')
 
+  const needsTrustApproval =
+    Boolean(configState?.loaded) &&
+    (configState?.trust?.status === 'untrusted' || configState?.trust?.status === 'changed')
+
   if (!project) return null
+
+  const submitLabel = isCreating
+    ? t('newWorktree.creating')
+    : isMultiFanOut
+      ? `Create & launch ${selectedAgents.length} agents`
+      : fanOutEnabled && selectedAgents.length === 1
+        ? `Create & launch ${selectedAgents[0].name}`
+        : t('newWorktree.createAndOpen')
 
   return (
     <AnimatePresence>
@@ -386,12 +679,12 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: reducedMotion ? 0 : -6 }}
             transition={{ duration: reducedMotion ? 0 : 0.15 }}
-            className="w-[520px] overflow-hidden rounded-md border border-border/80 bg-card shadow-[0_18px_60px_hsl(var(--background)/0.7),inset_0_1px_0_0_hsl(var(--foreground)/0.05)]"
+            className="max-h-[90vh] w-[540px] overflow-hidden rounded-md border border-border/80 bg-card shadow-[0_18px_60px_hsl(var(--background)/0.7),inset_0_1px_0_0_hsl(var(--foreground)/0.05)] flex flex-col"
             onClick={(e) => e.stopPropagation()}
             onKeyDown={handleKeyDown}
           >
             {/* Header */}
-            <div className="flex h-9 items-center justify-between border-b border-border/70 px-3">
+            <div className="flex h-9 shrink-0 items-center justify-between border-b border-border/70 px-3">
               <div className="flex items-center gap-2">
                 <GitBranch size={14} className="text-primary" />
                 <h3 className="text-xs font-semibold tracking-[-0.01em] text-foreground">
@@ -399,7 +692,9 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
                 </h3>
               </div>
               <button
+                type="button"
                 onClick={onClose}
+                aria-label="Close"
                 className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 <X size={14} />
@@ -407,13 +702,70 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
             </div>
 
             {/* Content */}
-            <div className="space-y-3 p-4">
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+              {/* P1-2: `.se-manager.yaml` / `orca.yaml` Trust Banner */}
+              {needsTrustApproval && configState?.loaded && configState.trust && (
+                <div
+                  data-testid="worktree-config-trust-banner"
+                  className="space-y-2 rounded-md border border-warning/40 bg-warning/10 p-2.5 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5 font-medium text-warning">
+                      <ShieldAlert size={13} className="shrink-0" aria-hidden="true" />
+                      <span className="truncate">
+                        {configState.trust.status === 'changed'
+                          ? `${configState.loaded.sourceFile} changed`
+                          : `Untrusted ${configState.loaded.sourceFile}`}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={approvingTrust}
+                      onClick={() => void handleApproveTrust()}
+                      className="inline-flex h-6 shrink-0 items-center gap-1 rounded bg-primary px-2 text-2xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
+                    >
+                      {approvingTrust ? (
+                        <Loader2 size={11} className="animate-spin" aria-hidden="true" />
+                      ) : (
+                        <ShieldCheck size={11} aria-hidden="true" />
+                      )}
+                      Approve Trust
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2 font-mono text-3xs text-muted-foreground">
+                    <span title={configState.trust.sha256}>
+                      SHA-256: {configState.trust.sha256.slice(0, 12)}…
+                    </span>
+                    {configState.loaded.config.scripts.setup && (
+                      <span className="truncate">
+                        setup: {configState.loaded.config.scripts.setup}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {configState?.loaded && configState.trust?.status === 'trusted' && (
+                <div
+                  data-testid="worktree-config-trusted-badge"
+                  className="flex items-center gap-1.5 rounded-md border border-border/70 bg-secondary/35 px-2.5 py-1.5 text-2xs text-muted-foreground"
+                >
+                  <ShieldCheck size={12} className="text-success" aria-hidden="true" />
+                  <span>{configState.loaded.sourceFile}</span>
+                  <span className="font-mono text-3xs">{configState.trust.sha256.slice(0, 8)}</span>
+                </div>
+              )}
+
               {/* Project name (read-only) */}
               <div>
-                <label className="block text-xs font-medium text-muted-foreground mb-1">
+                <label
+                  htmlFor="new-worktree-project"
+                  className="mb-1 block text-xs font-medium text-muted-foreground"
+                >
                   {t('newWorktree.project')}
                 </label>
                 <input
+                  id="new-worktree-project"
                   type="text"
                   value={project.name}
                   readOnly
@@ -421,26 +773,141 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
                 />
               </div>
 
-              {/* Worktree name — primary, only required field for the simple path */}
+              {/* Worktree name — supports pasting GitHub/GitLab/Linear/Jira issue or PR URLs */}
               <div>
-                <label className="block text-xs font-medium text-muted-foreground mb-1">
-                  {t('newWorktree.name')}
-                </label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="new-worktree-name"
+                    className="text-xs font-medium text-muted-foreground"
+                  >
+                    {t('newWorktree.name')}
+                  </label>
+                  {resolvingUrl && (
+                    <span className="flex items-center gap-1 text-3xs text-muted-foreground">
+                      <Loader2 size={10} className="animate-spin" aria-hidden="true" />
+                      Parsing URL…
+                    </span>
+                  )}
+                </div>
                 <input
+                  id="new-worktree-name"
                   type="text"
                   value={worktreeName}
-                  onChange={(e) => setWorktreeName(e.target.value)}
-                  placeholder={t('newWorktree.namePlaceholder')}
+                  onChange={(e) => handleNameChange(e.target.value)}
+                  placeholder={`${t('newWorktree.namePlaceholder')} or paste Issue/PR URL`}
+                  aria-label={t('newWorktree.name')}
                   className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:border-ring/70 focus-visible:ring-1 focus-visible:ring-ring/35"
                 />
-                <p className="text-3xs text-muted-foreground mt-0.5">{t('newWorktree.nameHint')}</p>
+                {workItemHint && (
+                  <div
+                    data-testid="work-item-hint"
+                    className="mt-1 flex items-center gap-1.5 rounded border border-border/70 bg-secondary/40 px-2 py-1 text-2xs text-foreground"
+                  >
+                    <Sparkles size={11} className="shrink-0 text-primary" aria-hidden="true" />
+                    <span className="shrink-0 uppercase text-muted-foreground">
+                      {workItemHint.provider}
+                    </span>
+                    <span className="shrink-0 font-mono">#{workItemHint.id}</span>
+                    {workItemHint.title && (
+                      <span className="truncate text-muted-foreground">{workItemHint.title}</span>
+                    )}
+                  </div>
+                )}
               </div>
 
-              {/* Advanced (git plumbing) — collapsed by default for non-technical users */}
+              {/* P1-5: Optional Startup Prompt (Zero-Wait Typing) */}
+              <div>
+                <label
+                  htmlFor="new-worktree-startup-prompt"
+                  className="mb-1 block text-xs font-medium text-muted-foreground"
+                >
+                  Startup prompt{' '}
+                  <span className="text-muted-foreground/60">{t('newWorktree.optional')}</span>
+                </label>
+                <textarea
+                  id="new-worktree-startup-prompt"
+                  rows={2}
+                  value={startupPrompt}
+                  onChange={(e) => setStartupPrompt(e.target.value)}
+                  placeholder="Task prompt — queued immediately and delivered when agent boots"
+                  aria-label="Startup prompt"
+                  className="w-full resize-none rounded-md border border-input/80 bg-secondary/35 px-2.5 py-1.5 text-xs text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:border-ring/70 focus-visible:ring-1 focus-visible:ring-ring/35"
+                />
+              </div>
+
+              {/* P2-2: GUI Prompt Fan-Out compact toggle */}
+              <div className="space-y-2 rounded-md border border-border/70 bg-secondary/20 p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setFanOutEnabled((prev) => !prev)}
+                    aria-expanded={fanOutEnabled}
+                    className="flex items-center gap-1.5 text-xs font-medium text-foreground"
+                  >
+                    <Bot size={13} className="text-primary" aria-hidden="true" />
+                    <span>Launch agents (fan-out)</span>
+                    {selectedAgents.length > 0 && (
+                      <span className="rounded bg-primary/15 px-1.5 py-px font-mono text-3xs text-primary">
+                        {selectedAgents.length}
+                      </span>
+                    )}
+                  </button>
+                  <span className="text-3xs text-muted-foreground">
+                    {fanOutEnabled ? '▼' : '▶'}
+                  </span>
+                </div>
+
+                {fanOutEnabled && (
+                  <div className="space-y-2" data-testid="agent-fanout-picker">
+                    <div className="flex max-h-28 flex-wrap gap-1 overflow-y-auto">
+                      {BUILT_IN_AGENTS.map((agent) => {
+                        const selected = selectedAgentIds.includes(agent.id)
+                        return (
+                          <button
+                            key={agent.id}
+                            type="button"
+                            onClick={() => toggleAgentSelection(agent.id)}
+                            aria-pressed={selected}
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded border px-2 py-0.5 text-2xs transition-colors',
+                              selected
+                                ? 'border-primary bg-primary/15 text-foreground'
+                                : 'border-border/80 bg-background/60 text-muted-foreground hover:bg-secondary hover:text-foreground'
+                            )}
+                          >
+                            {selected && (
+                              <Check size={10} className="text-primary" aria-hidden="true" />
+                            )}
+                            <span>{agent.name}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+
+                    {isMultiFanOut && (
+                      <div
+                        data-testid="fanout-preview"
+                        className="flex flex-wrap gap-1 border-t border-border/60 pt-1.5 font-mono text-3xs text-muted-foreground"
+                      >
+                        {plannedTargets.map((target) => (
+                          <span
+                            key={target.agent?.id}
+                            className="rounded bg-secondary/70 px-1.5 py-0.5"
+                          >
+                            {target.name || `<name>-${target.agent?.id}`}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Advanced (git plumbing) — collapsed by default */}
               <button
                 type="button"
                 onClick={() => setShowAdvanced(!showAdvanced)}
-                className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+                className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
                 aria-expanded={showAdvanced}
               >
                 <GitBranch size={12} aria-hidden="true" />
@@ -454,11 +921,12 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
                 <div className="space-y-4">
                   {/* Branch type toggle */}
                   <div>
-                    <label className="block text-xs font-medium text-muted-foreground mb-1">
+                    <div className="mb-1 block text-xs font-medium text-muted-foreground">
                       {t('newWorktree.branchType')}
-                    </label>
+                    </div>
                     <div className="flex gap-2">
                       <button
+                        type="button"
                         onClick={() => setBranchType('new')}
                         className={cn(
                           'inline-flex h-8 flex-1 items-center justify-center rounded-md border px-3 text-xs font-medium transition-colors',
@@ -470,9 +938,11 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
                         {t('newWorktree.newBranch')}
                       </button>
                       <button
+                        type="button"
+                        disabled={isMultiFanOut}
                         onClick={() => setBranchType('existing')}
                         className={cn(
-                          'inline-flex h-8 flex-1 items-center justify-center rounded-md border px-3 text-xs font-medium transition-colors',
+                          'inline-flex h-8 flex-1 items-center justify-center rounded-md border px-3 text-xs font-medium transition-colors disabled:opacity-40',
                           branchType === 'existing'
                             ? 'border-primary bg-primary text-primary-foreground'
                             : 'border-border/80 bg-secondary/50 text-muted-foreground hover:bg-secondary hover:text-foreground'
@@ -484,19 +954,18 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
                   </div>
 
                   {/* Branch picker for existing branches */}
-                  {branchType === 'existing' && (
+                  {branchType === 'existing' && !isMultiFanOut && (
                     <div>
-                      <label className="block text-xs font-medium text-muted-foreground mb-1">
+                      <div className="mb-1 block text-xs font-medium text-muted-foreground">
                         {t('newWorktree.selectBranchLabel')}
-                      </label>
+                      </div>
                       {branchesLoading ? (
-                        <div className="flex items-center gap-2 text-xs text-muted-foreground py-2">
+                        <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
                           <Loader2 size={14} className="animate-spin" />
                           {t('newWorktree.loadingBranches')}
                         </div>
                       ) : (
                         <>
-                          {/* Branch search */}
                           <div className="relative mb-2">
                             <Search
                               size={12}
@@ -510,8 +979,7 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
                               className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 py-1 pl-7 pr-3 text-xs text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:border-ring/70 focus-visible:ring-1 focus-visible:ring-ring/35"
                             />
                           </div>
-                          {/* Remote toggle */}
-                          <label className="flex items-center gap-1.5 mb-2 text-xs text-muted-foreground cursor-pointer">
+                          <label className="mb-2 flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
                             <input
                               type="checkbox"
                               checked={showRemoteBranches}
@@ -520,33 +988,33 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
                             />
                             {t('newWorktree.showRemote')}
                           </label>
-                          {/* Branch list */}
                           <div className="max-h-32 overflow-y-auto rounded-md border border-border/80 bg-secondary/50">
                             {sortedBranches.length === 0 ? (
-                              <div className="p-2 text-xs text-muted-foreground text-center">
+                              <div className="p-2 text-center text-xs text-muted-foreground">
                                 {t('newWorktree.noBranches')}
                               </div>
                             ) : (
                               sortedBranches.map((branch) => (
                                 <button
                                   key={branch.name}
+                                  type="button"
                                   onClick={() => setSelectedBranch(branch.name)}
                                   className={cn(
-                                    'w-full flex items-center px-3 py-1 text-xs transition-colors text-left',
+                                    'flex w-full items-center px-3 py-1 text-left text-xs transition-colors',
                                     selectedBranch === branch.name
                                       ? 'bg-primary/15 text-foreground'
                                       : 'text-muted-foreground hover:bg-sidebar-accent/50'
                                   )}
                                 >
                                   <GitBranch size={10} className="mr-1.5 flex-shrink-0" />
-                                  <span className="truncate flex-1">{branch.name}</span>
+                                  <span className="flex-1 truncate">{branch.name}</span>
                                   {branch.isCurrent && (
-                                    <span className="text-3xs text-primary ml-1">
+                                    <span className="ml-1 text-3xs text-primary">
                                       {t('newWorktree.current')}
                                     </span>
                                   )}
                                   {branch.isRemote && (
-                                    <span className="text-3xs text-muted-foreground ml-1">
+                                    <span className="ml-1 text-3xs text-muted-foreground">
                                       {t('newWorktree.remote')}
                                     </span>
                                   )}
@@ -560,16 +1028,20 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
                   )}
 
                   {/* New branch name + start ref */}
-                  {branchType === 'new' && (
+                  {(branchType === 'new' || isMultiFanOut) && (
                     <>
                       <div>
-                        <label className="block text-xs font-medium text-muted-foreground mb-1">
+                        <label
+                          htmlFor="new-worktree-branch-name"
+                          className="mb-1 block text-xs font-medium text-muted-foreground"
+                        >
                           {t('newWorktree.branchName')}{' '}
                           <span className="text-muted-foreground/60">
                             {t('newWorktree.optional')}
                           </span>
                         </label>
                         <input
+                          id="new-worktree-branch-name"
                           type="text"
                           value={newBranchName}
                           onChange={(e) => setNewBranchName(e.target.value)}
@@ -578,33 +1050,35 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
                               ? sanitizeBranchName(worktreeName)
                               : t('newWorktree.branchNamePlaceholder')
                           }
+                          aria-label={t('newWorktree.branchName')}
                           className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:border-ring/70 focus-visible:ring-1 focus-visible:ring-ring/35"
                         />
-                        <p className="text-3xs text-muted-foreground mt-0.5">
-                          {newBranchName && sanitizeBranchName(newBranchName) !== newBranchName
-                            ? t('newWorktree.willSanitize', {
-                                name: sanitizeBranchName(newBranchName)
-                              })
-                            : t('newWorktree.defaultsToName')}
-                        </p>
+                        {newBranchName && sanitizeBranchName(newBranchName) !== newBranchName && (
+                          <p className="mt-0.5 text-3xs text-muted-foreground">
+                            {t('newWorktree.willSanitize', {
+                              name: sanitizeBranchName(newBranchName)
+                            })}
+                          </p>
+                        )}
                       </div>
                       <div>
-                        <label className="block text-xs font-medium text-muted-foreground mb-1">
+                        <label
+                          htmlFor="new-worktree-start-ref"
+                          className="mb-1 block text-xs font-medium text-muted-foreground"
+                        >
                           {t('newWorktree.startReference')}{' '}
                           <span className="text-muted-foreground/60">
                             {t('newWorktree.optional')}
                           </span>
                         </label>
                         <input
+                          id="new-worktree-start-ref"
                           type="text"
                           value={startRef}
                           onChange={(e) => setStartRef(e.target.value)}
                           placeholder={t('newWorktree.startRefPlaceholder')}
                           className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:border-ring/70 focus-visible:ring-1 focus-visible:ring-ring/35"
                         />
-                        <p className="text-3xs text-muted-foreground mt-0.5">
-                          {t('newWorktree.defaultsToHead')}
-                        </p>
                       </div>
                     </>
                   )}
@@ -613,9 +1087,9 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
 
               {/* Path preview */}
               <div>
-                <label className="block text-xs font-medium text-muted-foreground mb-1">
+                <div className="mb-1 block text-xs font-medium text-muted-foreground">
                   {t('newWorktree.pathPreview')}
-                </label>
+                </div>
                 <code className="block overflow-x-auto whitespace-nowrap rounded-md border border-border/80 bg-secondary/50 px-3 py-1.5 text-3xs text-muted-foreground">
                   {pathPreview}
                 </code>
@@ -625,8 +1099,9 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
               {project.symlinkDirs && project.symlinkDirs.length > 0 && (
                 <div>
                   <button
+                    type="button"
                     onClick={() => setShowSymlinkSection(!showSymlinkSection)}
-                    className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+                    className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
                   >
                     <Link2 size={12} />
                     <span>
@@ -639,18 +1114,15 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
                       {project.symlinkDirs.map((dir) => (
                         <label
                           key={dir}
-                          className="flex items-center gap-2 text-xs text-foreground cursor-pointer"
+                          className="flex cursor-pointer items-center gap-2 text-xs text-foreground"
                         >
                           <input
                             type="checkbox"
                             checked={enabledSymlinkDirs.has(dir)}
                             onChange={(e) => {
                               const next = new Set(enabledSymlinkDirs)
-                              if (e.target.checked) {
-                                next.add(dir)
-                              } else {
-                                next.delete(dir)
-                              }
+                              if (e.target.checked) next.add(dir)
+                              else next.delete(dir)
                               setEnabledSymlinkDirs(next)
                             }}
                             className="rounded border-border"
@@ -658,9 +1130,6 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
                           <span>{dir}</span>
                         </label>
                       ))}
-                      <p className="text-3xs text-muted-foreground mt-1">
-                        {t('newWorktree.symlinkHint')}
-                      </p>
                     </div>
                   )}
                 </div>
@@ -669,7 +1138,7 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
               {/* Validation error */}
               {validationError && (
                 <div className="flex items-start gap-2 rounded-md border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                  <AlertTriangle size={12} className="flex-shrink-0 mt-0.5" />
+                  <AlertTriangle size={12} className="mt-0.5 flex-shrink-0" />
                   {validationError}
                 </div>
               )}
@@ -677,28 +1146,30 @@ export function NewWorktreeModal({ isOpen, onClose, projectId }: NewWorktreeModa
               {/* Pre-check warnings */}
               {!isGitRepo && (
                 <div className="flex items-start gap-2 rounded-md border border-warning/35 bg-warning/10 px-3 py-2 text-xs text-warning">
-                  <AlertTriangle size={12} className="flex-shrink-0 mt-0.5" />
+                  <AlertTriangle size={12} className="mt-0.5 flex-shrink-0" />
                   {t('newWorktree.notGitWarning')}
                 </div>
               )}
             </div>
 
             {/* Footer */}
-            <div className="flex h-10 items-center justify-end gap-2 border-t border-border/70 bg-secondary/20 px-4">
+            <div className="flex h-10 shrink-0 items-center justify-end gap-2 border-t border-border/70 bg-secondary/20 px-4">
               <button
+                type="button"
                 onClick={onClose}
                 className="inline-flex h-8 items-center rounded-md px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 {t('newWorktree.cancel')}
               </button>
               <button
+                type="button"
                 onClick={() => void handleCreate()}
                 disabled={!canProceed || isCreating || !worktreeName.trim()}
                 className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {isCreating && <Loader2 size={12} className="animate-spin" />}
-                {!isCreating && <Terminal size={12} />}
-                {isCreating ? t('newWorktree.creating') : t('newWorktree.createAndOpen')}
+                {!isCreating && (isMultiFanOut ? <Bot size={12} /> : <Terminal size={12} />)}
+                {submitLabel}
               </button>
             </div>
           </motion.div>

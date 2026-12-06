@@ -43,6 +43,18 @@ impl QueuedInput {
             })?;
         Ok(Self { tx, pending })
     }
+
+    /// Returns a lock-free handle to the current unread input backlog in bytes.
+    #[must_use]
+    pub fn pending_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.pending)
+    }
+
+    /// Current unread input backlog in bytes.
+    #[must_use]
+    pub fn pending_bytes(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
+    }
 }
 
 impl Write for QueuedInput {

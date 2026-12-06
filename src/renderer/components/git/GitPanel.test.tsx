@@ -77,6 +77,7 @@ vi.mock('@/stores/git-status-store', () => ({
   useGitStatusStore: (selector: (state: Record<string, unknown>) => unknown) => selector(gitState)
 }))
 
+import { useDiffReviewNotesStore } from './diff-review-notes-store'
 import { GitPanel } from './GitPanel'
 
 describe('GitPanel commit message generation', () => {
@@ -185,5 +186,44 @@ describe('GitPanel commit message generation', () => {
     await waitFor(() => expect(toastError).toHaveBeenCalledWith('agent failed'))
     expect(screen.getByLabelText('Commit summary')).toHaveValue('Existing')
     expect(commit).not.toHaveBeenCalled()
+  })
+
+  it('toggles between Single File and All Changes Combined diff views (P1-8)', () => {
+    window.localStorage.clear()
+    useDiffReviewNotesStore.getState().reset()
+    render(<GitPanel cwd="/work" isVisible={false} />)
+
+    const combinedBtn = screen.getByLabelText('All changes combined')
+    fireEvent.click(combinedBtn)
+
+    expect(screen.getByTestId('git-combined-diff-view')).toBeInTheDocument()
+    expect(combinedBtn).toHaveAttribute('aria-pressed', 'true')
+
+    const singleBtn = screen.getByLabelText('Single file diff')
+    fireEvent.click(singleBtn)
+    expect(screen.queryByTestId('git-combined-diff-view')).not.toBeInTheDocument()
+  })
+
+  it('shows Send N notes button in the diff header when unsent review notes exist (P0-4)', () => {
+    window.localStorage.clear()
+    useDiffReviewNotesStore.getState().reset()
+    useDiffReviewNotesStore.getState().addNote({
+      cwd: '/work',
+      filePath: 'a.ts',
+      lineNumber: 3,
+      side: 'new',
+      lineKind: 'addition',
+      lineContent: 'const x = 1',
+      note: 'Check edge case'
+    })
+    gitState.selectedFile = 'a.ts'
+    gitState.diffs = { '/work:a.ts:false': 'diff --git a/a.ts b/a.ts\n+const x = 1\n' }
+
+    render(<GitPanel cwd="/work" isVisible={false} />)
+
+    expect(screen.getByRole('button', { name: 'Send 1 note' })).toBeInTheDocument()
+    gitState.selectedFile = null
+    gitState.diffs = {}
+    useDiffReviewNotesStore.getState().reset()
   })
 })

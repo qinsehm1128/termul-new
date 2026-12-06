@@ -9,16 +9,23 @@ import {
   FolderOpen,
   FolderPlus,
   Scissors,
+  Send,
   Terminal,
   Trash2
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 import {
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator
 } from '@/components/ui/context-menu'
+import { OpenInContextSubmenu } from '@/components/workspace/OpenInContextSubmenu'
+import { terminalApi } from '@/lib/api'
+import { copyText } from '@/lib/copy-text'
 import { isTauriContext } from '@/lib/tauri-runtime'
+import { useTerminalStore } from '@/stores/terminal-store'
+import { useWorkspaceStore } from '@/stores/workspace-store'
 
 interface FileTreeContextMenuContentProps {
   entry: DirectoryEntry
@@ -34,8 +41,39 @@ interface FileTreeContextMenuContentProps {
   onOpenInTerminal: (dirPath: string) => void
   onOpenWithExternal: (filePath: string) => void
   onShowInFileManager: (path: string) => void
+  /** Optional handler to inject `@filepath` into the active agent or terminal. */
+  onSendToAgent?: (filePath: string) => void
+  /** Optional SSH host when browsing a remote workspace. */
+  sshHost?: string
   selectedCount?: number
   hasClipboardContent?: boolean
+}
+
+function sendFilePathToActiveTarget(filePath: string): void {
+  const mention = `@${filePath} `
+  const workspaceState = useWorkspaceStore.getState?.()
+  const activeTab = workspaceState?.getActiveTab?.()
+  const terminals = useTerminalStore.getState?.()?.terminals ?? []
+
+  // Prefer the active terminal tab, then any active agent terminal, then the first running terminal.
+  const activeTerminal =
+    (activeTab?.type === 'terminal'
+      ? terminals.find(
+          (term) => term.id === activeTab.terminalId || term.ptyId === activeTab.terminalId
+        )
+      : undefined) ??
+    terminals.find((term) => term.kind === 'agent' && Boolean(term.ptyId)) ??
+    terminals.find((term) => Boolean(term.ptyId))
+
+  if (activeTerminal?.ptyId) {
+    void terminalApi.write(activeTerminal.ptyId, mention)
+    toast.success?.(`Sent @${filePath.split(/[\\/]/).pop() ?? filePath} to terminal`)
+    return
+  }
+
+  void copyText(mention.trim()).then((ok) => {
+    if (ok) toast.success?.('Copied @filepath to clipboard')
+  })
 }
 
 /**
@@ -62,6 +100,8 @@ export function FileTreeContextMenuContent({
   onOpenInTerminal,
   onOpenWithExternal,
   onShowInFileManager,
+  onSendToAgent,
+  sshHost,
   selectedCount = 1,
   hasClipboardContent = false
 }: FileTreeContextMenuContentProps): React.JSX.Element {
@@ -70,8 +110,16 @@ export function FileTreeContextMenuContent({
   const selectionLabel =
     selectedCount > 1 ? t('fileContext.selectedSuffix', { count: selectedCount }) : ''
 
+  const handleSendToAgent = () => {
+    if (onSendToAgent) {
+      onSendToAgent(entry.path)
+      return
+    }
+    sendFilePathToActiveTarget(entry.path)
+  }
+
   return (
-    <ContextMenuContent className="w-56">
+    <ContextMenuContent className="w-60">
       {/* New File/Folder (directories only) */}
       {isDir && (
         <>
@@ -119,11 +167,14 @@ export function FileTreeContextMenuContent({
       <ContextMenuItem onSelect={() => onCopyPath(entry.path)}>
         <Copy className="mr-2 h-4 w-4" /> {t('fileContext.copyPath')}
       </ContextMenuItem>
+      <ContextMenuItem onSelect={handleSendToAgent}>
+        <Send className="mr-2 h-4 w-4" /> Send @filepath to Active Agent / Terminal
+      </ContextMenuItem>
 
       {/* External operations — separator only when at least one following
-          item is visible (Open in Terminal on any platform, or the
+          item is visible (Open in Terminal on any platform, SSH Open-in, or the
           desktop-only reveal/open-external items). */}
-      {(isDir || isTauriContext()) && <ContextMenuSeparator />}
+      {(isDir || isTauriContext() || Boolean(sshHost)) && <ContextMenuSeparator />}
 
       {/* Open in Terminal (directories only — works on web too, server PTY) */}
       {isDir && (
@@ -139,12 +190,20 @@ export function FileTreeContextMenuContent({
         </ContextMenuItem>
       )}
 
-      {/* Show in File Manager (desktop-only — no browser equivalent) */}
+      {/* Show in File Manager / Reveal in Finder (desktop-only — no browser equivalent) */}
       {isTauriContext() && (
         <ContextMenuItem onSelect={() => onShowInFileManager(entry.path)}>
           <FolderOpen className="mr-2 h-4 w-4" /> {t('fileContext.showInFileManager')}
         </ContextMenuItem>
       )}
+
+      {/* Unified Open In external apps submenu (Finder excluded here since shown above) */}
+      <OpenInContextSubmenu
+        path={entry.path}
+        isDirectory={isDir}
+        sshHost={sshHost}
+        includeFinder={false}
+      />
     </ContextMenuContent>
   )
 }

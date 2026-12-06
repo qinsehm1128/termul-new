@@ -59,7 +59,16 @@ struct AgentChatPanel: View {
                 acpSurface
             case .hook:
                 if let store = hookStore ?? ownStore {
-                    AgentChatView(store: store)
+                    AgentChatView(store: store, onQuickApprove: canInput ? {
+                        try? await session.terminalSocket.write(terminalId: terminalID, data: "y\r")
+                        await session.inferPermissionAnswered(
+                            terminalID: terminalID,
+                            sessionID: store.sessionID,
+                            isExplicitYes: true,
+                            soleAwaitedPermission: session.liveAgents.needsYouHooks.count <= 1
+                        )
+                        await store.refresh()
+                    } : nil)
                 } else {
                     ProgressView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)

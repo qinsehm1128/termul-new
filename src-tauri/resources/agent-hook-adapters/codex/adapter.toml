@@ -1,0 +1,61 @@
+schema_version = 1
+id = "codex"
+display_name = "Codex CLI"
+version = "3.0.1"
+[cli]
+binaries = ["codex"]
+version_args = ["--version"]
+[cli.version_parser]
+kind = "anchored-regex"
+pattern = '^(?:codex-cli|codex) v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$'
+[[config]]
+id = "settings"
+path = "home:.codex/config.toml"
+format = "toml-merge"
+[[config.ops]]
+op = "set"
+key = ["notify"]
+event = "agent-turn-complete"
+value_json = '["{{script_path}}"]'
+[payload]
+native_event = "/type"
+session_id = "/thread-id"
+transcript_path = "/transcript-path"
+tool_name = "/tool-name"
+[[native_events]]
+name = "agent-turn-complete"
+hook_kind = "turn_done"
+enabled_by_default = true
+[[native_events]]
+name = "approval-requested"
+hook_kind = "needs_approval"
+enabled_by_default = true
+[[native_events]]
+name = "session-start"
+hook_kind = "session_start"
+enabled_by_default = true
+[[native_events]]
+name = "session-end"
+hook_kind = "session_end"
+enabled_by_default = true
+[[native_events]]
+name = "tool-start"
+hook_kind = "tool_start"
+enabled_by_default = false
+[[native_events]]
+name = "tool-end"
+hook_kind = "tool_end"
+enabled_by_default = false
+[[files]]
+id = "hook"
+source = "files/hook.sh.tmpl"
+target = "install:codex-hook.sh"
+mode = "0700"
+[resume]
+requires = ["session_id"]
+path_root = "home"
+[[resume.variants]]
+id = "default"
+binary = "codex"
+argv = ["resume", "{{session_id}}"]
+requires = ["session_id"]

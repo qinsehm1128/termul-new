@@ -1,15 +1,19 @@
 import {
   ArrowLeftToLine,
   ArrowRightToLine,
+  Columns2,
   Copy,
   CopyX,
   Edit2,
+  FolderOpen,
+  MessageSquare,
   Skull,
   X,
   XCircle
 } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -17,6 +21,10 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger
 } from '@/components/ui/context-menu'
+import { OpenInContextSubmenu } from '@/components/workspace/OpenInContextSubmenu'
+import { openerApi } from '@/lib/api'
+import { getRevealInFileManagerLabel } from '@/lib/link-actions'
+import { isTauriContext } from '@/lib/tauri-runtime'
 
 /**
  * Shared context-menu wrapper for every workspace tab kind.
@@ -71,6 +79,18 @@ interface TabContextMenuProps extends TabBulkCloseHandlers {
   onKill?: () => void
   /** Editor: copy the file path. */
   onCopyPath?: () => void
+  /** Optional file path (editor) or cwd (terminal) for Reveal in Finder / Open in… */
+  path?: string
+  /** Optional SSH host for remote Open in… URI opening. */
+  sshHost?: string
+  /** Terminal tab backed by an agent CLI session. */
+  isAgentTerminal?: boolean
+  /** Optional callback to toggle Terminal / Chat view on an agent terminal tab. */
+  onToggleTerminalChat?: () => void
+  /** Optional callback to open Terminal + Chat side-by-side split view. */
+  onSplitSideBySide?: () => void
+  /** Optional custom reveal handler (defaults to `openerApi.revealInFileManager(path)`). */
+  onRevealInFinder?: () => void
   /** Disable close/kill while a close is already in flight (terminal). */
   isClosing?: boolean
   /** The tab element to wrap (`asChild` trigger). */
@@ -88,11 +108,36 @@ export function TabContextMenu({
   onCloseOthers,
   onCloseAll,
   onCopyPath,
+  path,
+  sshHost,
+  isAgentTerminal = false,
+  onToggleTerminalChat,
+  onSplitSideBySide,
+  onRevealInFinder,
   isClosing = false,
   children
 }: TabContextMenuProps): React.JSX.Element {
   const { t } = useTranslation('workspace')
   const closeDisabled = isClosing
+  const isDesktop = isTauriContext()
+  const hasPath = Boolean(path?.trim())
+  const canReveal = hasPath && isDesktop && !sshHost
+
+  const handleReveal = () => {
+    if (onRevealInFinder) {
+      onRevealInFinder()
+      return
+    }
+    if (!path) return
+    void openerApi.revealInFileManager(path).then((result) => {
+      if (!result.success && result.error) {
+        toast.error(result.error)
+      }
+    })
+  }
+
+  const showAgentViewActions =
+    kind === 'terminal' && Boolean(isAgentTerminal || onToggleTerminalChat || onSplitSideBySide)
 
   /**
    * The bulk block, identical for every kind that has one.
@@ -131,7 +176,7 @@ export function TabContextMenu({
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-      <ContextMenuContent className="w-44">
+      <ContextMenuContent className="w-52">
         {kind === 'terminal' && (
           <>
             {onRename && (
@@ -139,6 +184,38 @@ export function TabContextMenu({
                 <Edit2 className="mr-2 h-4 w-4" /> {t('tabs.rename')}
               </ContextMenuItem>
             )}
+            {showAgentViewActions && (
+              <>
+                <ContextMenuSeparator />
+                {onToggleTerminalChat && (
+                  <ContextMenuItem onSelect={onToggleTerminalChat}>
+                    <MessageSquare className="mr-2 h-4 w-4" /> Toggle Terminal / Chat View
+                  </ContextMenuItem>
+                )}
+                {onSplitSideBySide && (
+                  <ContextMenuItem onSelect={onSplitSideBySide}>
+                    <Columns2 className="mr-2 h-4 w-4" /> Split Side-by-Side
+                  </ContextMenuItem>
+                )}
+              </>
+            )}
+            {hasPath && (canReveal || Boolean(sshHost)) && (
+              <>
+                <ContextMenuSeparator />
+                {canReveal && (
+                  <ContextMenuItem onSelect={handleReveal}>
+                    <FolderOpen className="mr-2 h-4 w-4" /> {getRevealInFileManagerLabel()}
+                  </ContextMenuItem>
+                )}
+                <OpenInContextSubmenu
+                  path={path!}
+                  isDirectory
+                  sshHost={sshHost}
+                  includeFinder={false}
+                />
+              </>
+            )}
+            <ContextMenuSeparator />
             <ContextMenuItem onSelect={onClose} disabled={closeDisabled}>
               <X className="mr-2 h-4 w-4" /> {t('tabs.close')}
             </ContextMenuItem>
@@ -157,12 +234,22 @@ export function TabContextMenu({
               <X className="mr-2 h-4 w-4" /> {t('tabs.close')}
             </ContextMenuItem>
             {bulkItems}
-            {onCopyPath && (
+            {(onCopyPath || (hasPath && (canReveal || Boolean(sshHost)))) && (
               <>
                 <ContextMenuSeparator />
-                <ContextMenuItem onSelect={onCopyPath}>
-                  <Copy className="mr-2 h-4 w-4" /> {t('tabs.copyPath')}
-                </ContextMenuItem>
+                {onCopyPath && (
+                  <ContextMenuItem onSelect={onCopyPath}>
+                    <Copy className="mr-2 h-4 w-4" /> {t('tabs.copyPath')}
+                  </ContextMenuItem>
+                )}
+                {canReveal && (
+                  <ContextMenuItem onSelect={handleReveal}>
+                    <FolderOpen className="mr-2 h-4 w-4" /> {getRevealInFileManagerLabel()}
+                  </ContextMenuItem>
+                )}
+                {hasPath && (
+                  <OpenInContextSubmenu path={path!} sshHost={sshHost} includeFinder={false} />
+                )}
               </>
             )}
           </>

@@ -50,6 +50,7 @@ use crate::web::store::WebStore;
 use crate::web::terminal_ws::terminal_ws_upgrade;
 use crate::web::workspace_api;
 use crate::web::worktree_api;
+use crate::web::worktree_ops_api;
 use crate::web::ws::{ws_upgrade, AppState, HistoryMode};
 
 use super::assets;
@@ -282,6 +283,10 @@ fn api_routes(provenance: IngressProvenance) -> Router<AppState> {
             .route(
                 "/agent-hooks/uninstall",
                 post(super::agent_hooks_api::uninstall),
+            )
+            .route(
+                "/api/agent-hooks/infer-permission-answered",
+                post(super::agent_hooks_api::infer_permission_answered),
             ),
         RemoteRouteClass::AgentHooksManage,
     ))
@@ -503,7 +508,8 @@ fn api_routes(provenance: IngressProvenance) -> Router<AppState> {
             .route(
                 "/worktree/copy-include-files",
                 post(worktree_api::copy_include_files),
-            ),
+            )
+            .merge(worktree_ops_api::routes()),
         RemoteRouteClass::Worktree,
     ))
     .merge(super::plugins_api::routes())

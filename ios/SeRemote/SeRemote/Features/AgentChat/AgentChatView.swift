@@ -3,9 +3,11 @@ import SwiftUI
 /// Hooked conversations reuse the ACP transcript rows, but never its transport or session store.
 struct AgentChatView: View {
     @Bindable var store: AgentChatStore
+    var onQuickApprove: (() async -> Void)? = nil
     @Environment(\.sePalette) private var palette
     @FocusState private var composerFocused: Bool
     @State private var confirmStop = false
+    @State private var approving = false
     @State private var isNearBottom = true
     /// Materialized once per transcript change (mirrors `ChatView`), never per
     /// `body` evaluation: `body` binds `$store.draft`, so rebuilding here would
@@ -164,8 +166,39 @@ struct AgentChatView: View {
         VStack(alignment: .leading, spacing: 8) {
             if let kind = store.hookKind,
                kind.localizedCaseInsensitiveContains("permission") || kind.localizedCaseInsensitiveContains("approval") {
-                Text("Approval required — continue in the terminal.")
-                    .font(.footnote).foregroundStyle(palette.inkSecondary)
+                HStack(spacing: 10) {
+                    Text("Approval required — continue in the terminal.")
+                        .font(.footnote)
+                        .foregroundStyle(palette.warning)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    if let onQuickApprove, store.canInput {
+                        Button {
+                            guard !approving else { return }
+                            approving = true
+                            Task {
+                                await onQuickApprove()
+                                approving = false
+                            }
+                        } label: {
+                            Text(verbatim: approving ? "…" : "Approve")
+                                .font(SeNocturneType.font(11.5, weight: .semibold))
+                                .foregroundStyle(palette.warning)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(palette.warningSubtle, in: Capsule(style: .continuous))
+                                .overlay {
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(palette.warning.opacity(0.45), lineWidth: 1)
+                                }
+                        }
+                        .buttonStyle(SePressable())
+                        .disabled(approving)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(palette.warningSubtle.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             if let notice = store.submissionNotice, store.deliveries.isEmpty {
                 Text(notice).font(.caption).foregroundStyle(palette.inkSecondary)

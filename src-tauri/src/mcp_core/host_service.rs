@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     host_capabilities::{HostCapabilityBackend, HostCapabilityError},
     host_policy::{profile_fingerprint, HostAccessPolicy, HostGrants, HostPolicyStore},
-    workspace::WorkspaceCatalog,
+    workspace::{TerminalSendDedupeCache, WorkspaceCatalog},
 };
 use crate::{
     ssh::automation::{CallContext, ProfileSource, SshAutomationService},
@@ -32,6 +32,184 @@ pub trait WorkspaceHostActions: Send + Sync {
         &self,
         request: OpenTerminalRequest,
     ) -> Result<OpenTerminalOutcome, HostCapabilityError>;
+    async fn read_terminal(
+        &self,
+        _request: TerminalReadRequest,
+    ) -> Result<TerminalReadOutcome, HostCapabilityError> {
+        Err(HostCapabilityError::new(
+            "HOST_UNAVAILABLE",
+            "Terminal read host action is unavailable",
+        ))
+    }
+    async fn send_terminal(
+        &self,
+        _request: TerminalSendRequest,
+    ) -> Result<TerminalSendOutcome, HostCapabilityError> {
+        Err(HostCapabilityError::new(
+            "HOST_UNAVAILABLE",
+            "Terminal send host action is unavailable",
+        ))
+    }
+    async fn wait_terminal(
+        &self,
+        _request: TerminalWaitRequest,
+    ) -> Result<TerminalWaitOutcome, HostCapabilityError> {
+        Err(HostCapabilityError::new(
+            "HOST_UNAVAILABLE",
+            "Terminal wait host action is unavailable",
+        ))
+    }
+    async fn create_worktree(
+        &self,
+        _request: WorktreeCreateRequest,
+    ) -> Result<WorktreeCreateOutcome, HostCapabilityError> {
+        Err(HostCapabilityError::new(
+            "HOST_UNAVAILABLE",
+            "Worktree creation host action is unavailable",
+        ))
+    }
+    async fn open_file_diff(
+        &self,
+        _request: FileOpenDiffRequest,
+    ) -> Result<FileOpenDiffOutcome, HostCapabilityError> {
+        Err(HostCapabilityError::new(
+            "HOST_UNAVAILABLE",
+            "File diff host action is unavailable",
+        ))
+    }
+    async fn list_ports(
+        &self,
+        _request: PortsListRequest,
+    ) -> Result<PortsListOutcome, HostCapabilityError> {
+        Err(HostCapabilityError::new(
+            "HOST_UNAVAILABLE",
+            "Ports listing host action is unavailable",
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalReadRequest {
+    pub terminal_id: String,
+    pub project_id: Option<String>,
+    pub max_lines: usize,
+    pub max_bytes: usize,
+    pub include_scrollback: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalReadOutcome {
+    pub terminal_id: String,
+    pub content: String,
+    pub line_count: usize,
+    pub truncated: bool,
+    pub latest_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSendRequest {
+    pub terminal_id: String,
+    pub project_id: Option<String>,
+    pub data: String,
+    pub append_newline: bool,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSendOutcome {
+    pub terminal_id: String,
+    pub bytes_written: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalWaitRequest {
+    pub terminal_id: String,
+    pub project_id: Option<String>,
+    pub timeout_ms: u64,
+    pub idle_ms: Option<u64>,
+    pub wait_for_exit: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalWaitOutcome {
+    pub terminal_id: String,
+    /// One of: "exited", "idle", "timed_out".
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeCreateRequest {
+    pub project_id: String,
+    pub project_root: String,
+    pub branch: String,
+    pub base_ref: Option<String>,
+    pub target_path: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeCreateOutcome {
+    pub project_id: String,
+    pub branch: String,
+    pub path: String,
+    pub created: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileOpenDiffRequest {
+    pub project_id: String,
+    pub project_root: String,
+    pub file_path: String,
+    pub base_ref: Option<String>,
+    pub focus_window: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOpenDiffOutcome {
+    pub project_id: String,
+    pub file_path: String,
+    pub opened: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortsListRequest {
+    pub project_id: Option<String>,
+    pub terminal_id: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PortEntry {
+    pub port: u16,
+    pub protocol: String,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PortsListOutcome {
+    pub ports: Vec<PortEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +252,7 @@ pub struct HostCapabilityService {
     grants: Arc<HostGrants>,
     host_mode: &'static str,
     workspace_actions: Option<Arc<dyn WorkspaceHostActions>>,
+    send_dedupe: Arc<TerminalSendDedupeCache>,
 }
 
 impl HostCapabilityService {
@@ -97,6 +276,7 @@ impl HostCapabilityService {
             grants,
             host_mode,
             workspace_actions: None,
+            send_dedupe: Arc::new(TerminalSendDedupeCache::new()),
         }
     }
 
@@ -248,8 +428,22 @@ impl HostCapabilityBackend for HostCapabilityService {
         }
         match provider {
             "workspace" => {
-                let catalog = WorkspaceCatalog::new(self.registry.clone());
-                if matches!(tool, "project_import" | "project_remove" | "terminal_open") {
+                let catalog = WorkspaceCatalog::with_dedupe_cache(
+                    self.registry.clone(),
+                    Arc::clone(&self.send_dedupe),
+                );
+                if matches!(
+                    tool,
+                    "project_import"
+                        | "project_remove"
+                        | "terminal_open"
+                        | "terminal_read"
+                        | "terminal_send"
+                        | "terminal_wait"
+                        | "worktree_create"
+                        | "file_open_diff"
+                        | "ports_list"
+                ) {
                     let Some(actions) = self.workspace_actions.as_ref() else {
                         return Err(HostCapabilityError::new(
                             "HOST_UNAVAILABLE",

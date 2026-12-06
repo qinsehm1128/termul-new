@@ -103,14 +103,14 @@ export function AnnotationExportModal({
             <Button
               size="sm"
               variant="outline"
-              className={`h-8 text-xs gap-1.5 ${copyState === 'error' ? 'text-red-500 border-red-300' : ''}`}
+              className={`h-8 text-xs gap-1.5 ${copyState === 'error' ? 'text-destructive border-destructive/40' : ''}`}
               onClick={handleCopy}
               aria-label={copyState === 'error' ? t('export.copyFailed') : undefined}
             >
               {copyState === 'copied' ? (
-                <Check size={14} className="text-green-500" />
+                <Check size={14} className="text-success" />
               ) : copyState === 'error' ? (
-                <X size={14} className="text-red-500" />
+                <X size={14} className="text-destructive" />
               ) : (
                 <Copy size={14} />
               )}

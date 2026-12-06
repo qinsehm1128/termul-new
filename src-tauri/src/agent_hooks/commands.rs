@@ -1,5 +1,6 @@
 //! First-party desktop facade. Hook mutations remain manage-only; no plugin grant flow.
 use super::{contract::*, install};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{Manager, State};
 use tauri_plugin_opener::OpenerExt;
@@ -82,6 +83,91 @@ pub async fn agent_hooks_open_folder_cmd(app: tauri::AppHandle) -> Result<(), Ho
             message: "Cannot open adapter directory".into(),
         })
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferPermissionAnsweredRequest {
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    pub terminal_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub baseline_timestamp: Option<u64>,
+    pub is_explicit_yes: bool,
+    pub sole_awaited_permission: bool,
+    /// When true, the prompt is an MCP elicitation rather than a plain tool
+    /// permission prompt, so keyboard-based permission inference must not apply.
+    #[serde(default)]
+    pub is_mcp_elicitation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferPermissionAnsweredResponse {
+    pub transitioned: bool,
+    pub state: Option<HookStateDto>,
+}
+
+pub(crate) fn infer_permission_answered_for_projects(
+    request: InferPermissionAnsweredRequest,
+    allowed_project: &dyn Fn(&str) -> bool,
+) -> Result<InferPermissionAnsweredResponse, HookErrorDto> {
+    if request.terminal_id.trim().is_empty()
+        || request.terminal_id.len() > 128
+        || request.terminal_id.chars().any(char::is_control)
+    {
+        return Err(HookErrorDto {
+            code: HookErrorCode::ValidationError,
+            message: "Invalid terminal_id".into(),
+        });
+    }
+    if request.is_mcp_elicitation {
+        return Ok(InferPermissionAnsweredResponse {
+            transitioned: false,
+            state: None,
+        });
+    }
+    if let Some(current) = super::state::latest(&request.terminal_id) {
+        if !allowed_project(&current.project_id) {
+            return Err(HookErrorDto {
+                code: HookErrorCode::Forbidden,
+                message: "Project is unavailable".into(),
+            });
+        }
+    } else {
+        return Ok(InferPermissionAnsweredResponse {
+            transitioned: false,
+            state: None,
+        });
+    }
+    let instance: &str = request
+        .instance_id
+        .as_deref()
+        .unwrap_or_else(|| super::state::instance_id());
+    let next = super::state::infer_permission_answered(
+        instance,
+        &request.terminal_id,
+        request.session_id.as_deref(),
+        request.baseline_timestamp,
+        request.is_explicit_yes,
+        request.sole_awaited_permission,
+    );
+    Ok(InferPermissionAnsweredResponse {
+        transitioned: next.is_some(),
+        state: next,
+    })
+}
+
+#[tauri::command]
+pub fn agent_hooks_infer_permission_answered_cmd(
+    request: InferPermissionAnsweredRequest,
+    projects: State<'_, std::sync::Arc<crate::web::ProjectRegistry>>,
+) -> Result<InferPermissionAnsweredResponse, HookErrorDto> {
+    infer_permission_answered_for_projects(request, &|project| {
+        projects.find_path(project).is_some()
+    })
+}
+
 #[tauri::command]
 pub fn agent_hooks_state_cmd(
     request: HookStateSyncRequest,
@@ -199,7 +285,9 @@ mod tests {
     #[test]
     fn read_auto_resume_enabled_defaults_true_and_honors_persisted_preference() {
         assert!(read_auto_resume_enabled_from_value(None));
-        assert!(read_auto_resume_enabled_from_value(Some(&serde_json::json!({}))));
+        assert!(read_auto_resume_enabled_from_value(Some(
+            &serde_json::json!({})
+        )));
         assert!(!read_auto_resume_enabled_from_value(Some(
             &serde_json::json!({ "resumeAgentSessionsOnRestore": false })
         )));
@@ -246,5 +334,78 @@ mod tests {
         let disabled = restore_context(dir.path(), "proj-1", "owner-1", &terminal, false);
         assert!(disabled.automatic);
         assert!(!disabled.auto_resume_enabled);
+    }
+
+    #[test]
+    fn infer_permission_answered_for_projects_enforces_scope_and_elicitation_guard() {
+        let terminal_id = format!("infer-cmd-{}", uuid::Uuid::new_v4());
+        let project_id = "proj-infer-cmd".to_string();
+        let make_input = |kind| super::super::state::StateInput {
+            terminal_id: terminal_id.clone(),
+            generation: 1,
+            adapter_install_id: "inst".into(),
+            project_id: project_id.clone(),
+            identity: HookIdentityDto {
+                adapter_id: "claude-code".to_owned().try_into().unwrap(),
+                agent_session_id: "sess-1".into(),
+                transcript_path: None,
+                cwd: None,
+                source: HookIdentitySource::Hook,
+                descriptor_id: None,
+                resume_argv: None,
+            },
+            kind,
+        };
+        super::super::state::upsert(make_input(HookKind::SessionStart)).unwrap();
+        super::super::state::upsert(make_input(HookKind::NeedsApproval)).unwrap();
+
+        // Unauthorized project fails closed with Forbidden.
+        let forbidden = infer_permission_answered_for_projects(
+            InferPermissionAnsweredRequest {
+                instance_id: None,
+                terminal_id: terminal_id.clone(),
+                session_id: Some("sess-1".into()),
+                baseline_timestamp: None,
+                is_explicit_yes: true,
+                sole_awaited_permission: true,
+                is_mcp_elicitation: false,
+            },
+            &|_| false,
+        )
+        .unwrap_err();
+        assert_eq!(forbidden.code, HookErrorCode::Forbidden);
+
+        // MCP elicitation never transitions.
+        let elicitation = infer_permission_answered_for_projects(
+            InferPermissionAnsweredRequest {
+                instance_id: None,
+                terminal_id: terminal_id.clone(),
+                session_id: Some("sess-1".into()),
+                baseline_timestamp: None,
+                is_explicit_yes: true,
+                sole_awaited_permission: true,
+                is_mcp_elicitation: true,
+            },
+            &|p| p == project_id,
+        )
+        .unwrap();
+        assert!(!elicitation.transitioned);
+
+        // Authorized explicit yes + sole awaited permission transitions to Busy.
+        let ok = infer_permission_answered_for_projects(
+            InferPermissionAnsweredRequest {
+                instance_id: None,
+                terminal_id: terminal_id.clone(),
+                session_id: Some("sess-1".into()),
+                baseline_timestamp: None,
+                is_explicit_yes: true,
+                sole_awaited_permission: true,
+                is_mcp_elicitation: false,
+            },
+            &|p| p == project_id,
+        )
+        .unwrap();
+        assert!(ok.transitioned);
+        assert_eq!(ok.state.unwrap().state, DerivedState::Busy);
     }
 }

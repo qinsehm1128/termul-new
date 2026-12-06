@@ -154,6 +154,31 @@ struct TerminalHubPreviewScreen: View {
             projectGroups: groups,
             quickRecords: records,
             agentTerminalIDs: ["t-claude", "t-codex"],
+            agentSignalsByTerminal: [
+                "t-claude": .needsYou,
+                "t-codex": .working,
+                "t-cargo": .doneUnread,
+            ],
+            listeningPorts: [
+                HostListeningPort(
+                    port: 5173,
+                    pid: 4210,
+                    processName: "vite",
+                    cwd: "/Users/qs/project/me/termul",
+                    worktreePath: "/Users/qs/project/me/termul",
+                    url: "http://localhost:5173",
+                    protocolName: "http"
+                ),
+                HostListeningPort(
+                    port: 3000,
+                    pid: 4312,
+                    processName: "node",
+                    cwd: "/Users/qs/project/dsl/dslpayment-portal",
+                    worktreePath: "/Users/qs/project/dsl/dslpayment-portal",
+                    url: "http://localhost:3000",
+                    protocolName: "http"
+                ),
+            ],
             allowsCreate: true,
             query: query
         )

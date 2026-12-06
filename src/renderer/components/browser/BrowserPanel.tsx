@@ -1,5 +1,5 @@
 import { Loader2 } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { useShallow } from 'zustand/shallow'
@@ -14,12 +14,22 @@ import {
   onBrowserTabLoaded,
   onBrowserTabTitleChanged
 } from '@/lib/browser-api'
+import { clipboardApi } from '@/lib/clipboard-api'
 import { cn } from '@/lib/utils'
 import { EMPTY_ANNOTATION_ARRAY, normalizeUrl, useAnnotationStore } from '@/stores/annotation-store'
 import { type AnnotationSubMode, useBrowserSessionStore } from '@/stores/browser-session-store'
 import { AnnotationExportModal } from './AnnotationExportModal'
 import { AnnotationPanel } from './AnnotationPanel'
 import { BrowserControls } from './BrowserControls'
+import {
+  buildElementGrabGuestScript,
+  captureElementScreenshot,
+  ELEMENT_GRAB_EVENT_NAME,
+  type ElementGrabBridgeMessage,
+  formatGrabbedElementForAgent,
+  registerElementGrabMetadata,
+  sanitizeGrabbedElementPayload
+} from './element-grab-script'
 
 interface BrowserPanelProps {
   browserTabId: string
@@ -226,6 +236,123 @@ export function BrowserPanel({ browserTabId, isVisible }: BrowserPanelProps): Re
     return () => subscription.unlisten()
   }, [annotationMode, annotationSubMode, browserTabId, isVisible, reconcileOverlay])
 
+  // Pre-build the Design Mode guest script for this tab so web/iframe previews
+  // or future webview bridges can inject it without recomputing on every render.
+  const elementGrabScript = useMemo(
+    () => buildElementGrabGuestScript({ browserTabId }),
+    [browserTabId]
+  )
+
+  // Listen for Design Mode element-grab bridge events (select, multi-select,
+  // hover 'c' copy structure, hover 's' copy cropped element screenshot).
+  useEffect(() => {
+    if (!annotationMode || !isVisible) return
+
+    const handleBridgeMessage = async (msg: ElementGrabBridgeMessage) => {
+      if (!msg || !Array.isArray(msg.elements) || msg.elements.length === 0) return
+      if (msg.browserTabId && msg.browserTabId !== browserTabId) return
+
+      const sanitizedElements = msg.elements.map((item) => sanitizeGrabbedElementPayload(item))
+
+      if (msg.type === 'termul:element-grab:copy-structure') {
+        const formatted = sanitizedElements
+          .map((el) => formatGrabbedElementForAgent(el))
+          .join('\n\n')
+        const result = await clipboardApi.writeText(formatted)
+        if (result.success) {
+          toast.success('Copied element structure')
+        } else {
+          toast.error(t('export.copyFailed'))
+        }
+        return
+      }
+
+      if (msg.type === 'termul:element-grab:copy-screenshot') {
+        const target = sanitizedElements[0]
+        const shot = await captureElementScreenshot(target.boundingBox)
+        if (shot) {
+          const result = await clipboardApi.writeText(shot)
+          if (result.success) {
+            toast.success('Copied element screenshot')
+            return
+          }
+        }
+        // Graceful fallback on web where native cropped capture is unavailable
+        const fallbackText = formatGrabbedElementForAgent(target)
+        const result = await clipboardApi.writeText(fallbackText)
+        if (result.success) {
+          toast.success('Screenshot unavailable on web — copied element details instead')
+        } else {
+          toast.error(t('export.copyFailed'))
+        }
+        return
+      }
+
+      if (
+        msg.type === 'termul:element-grab:select' ||
+        msg.type === 'termul:element-grab:multi-select'
+      ) {
+        const normalizedUrl = normalizeUrl(url)
+        const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1920
+        const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 1080
+
+        for (const el of sanitizedElements) {
+          const screenshotDataUrl = await captureElementScreenshot(el.boundingBox)
+          const created = useAnnotationStore.getState().addAnnotation({
+            browserTabId,
+            url,
+            normalizedUrl,
+            pageTitle: tabTitle || '',
+            type: 'element',
+            geometry: {
+              type: 'element',
+              tagName: el.tagName,
+              selector: el.selector,
+              selectorConfidence: el.selectorConfidence,
+              attributes: el.attributes,
+              textContent: el.textContent,
+              textTruncated: false,
+              boundingBox: el.boundingBox
+            },
+            intent: 'change',
+            severity: 'suggestion',
+            description: el.reactFiber ? `<${el.reactFiber.componentName} />` : '',
+            viewportWidth,
+            viewportHeight
+          })
+          registerElementGrabMetadata(created.id, {
+            ...el,
+            screenshotDataUrl
+          })
+        }
+      }
+    }
+
+    const onCustomEvent = (event: Event) => {
+      const detail = (event as CustomEvent<ElementGrabBridgeMessage>).detail
+      void handleBridgeMessage(detail)
+    }
+
+    const onWindowMessage = (event: MessageEvent) => {
+      const data = event.data as ElementGrabBridgeMessage | null
+      if (
+        data &&
+        typeof data === 'object' &&
+        typeof data.type === 'string' &&
+        data.type.startsWith('termul:element-grab:')
+      ) {
+        void handleBridgeMessage(data)
+      }
+    }
+
+    window.addEventListener(ELEMENT_GRAB_EVENT_NAME, onCustomEvent)
+    window.addEventListener('message', onWindowMessage)
+    return () => {
+      window.removeEventListener(ELEMENT_GRAB_EVENT_NAME, onCustomEvent)
+      window.removeEventListener('message', onWindowMessage)
+    }
+  }, [annotationMode, browserTabId, isVisible, t, tabTitle, url])
+
   // Cleanup on unmount
   useEffect(() => {
     return () => {
@@ -236,6 +363,8 @@ export function BrowserPanel({ browserTabId, isVisible }: BrowserPanelProps): Re
 
   return (
     <div
+      data-design-mode={annotationMode && annotationSubMode === 'select' ? 'true' : 'false'}
+      data-element-grab-ready={elementGrabScript.length > 0 ? 'true' : 'false'}
       className={cn(
         'w-full h-full flex flex-col',
         isVisible ? 'visible' : 'invisible absolute inset-0'

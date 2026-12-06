@@ -29,6 +29,52 @@ import {
 
 let lastAppliedThemeId = DEFAULT_COLOR_THEME_ID
 
+/** Class added to `<html>` during theme swaps so CSS transitions never flash/tear. */
+export const THEME_TRANSITION_DISABLED_CLASS = 'theme-transition-disabled'
+
+let pendingTransitionFrame1: number | null = null
+let pendingTransitionFrame2: number | null = null
+let pendingTransitionTimeout: ReturnType<typeof setTimeout> | null = null
+
+function cancelPendingTransitionRestore(): void {
+  if (typeof cancelAnimationFrame === 'function') {
+    if (pendingTransitionFrame1 !== null) cancelAnimationFrame(pendingTransitionFrame1)
+    if (pendingTransitionFrame2 !== null) cancelAnimationFrame(pendingTransitionFrame2)
+  }
+  if (pendingTransitionTimeout !== null) clearTimeout(pendingTransitionTimeout)
+  pendingTransitionFrame1 = null
+  pendingTransitionFrame2 = null
+  pendingTransitionTimeout = null
+}
+
+function withTransitionsDisabled(apply: () => void): void {
+  if (typeof document === 'undefined' || !document.documentElement) {
+    apply()
+    return
+  }
+  const root = document.documentElement
+  cancelPendingTransitionRestore()
+  root.classList.add(THEME_TRANSITION_DISABLED_CLASS)
+  try {
+    apply()
+  } finally {
+    const restore = () => {
+      pendingTransitionFrame1 = null
+      pendingTransitionFrame2 = null
+      pendingTransitionTimeout = null
+      root.classList.remove(THEME_TRANSITION_DISABLED_CLASS)
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      pendingTransitionFrame1 = requestAnimationFrame(() => {
+        pendingTransitionFrame1 = null
+        pendingTransitionFrame2 = requestAnimationFrame(restore)
+      })
+    } else {
+      pendingTransitionTimeout = setTimeout(restore, 0)
+    }
+  }
+}
+
 export function getLastAppliedColorThemeId(): string {
   return lastAppliedThemeId
 }
@@ -213,12 +259,14 @@ export function applyColorTheme(themeId: string): void {
   const variant = theme.dark
   const syntax = resolveSyntaxColors(theme)
 
-  applyCssVariables(variant.palette, theme.appearance)
-  // Before the terminal pass: `getActiveTerminalTheme` derives from it when the
-  // terminal follows the UI theme.
-  lastAppliedThemeId = theme.id
-  applyTerminalThemes()
-  dispatchThemeChanged({ themeId: theme.id, syntax })
+  withTransitionsDisabled(() => {
+    applyCssVariables(variant.palette, theme.appearance)
+    // Before the terminal pass: `getActiveTerminalTheme` derives from it when the
+    // terminal follows the UI theme.
+    lastAppliedThemeId = theme.id
+    applyTerminalThemes()
+    dispatchThemeChanged({ themeId: theme.id, syntax })
+  })
 }
 
 /**

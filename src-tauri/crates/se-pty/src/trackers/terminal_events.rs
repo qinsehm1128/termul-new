@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 
 use super::git_tracker::GitStatus;
+use super::osc_program_status::ProgramStatusUpdate;
 
 const EVENT_CAPACITY: usize = 256;
 
@@ -57,6 +58,12 @@ pub enum TerminalEvent {
         terminal_id: String,
         title: Option<String>,
     },
+    /// The child reported structured program status via OSC 7501.
+    /// `None` means the program explicitly cleared its reported status.
+    ProgramStatusChanged {
+        terminal_id: String,
+        update: Option<ProgramStatusUpdate>,
+    },
     Spawned {
         terminal_id: String,
         project_id: Option<String>,
@@ -83,6 +90,7 @@ impl TerminalEvent {
             | Self::GitStatusChanged { terminal_id, .. }
             | Self::ExitCodeChanged { terminal_id, .. }
             | Self::OscTitleChanged { terminal_id, .. }
+            | Self::ProgramStatusChanged { terminal_id, .. }
             | Self::Spawned { terminal_id, .. }
             | Self::DisplayModeChanged { terminal_id, .. } => terminal_id,
         }
@@ -100,6 +108,9 @@ pub struct TerminalStateSnapshot {
     /// Latest OSC 0/2 title reported by the child, retained so a client that
     /// attaches mid-session sees it without waiting for the next change.
     pub osc_title: Option<String>,
+    /// Latest OSC 7501 structured program status reported by the child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<ProgramStatusUpdate>,
 }
 
 /// Where the desktop renderer's terminal events go. The GUI implements it
@@ -144,6 +155,13 @@ impl TerminalEventHub {
             .unwrap_or_default()
     }
 
+    pub fn program_status(&self, terminal_id: &str) -> Option<ProgramStatusUpdate> {
+        self.snapshots
+            .read()
+            .get(terminal_id)
+            .and_then(|snapshot| snapshot.program_status.clone())
+    }
+
     pub fn remove(&self, terminal_id: &str) {
         self.snapshots.write().remove(terminal_id);
     }
@@ -158,6 +176,7 @@ impl TerminalEventHub {
                 | TerminalEvent::GitStatusChanged { terminal_id, .. }
                 | TerminalEvent::ExitCodeChanged { terminal_id, .. }
                 | TerminalEvent::OscTitleChanged { terminal_id, .. }
+                | TerminalEvent::ProgramStatusChanged { terminal_id, .. }
                 | TerminalEvent::Spawned { terminal_id, .. }
                 | TerminalEvent::DisplayModeChanged { terminal_id, .. } => terminal_id.clone(),
             };
@@ -178,6 +197,9 @@ impl TerminalEventHub {
                     snapshot.exit_code = Some(*exit_code)
                 }
                 TerminalEvent::OscTitleChanged { title, .. } => snapshot.osc_title = title.clone(),
+                TerminalEvent::ProgramStatusChanged { update, .. } => {
+                    snapshot.program_status = update.clone()
+                }
                 TerminalEvent::Spawned { cwd, .. } => snapshot.cwd = Some(cwd.clone()),
                 TerminalEvent::DisplayModeChanged { .. } => {}
             }
@@ -223,6 +245,13 @@ impl TerminalEventHub {
             TerminalEvent::OscTitleChanged { terminal_id, title } => (
                 "terminal-osc-title-changed",
                 serde_json::json!({ "terminalId": terminal_id, "oscTitle": title }),
+            ),
+            TerminalEvent::ProgramStatusChanged {
+                terminal_id,
+                update,
+            } => (
+                "terminal-program-status-changed",
+                serde_json::json!({ "terminalId": terminal_id, "programStatus": update }),
             ),
             TerminalEvent::Spawned {
                 terminal_id,

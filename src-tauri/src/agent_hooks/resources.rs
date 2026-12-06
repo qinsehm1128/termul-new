@@ -6,7 +6,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const RESERVED_IDS: [&str; 3] = ["claude-code", "pi", "qin-code"];
+pub const RESERVED_IDS: [&str; 7] = [
+    "claude-code",
+    "codex",
+    "cursor",
+    "gemini",
+    "opencode",
+    "pi",
+    "qin-code",
+];
 pub const MAX_RESOURCE_BYTES: usize = 1024 * 1024;
 
 pub trait AdapterResourceReader: Send + Sync {

@@ -1,0 +1,95 @@
+schema_version = 1
+id = "cursor"
+display_name = "Cursor Agent"
+version = "3.0.1"
+[cli]
+binaries = ["cursor-agent", "agent"]
+version_args = ["--version"]
+[cli.version_parser]
+kind = "anchored-regex"
+pattern = '^(?:cursor-agent |agent )?v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$'
+[[config]]
+id = "hooks"
+path = "home:.cursor/hooks.json"
+format = "json-merge"
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "sessionStart"]
+event = "sessionStart"
+value_json = '{"command":"\"{{script_path}}\""}'
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "beforeSubmitPrompt"]
+event = "beforeSubmitPrompt"
+value_json = '{"command":"\"{{script_path}}\""}'
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "stop"]
+event = "stop"
+value_json = '{"command":"\"{{script_path}}\""}'
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "permissionRequest"]
+event = "permissionRequest"
+value_json = '{"command":"\"{{script_path}}\""}'
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "sessionEnd"]
+event = "sessionEnd"
+value_json = '{"command":"\"{{script_path}}\""}'
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "beforeShellExecution"]
+event = "beforeShellExecution"
+value_json = '{"command":"\"{{script_path}}\""}'
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "afterShellExecution"]
+event = "afterShellExecution"
+value_json = '{"command":"\"{{script_path}}\""}'
+[payload]
+native_event = "/hook_event_name"
+session_id = "/conversation_id"
+transcript_path = "/transcript_path"
+tool_name = "/tool_name"
+[[native_events]]
+name = "sessionStart"
+hook_kind = "session_start"
+enabled_by_default = true
+[[native_events]]
+name = "beforeSubmitPrompt"
+hook_kind = "prompt_submitted"
+enabled_by_default = true
+[[native_events]]
+name = "stop"
+hook_kind = "turn_done"
+enabled_by_default = true
+[[native_events]]
+name = "permissionRequest"
+hook_kind = "needs_approval"
+enabled_by_default = true
+[[native_events]]
+name = "sessionEnd"
+hook_kind = "session_end"
+enabled_by_default = true
+[[native_events]]
+name = "beforeShellExecution"
+hook_kind = "tool_start"
+enabled_by_default = false
+[[native_events]]
+name = "afterShellExecution"
+hook_kind = "tool_end"
+enabled_by_default = false
+[[files]]
+id = "hook"
+source = "files/hook.sh.tmpl"
+target = "install:cursor-hook.sh"
+mode = "0700"
+[resume]
+requires = ["session_id"]
+path_root = "home"
+[[resume.variants]]
+id = "default"
+binary = "cursor-agent"
+argv = ["--resume", "{{session_id}}"]
+requires = ["session_id"]

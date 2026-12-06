@@ -1,6 +1,11 @@
 import type { CliSessionAgentId, DiscoveredCliSession } from '@shared/types/cli-session.types'
 import { CLI_SESSION_AGENT_IDS, CLI_SESSION_AGENT_LABELS } from '@shared/types/cli-session.types'
-import { ChevronDown, RefreshCw, SlidersHorizontal } from 'lucide-react'
+import {
+  MEMORY_INDEX_AGENT_IDS,
+  type MemoryIndexAgentId,
+  type MemorySearchHit
+} from '@shared/types/memory-index.types'
+import { ChevronDown, RefreshCw, Search, SlidersHorizontal } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useMatch } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -50,6 +55,7 @@ import { formatRelativeTime } from '@/lib/git-time'
 import { logFrontendError } from '@/lib/log-api'
 import { cn } from '@/lib/utils'
 import { getDefaultCwdForProject } from '@/lib/worktree-context'
+import { worktreeOpsApi } from '@/lib/worktree-ops-api'
 import { useCliSessionPanelVisible } from '@/stores/cli-session-panel-store'
 import { useActiveProject, useProjects } from '@/stores/project-store'
 import { useActiveTerminal } from '@/stores/terminal-store'
@@ -57,7 +63,56 @@ import { useWorkspaceStore } from '@/stores/workspace-store'
 
 const HYDRATE_BATCH = 6
 const SCAN_TIMEOUT_MS = 12_000
+const FTS_DEBOUNCE_MS = 200
 const ALL_AGENTS = new Set<CliSessionAgentId>(CLI_SESSION_AGENT_IDS)
+const MEMORY_AGENT_SET = new Set<string>(MEMORY_INDEX_AGENT_IDS)
+
+export type CliSessionSearchMode = 'title' | 'fts'
+
+export interface ParsedFtsQuery {
+  query: string
+  repo?: string
+  path?: string
+}
+
+interface CliSessionFtsHit extends MemorySearchHit {
+  projectRoot?: string
+}
+
+/** Extract `repo:` and `path:` filter tokens plus the remaining full-text query. */
+export function parseCliSessionFtsQuery(raw: string): ParsedFtsQuery {
+  let repo: string | undefined
+  let path: string | undefined
+  const freeTerms: string[] = []
+  const tokenRe = /(?:[^\s"]+|"[^"]*")+/g
+  const tokens = raw.trim().match(tokenRe) ?? []
+
+  for (const token of tokens) {
+    const repoMatch = /^repo:(.+)$/i.exec(token)
+    if (repoMatch) {
+      const value = repoMatch[1].replace(/^"|"$/g, '').trim()
+      if (value) repo = value
+      continue
+    }
+    const pathMatch = /^path:(.+)$/i.exec(token)
+    if (pathMatch) {
+      const value = pathMatch[1].replace(/^"|"$/g, '').trim()
+      if (value) path = value
+      continue
+    }
+    freeTerms.push(token)
+  }
+
+  return {
+    query: freeTerms.join(' ').trim(),
+    repo,
+    path
+  }
+}
+
+function isCliSessionAgentId(value: string): value is CliSessionAgentId {
+  return (CLI_SESSION_AGENT_IDS as readonly string[]).includes(value)
+}
 
 interface CliSessionPanelProps {
   className?: string
@@ -80,6 +135,10 @@ export function CliSessionPanel({
   const [group, setGroup] = useState<CliSessionGroup>('agent')
   const [hideEmpty, setHideEmpty] = useState(false)
   const [search, setSearch] = useState('')
+  const [searchMode, setSearchMode] = useState<CliSessionSearchMode>('title')
+  const [ftsHits, setFtsHits] = useState<CliSessionFtsHit[]>([])
+  const [ftsLoading, setFtsLoading] = useState(false)
+  const [ftsError, setFtsError] = useState<string | null>(null)
   const [sessions, setSessions] = useState<DiscoveredCliSession[]>([])
   const [issues, setIssues] = useState<number>(0)
   const [loading, setLoading] = useState(false)
@@ -90,6 +149,7 @@ export function CliSessionPanel({
     Partial<Record<CliSessionAgentId, string>>
   >({})
   const requestIdRef = useRef(0)
+  const ftsRequestIdRef = useRef(0)
 
   // An open Conversation is the subject: its own workspace directory is where
   // its agents ran, and it is often outside any registered project. Without it
@@ -233,6 +293,167 @@ export function CliSessionPanel({
     }
   }, [isVisible, refresh])
 
+  const parsedFts = useMemo(() => parseCliSessionFtsQuery(search), [search])
+
+  const effectiveProjectRoot = quickTerminalScope
+    ? quickTerminalScope.projectPath
+    : activeProject?.path
+
+  useEffect(() => {
+    if (!isVisible || searchMode !== 'fts') {
+      ftsRequestIdRef.current += 1
+      setFtsLoading(false)
+      setFtsError(null)
+      return
+    }
+
+    if (parsedFts.query.length < 2) {
+      ftsRequestIdRef.current += 1
+      setFtsHits([])
+      setFtsLoading(false)
+      setFtsError(null)
+      return
+    }
+
+    const requestId = ++ftsRequestIdRef.current
+    setFtsLoading(true)
+    setFtsError(null)
+
+    const timer = window.setTimeout(() => {
+      const selectedMemoryAgents: MemoryIndexAgentId[] = Array.from(visibleAgents).filter(
+        (id): id is MemoryIndexAgentId => MEMORY_AGENT_SET.has(id)
+      )
+      const agentsFilter =
+        selectedMemoryAgents.length > 0 &&
+        selectedMemoryAgents.length < MEMORY_INDEX_AGENT_IDS.length
+          ? selectedMemoryAgents
+          : undefined
+
+      const repoToken = parsedFts.repo?.toLowerCase()
+      const matchedRepoProject = repoToken
+        ? projects.find((project) => {
+            const nameMatch = project.name.toLowerCase().includes(repoToken)
+            const pathMatch = project.path
+              ? pathBasename(project.path).toLowerCase().includes(repoToken) ||
+                project.path.toLowerCase().includes(repoToken)
+              : false
+            return nameMatch || pathMatch
+          })
+        : undefined
+
+      const useGlobal = scopeMode === 'all' || Boolean(repoToken) || !effectiveProjectRoot
+
+      const run = async (): Promise<void> => {
+        try {
+          let rawHits: CliSessionFtsHit[] = []
+          if (useGlobal) {
+            const res = await worktreeOpsApi.searchGlobalMemory({
+              query: parsedFts.query,
+              projectRoot: matchedRepoProject?.path,
+              limit: 30,
+              agents: agentsFilter
+            })
+            if (ftsRequestIdRef.current !== requestId) return
+            if (!res.success) {
+              setFtsError(res.error || 'Full-text search failed')
+              setFtsHits([])
+              setFtsLoading(false)
+              return
+            }
+            rawHits = res.data?.hits ?? []
+          } else {
+            const res = await worktreeOpsApi.searchProjectMemory({
+              projectRoot: effectiveProjectRoot,
+              query: parsedFts.query,
+              limit: 30,
+              agents: agentsFilter
+            })
+            if (ftsRequestIdRef.current !== requestId) return
+            if (!res.success) {
+              setFtsError(res.error || 'Full-text search failed')
+              setFtsHits([])
+              setFtsLoading(false)
+              return
+            }
+            rawHits = (res.data?.hits ?? []).map((hit) => ({
+              ...hit,
+              projectRoot: effectiveProjectRoot
+            }))
+          }
+
+          let nextHits = rawHits
+          if (repoToken && !matchedRepoProject) {
+            nextHits = nextHits.filter((hit) => {
+              const target = `${hit.projectRoot ?? ''} ${hit.source.filePath}`.toLowerCase()
+              return target.includes(repoToken)
+            })
+          }
+          if (parsedFts.path) {
+            const pathNeedle = parsedFts.path.toLowerCase()
+            nextHits = nextHits.filter((hit) => {
+              const target = `${hit.source.filePath} ${hit.projectRoot ?? ''}`.toLowerCase()
+              return target.includes(pathNeedle)
+            })
+          }
+
+          setFtsHits(nextHits)
+          setFtsLoading(false)
+        } catch (error) {
+          if (ftsRequestIdRef.current !== requestId) return
+          setFtsError(error instanceof Error ? error.message : String(error))
+          setFtsHits([])
+          setFtsLoading(false)
+        }
+      }
+
+      void run()
+    }, FTS_DEBOUNCE_MS)
+
+    return () => {
+      window.clearTimeout(timer)
+    }
+  }, [
+    effectiveProjectRoot,
+    isVisible,
+    parsedFts.path,
+    parsedFts.query,
+    parsedFts.repo,
+    projects,
+    scopeMode,
+    searchMode,
+    visibleAgents
+  ])
+
+  const handleOpenFtsHitResume = useCallback(
+    async (hit: CliSessionFtsHit) => {
+      const existing = sessions.find(
+        (candidate) => candidate.filePath === hit.source.filePath && candidate.resumable
+      )
+      if (existing) {
+        setResumeSession(existing)
+        return
+      }
+      if (!isCliSessionAgentId(hit.vendor)) {
+        toast.error(t('cliSessions.resumeFailed', 'Failed to resume session'))
+        return
+      }
+      try {
+        const resolved = await cliSessionApi.resolveSessions({
+          files: [{ agentId: hit.vendor, filePath: hit.source.filePath }]
+        })
+        const match = resolved.sessions[0]
+        if (match?.resumable) {
+          setResumeSession(match)
+          return
+        }
+        toast.error(t('cliSessions.notResumable', 'Not ready to resume'))
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : 'Failed to resolve session')
+      }
+    },
+    [sessions, t]
+  )
+
   const filtered = useMemo(
     () => sortCliSessions(filterCliSessions(sessions, search, hideEmpty, visibleAgents), sort),
     [hideEmpty, search, sessions, sort, visibleAgents]
@@ -296,15 +517,23 @@ export function CliSessionPanel({
     >
       <ListPanelHeader
         title={t('cliSessions.title', 'CLI Sessions')}
-        shown={filtered.length}
-        total={sessions.length}
-        countLabel={t('cliSessions.shownCount', '{{shown}} shown · {{total}} total', {
-          shown: filtered.length,
-          total: sessions.length
-        })}
+        shown={searchMode === 'fts' ? ftsHits.length : filtered.length}
+        total={searchMode === 'fts' ? ftsHits.length : sessions.length}
+        countLabel={
+          searchMode === 'fts'
+            ? `${ftsHits.length} FTS hits`
+            : t('cliSessions.shownCount', '{{shown}} shown · {{total}} total', {
+                shown: filtered.length,
+                total: sessions.length
+              })
+        }
         search={search}
         onSearchChange={setSearch}
-        searchLabel={t('cliSessions.search', 'Search CLI sessions')}
+        searchLabel={
+          searchMode === 'fts'
+            ? 'Full-text search (repo: path: query)'
+            : t('cliSessions.search', 'Search CLI sessions')
+        }
         clearSearchLabel={t('cliSessions.clearSearch', 'Clear CLI session search')}
         actions={
           <>
@@ -384,29 +613,150 @@ export function CliSessionPanel({
           </>
         }
       >
-        <ListScopeSwitch
-          value={scopeMode}
-          onChange={setScopeMode}
-          ariaLabel={t('cliSessions.scopeAria', 'CLI session scope')}
-          options={[
-            {
-              value: 'directory',
-              label: t('cliSessions.scopeDirectory', 'This directory')
-            },
-            {
-              value: 'project',
-              label: t('cliSessions.scopeProject', 'This project')
-            },
-            {
-              value: 'all',
-              label: t('cliSessions.scopeAll', 'All sessions')
-            }
-          ]}
-        />
+        <div className="flex flex-col gap-1.5">
+          <ListScopeSwitch
+            value={scopeMode}
+            onChange={setScopeMode}
+            ariaLabel={t('cliSessions.scopeAria', 'CLI session scope')}
+            options={[
+              {
+                value: 'directory',
+                label: t('cliSessions.scopeDirectory', 'This directory')
+              },
+              {
+                value: 'project',
+                label: t('cliSessions.scopeProject', 'This project')
+              },
+              {
+                value: 'all',
+                label: t('cliSessions.scopeAll', 'All sessions')
+              }
+            ]}
+          />
+          <div className="flex items-center justify-between gap-2">
+            <fieldset
+              aria-label="Search mode"
+              className="m-0 inline-flex rounded-md border border-border/70 bg-secondary/40 p-0.5 text-3xs"
+            >
+              <button
+                type="button"
+                aria-pressed={searchMode === 'title'}
+                onClick={() => setSearchMode('title')}
+                className={cn(
+                  'rounded px-1.5 py-0.5 transition-colors',
+                  searchMode === 'title'
+                    ? 'bg-background text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                )}
+              >
+                Title
+              </button>
+              <button
+                type="button"
+                aria-pressed={searchMode === 'fts'}
+                onClick={() => setSearchMode('fts')}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors',
+                  searchMode === 'fts'
+                    ? 'bg-background text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                )}
+              >
+                <Search size={10} aria-hidden="true" />
+                Full-text
+              </button>
+            </fieldset>
+            {searchMode === 'fts' && (
+              <div className="flex items-center gap-1 font-mono text-3xs text-muted-foreground">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSearch((current) =>
+                      current.includes('repo:') ? current : `repo: ${current}`.trimStart()
+                    )
+                  }
+                  className="rounded border border-border/70 bg-secondary/40 px-1 py-px hover:bg-secondary hover:text-foreground"
+                >
+                  repo:
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSearch((current) =>
+                      current.includes('path:') ? current : `path: ${current}`.trimStart()
+                    )
+                  }
+                  className="rounded border border-border/70 bg-secondary/40 px-1 py-px hover:bg-secondary hover:text-foreground"
+                >
+                  path:
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
       </ListPanelHeader>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {loading ? (
+        {searchMode === 'fts' ? (
+          ftsLoading ? (
+            <ListLoadingState density="comfortable" label="Searching transcripts…" />
+          ) : ftsError ? (
+            <ListEmptyState message={ftsError} />
+          ) : parsedFts.query.length < 2 ? (
+            <ListEmptyState message="Type 2+ chars (supports repo: and path: filters)" />
+          ) : ftsHits.length === 0 ? (
+            <ListEmptyState message="No full-text memory matches." />
+          ) : (
+            <section
+              className="border-b border-sidebar-border/60"
+              data-testid="cli-session-fts-results"
+            >
+              {ftsHits.map((hit) => {
+                const title =
+                  hit.sessionTitle || pathBasename(hit.source.filePath) || hit.sessionKey
+                const snippet = hit.text.replace(/\s+/g, ' ').trim().slice(0, 180)
+                const locationLabel = pathBasename(hit.projectRoot || hit.source.filePath)
+                const agentId = isCliSessionAgentId(hit.vendor) ? hit.vendor : null
+                return (
+                  <ListRow
+                    key={hit.messageKey}
+                    density="comfortable"
+                    title={
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        {agentId && <AgentIcon agentId={agentId} className="size-3.5" />}
+                        <span className="truncate">{title}</span>
+                      </span>
+                    }
+                    titleAttr={title}
+                    preview={snippet}
+                    meta={
+                      <ListRowMeta
+                        items={[
+                          agentId ? CLI_SESSION_AGENT_LABELS[agentId] : hit.vendor,
+                          hit.role,
+                          hit.timestampUtc ? formatRelativeTime(hit.timestampUtc) : null,
+                          locationLabel || null
+                        ]}
+                      />
+                    }
+                    trailing={
+                      <button
+                        type="button"
+                        className="h-7 rounded-md px-2 text-2xs text-foreground hover:bg-sidebar-accent"
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          void handleOpenFtsHitResume(hit)
+                        }}
+                      >
+                        {t('cliSessions.resumeRow', 'Resume')}
+                      </button>
+                    }
+                  />
+                )
+              })}
+            </section>
+          )
+        ) : loading ? (
           <ListLoadingState
             density="comfortable"
             label={t('cliSessions.loading', 'Scanning session files…')}

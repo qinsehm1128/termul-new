@@ -1,3 +1,7 @@
+pub mod cleanup;
+pub mod config;
+pub mod ports;
+
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -1583,23 +1587,30 @@ impl WorktreeManager {
     // CAP-5: `.worktree-include` carry-over (bb pattern, symlink/escape defenses)
     // ========================================================================
 
-    /// Copy untracked files listed in `.worktree-include` into a fresh worktree.
+    /// Copy untracked files listed in `.worktree-include` and/or `.worktreeinclude`
+    /// (Cursor/Orca compatibility) into a fresh worktree.
     ///
     /// Defenses (bb `copyWorktreeIncludeFiles`): skip symlinks, verify the
     /// destination realpath is inside the worktree realpath (path-escape
     /// defense), `COPYFILE_EXCL` (skip already-present), mkdir parent only
     /// inside the worktree. Returns `{ ran, copied, skipped }` with per-file
-    /// skip reasons. Missing `.worktree-include` is a no-op (`ran=0`).
+    /// skip reasons. Missing include files are a no-op (`ran=0`).
     pub fn copy_worktree_include_files(
         project_path: &str,
         worktree_path: &str,
         dirs: WorkspaceDirs,
     ) -> Result<IncludeCopyResult, WorktreeError> {
-        let include_path = Path::new(project_path).join(".worktree-include");
-        if !include_path.exists() {
+        let project_root = Path::new(project_path);
+        let include_paths: Vec<std::path::PathBuf> = [".worktree-include", ".worktreeinclude"]
+            .iter()
+            .map(|name| project_root.join(name))
+            .filter(|p| p.is_file())
+            .collect();
+
+        if include_paths.is_empty() {
             log::debug!(
-                "[worktree-include] no .worktree-include at {}, skipping carry-over",
-                include_path.display()
+                "[worktree-include] no .worktree-include or .worktreeinclude at {}, skipping carry-over",
+                project_root.display()
             );
             return Ok(IncludeCopyResult {
                 ran: 0,
@@ -1608,19 +1619,26 @@ impl WorktreeManager {
             });
         }
 
-        let content = std::fs::read_to_string(&include_path)
-            .map_err(|e| WorktreeError::IoError(e.to_string()))?;
-        let patterns: Vec<String> = content
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(String::from)
-            .collect();
+        let mut patterns: Vec<String> = Vec::new();
+        let mut seen_patterns = std::collections::HashSet::new();
+        for include_path in &include_paths {
+            let content = std::fs::read_to_string(include_path)
+                .map_err(|e| WorktreeError::IoError(e.to_string()))?;
+            for line in content
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            {
+                if seen_patterns.insert(line.to_string()) {
+                    patterns.push(line.to_string());
+                }
+            }
+        }
 
         if patterns.is_empty() {
             log::debug!(
-                "[worktree-include] {} has no patterns, skipping carry-over",
-                include_path.display()
+                "[worktree-include] include file(s) under {} have no patterns, skipping carry-over",
+                project_root.display()
             );
             return Ok(IncludeCopyResult {
                 ran: 0,
@@ -1629,7 +1647,6 @@ impl WorktreeManager {
             });
         }
 
-        let project_root = Path::new(project_path);
         let worktree_root = Path::new(worktree_path);
         let worktree_real = worktree_root
             .canonicalize()
@@ -1655,8 +1672,8 @@ impl WorktreeManager {
             .collect();
         if compiled.is_empty() {
             log::debug!(
-                "[worktree-include] {} has no valid patterns, skipping carry-over",
-                include_path.display()
+                "[worktree-include] include file(s) under {} have no valid patterns, skipping carry-over",
+                project_root.display()
             );
             return Ok(result);
         }
@@ -2519,6 +2536,56 @@ mod tests {
         assert!(
             result.is_err(),
             "missing worktree dir must error, not silently write outside"
+        );
+    }
+
+    #[test]
+    fn test_copy_worktree_include_files_supports_cursor_orca_worktreeinclude_name() {
+        let project = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(".env.local"), "TOKEN=abc\n").unwrap();
+        std::fs::write(project.path().join(".worktreeinclude"), ".env.local\n").unwrap();
+        let result = WorktreeManager::copy_worktree_include_files(
+            project.path().to_str().unwrap(),
+            worktree.path().to_str().unwrap(),
+            WorkspaceDirs::resolve(),
+        )
+        .expect("copy via .worktreeinclude");
+        assert_eq!(result.ran, 1);
+        assert_eq!(result.copied, 1);
+        assert_eq!(
+            std::fs::read_to_string(worktree.path().join(".env.local")).unwrap(),
+            "TOKEN=abc\n"
+        );
+    }
+
+    #[test]
+    fn test_copy_worktree_include_files_merges_both_include_filenames() {
+        let project = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(".env"), "A=1\n").unwrap();
+        std::fs::write(project.path().join(".env.local"), "B=2\n").unwrap();
+        std::fs::write(project.path().join(".worktree-include"), ".env\n").unwrap();
+        std::fs::write(
+            project.path().join(".worktreeinclude"),
+            ".env\n.env.local\n",
+        )
+        .unwrap();
+        let result = WorktreeManager::copy_worktree_include_files(
+            project.path().to_str().unwrap(),
+            worktree.path().to_str().unwrap(),
+            WorkspaceDirs::resolve(),
+        )
+        .expect("merge both include files");
+        assert_eq!(result.ran, 2);
+        assert_eq!(result.copied, 2);
+        assert_eq!(
+            std::fs::read_to_string(worktree.path().join(".env")).unwrap(),
+            "A=1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree.path().join(".env.local")).unwrap(),
+            "B=2\n"
         );
     }
 

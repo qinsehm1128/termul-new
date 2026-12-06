@@ -9,8 +9,89 @@ import {
   type SchemeIssue
 } from '@/lib/keybinding-schemes'
 import { isMac } from '@/lib/platform'
-import type { KeyboardShortcut, KeyboardShortcutsConfig, ShortcutScope } from '@/types/settings'
-import { DEFAULT_KEYBOARD_SHORTCUTS } from '@/types/settings'
+import type {
+  KeyboardShortcut,
+  KeyboardShortcutsConfig,
+  ShortcutScope,
+  TerminalShortcutPolicy
+} from '@/types/settings'
+import { DEFAULT_KEYBOARD_SHORTCUTS, TERMINAL_SHORTCUT_POLICY_KEY } from '@/types/settings'
+
+/**
+ * Built-in shortcut action IDs whose default or common bindings collide with
+ * interactive terminal / TUI keystrokes (vim, emacs, tmux, fzf, readline,
+ * Claude Code, Codex). When `terminalShortcutPolicy === 'terminal-first'`,
+ * these actions yield to the focused terminal PTY instead of firing in Se.
+ */
+export const TUI_CONFLICT_ACTIONS: ReadonlySet<string> = new Set([
+  'commandPalette',
+  'terminalSearch',
+  'commandHistory',
+  'newProject',
+  'newTerminal',
+  'closeTab',
+  'saveFile',
+  'toggleFileExplorer',
+  'splitRight',
+  'clearTerminal',
+  'openShortcutMenu',
+  'openPortsPanel'
+])
+
+export function isTuiConflictAction(actionId: string): boolean {
+  return (
+    TUI_CONFLICT_ACTIONS.has(actionId) || Boolean(DEFAULT_KEYBOARD_SHORTCUTS[actionId]?.tuiConflict)
+  )
+}
+
+/**
+ * Decide whether Se should intercept an action while focus is inside a terminal
+ * pane under the active `terminalShortcutPolicy`.
+ */
+export function shouldAppHandleTerminalShortcut(
+  actionId: string,
+  policy: TerminalShortcutPolicy
+): boolean {
+  if (policy === 'app-first') return true
+  return !isTuiConflictAction(actionId)
+}
+
+/**
+ * Declarative input/chat-prompt passthrough guard based on shortcut metadata
+ * (`allowInTextField` / `runsInChatPrompt`).
+ */
+export function canShortcutRunInContext(
+  shortcut: KeyboardShortcut | undefined,
+  context: { inTextField?: boolean; inChatPrompt?: boolean }
+): boolean {
+  if (!shortcut) return false
+  if (context.inChatPrompt) {
+    return shortcut.runsInChatPrompt ?? shortcut.allowInTextField ?? false
+  }
+  if (context.inTextField) {
+    return shortcut.allowInTextField ?? false
+  }
+  return true
+}
+
+function loadTerminalShortcutPolicy(): TerminalShortcutPolicy {
+  try {
+    if (typeof localStorage === 'undefined') return 'app-first'
+    const stored = localStorage.getItem(TERMINAL_SHORTCUT_POLICY_KEY)
+    return stored === 'terminal-first' ? 'terminal-first' : 'app-first'
+  } catch {
+    return 'app-first'
+  }
+}
+
+function saveTerminalShortcutPolicy(policy: TerminalShortcutPolicy): void {
+  try {
+    if (typeof localStorage === 'undefined') return
+    localStorage.setItem(TERMINAL_SHORTCUT_POLICY_KEY, policy)
+  } catch {
+    // Ignore storage quota/availability errors.
+  }
+}
 
 export interface PluginShortcutRegistration {
   pluginId: string
@@ -41,6 +122,8 @@ interface KeyboardShortcutsState {
   schemeId: string
   schemes: KeybindingScheme[]
   schemeIssues: SchemeIssue[]
+  terminalShortcutPolicy: TerminalShortcutPolicy
+  setTerminalShortcutPolicy: (policy: TerminalShortcutPolicy) => void
   setShortcuts: (shortcuts: KeyboardShortcutsConfig) => void
   updateShortcut: (id: string, customKey: string) => void
   resetShortcut: (id: string) => void
@@ -144,6 +227,12 @@ export const useKeyboardShortcutsStore = create<KeyboardShortcutsState>((set) =>
   schemeId: DEFAULT_SCHEME_ID,
   schemes: [...BUILTIN_KEYBINDING_SCHEMES],
   schemeIssues: [],
+  terminalShortcutPolicy: loadTerminalShortcutPolicy(),
+
+  setTerminalShortcutPolicy: (policy) => {
+    saveTerminalShortcutPolicy(policy)
+    set({ terminalShortcutPolicy: policy })
+  },
 
   setUserSchemes: (userSchemes, issues) =>
     set({ schemes: [...BUILTIN_KEYBINDING_SCHEMES, ...userSchemes], schemeIssues: issues }),

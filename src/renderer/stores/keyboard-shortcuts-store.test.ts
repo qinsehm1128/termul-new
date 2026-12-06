@@ -1,14 +1,22 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BUILTIN_KEYBINDING_SCHEMES, DEFAULT_SCHEME_ID } from '@/lib/keybinding-schemes'
 import { isMac as isMacPlatform } from '@/lib/platform'
-import { DEFAULT_KEYBOARD_SHORTCUTS, type ShortcutCategory } from '@/types/settings'
 import {
+  DEFAULT_KEYBOARD_SHORTCUTS,
+  type ShortcutCategory,
+  TERMINAL_SHORTCUT_POLICY_KEY
+} from '@/types/settings'
+import {
+  canShortcutRunInContext,
   detectShortcutConflicts,
   findConflictingShortcut,
   findReservedShortcut,
   formatKeyForDisplay,
+  isTuiConflictAction,
   matchesShortcut,
   normalizeKeyEvent,
+  shouldAppHandleTerminalShortcut,
+  TUI_CONFLICT_ACTIONS,
   useKeyboardShortcutsStore
 } from './keyboard-shortcuts-store'
 
@@ -769,15 +777,83 @@ describe('built-in shortcut defaults and categories', () => {
     const byCategory = (category: ShortcutCategory) =>
       Object.values(DEFAULT_KEYBOARD_SHORTCUTS).filter((shortcut) => shortcut.category === category)
 
-    expect(byCategory('terminal')).toHaveLength(15)
-    expect(byCategory('panes')).toHaveLength(9)
-    expect(byCategory('workspace')).toHaveLength(10)
-    expect(byCategory('navigation')).toHaveLength(10)
+    expect(byCategory('terminal')).toHaveLength(17)
+    expect(byCategory('panes')).toHaveLength(14)
+    expect(byCategory('workspace')).toHaveLength(12)
+    expect(byCategory('navigation')).toHaveLength(11)
     expect(byCategory('editor')).toHaveLength(3)
     expect(byCategory('worktree')).toHaveLength(8)
     expect(byCategory('appearance')).toHaveLength(4)
     // No built-in plugins category yet; plugin-contributed shortcuts leave it unset.
     expect(byCategory('plugins')).toHaveLength(0)
+  })
+})
+
+describe('terminalShortcutPolicy and new Wave 1C shortcut metadata', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    useKeyboardShortcutsStore.getState().setTerminalShortcutPolicy('app-first')
+  })
+
+  it('defaults to app-first and persists switches to terminal-first', () => {
+    expect(useKeyboardShortcutsStore.getState().terminalShortcutPolicy).toBe('app-first')
+    expect(shouldAppHandleTerminalShortcut('commandHistory', 'app-first')).toBe(true)
+    expect(shouldAppHandleTerminalShortcut('commandHistory', 'terminal-first')).toBe(false)
+    expect(shouldAppHandleTerminalShortcut('jumpToNextAttention', 'terminal-first')).toBe(true)
+    expect(TUI_CONFLICT_ACTIONS.has('commandPalette')).toBe(true)
+    expect(isTuiConflictAction('commandPalette')).toBe(true)
+    expect(isTuiConflictAction('jumpToNextAttention')).toBe(false)
+
+    useKeyboardShortcutsStore.getState().setTerminalShortcutPolicy('terminal-first')
+    expect(useKeyboardShortcutsStore.getState().terminalShortcutPolicy).toBe('terminal-first')
+    expect(localStorage.getItem(TERMINAL_SHORTCUT_POLICY_KEY)).toBe('terminal-first')
+  })
+
+  it('evaluates allowInTextField and runsInChatPrompt metadata cleanly', () => {
+    expect(
+      canShortcutRunInContext(DEFAULT_KEYBOARD_SHORTCUTS.jumpToNextAttention, {
+        inTextField: true
+      })
+    ).toBe(true)
+    expect(
+      canShortcutRunInContext(DEFAULT_KEYBOARD_SHORTCUTS.jumpToNextAttention, {
+        inChatPrompt: true
+      })
+    ).toBe(true)
+    expect(
+      canShortcutRunInContext(DEFAULT_KEYBOARD_SHORTCUTS.commandHistory, {
+        inTextField: true
+      })
+    ).toBe(false)
+    expect(
+      canShortcutRunInContext(DEFAULT_KEYBOARD_SHORTCUTS.commandHistory, {
+        inChatPrompt: true
+      })
+    ).toBe(false)
+    expect(canShortcutRunInContext(DEFAULT_KEYBOARD_SHORTCUTS.commandHistory, {})).toBe(true)
+    expect(canShortcutRunInContext(undefined, {})).toBe(false)
+  })
+
+  it('registers all Wave 1C shortcut defaults without losing user overrides across schemes', () => {
+    const store = useKeyboardShortcutsStore.getState()
+    store.updateShortcut('jumpToNextAttention', 'ctrl+alt+u')
+    store.applyScheme('ghostty')
+    const shortcuts = useKeyboardShortcutsStore.getState().shortcuts
+
+    expect(shortcuts.jumpToNextAttention.customKey).toBe('ctrl+alt+u')
+    expect(shortcuts.toggleTerminalChatView.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+j$/)
+    expect(shortcuts.toggleFloatingTerminal.defaultKey).toMatch(/^(cmd|ctrl)\+alt\+a$/)
+    expect(shortcuts.equalizePaneSizes.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+0$/)
+    expect(shortcuts.openPortsPanel.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+i$/)
+    expect(shortcuts.openAgentStatusDrawer.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+a$/)
+    expect(shortcuts.resizePaneLeft.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+alt\+arrowleft$/)
+    expect(shortcuts.resizePaneRight.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+alt\+arrowright$/)
+    expect(shortcuts.resizePaneUp.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+alt\+arrowup$/)
+    expect(shortcuts.resizePaneDown.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+alt\+arrowdown$/)
+
+    // Restore default scheme cleanly for subsequent tests
+    store.applyScheme(DEFAULT_SCHEME_ID)
+    store.resetAllShortcuts()
   })
 })
 

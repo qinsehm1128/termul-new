@@ -3,7 +3,14 @@ use super::contract::*;
 use super::HookKind;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 const DELTA_LIMIT: usize = 512;
 const DELTA_TTL: Duration = Duration::from_secs(300);
@@ -41,6 +48,7 @@ pub struct StateStore {
     instance: String,
     revision: u64,
     states: HashMap<String, HookStateDto>,
+    needs_approval_since_ms: HashMap<String, u64>,
     ended: HashMap<String, Instant>,
     changes: VecDeque<Change>,
     debug_enabled: bool,
@@ -54,6 +62,7 @@ impl StateStore {
             instance,
             revision: 0,
             states: HashMap::new(),
+            needs_approval_since_ms: HashMap::new(),
             ended: HashMap::new(),
             changes: VecDeque::new(),
             debug_enabled: false,
@@ -98,10 +107,19 @@ impl StateStore {
                 self.debug.pop_front();
             }
         }
-        if matches!(input.kind, HookKind::ToolStart | HookKind::ToolEnd) {
-            return None;
-        }
         let old = self.states.get(&input.terminal_id);
+        if matches!(input.kind, HookKind::ToolStart | HookKind::ToolEnd) {
+            // Normally tool events are noisy no-ops that must not mutate identity or
+            // trigger broadcasts. However, if the session is stuck in `NeedsApproval`,
+            // a subsequent tool event for the same session proves approval was granted
+            // and execution resumed.
+            let Some(old_state) = old else {
+                return None;
+            };
+            if old_state.state != DerivedState::NeedsApproval {
+                return None;
+            }
+        }
         if let Some(old) = old {
             if input.generation < old.generation {
                 return None;
@@ -123,8 +141,6 @@ impl StateStore {
             } else if input.kind != HookKind::SessionStart {
                 return None;
             }
-        } else if matches!(input.kind, HookKind::ToolStart | HookKind::ToolEnd) {
-            return None;
         }
         let derived = match input.kind {
             HookKind::SessionStart | HookKind::TurnDone | HookKind::Idle => DerivedState::Idle,
@@ -133,8 +149,15 @@ impl StateStore {
             HookKind::NeedsApproval => DerivedState::NeedsApproval,
             HookKind::Blocked => DerivedState::Blocked,
             HookKind::Error => DerivedState::Error,
-            // Tool completions do not indicate that an agent turn has finished.
-            HookKind::ToolStart | HookKind::ToolEnd => old?.state,
+            // A tool event arriving while awaiting approval proves the approval
+            // was granted and execution resumed; otherwise tool events keep state.
+            HookKind::ToolStart | HookKind::ToolEnd => {
+                if old.is_some_and(|o| o.state == DerivedState::NeedsApproval) {
+                    DerivedState::Busy
+                } else {
+                    old?.state
+                }
+            }
         };
         let mut identity = input.identity;
         if let Some(previous) = old.filter(|o| {
@@ -185,6 +208,12 @@ impl StateStore {
         self.revision += 1;
         next.revision = self.revision;
         self.counters.state_upserts += 1;
+        if next.state == DerivedState::NeedsApproval {
+            self.needs_approval_since_ms
+                .insert(next.terminal_id.clone(), now_epoch_ms());
+        } else {
+            self.needs_approval_since_ms.remove(&next.terminal_id);
+        }
         if next.state == DerivedState::Ended {
             self.ended.entry(next.terminal_id.clone()).or_insert(now);
         } else {
@@ -243,8 +272,95 @@ impl StateStore {
         });
         Some(value)
     }
+    /// Infer that an awaited permission prompt was explicitly answered by the user.
+    ///
+    /// Transitions `NeedsApproval` -> `Busy` only when `is_explicit_yes` and
+    /// `sole_awaited_permission` are both true (never clearing multi-queued prompts
+    /// or non-approval states), and the optional `instance_id`, `session_id_opt`,
+    /// and `baseline_timestamp_opt` guards match.
+    pub fn infer_permission_answered(
+        &mut self,
+        instance_id: &str,
+        terminal_id: &str,
+        session_id_opt: Option<&str>,
+        baseline_timestamp_opt: Option<u64>,
+        is_explicit_yes: bool,
+        sole_awaited_permission: bool,
+    ) -> Option<HookStateDto> {
+        self.infer_permission_answered_at(
+            instance_id,
+            terminal_id,
+            session_id_opt,
+            baseline_timestamp_opt,
+            is_explicit_yes,
+            sole_awaited_permission,
+            Instant::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn infer_permission_answered_at(
+        &mut self,
+        instance_id: &str,
+        terminal_id: &str,
+        session_id_opt: Option<&str>,
+        baseline_timestamp_opt: Option<u64>,
+        is_explicit_yes: bool,
+        sole_awaited_permission: bool,
+        now: Instant,
+    ) -> Option<HookStateDto> {
+        self.trim(now);
+        if !is_explicit_yes || !sole_awaited_permission {
+            return None;
+        }
+        if !instance_id.is_empty() && instance_id != self.instance {
+            return None;
+        }
+        let old = self.states.get(terminal_id)?;
+        if old.state != DerivedState::NeedsApproval {
+            return None;
+        }
+        if let Some(session_id) = session_id_opt {
+            if !session_id.is_empty() && old.agent_session_id != session_id {
+                return None;
+            }
+        }
+        if let Some(baseline_ts) = baseline_timestamp_opt {
+            if let Some(&entered_ms) = self.needs_approval_since_ms.get(terminal_id) {
+                if baseline_ts < entered_ms {
+                    return None;
+                }
+            }
+        }
+        let mut next = old.clone();
+        next.state = DerivedState::Busy;
+        next.ready = false;
+        self.revision += 1;
+        next.revision = self.revision;
+        self.counters.state_upserts += 1;
+        self.needs_approval_since_ms.remove(terminal_id);
+        self.states.insert(next.terminal_id.clone(), next.clone());
+        self.record(Change {
+            at: now,
+            project: next.project_id.clone(),
+            revision: next.revision,
+            state: Some(next.clone()),
+            tombstone: None,
+        });
+        log::info!(
+            target: "agent_hooks",
+            "permission_answered_inferred instance_id={} terminal_id={} session_id={} revision={} transition=needs_approval->busy",
+            self.instance,
+            next.terminal_id,
+            next.agent_session_id,
+            next.revision
+        );
+        Some(next)
+    }
+
     pub fn remove(&mut self, terminal: &str, now: Instant) -> Option<HookStateTombstone> {
         let old = self.states.remove(terminal)?;
+        self.needs_approval_since_ms.remove(terminal);
         self.ended.remove(terminal);
         self.revision += 1;
         let tombstone = HookStateTombstone {
@@ -520,6 +636,34 @@ pub fn upsert_with(
     drain_publications();
     next
 }
+pub fn infer_permission_answered(
+    instance_id: &str,
+    terminal_id: &str,
+    session_id_opt: Option<&str>,
+    baseline_timestamp_opt: Option<u64>,
+    is_explicit_yes: bool,
+    sole_awaited_permission: bool,
+) -> Option<HookStateDto> {
+    let next = {
+        let mut store = store().lock().unwrap();
+        let next = store.infer_permission_answered(
+            instance_id,
+            terminal_id,
+            session_id_opt,
+            baseline_timestamp_opt,
+            is_explicit_yes,
+            sole_awaited_permission,
+        );
+        if let Some(value) = &next {
+            store.counters.state_broadcasts += 1;
+            enqueue_publication(&mut store, state_delta(value));
+        }
+        next
+    };
+    drain_publications();
+    next
+}
+
 pub fn set_restore_state(terminal: &str, generation: u64, lifecycle: RestoreState) -> bool {
     let value = {
         let mut store = store().lock().unwrap();
@@ -785,5 +929,128 @@ mod tests {
         store.collect(now + ENDED_TTL);
         assert!(store.ended.is_empty());
         assert!(store.latest("t").is_some());
+    }
+
+    #[test]
+    fn tool_start_and_tool_end_transition_needs_approval_to_busy() {
+        let mut store = StateStore::new("instance".into());
+        let now = Instant::now();
+        store.upsert(input(HookKind::SessionStart), now).unwrap();
+        store.upsert(input(HookKind::NeedsApproval), now).unwrap();
+        assert_eq!(
+            store.latest("t").unwrap().state,
+            DerivedState::NeedsApproval
+        );
+
+        // ToolStart for same session clears sticky NeedsApproval -> Busy.
+        let transitioned = store.upsert(input(HookKind::ToolStart), now).unwrap();
+        assert_eq!(transitioned.state, DerivedState::Busy);
+        assert!(!transitioned.ready);
+
+        // Subsequent ToolStart/ToolEnd while already Busy remain no-ops.
+        assert!(store.upsert(input(HookKind::ToolStart), now).is_none());
+        assert!(store.upsert(input(HookKind::ToolEnd), now).is_none());
+
+        // Enter NeedsApproval again and verify ToolEnd also clears it -> Busy.
+        store.upsert(input(HookKind::NeedsApproval), now).unwrap();
+        let transitioned = store.upsert(input(HookKind::ToolEnd), now).unwrap();
+        assert_eq!(transitioned.state, DerivedState::Busy);
+        assert!(!transitioned.ready);
+
+        // Mismatched session or stale generation must not clear NeedsApproval.
+        store.upsert(input(HookKind::NeedsApproval), now).unwrap();
+        let mut wrong_session = input(HookKind::ToolStart);
+        wrong_session.identity.agent_session_id = "other-session".into();
+        assert!(store.upsert(wrong_session, now).is_none());
+        assert_eq!(
+            store.latest("t").unwrap().state,
+            DerivedState::NeedsApproval
+        );
+    }
+
+    #[test]
+    fn infer_permission_answered_transitions_only_when_explicit_yes_and_sole() {
+        let mut store = StateStore::new("inst-1".into());
+        let now = Instant::now();
+        store.upsert(input(HookKind::SessionStart), now).unwrap();
+        store.upsert(input(HookKind::NeedsApproval), now).unwrap();
+
+        // is_explicit_yes = false keeps NeedsApproval
+        assert!(store
+            .infer_permission_answered("inst-1", "t", Some("s"), None, false, true)
+            .is_none());
+        assert_eq!(
+            store.latest("t").unwrap().state,
+            DerivedState::NeedsApproval
+        );
+
+        // sole_awaited_permission = false (multi-queued permission) keeps NeedsApproval
+        assert!(store
+            .infer_permission_answered("inst-1", "t", Some("s"), None, true, false)
+            .is_none());
+        assert_eq!(
+            store.latest("t").unwrap().state,
+            DerivedState::NeedsApproval
+        );
+
+        // Wrong instance id keeps NeedsApproval
+        assert!(store
+            .infer_permission_answered("inst-other", "t", Some("s"), None, true, true)
+            .is_none());
+        assert_eq!(
+            store.latest("t").unwrap().state,
+            DerivedState::NeedsApproval
+        );
+
+        // Wrong session id keeps NeedsApproval
+        assert!(store
+            .infer_permission_answered("inst-1", "t", Some("other"), None, true, true)
+            .is_none());
+        assert_eq!(
+            store.latest("t").unwrap().state,
+            DerivedState::NeedsApproval
+        );
+
+        // Stale baseline timestamp (< entered_ms) keeps NeedsApproval
+        assert!(store
+            .infer_permission_answered("inst-1", "t", Some("s"), Some(1), true, true)
+            .is_none());
+        assert_eq!(
+            store.latest("t").unwrap().state,
+            DerivedState::NeedsApproval
+        );
+
+        // Explicit yes + sole awaited permission transitions to Busy
+        let next = store
+            .infer_permission_answered("inst-1", "t", Some("s"), Some(u64::MAX), true, true)
+            .expect("should transition NeedsApproval -> Busy");
+        assert_eq!(next.state, DerivedState::Busy);
+        assert!(!next.ready);
+        assert_eq!(store.latest("t").unwrap().state, DerivedState::Busy);
+    }
+
+    #[test]
+    fn infer_permission_answered_leaves_non_approval_states_unaffected() {
+        let mut store = StateStore::new("inst-1".into());
+        let now = Instant::now();
+        store.upsert(input(HookKind::SessionStart), now).unwrap();
+
+        for (kind, expected) in [
+            (HookKind::Idle, DerivedState::Idle),
+            (HookKind::PromptSubmitted, DerivedState::Busy),
+            (HookKind::Blocked, DerivedState::Blocked),
+            (HookKind::Error, DerivedState::Error),
+            (HookKind::SessionEnd, DerivedState::Ended),
+        ] {
+            let _ = store.upsert(input(kind), now);
+            assert_eq!(store.latest("t").unwrap().state, expected);
+            assert!(
+                store
+                    .infer_permission_answered("inst-1", "t", Some("s"), None, true, true)
+                    .is_none(),
+                "state {expected:?} must not be affected"
+            );
+            assert_eq!(store.latest("t").unwrap().state, expected);
+        }
     }
 }

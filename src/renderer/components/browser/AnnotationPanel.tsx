@@ -1,8 +1,28 @@
-import { Crosshair, FileDown, Square, StickyNote, Trash2, X } from 'lucide-react'
+import {
+  Check,
+  Code2,
+  Copy,
+  Crosshair,
+  FileDown,
+  MoreHorizontal,
+  Square,
+  StickyNote,
+  Trash2,
+  X
+} from 'lucide-react'
+import type React from 'react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger
+} from '@/components/ui/dropdown-menu'
 import {
   Select,
   SelectContent,
@@ -12,6 +32,13 @@ import {
 } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { SendToAgentMenu } from '@/components/workspace/SendToAgentMenu'
+import {
+  exportAnnotationsToAfsJson,
+  exportAnnotationsToJson,
+  exportAnnotationsToMarkdown
+} from '@/lib/annotation-export'
+import { clipboardApi } from '@/lib/clipboard-api'
 import { cn } from '@/lib/utils'
 import {
   type Annotation,
@@ -22,6 +49,11 @@ import {
   useAnnotationStore
 } from '@/stores/annotation-store'
 import type { AnnotationSubMode } from '@/stores/browser-session-store'
+import {
+  buildAgentPromptFromAnnotations,
+  clearElementGrabMetadata,
+  getElementGrabMetadata
+} from './element-grab-script'
 
 interface AnnotationPanelProps {
   url: string
@@ -55,22 +87,23 @@ const SELECTOR_CONFIDENCE_KEYS = {
   fallback: 'annotation.selectorConfidence.fallback'
 } as const satisfies Record<ElementGeometry['selectorConfidence'], string>
 
+// Semantic design tokens (P0-7): monochrome-quiet & Velvet Plum harmonious.
 const severityColorClass: Record<Severity, string> = {
-  blocking: 'bg-red-500',
-  important: 'bg-amber-500',
-  suggestion: 'bg-blue-500'
+  blocking: 'bg-destructive',
+  important: 'bg-warning',
+  suggestion: 'bg-primary'
 }
 
 const intentBadgeClass: Record<Intent, string> = {
-  fix: 'bg-red-100 text-red-700 border-red-200',
-  change: 'bg-amber-100 text-amber-700 border-amber-200',
-  question: 'bg-blue-100 text-blue-700 border-blue-200',
-  approve: 'bg-green-100 text-green-700 border-green-200'
+  fix: 'bg-destructive/15 text-destructive border-destructive/30',
+  change: 'bg-warning/15 text-warning border-warning/30',
+  question: 'bg-primary/15 text-primary border-primary/30',
+  approve: 'bg-success/15 text-success border-success/30'
 }
 
 const selectorConfidenceClass: Record<ElementGeometry['selectorConfidence'], string> = {
-  'unique-id': 'bg-green-100 text-green-800 border-green-200',
-  'unique-class': 'bg-orange-100 text-orange-800 border-orange-200',
+  'unique-id': 'bg-success/15 text-success border-success/30',
+  'unique-class': 'bg-warning/15 text-warning border-warning/30',
   fallback: 'bg-secondary text-secondary-foreground border-border'
 }
 
@@ -79,23 +112,56 @@ function truncateForDisplay(value: string, maxLength: number): string {
   return `${value.slice(0, Math.max(0, maxLength - 1))}…`
 }
 
-function AnnotationElementDetails({ geometry }: { geometry: ElementGeometry }): React.JSX.Element {
+function AnnotationElementDetails({
+  annotationId,
+  geometry
+}: {
+  annotationId: string
+  geometry: ElementGeometry
+}): React.JSX.Element {
   const { t } = useTranslation('browser')
   const selectorPreview = truncateForDisplay(geometry.selector, 60)
   const textPreview = truncateForDisplay(geometry.textContent, 80) || t('annotation.noText')
+  const grabMeta = getElementGrabMetadata(annotationId)
 
   return (
     <div className="space-y-2">
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-1.5">
         <Badge variant="outline" className="font-mono text-3xs px-1.5 py-0">
           {`<${geometry.tagName}>`}
         </Badge>
+        {grabMeta?.reactFiber && (
+          <Badge
+            variant="outline"
+            className="font-mono text-3xs px-1.5 py-0 bg-primary/10 text-primary border-primary/30"
+          >
+            {`<${grabMeta.reactFiber.componentName} />`}
+          </Badge>
+        )}
         <Badge
           className={cn('text-3xs border', selectorConfidenceClass[geometry.selectorConfidence])}
         >
           {t(SELECTOR_CONFIDENCE_KEYS[geometry.selectorConfidence])}
         </Badge>
       </div>
+
+      {grabMeta?.reactFiber?.sourcePath && (
+        <div className="text-3xs text-muted-foreground font-mono truncate">
+          {grabMeta.reactFiber.sourcePath}
+          {grabMeta.reactFiber.lineNumber !== null ? `:${grabMeta.reactFiber.lineNumber}` : ''}
+        </div>
+      )}
+
+      {(grabMeta?.ariaRole || grabMeta?.ariaLabel) && (
+        <div className="text-3xs text-muted-foreground font-mono truncate">
+          {[
+            grabMeta.ariaRole ? `role="${grabMeta.ariaRole}"` : null,
+            grabMeta.ariaLabel ? `aria-label="${grabMeta.ariaLabel}"` : null
+          ]
+            .filter(Boolean)
+            .join(' · ')}
+        </div>
+      )}
 
       <Tooltip>
         <TooltipTrigger asChild>
@@ -118,6 +184,16 @@ function AnnotationElementDetails({ geometry }: { geometry: ElementGeometry }): 
           {geometry.textContent || t('annotation.noText')}
         </TooltipContent>
       </Tooltip>
+
+      {grabMeta?.screenshotDataUrl && (
+        <div className="overflow-hidden rounded border border-border/70 bg-muted/30">
+          <img
+            src={grabMeta.screenshotDataUrl}
+            alt={geometry.selector}
+            className="max-h-24 w-full object-contain"
+          />
+        </div>
+      )}
     </div>
   )
 }
@@ -167,6 +243,7 @@ function AnnotationItem({
     >
       <div className="flex items-center gap-2">
         <span
+          data-intent={annotation.intent}
           className={cn(
             'inline-flex items-center rounded-full border px-2 py-0.5 text-3xs font-semibold',
             intentBadgeClass[annotation.intent]
@@ -183,6 +260,7 @@ function AnnotationItem({
         </span>
         <div className="flex-1" />
         <button
+          type="button"
           onClick={(e) => {
             e.stopPropagation()
             onDelete(annotation.id)
@@ -203,7 +281,7 @@ function AnnotationItem({
       )}
 
       {annotation.type === 'element' && annotation.geometry.type === 'element' && (
-        <AnnotationElementDetails geometry={annotation.geometry} />
+        <AnnotationElementDetails annotationId={annotation.id} geometry={annotation.geometry} />
       )}
 
       {isEditing ? (
@@ -300,10 +378,53 @@ export function AnnotationPanel({
   const selectedAnnotationId = useAnnotationStore(
     (state) => state.selectedAnnotationIdByUrl.get(normalizeUrl(url)) ?? null
   )
+  const [copiedFormat, setCopiedFormat] = useState<'markdown' | 'json' | 'afs' | null>(null)
 
   const normalizedUrl = normalizeUrl(url)
   const selectDisabled = !annotationOverlayAvailable
   const hasAnnotations = annotations.length > 0
+
+  // Capture the exact ids being sent so concurrent additions during async delivery are preserved.
+  const pendingDeliveryIdsRef = useRef<string[]>([])
+
+  const buildAnnotationsPayload = useCallback(() => {
+    const current = useAnnotationStore.getState().getAnnotationsForUrl(url)
+    pendingDeliveryIdsRef.current = current.map((a) => a.id)
+    const baseMarkdown = exportAnnotationsToMarkdown(current, 'detailed')
+    return buildAgentPromptFromAnnotations(current, baseMarkdown)
+  }, [url])
+
+  const handleAnnotationsDelivered = useCallback(() => {
+    const ids = pendingDeliveryIdsRef.current
+    pendingDeliveryIdsRef.current = []
+    for (const id of ids) {
+      removeAnnotation(normalizedUrl, id)
+    }
+    clearElementGrabMetadata(ids)
+  }, [normalizedUrl, removeAnnotation])
+
+  const handleQuickCopy = useCallback(
+    async (format: 'markdown' | 'json' | 'afs') => {
+      const text =
+        format === 'markdown'
+          ? buildAgentPromptFromAnnotations(
+              annotations,
+              exportAnnotationsToMarkdown(annotations, 'standard')
+            )
+          : format === 'json'
+            ? exportAnnotationsToJson(annotations)
+            : exportAnnotationsToAfsJson(annotations)
+      const result = await clipboardApi.writeText(text)
+      if (result.success) {
+        setCopiedFormat(format)
+        toast.success(t('export.copied'))
+        setTimeout(() => setCopiedFormat(null), 1500)
+      } else {
+        toast.error(t('export.copyFailed'))
+      }
+    },
+    [annotations, t]
+  )
 
   const handleToolbarKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
     const buttons = e.currentTarget.querySelectorAll('button:not([disabled])')
@@ -329,7 +450,7 @@ export function AnnotationPanel({
 
   return (
     <div className="w-72 border-l border-border bg-background flex flex-col shrink-0 motion-safe:animate-slide-in">
-      <div className="px-3 py-2 border-b border-border bg-card space-y-1.5">
+      <div className="px-3 py-2 border-b border-border bg-card space-y-2">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-medium">{t('annotation.title')}</h3>
           <Tooltip>
@@ -424,25 +545,78 @@ export function AnnotationPanel({
 
           <div className="flex-1" />
 
-          <Tooltip>
-            <TooltipTrigger asChild>
+          {/* Compact secondary export menu (P0-4: keeps Export accessible without bottlenecking Send) */}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
               <Button
                 variant="ghost"
                 size="sm"
                 type="button"
-                onClick={onExport}
                 disabled={!hasAnnotations}
                 className="h-7 w-7 p-0 motion-safe:transition-all motion-safe:duration-150 hover:bg-primary/10"
                 aria-label={hasAnnotations ? t('annotation.export') : t('annotation.noExport')}
+                title={hasAnnotations ? t('annotation.export') : t('annotation.noExport')}
               >
-                <FileDown size={13} />
+                <MoreHorizontal size={14} />
               </Button>
-            </TooltipTrigger>
-            <TooltipContent side="bottom">
-              {hasAnnotations ? t('annotation.export') : t('annotation.noExport')}
-            </TooltipContent>
-          </Tooltip>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-48">
+              <DropdownMenuItem onSelect={onExport} className="gap-2 cursor-pointer">
+                <FileDown size={13} />
+                {t('annotation.export')}…
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                onSelect={() => void handleQuickCopy('markdown')}
+                className="gap-2 cursor-pointer"
+              >
+                {copiedFormat === 'markdown' ? (
+                  <Check size={13} className="text-success" />
+                ) : (
+                  <Copy size={13} />
+                )}
+                {t('export.markdown')}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={() => void handleQuickCopy('json')}
+                className="gap-2 cursor-pointer"
+              >
+                {copiedFormat === 'json' ? (
+                  <Check size={13} className="text-success" />
+                ) : (
+                  <Code2 size={13} />
+                )}
+                {t('export.json')}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={() => void handleQuickCopy('afs')}
+                className="gap-2 cursor-pointer"
+              >
+                {copiedFormat === 'afs' ? (
+                  <Check size={13} className="text-success" />
+                ) : (
+                  <Code2 size={13} />
+                )}
+                {t('export.afs')}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
+
+        {/* Primary P0-4 action: Send N notes directly to any active Agent Chat or Terminal */}
+        <SendToAgentMenu
+          itemCount={annotations.length}
+          buildPayload={buildAnnotationsPayload}
+          onDelivered={handleAnnotationsDelivered}
+          disabled={!hasAnnotations}
+          className="w-full justify-between"
+        />
+
+        {annotationSubMode === 'select' && (
+          <p className="text-3xs text-muted-foreground font-mono">
+            Shift/Cmd multi · ↑↓←→ walk · c/s copy
+          </p>
+        )}
 
         <p className="text-3xs text-muted-foreground">{t('annotation.sessionScoped')}</p>
       </div>
@@ -464,6 +638,7 @@ export function AnnotationPanel({
               }}
               onDelete={(id) => {
                 removeAnnotation(normalizedUrl, id)
+                clearElementGrabMetadata([id])
               }}
             />
           ))

@@ -461,6 +461,14 @@ export const APP_SETTINGS_KEY = 'settings/app'
 // the same key may mean different things in different scopes.
 export type ShortcutScope = 'global' | 'terminal' | 'fileExplorer'
 
+/**
+ * Policy governing shortcut keys that can collide with interactive terminal TUI
+ * apps (vim, emacs, tmux, fzf, Claude Code, Codex, readline) when a terminal has focus.
+ *  - `'app-first'`: Se handles bound shortcuts before forwarding to the PTY (default).
+ *  - `'terminal-first'`: TUI-conflicting shortcuts pass through to the terminal PTY.
+ */
+export type TerminalShortcutPolicy = 'app-first' | 'terminal-first'
+
 // Keyboard shortcut definition
 
 /** Grouping used by the shortcuts UI; plugin-contributed entries leave it unset. */
@@ -482,6 +490,12 @@ export interface KeyboardShortcut {
   defaultKey: string // Normalized format: "ctrl+k", "ctrl+shift+p"; '' = unbound
   customKey?: string // User's custom binding, undefined = use default
   scope?: ShortcutScope // undefined = 'global'
+  /** Whether this shortcut still fires when focus is inside a text input/textarea. */
+  allowInTextField?: boolean
+  /** Whether this shortcut still fires when focus is inside an agent chat prompt composer. */
+  runsInChatPrompt?: boolean
+  /** True when the action's shortcut commonly collides with terminal/TUI bindings. */
+  tuiConflict?: boolean
 }
 
 // All keyboard shortcuts configuration
@@ -494,35 +508,49 @@ export const DEFAULT_KEYBOARD_SHORTCUTS: KeyboardShortcutsConfig = {
     category: 'workspace',
     label: 'Command Palette',
     description: 'Open the command palette for quick actions',
-    defaultKey: 'ctrl+k'
+    defaultKey: 'ctrl+k',
+    allowInTextField: true,
+    runsInChatPrompt: true,
+    tuiConflict: true
   },
   commandPaletteAlt: {
     id: 'commandPaletteAlt',
     category: 'workspace',
     label: 'Command Palette (Alt)',
     description: 'Open command palette (VS Code style)',
-    defaultKey: 'ctrl+shift+p'
+    defaultKey: 'ctrl+shift+p',
+    allowInTextField: true,
+    runsInChatPrompt: true
   },
   terminalSearch: {
     id: 'terminalSearch',
     category: 'terminal',
     label: 'Terminal Search',
     description: 'Search within terminal output',
-    defaultKey: 'ctrl+f'
+    defaultKey: 'ctrl+f',
+    allowInTextField: false,
+    runsInChatPrompt: false,
+    tuiConflict: true
   },
   commandHistory: {
     id: 'commandHistory',
     category: 'terminal',
     label: 'Command History',
     description: 'Search command history',
-    defaultKey: 'ctrl+r'
+    defaultKey: 'ctrl+r',
+    allowInTextField: false,
+    runsInChatPrompt: false,
+    tuiConflict: true
   },
   newProject: {
     id: 'newProject',
     category: 'workspace',
     label: 'New Project',
     description: 'Create a new project',
-    defaultKey: 'ctrl+n'
+    defaultKey: 'ctrl+n',
+    allowInTextField: false,
+    runsInChatPrompt: false,
+    tuiConflict: true
   },
   saveSnapshot: {
     id: 'saveSnapshot',
@@ -827,7 +855,7 @@ export const DEFAULT_KEYBOARD_SHORTCUTS: KeyboardShortcutsConfig = {
     category: 'worktree',
     label: 'Archive Active Worktree',
     description: 'Archive the current active worktree',
-    defaultKey: 'ctrl+shift+a'
+    defaultKey: 'ctrl+shift+alt+a'
   },
   worktreeSwitchRoot: {
     id: 'worktreeSwitchRoot',
@@ -835,6 +863,97 @@ export const DEFAULT_KEYBOARD_SHORTCUTS: KeyboardShortcutsConfig = {
     label: 'Switch to Project Root',
     description: 'Switch active context to the project root directory',
     defaultKey: 'ctrl+shift+home'
+  },
+  jumpToNextAttention: {
+    id: 'jumpToNextAttention',
+    category: 'navigation',
+    label: 'Jump to Next Attention',
+    description: 'Jump to the next terminal or agent waiting for your input',
+    defaultKey: 'ctrl+shift+u',
+    allowInTextField: true,
+    runsInChatPrompt: true
+  },
+  toggleTerminalChatView: {
+    id: 'toggleTerminalChatView',
+    category: 'terminal',
+    label: 'Toggle Terminal / Chat View',
+    description: 'Switch the active terminal tab between terminal and chat view',
+    defaultKey: 'ctrl+shift+j',
+    allowInTextField: true,
+    runsInChatPrompt: true
+  },
+  toggleFloatingTerminal: {
+    id: 'toggleFloatingTerminal',
+    category: 'terminal',
+    label: 'Toggle Floating Terminal',
+    description: 'Show or hide the global floating quick terminal overlay',
+    defaultKey: 'ctrl+alt+a',
+    allowInTextField: true,
+    runsInChatPrompt: true
+  },
+  equalizePaneSizes: {
+    id: 'equalizePaneSizes',
+    category: 'panes',
+    label: 'Equalize Pane Sizes',
+    description: 'Reset split panes to equal proportions',
+    defaultKey: 'ctrl+shift+0',
+    allowInTextField: false,
+    runsInChatPrompt: false
+  },
+  resizePaneLeft: {
+    id: 'resizePaneLeft',
+    category: 'panes',
+    label: 'Resize Pane Left',
+    description: 'Adjust the active pane boundary to the left',
+    defaultKey: 'ctrl+shift+alt+arrowleft',
+    allowInTextField: false,
+    runsInChatPrompt: false
+  },
+  resizePaneRight: {
+    id: 'resizePaneRight',
+    category: 'panes',
+    label: 'Resize Pane Right',
+    description: 'Adjust the active pane boundary to the right',
+    defaultKey: 'ctrl+shift+alt+arrowright',
+    allowInTextField: false,
+    runsInChatPrompt: false
+  },
+  resizePaneUp: {
+    id: 'resizePaneUp',
+    category: 'panes',
+    label: 'Resize Pane Up',
+    description: 'Adjust the active pane boundary upward',
+    defaultKey: 'ctrl+shift+alt+arrowup',
+    allowInTextField: false,
+    runsInChatPrompt: false
+  },
+  resizePaneDown: {
+    id: 'resizePaneDown',
+    category: 'panes',
+    label: 'Resize Pane Down',
+    description: 'Adjust the active pane boundary downward',
+    defaultKey: 'ctrl+shift+alt+arrowdown',
+    allowInTextField: false,
+    runsInChatPrompt: false
+  },
+  openPortsPanel: {
+    id: 'openPortsPanel',
+    category: 'workspace',
+    label: 'Open Ports Panel',
+    description: 'Show listening local and forwarded ports for the active worktree',
+    defaultKey: 'ctrl+shift+i',
+    allowInTextField: true,
+    runsInChatPrompt: true,
+    tuiConflict: true
+  },
+  openAgentStatusDrawer: {
+    id: 'openAgentStatusDrawer',
+    category: 'workspace',
+    label: 'Open Agent Status Drawer',
+    description: 'Toggle the global agent status drawer',
+    defaultKey: 'ctrl+shift+a',
+    allowInTextField: true,
+    runsInChatPrompt: true
   },
   colorThemePicker: {
     id: 'colorThemePicker',
@@ -920,3 +1039,6 @@ export const KEYBOARD_SHORTCUTS_KEY = 'settings/keyboard-shortcuts'
 
 // Persistence key for the selected keybinding scheme id
 export const KEYBINDING_SCHEME_KEY = 'settings/keybinding-scheme'
+
+// Persistence key for terminal shortcut conflict policy (app-first | terminal-first)
+export const TERMINAL_SHORTCUT_POLICY_KEY = 'settings/terminal-shortcut-policy'

@@ -24,6 +24,7 @@ import type { AgentChatTab, WorkspaceTab } from '@/stores/workspace-store'
 import { getAllLeafPanes, retireTerminalRecord, useWorkspaceStore } from '@/stores/workspace-store'
 import type { LeafNode } from '@/types/workspace.types'
 import { DropZoneOverlay } from './DropZoneOverlay'
+import { SplitPaneLanding } from './SplitPaneLanding'
 import { WorkspaceTabBar } from './WorkspaceTabBar'
 
 /** Inactive tabs stay mounted but must not intercept clicks on the active tab beneath. */
@@ -844,17 +845,30 @@ export function PaneContent({
                   </div>
                 )
               }
-              if (!handleAddTerminalForPane) return null
+              const handleLaunchDefaultAgent = (): void => {
+                const ws = useWorkspaceStore.getState?.()
+                ws?.setActivePane?.(pane.id)
+                ws?.showAgentLauncher?.(pane.id)
+              }
+              const handleQuickOpenFile = (): void => {
+                useWorkspaceStore.getState?.()?.setActivePane?.(pane.id)
+                window.dispatchEvent(
+                  new KeyboardEvent('keydown', {
+                    key: 'k',
+                    ctrlKey: true,
+                    metaKey: true,
+                    bubbles: true
+                  })
+                )
+              }
               return (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-background">
-                  <button
-                    type="button"
-                    className="border border-border/60 bg-card px-3 py-1.5 text-sm text-foreground transition-colors hover:bg-secondary"
-                    onClick={() => handleAddTerminalForPane()}
-                  >
-                    {t('emptyPane.create', { ns: 'terminal' })}
-                  </button>
-                </div>
+                <SplitPaneLanding
+                  paneId={pane.id}
+                  onLaunchAgent={handleLaunchDefaultAgent}
+                  onNewTerminal={handleAddTerminalForPane}
+                  onOpenBrowser={handleAddBrowserTabForPane}
+                  onQuickOpenFile={handleQuickOpenFile}
+                />
               )
             })()}
           </div>
@@ -864,7 +878,7 @@ export function PaneContent({
       </div>
 
       {/* ADR-004.5 overlay: pane-level so Ctrl+T covers tab bar + content. */}
-      {agentLauncherPaneId === pane.id && pane.tabs.length > 0 ? (
+      {agentLauncherPaneId === pane.id ? (
         <div
           className="absolute inset-0 z-30 flex flex-col bg-background/95 backdrop-blur-sm"
           role="dialog"

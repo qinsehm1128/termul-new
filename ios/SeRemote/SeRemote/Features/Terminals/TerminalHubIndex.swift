@@ -10,6 +10,38 @@ import Foundation
 /// Quick-terminal-owned shells live exclusively in `quick` and are strictly
 /// excluded from `groups` (Project sections & Ungrouped/Workspace sections) so
 /// a shell can never appear duplicated in both places.
+/// Unified 4-state Agent signal priority (P0-6):
+/// `needsYou > working > doneUnread > idle`.
+/// Strictly one signal renders per row/card so an unread dot never overlaps
+/// an active working pulse or an amber approval/attention badge.
+nonisolated enum AgentSignalState: Int, Comparable, Hashable, Sendable {
+    case idle = 0
+    case doneUnread = 1
+    case working = 2
+    case needsYou = 3
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    var isNeedsYou: Bool { self == .needsYou }
+    var isWorking: Bool { self == .working }
+    var isDoneUnread: Bool { self == .doneUnread }
+    var isIdle: Bool { self == .idle }
+
+    /// Strict priority resolution: `needsYou > working > doneUnread > idle`.
+    static func resolve(
+        needsYou: Bool,
+        working: Bool,
+        doneUnread: Bool
+    ) -> AgentSignalState {
+        if needsYou { return .needsYou }
+        if working { return .working }
+        if doneUnread { return .doneUnread }
+        return .idle
+    }
+}
+
 nonisolated struct TerminalHubIndex: Equatable, Sendable {
     enum Segment: String, CaseIterable, Identifiable, Sendable {
         case projects
@@ -27,6 +59,7 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
 
     enum StatusFilter: String, CaseIterable, Identifiable, Sendable {
         case all
+        case needsYou
         case running
         case agent
         case idle
@@ -36,6 +69,7 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         var title: String {
             switch self {
             case .all: hubText("All")
+            case .needsYou: "Needs You"
             case .running: hubText("Running")
             case .agent: hubText("Agent")
             case .idle: hubText("Not started")
@@ -64,10 +98,46 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         let groupID: String
         let groupName: String
         let hasAgent: Bool
+        /// Strict 4-state agent signal (`needsYou > working > doneUnread > idle`).
+        let agentSignal: AgentSignalState
+        /// Listening local dev-server ports matched to this shell's cwd/worktree.
+        let listeningPorts: [HostListeningPort]
         /// The quick terminal that owns this shell, when one does.
         let quickID: String?
         let quickTitle: String?
         let isLast: Bool
+
+        init(
+            id: String,
+            title: String,
+            cwd: String?,
+            branch: String?,
+            projectID: String?,
+            projectName: String?,
+            groupID: String,
+            groupName: String,
+            hasAgent: Bool,
+            agentSignal: AgentSignalState = .idle,
+            listeningPorts: [HostListeningPort] = [],
+            quickID: String?,
+            quickTitle: String?,
+            isLast: Bool
+        ) {
+            self.id = id
+            self.title = title
+            self.cwd = cwd
+            self.branch = branch
+            self.projectID = projectID
+            self.projectName = projectName
+            self.groupID = groupID
+            self.groupName = groupName
+            self.hasAgent = hasAgent
+            self.agentSignal = agentSignal
+            self.listeningPorts = listeningPorts
+            self.quickID = quickID
+            self.quickTitle = quickTitle
+            self.isLast = isLast
+        }
 
         var isPinned: Bool { quickID != nil }
     }
@@ -85,8 +155,11 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         /// Live shells the record owns before filtering.
         let liveCount: Int
         let canOpen: Bool
+        /// Listening local dev-server ports matched to this quick terminal's cwd/shells.
+        let listeningPorts: [HostListeningPort]
 
         var isRunning: Bool { liveCount > 0 }
+        var highestSignal: AgentSignalState { shells.map(\.agentSignal).max() ?? .idle }
 
         /// Clean human-readable subtitle for a quick terminal card; never
         /// exposes 36-char UUID workspace directory names.
@@ -120,6 +193,9 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         let name: String
         let projectID: String?
         let shells: [Shell]
+        let listeningPorts: [HostListeningPort]
+
+        var highestSignal: AgentSignalState { shells.map(\.agentSignal).max() ?? .idle }
     }
 
     struct GroupSection: Identifiable, Equatable, Sendable {
@@ -158,7 +234,24 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         /// Compact project label; `nil` for a workspace (project-less) shell.
         let projectLabel: String?
         let hasAgent: Bool
+        let agentSignal: AgentSignalState
         let isActive: Bool
+
+        init(
+            id: String,
+            title: String,
+            projectLabel: String?,
+            hasAgent: Bool,
+            agentSignal: AgentSignalState = .idle,
+            isActive: Bool
+        ) {
+            self.id = id
+            self.title = title
+            self.projectLabel = projectLabel
+            self.hasAgent = hasAgent
+            self.agentSignal = agentSignal
+            self.isActive = isActive
+        }
     }
 
     var query = Query()
@@ -190,6 +283,7 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
     var isQuickEmpty: Bool { quick.isEmpty }
     var isEmpty: Bool { quick.isEmpty && groups.isEmpty && projectHits.isEmpty }
     var totalRunning: Int { counts[.running] ?? 0 }
+    var totalNeedsYou: Int { counts[.needsYou] ?? 0 }
 
     func isEmpty(in segment: Segment) -> Bool {
         switch segment {
@@ -230,6 +324,7 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
                 title: stripTitle(shell),
                 projectLabel: stripProjectLabel(shell),
                 hasAgent: shell.hasAgent,
+                agentSignal: shell.agentSignal,
                 isActive: shell.id == activeTerminalID
             )
         }
@@ -288,6 +383,8 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         projectGroups: [HostProjectGroup],
         quickRecords: [QuickTerminalRecordWire],
         agentTerminalIDs: Set<String> = [],
+        agentSignalsByTerminal: [String: AgentSignalState] = [:],
+        listeningPorts: [HostListeningPort] = [],
         lastTerminalID: String? = nil,
         allowsCreate: Bool = false,
         query: Query = Query()
@@ -344,6 +441,12 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
             let projectID = summary.projectId?.trimmingCharacters(in: .whitespacesAndNewlines).nilWhenBlank
             let group = catalog.group(for: projectID)
             let owner = ownerByShell[summary.id]
+            let explicitSignal = agentSignalsByTerminal[summary.id]
+            let isLiveAgent = agentTerminalIDs.contains(summary.id)
+            let signal = explicitSignal ?? (isLiveAgent ? .working : .idle)
+            let hasAgent = isLiveAgent || signal != .idle
+            let shellCwd = summary.cwd?.nilWhenBlank
+            let matchedPorts = matchPorts(listeningPorts, paths: [shellCwd])
             return Shell(
                 id: summary.id,
                 title: TerminalsHubPresentation.title(
@@ -351,13 +454,15 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
                     cwd: summary.cwd,
                     shell: summary.shell
                 ),
-                cwd: summary.cwd?.nilWhenBlank,
+                cwd: shellCwd,
                 branch: summary.gitBranch?.trimmingCharacters(in: .whitespacesAndNewlines).nilWhenBlank,
                 projectID: projectID,
                 projectName: projectID.map { catalog.projectName($0) },
                 groupID: group.id,
                 groupName: group.name,
-                hasAgent: agentTerminalIDs.contains(summary.id),
+                hasAgent: hasAgent,
+                agentSignal: signal,
+                listeningPorts: matchedPorts,
                 quickID: owner?.id,
                 quickTitle: owner.map(QuickTerminalPresentation.title),
                 isLast: summary.id == lastTerminalID
@@ -414,12 +519,14 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
 
         var counts: [StatusFilter: Int] = [:]
         counts[.running] = visibleShells.count
+        counts[.needsYou] = visibleShells.filter { $0.agentSignal == .needsYou }.count
         counts[.agent] = visibleShells.filter(\.hasAgent).count
         counts[.idle] = quickCandidates.filter { $0.liveShells.isEmpty }.count
         counts[.all] = (counts[.running] ?? 0) + (counts[.idle] ?? 0)
 
         let projectCounts: [StatusFilter: Int] = [
             .all: visibleProjectShells.count,
+            .needsYou: visibleProjectShells.filter { $0.agentSignal == .needsYou }.count,
             .running: visibleProjectShells.count,
             .agent: visibleProjectShells.filter(\.hasAgent).count,
             .idle: 0,
@@ -427,6 +534,7 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
 
         let quickCounts: [StatusFilter: Int] = [
             .all: quickCandidates.count,
+            .needsYou: quickCandidates.filter { $0.liveShells.contains { $0.agentSignal == .needsYou } }.count,
             .running: quickCandidates.filter { !$0.liveShells.isEmpty }.count,
             .agent: quickCandidates.filter { $0.liveShells.contains(where: \.hasAgent) }.count,
             .idle: quickCandidates.filter { $0.liveShells.isEmpty }.count,
@@ -439,6 +547,7 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         let shellPasses: (Shell) -> Bool = { shell in
             switch query.status {
             case .all, .running: true
+            case .needsYou: shell.agentSignal == .needsYou
             case .agent: shell.hasAgent
             case .idle: false
             }
@@ -452,13 +561,14 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
             switch query.status {
             case .all:
                 shown = textShells
-            case .running, .agent:
+            case .running, .agent, .needsYou:
                 shown = textShells.filter(shellPasses)
                 if shown.isEmpty { return nil }
             case .idle:
                 guard candidate.liveShells.isEmpty else { return nil }
                 shown = []
             }
+            let quickPaths: [String?] = [candidate.record.cwd] + candidate.liveShells.map(\.cwd)
             return Quick(
                 id: candidate.record.id,
                 title: QuickTerminalPresentation.title(candidate.record),
@@ -469,12 +579,13 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
                 groupID: candidate.groupID,
                 shells: shown,
                 liveCount: candidate.liveShells.count,
-                canOpen: !candidate.liveShells.isEmpty || allowsCreate
+                canOpen: !candidate.liveShells.isEmpty || allowsCreate,
+                listeningPorts: matchPorts(listeningPorts, paths: quickPaths)
             )
         }
 
         let listed = visibleProjectShells.filter(shellPasses)
-        let groups = catalog.sections(for: listed)
+        let groups = catalog.sections(for: listed, listeningPorts: listeningPorts)
 
         var projectHits: [ProjectHit] = []
         if !needle.isEmpty {
@@ -549,6 +660,32 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
     private static func path(_ path: String, isInside root: String) -> Bool {
         guard root != "/", root != "~" else { return false }
         return path == root || path.hasPrefix(root + "/")
+    }
+
+    /// Match detected listening ports against one or more candidate worktree/cwd
+    /// paths, deduplicated by port number and sorted ascending.
+    nonisolated static func matchPorts(
+        _ ports: [HostListeningPort],
+        paths: [String?]
+    ) -> [HostListeningPort] {
+        guard !ports.isEmpty else { return [] }
+        let normalizedRoots = paths.compactMap(normalizedPath)
+        guard !normalizedRoots.isEmpty else { return [] }
+
+        var byPort: [Int: HostListeningPort] = [:]
+        for port in ports {
+            let candidates = [normalizedPath(port.worktreePath), normalizedPath(port.cwd)].compactMap { $0 }
+            guard !candidates.isEmpty else { continue }
+            let matchesAny = normalizedRoots.contains { root in
+                candidates.contains { candidate in
+                    path(candidate, isInside: root) || path(root, isInside: candidate)
+                }
+            }
+            if matchesAny, byPort[port.port] == nil {
+                byPort[port.port] = port
+            }
+        }
+        return byPort.values.sorted { $0.port < $1.port }
     }
 
     private static func matches(_ shell: Shell, _ needle: String) -> Bool {
@@ -642,7 +779,11 @@ nonisolated private struct Catalog {
 
     /// Group → project → shells, in host order. Unknown project ids follow
     /// the catalog; shells with no project close the ungrouped bucket.
-    func sections(for shells: [TerminalHubIndex.Shell]) -> [TerminalHubIndex.GroupSection] {
+    func sections(
+        for shells: [TerminalHubIndex.Shell],
+        listeningPorts: [HostListeningPort] = []
+    ) -> [TerminalHubIndex.GroupSection] {
+        let projectPaths = Dictionary(projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
         var byProject: [String: [TerminalHubIndex.Shell]] = [:]
         var workspace: [TerminalHubIndex.Shell] = []
         for shell in shells {
@@ -668,11 +809,13 @@ nonisolated private struct Catalog {
                 guard self.group(for: projectID).id == group.id,
                       let list = byProject[projectID], !list.isEmpty else { continue }
                 placed.insert(projectID)
+                let candidatePaths: [String?] = [projectPaths[projectID] ?? nil] + list.map(\.cwd)
                 projectSections.append(.init(
                     id: projectID,
                     name: projectName(projectID),
                     projectID: projectID,
-                    shells: list
+                    shells: list,
+                    listeningPorts: TerminalHubIndex.matchPorts(listeningPorts, paths: candidatePaths)
                 ))
             }
             if group.id == TerminalHubIndex.ungroupedID, !workspace.isEmpty {
@@ -680,7 +823,8 @@ nonisolated private struct Catalog {
                     id: TerminalHubIndex.workspaceSectionID,
                     name: TerminalHubIndex.workspaceName,
                     projectID: nil,
-                    shells: workspace
+                    shells: workspace,
+                    listeningPorts: TerminalHubIndex.matchPorts(listeningPorts, paths: workspace.map(\.cwd))
                 ))
             }
             if !projectSections.isEmpty {

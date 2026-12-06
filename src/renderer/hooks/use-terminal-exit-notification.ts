@@ -1,8 +1,10 @@
 import { brandCanonical } from '@shared/brand'
 import { useEffect } from 'react'
+import { playAttentionSound } from '@/hooks/use-attention-bridge'
 import { i18n } from '@/i18n'
 import { terminalApi } from '@/lib/api'
 import { sendDesktopNotification } from '@/lib/tauri-notification-api'
+import { useAttentionStore } from '@/stores/attention-store'
 import { useProjectStore } from '@/stores/project-store'
 import { useTerminalStore } from '@/stores/terminal-store'
 
@@ -69,7 +71,30 @@ export function useTerminalExitNotification(): void {
           ? i18n.t('exitNotification.done', { ns: 'terminal', terminalName })
           : i18n.t('exitNotification.failed', { ns: 'terminal', terminalName, exitCode })
 
-      sendDesktopNotification(title, body)
+      const attention = useAttentionStore.getState()
+      const projectId = terminal.projectId ?? ''
+      const isMuted = attention.isScopeMuted(projectId, terminal.worktreeId)
+
+      attention.upsertItem({
+        kind: exitCode === 0 ? 'done' : 'exited',
+        projectId,
+        terminalId: terminal.id,
+        worktreeId: terminal.worktreeId,
+        worktreePath: terminal.cwd,
+        title: terminalName,
+        detail: body,
+        agentId: terminal.agentId,
+        exitCode,
+        read: isViewingThisTerminal,
+        pinned: false
+      })
+
+      if (!isMuted) {
+        if (!isViewingThisTerminal) {
+          playAttentionSound('done', attention.soundPrefs)
+        }
+        sendDesktopNotification(title, body)
+      }
     })
 
     return cleanup

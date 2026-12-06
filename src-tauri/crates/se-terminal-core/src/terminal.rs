@@ -20,7 +20,8 @@ use parking_lot::Mutex;
 use se_foundation::ids::ConversationId;
 use se_pty::claims::RotatedClaim;
 use se_pty::manager::{
-    SpawnedTerminal, TerminalAttachResult, TerminalResumeGrant, TerminalResumeRequest,
+    FencedTerminateOutcome, FencedTerminateStatus, PtyHealthReport, SpawnedTerminal,
+    TerminalAttachResult, TerminalResumeGrant, TerminalResumeRequest,
 };
 use se_pty::trackers::{
     CwdTracker, ExitCodeTracker, GitTracker, TerminalDisplayMode, TerminalEvent, TerminalEventHub,
@@ -53,6 +54,7 @@ pub const METHOD_DETACH: &str = "detach";
 pub const METHOD_WRITE: &str = "write";
 pub const METHOD_RESIZE: &str = "resize";
 pub const METHOD_TERMINATE: &str = "terminate";
+pub const METHOD_HEALTH: &str = "health";
 pub const METHOD_ROTATE: &str = "rotate";
 pub const METHOD_REVOKE: &str = "revoke";
 pub const METHOD_RESUME: &str = "resume";
@@ -125,6 +127,14 @@ struct ConversationTerminalTerminateParams {
 #[serde(rename_all = "camelCase")]
 struct TerminalIdParams {
     terminal_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminateParams {
+    terminal_id: String,
+    #[serde(default)]
+    expected_claim_generation: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -885,17 +895,34 @@ async fn handle_method(
             .map_err(|error| invalid(error.to_string()))
         }
         METHOD_TERMINATE => {
-            let params: TerminalIdParams = serde_json::from_value(request.params.clone())
+            let params: TerminateParams = serde_json::from_value(request.params.clone())
                 .map_err(|error| invalid(error.to_string()))?;
-            if let Some(handle) = subscriptions.remove(&params.terminal_id) {
-                handle.abort();
-                pty.note_view_closed(&params.terminal_id);
+            if let Some(expected_generation) = params.expected_claim_generation {
+                let outcome = pty
+                    .terminate_fenced(&params.terminal_id, Some(expected_generation))
+                    .await
+                    .map_err(|error| invalid(error.to_string()))?;
+                if outcome.status != FencedTerminateStatus::StaleGeneration {
+                    if let Some(handle) = subscriptions.remove(&params.terminal_id) {
+                        handle.abort();
+                        pty.note_view_closed(&params.terminal_id);
+                    }
+                }
+                serde_json::to_value(outcome).map_err(|error| invalid(error.to_string()))
+            } else {
+                if let Some(handle) = subscriptions.remove(&params.terminal_id) {
+                    handle.abort();
+                    pty.note_view_closed(&params.terminal_id);
+                }
+                pty.terminate(&params.terminal_id)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| invalid(error.to_string()))?;
+                Ok(Value::Null)
             }
-            pty.terminate(&params.terminal_id)
-                .await
-                .map(|_| ())
-                .map_err(|error| invalid(error.to_string()))?;
-            Ok(Value::Null)
+        }
+        METHOD_HEALTH => {
+            serde_json::to_value(pty.health()).map_err(|error| invalid(error.to_string()))
         }
         METHOD_ROTATE => {
             let params: ClaimParams = serde_json::from_value(request.params.clone())
@@ -1954,6 +1981,53 @@ impl TerminalCoreClient {
         result
     }
 
+    pub async fn terminate_fenced(
+        &self,
+        terminal_id: &str,
+        expected_claim_generation: Option<u64>,
+    ) -> Result<FencedTerminateOutcome, CoreError> {
+        let Some(expected) = expected_claim_generation else {
+            self.terminate(terminal_id).await?;
+            return Ok(FencedTerminateOutcome {
+                terminal_id: terminal_id.to_string(),
+                status: FencedTerminateStatus::Terminated,
+                expected_claim_generation: None,
+                actual_claim_generation: None,
+                receipt: None,
+            });
+        };
+        let value = self
+            .rpc(
+                METHOD_TERMINATE,
+                json!({
+                    "terminalId": terminal_id,
+                    "expectedClaimGeneration": expected,
+                }),
+            )
+            .await?;
+        let outcome: FencedTerminateOutcome =
+            serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?;
+        if outcome.status != FencedTerminateStatus::StaleGeneration {
+            self.inner.live.lock().remove(terminal_id);
+            self.inner.streams.lock().remove(terminal_id);
+        }
+        Ok(outcome)
+    }
+
+    pub async fn kill_fenced(
+        &self,
+        terminal_id: &str,
+        expected_claim_generation: Option<u64>,
+    ) -> Result<FencedTerminateOutcome, CoreError> {
+        self.terminate_fenced(terminal_id, expected_claim_generation)
+            .await
+    }
+
+    pub async fn health(&self) -> Result<PtyHealthReport, CoreError> {
+        let value = self.rpc(METHOD_HEALTH, Value::Null).await?;
+        serde_json::from_value(value).map_err(|error| invalid(error.to_string()))
+    }
+
     pub async fn observe_conversation(
         &self,
         conversation_id: ConversationId,
@@ -2212,6 +2286,18 @@ impl TerminalRuntimeHandle for TerminalCoreClient {
 
     async fn terminate(&self, terminal_id: &str) -> Result<(), CoreError> {
         TerminalCoreClient::terminate(self, terminal_id).await
+    }
+
+    async fn terminate_fenced(
+        &self,
+        terminal_id: &str,
+        expected_claim_generation: Option<u64>,
+    ) -> Result<FencedTerminateOutcome, CoreError> {
+        TerminalCoreClient::terminate_fenced(self, terminal_id, expected_claim_generation).await
+    }
+
+    async fn health(&self) -> Result<PtyHealthReport, CoreError> {
+        TerminalCoreClient::health(self).await
     }
 
     async fn observe_conversation(
@@ -3422,6 +3508,71 @@ mod tests {
         }
 
         desktop.terminate(&terminal_id).await.expect("terminate");
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fenced_terminate_and_health_rpc_roundtrip() {
+        let profile = tempfile::tempdir().unwrap();
+        let endpoint = CoreEndpoint::for_profile(profile.path(), CoreRole::TerminalCore);
+        prepare_runtime_dir(&endpoint).expect("runtime dir");
+        let mut listener = listen_core(&endpoint, CoreRole::TerminalCore)
+            .await
+            .expect("listen");
+        let pty = construct_pty_manager(test_program());
+        let (shutdown, _shutdown_rx) = watch::channel(false);
+        let state = Arc::new(TerminalCoreState {
+            pty: Arc::clone(&pty),
+            quick: None,
+            shutdown,
+        });
+        let server = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, state).await;
+                });
+            }
+        });
+
+        let client = wait_for_client(&endpoint).await;
+        let initial_health = client.health().await.expect("initial health");
+        assert_eq!(initial_health.active_session_count, 0);
+        assert!(!initial_health.stalled);
+
+        let cwd = profile.path().to_string_lossy().into_owned();
+        let spawned = client.spawn(spawn_test_shell(&cwd)).await.expect("spawn");
+        let terminal_id = spawned.info.id.clone();
+        let status = client.status(&terminal_id).await.expect("status");
+        let current_gen = status.claim_generation.expect("claim generation");
+
+        let active_health = client.health().await.expect("active health");
+        assert_eq!(active_health.active_session_count, 1);
+        assert!(!active_health.stalled);
+
+        // Mismatched generation must be refused non-fatally and leave terminal live.
+        let refused = client
+            .kill_fenced(&terminal_id, Some(current_gen + 7))
+            .await
+            .expect("fenced terminate rpc");
+        assert_eq!(refused.status, FencedTerminateStatus::StaleGeneration);
+        assert_eq!(refused.expected_claim_generation, Some(current_gen + 7));
+        assert_eq!(refused.actual_claim_generation, Some(current_gen));
+        assert!(client.is_live(&terminal_id));
+        assert!(client.status(&terminal_id).await.is_ok());
+
+        // Matching generation kills the terminal cleanly.
+        let killed = client
+            .kill_fenced(&terminal_id, Some(current_gen))
+            .await
+            .expect("matching fenced terminate");
+        assert_eq!(killed.status, FencedTerminateStatus::Terminated);
+        assert!(!client.is_live(&terminal_id));
+
+        let final_health = client.health().await.expect("final health");
+        assert_eq!(final_health.active_session_count, 0);
+
         server.abort();
     }
 }

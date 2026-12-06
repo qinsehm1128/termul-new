@@ -18,7 +18,10 @@ pub mod windows;
 
 pub use claims::RotatedClaim;
 pub use da_filter::DaFilter;
-pub use manager::{OutputSink, PtyManager, SpawnOptions, TerminalProgram};
+pub use manager::{
+    FencedTerminateOutcome, FencedTerminateStatus, OutputSink, PtyHealthReport, PtyManager,
+    SpawnOptions, TerminalProgram,
+};
 
 /// A standalone `PtyManager` for tests in this crate and its dependents.
 #[cfg(any(test, feature = "test-support"))]

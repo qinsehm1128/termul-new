@@ -1018,6 +1018,36 @@ bridge 的独立 token 不是外部 MCP bearer，也不是插件授权令牌。H
 
 **Desktop compatibility:** An unnegotiated session uses the v0.15.98 WS message shapes (including ordinary `INVALID_REQUEST` for new action types); `/info` adds fields separately. The legacy application message ceiling still applies without clipboard negotiation; the upgrade-level WebSocket ceiling must accommodate bounded v1 PNG messages because it cannot change after upgrade, so an oversized legacy message may be closed at a different layer. For safety, loss of the console, Screen Recording permission, lock or sleep gates capture even for old clients, without emitting v1 events.
 
+### Worktree Ops Suite, Hook Permission Inference, Usage, Multi-Account, Doctor, GitHub Bridge, Global Memory & System Hotkeys (v0.17.0)
+
+| op id | source cmd (file:line) | class | scope | confirm | exposure | notes |
+|---|---|---|---|---|---|---|
+| se.agentHooks.inferPermissionAnswered | agent_hooks_infer_permission_answered_cmd — agent_hooks/commands.rs; POST /api/agent-hooks/infer-permission-answered | W | project | none | OPEN | Transitions `NeedsApproval` -> `Busy` only when explicit Yes and sole awaited permission match current session/generation; refuses MCP elicitation and multi-queued prompts. No secrets. |
+| se.worktree.portsScan | worktree_ports_scan — worktree_ops_commands.rs; POST /worktree/ports/scan | R | project | none | OPEN | Lists localhost listening TCP ports attributed to managed worktree process trees (`{port,pid,processName,cwd,worktreePath,url,protocol}`). |
+| se.worktree.portsKill | worktree_ports_kill — worktree_ops_commands.rs; POST /worktree/ports/kill | W | project | per-call | OPEN | Local operator only; terminates verified user-owned process bound to requested `(pid, port)`. |
+| se.worktree.portsProbe | worktree_ports_probe — worktree_ops_commands.rs; POST /worktree/ports/probe | R | project | none | OPEN | Localhost TCP/HTTP reachability probe on the given port; never leaves loopback. |
+| se.worktree.configLoad | worktree_config_load — worktree_ops_commands.rs; POST /worktree/config/load | R | project | none | OPEN | Reads `.se-manager.yaml` / `orca.yaml` subset and returns SHA-256 trust evaluation without executing scripts. |
+| se.worktree.configTrust | worktree_config_trust — worktree_ops_commands.rs; POST /worktree/config/trust | W | project | per-call | OPEN | Local operator only; records SHA-256 trust approval for repo setup/archive scripts (preserving previous hashes). |
+| se.worktree.configRevoke | worktree_config_revoke — worktree_ops_commands.rs; POST /worktree/config/revoke | W | project | grant | OPEN | Local operator only; revokes stored script trust for a repository. |
+| se.worktree.configEnv | worktree_config_env — worktree_ops_commands.rs; POST /worktree/config/env | R | project | none | OPEN | Computes non-secret `SE_*`/`ORCA_*` worktree hook environment variables with `TERMINAL_GIT_CREDENTIAL_GUARD_POLICY_ENV=guard`. |
+| se.worktree.cleanupScan | worktree_cleanup_scan — worktree_ops_commands.rs; POST /worktree/cleanup/scan | R | project | none | OPEN | Read-only scan for merged or stale managed worktrees with dirty-tree checks. |
+| se.worktree.cleanupExecute | worktree_cleanup_execute — worktree_ops_commands.rs; POST /worktree/cleanup/execute | W | project | per-call | OPEN | Local operator only; removes explicitly selected cleanup candidates, refusing main checkout or dirty trees unless forced. |
+| se.usage.scan | usage_scan — worktree_ops_commands.rs; POST /usage/scan | R | profile | none | OPEN | Incremental O(delta) token & estimated cost summary across local Claude/Codex transcripts; never returns message prose or credentials. |
+| se.agentAccounts.list | agent_accounts_list — worktree_ops_commands.rs; GET /agent-accounts | R | profile | none | OPEN-REDACTED | Lists named Claude/Codex account profile metadata (id, provider, name, configDir, authMode, rateLimitedUntil); never reads or returns tokens/keys. |
+| se.agentAccounts.add | agent_accounts_add — worktree_ops_commands.rs; POST /agent-accounts | W | profile | grant | OPEN | Local operator only; registers a named isolated config-dir profile (no secret values stored). |
+| se.agentAccounts.remove | agent_accounts_remove — worktree_ops_commands.rs; POST /agent-accounts/remove | W | profile | per-call | OPEN | Local operator only; removes profile registration entry. |
+| se.agentAccounts.setActive | agent_accounts_set_active — worktree_ops_commands.rs; POST /agent-accounts/active | W | profile | grant | OPEN | Local operator only; switches active account profile for provider and returns updated snapshot. |
+| se.agentAccounts.markRateLimited | agent_accounts_mark_rate_limited — worktree_ops_commands.rs; POST /agent-accounts/rate-limit | W | profile | grant | OPEN | Local operator only; marks cooldown window on a rate-limited profile. |
+| se.agentAccounts.rotate | agent_accounts_rotate — worktree_ops_commands.rs; POST /agent-accounts/rotate | W | profile | grant | OPEN | Local operator only; rotates active provider profile to the next non-rate-limited account. |
+| se.doctor.run | doctor_run — worktree_ops_commands.rs; POST /doctor/run | R | profile | none | OPEN | Bounded non-blocking workspace environment diagnostics (git, toolchains, CLI readiness, disk space, hooks, remote config). Never returns credentials. |
+| se.github.status | github_status — worktree_ops_commands.rs; GET /github/status | R | profile | none | OPEN | Checks local `gh` CLI availability and auth boolean; never returns OAuth tokens. |
+| se.github.parseUrl | github_parse_url — worktree_ops_commands.rs; POST /github/parse-url | R | global | none | OPEN | Pure string parser turning GitHub/GitLab/Linear/Jira URLs into sanitized branch/worktree suggestions. |
+| se.github.workItem | github_work_item — worktree_ops_commands.rs; POST /github/work-item | R | project | none | OPEN | Fetches Issue/PR metadata via local `gh` CLI (graceful unavailable state if `gh` absent). |
+| se.github.prStatus | github_pr_status — worktree_ops_commands.rs; POST /github/pr-status | R | project | none | OPEN | Fetches current branch PR & CI check rollup via local `gh` CLI. |
+| se.github.autoMerge | github_auto_merge — worktree_ops_commands.rs; POST /github/auto-merge | W | project | per-call | OPEN | Local operator only; toggles GitHub PR auto-merge (with merge-queue fallback) via `gh`. |
+| se.memory.globalSearch | memory_global_search — worktree_ops_commands.rs; POST /api/memory/search | R | project | none | OPEN | Searches redacted `memory_index` SQLite FTS across authorized registered project roots. |
+| se.system.hotkeysScan | system_hotkeys_scan — worktree_ops_commands.rs; GET /system/hotkeys | R | profile | none | OPEN | Reads macOS `AppleSymbolicHotKeys` 118–126 enabled desktop chords (`ctrl+1..9`) for shortcut conflict warnings; empty on non-macOS. |
+
 ## 不变量
 
 1. **密钥不出宿主。** 9 个 SECRET-EXCLUDED 操作在注册表中不存在。即使用户授权，也没有任何 op、事件、日志或审计条目能返回密钥值。OPEN-REDACTED 的输出由契约测试用哨兵值验证不含密钥。

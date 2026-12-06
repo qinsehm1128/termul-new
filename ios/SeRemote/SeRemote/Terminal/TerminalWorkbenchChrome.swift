@@ -185,9 +185,11 @@ struct TerminalWorkbenchChrome<Canvas: View>: View {
                         .foregroundStyle(palette.inkTertiary)
                         .lineLimit(1)
                 }
-                if item.hasAgent {
+                if item.agentSignal != .idle {
+                    AgentSignalIndicator(signal: item.agentSignal, style: .compact)
+                } else if item.hasAgent {
                     Circle()
-                        .fill(palette.live)
+                        .fill(palette.inkTertiary.opacity(0.55))
                         .frame(width: 5, height: 5)
                 }
                 Text(verbatim: item.title)

@@ -1,0 +1,102 @@
+schema_version = 1
+id = "gemini"
+display_name = "Gemini CLI"
+version = "3.0.1"
+[cli]
+binaries = ["gemini"]
+version_args = ["--version"]
+[cli.version_parser]
+kind = "anchored-regex"
+pattern = '^(?:gemini )?v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$'
+[[config]]
+id = "settings"
+path = "home:.gemini/settings.json"
+format = "json-merge"
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "SessionStart"]
+event = "SessionStart"
+value_json = '{"matcher":"","hooks":[{"type":"command","command":"\"{{script_path}}\""}]}'
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "BeforeAgent"]
+event = "BeforeAgent"
+value_json = '{"matcher":"","hooks":[{"type":"command","command":"\"{{script_path}}\""}]}'
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "AfterAgent"]
+event = "AfterAgent"
+value_json = '{"matcher":"","hooks":[{"type":"command","command":"\"{{script_path}}\""}]}'
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "SessionEnd"]
+event = "SessionEnd"
+value_json = '{"matcher":"","hooks":[{"type":"command","command":"\"{{script_path}}\""}]}'
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "Notification"]
+event = "Notification"
+value_json = '{"matcher":"","hooks":[{"type":"command","command":"\"{{script_path}}\""}]}'
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "BeforeTool"]
+event = "BeforeTool"
+value_json = '{"matcher":"","hooks":[{"type":"command","command":"\"{{script_path}}\""}]}'
+[[config.ops]]
+op = "append-unique"
+key = ["hooks", "AfterTool"]
+event = "AfterTool"
+value_json = '{"matcher":"","hooks":[{"type":"command","command":"\"{{script_path}}\""}]}'
+[payload]
+native_event = "/hook_event_name"
+session_id = "/session_id"
+transcript_path = "/transcript_path"
+tool_name = "/tool_name"
+[[native_events]]
+name = "SessionStart"
+hook_kind = "session_start"
+enabled_by_default = true
+[[native_events]]
+name = "BeforeAgent"
+hook_kind = "prompt_submitted"
+enabled_by_default = true
+[[native_events]]
+name = "AfterAgent"
+hook_kind = "turn_done"
+enabled_by_default = true
+[[native_events]]
+name = "SessionEnd"
+hook_kind = "session_end"
+enabled_by_default = true
+[[native_events]]
+name = "Notification"
+enabled_by_default = true
+[[native_events.cases]]
+pointer = "/notification_type"
+equals = "ToolPermission"
+hook_kind = "needs_approval"
+[[native_events.cases]]
+pointer = "/notification_type"
+equals = "Idle"
+hook_kind = "idle"
+[[native_events]]
+name = "BeforeTool"
+hook_kind = "tool_start"
+enabled_by_default = false
+[[native_events]]
+name = "AfterTool"
+hook_kind = "tool_end"
+enabled_by_default = false
+[[files]]
+id = "hook"
+source = "files/hook.sh.tmpl"
+target = "install:gemini-hook.sh"
+mode = "0700"
+[resume]
+requires = ["session_id"]
+path_root = "home"
+[[resume.variants]]
+id = "default"
+binary = "gemini"
+argv = ["--resume", "{{session_id}}"]
+requires = ["session_id"]

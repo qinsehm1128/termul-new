@@ -91,6 +91,15 @@
     }
   }
 
+  /* Zero-flash theme switching: suppress CSS transitions across the document
+     while CSS variables are rewritten in applyColorTheme(). */
+  .theme-transition-disabled,
+  .theme-transition-disabled *,
+  .theme-transition-disabled *::before,
+  .theme-transition-disabled *::after {
+    transition: none !important;
+  }
+
   /* Native <select> dropdown items: WebKitGTK ignores parent styling on the
      popup menu, so set our theme tokens directly on <option>. */
   select option {

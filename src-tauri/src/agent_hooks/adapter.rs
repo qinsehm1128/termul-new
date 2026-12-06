@@ -1218,7 +1218,7 @@ mod tests {
         let home = temp.path().canonicalize().unwrap();
         let missing = FilesystemAdapterReader::new(home.join("missing"));
         let registry = load_registry_with_reader(&home, &missing);
-        assert_eq!(registry.len(), 3);
+        assert_eq!(registry.len(), RESERVED_IDS.len());
         assert!(registry
             .iter()
             .all(|e| e.adapter.is_none() && !e.diagnostics.is_empty()));
@@ -1343,10 +1343,54 @@ mod tests {
                 assert!(rules
                     .iter()
                     .all(|r| r["event"].as_str() != Some("post_tool")));
+            } else if id == "codex" {
+                let v: toml::Value = toml::from_str(std::str::from_utf8(bytes).unwrap()).unwrap();
+                let notify = v["notify"].as_array().unwrap();
+                assert_eq!(notify.len(), 1);
+            } else if id == "gemini" {
+                let v: Value = serde_json::from_slice(bytes).unwrap();
+                let hooks = v["hooks"].as_object().unwrap();
+                assert_eq!(hooks.len(), events.len());
+                assert!(!hooks.contains_key("BeforeTool"));
+                assert!(!hooks.contains_key("AfterTool"));
+            } else if id == "cursor" {
+                let v: Value = serde_json::from_slice(bytes).unwrap();
+                let hooks = v["hooks"].as_object().unwrap();
+                assert_eq!(hooks.len(), events.len());
+                assert!(!hooks.contains_key("beforeShellExecution"));
+                assert!(!hooks.contains_key("afterShellExecution"));
+            } else if id == "opencode" {
+                let text = std::str::from_utf8(bytes).unwrap();
+                assert!(!text.contains("\"tool.execute.before\""));
+                assert!(!text.contains("\"tool.execute.after\""));
             } else {
                 let text = std::str::from_utf8(bytes).unwrap();
                 assert!(!text.contains("pi.on(\"tool_execution_"));
             }
+        }
+    }
+
+    #[test]
+    fn all_seven_builtin_adapters_load_validate_and_parse_versions() {
+        assert_eq!(RESERVED_IDS.len(), 7);
+        let samples = [
+            ("claude-code", "2.1.261 (Claude Code)", "2.1.261"),
+            ("codex", "codex-cli 0.42.0", "0.42.0"),
+            ("cursor", "cursor-agent 1.2.3", "1.2.3"),
+            ("gemini", "gemini 0.9.1", "0.9.1"),
+            ("opencode", "opencode 0.15.4", "0.15.4"),
+            ("pi", "1.0.0", "1.0.0"),
+            ("qin-code", "qin-code v0.81.0 (abcdef0)", "0.81.0"),
+        ];
+        for (id, version_line, expected) in samples {
+            assert!(RESERVED_IDS.contains(&id), "missing builtin id {id}");
+            let loaded = builtin(id);
+            assert_eq!(loaded.manifest.id, id);
+            assert_eq!(
+                loaded.manifest.parse_version(version_line),
+                Some(Version::parse(expected).unwrap()),
+                "failed to parse version for {id}"
+            );
         }
     }
     #[cfg(unix)]
@@ -1403,10 +1447,7 @@ mod tests {
                 .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
                 .env("CAPTURE", &capture)
                 .env("SE_AGENT_HOOK_INSTANCE", explicit)
-                .env(
-                    "SE_AGENT_HOOK_PTY_ID",
-                    "terminal-1794455097514-5",
-                )
+                .env("SE_AGENT_HOOK_PTY_ID", "terminal-1794455097514-5")
                 .env("SE_AGENT_HOOK_GENERATION", "4")
                 .env_remove("SE_AGENT_HOOK_ENDPOINT")
                 .env_remove("SE_AGENT_HOOK_TOKEN")
@@ -1520,10 +1561,7 @@ jq() { printf invoked > "$ENCODER_SPY"; return 127; }
                 )
                 .env("SE_AGENT_HOOK_ENDPOINT", "http://127.0.0.1:8888")
                 .env("SE_AGENT_HOOK_TOKEN", "envtoken")
-                .env(
-                    "SE_AGENT_HOOK_PTY_ID",
-                    "terminal-1794455097514-5",
-                )
+                .env("SE_AGENT_HOOK_PTY_ID", "terminal-1794455097514-5")
                 .env("SE_AGENT_HOOK_GENERATION", "4")
                 .env("QIN_CODE_HOOK_EVENT", event)
                 .env("QIN_CODE_HOOK_SESSION_ID", identity)

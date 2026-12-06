@@ -11,6 +11,7 @@ struct TerminalHubActions {
     var closeQuick: (String) -> Void
     var deleteQuick: (String) -> Void
     var closeShell: (TerminalHubIndex.Shell) -> Void
+    var openPort: (HostListeningPort) -> Void = { _ in }
     var refresh: () async -> Void
 }
 
@@ -119,14 +120,21 @@ struct TerminalHubView<Header: View>: View {
     }
 
     private var activeFilters: [TerminalHubIndex.StatusFilter] {
+        let needsCount = index.count(.needsYou, in: query.segment)
+        let showNeedsYou = needsCount > 0 || query.status == .needsYou
         switch query.segment {
         case .projects:
-            return [.all, .agent]
+            return showNeedsYou ? [.all, .needsYou, .agent] : [.all, .agent]
         case .quick:
-            if index.count(.agent, in: .quick) > 0 || query.status == .agent {
-                return [.all, .running, .idle, .agent]
+            var filters: [TerminalHubIndex.StatusFilter] = [.all]
+            if showNeedsYou {
+                filters.append(.needsYou)
             }
-            return [.all, .running, .idle]
+            filters.append(contentsOf: [.running, .idle])
+            if index.count(.agent, in: .quick) > 0 || query.status == .agent {
+                filters.append(.agent)
+            }
+            return filters
         }
     }
 
@@ -240,71 +248,77 @@ struct TerminalHubView<Header: View>: View {
         let selected = shell.id == selectedTerminalID
         let command = distinctCommand(for: shell, projectName: project.name)
         let path = TerminalHubIndex.displayPath(shell.cwd)
+        let ports = project.listeningPorts.isEmpty ? shell.listeningPorts : project.listeningPorts
 
-        return HStack(alignment: .center, spacing: 10) {
-            Button {
-                actions.openShell(shell)
-            } label: {
-                HStack(alignment: .center, spacing: 12) {
-                    statusOrb(hasAgent: shell.hasAgent)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                Button {
+                    actions.openShell(shell)
+                } label: {
+                    HStack(alignment: .center, spacing: 12) {
+                        AgentSignalIndicator(signal: shell.agentSignal, style: .orb)
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(verbatim: project.name)
-                                .font(SeNocturneType.font(15.5, weight: .semibold))
-                                .foregroundStyle(palette.ink)
-                                .lineLimit(1)
-                                .layoutPriority(2)
-                            if let branch = shell.branch {
-                                branchBadge(branch)
-                                    .layoutPriority(0)
-                            }
-                            if shell.hasAgent {
-                                agentBadge
-                                    .fixedSize()
-                            }
-                        }
-
-                        if command != nil || path != nil {
-                            HStack(spacing: 5) {
-                                if let command {
-                                    Text(verbatim: command)
-                                        .font(SeNocturneType.font(12.5, weight: .medium))
-                                        .foregroundStyle(palette.inkSecondary)
-                                        .lineLimit(1)
-                                        .layoutPriority(1)
-                                }
-                                if command != nil && path != nil {
-                                    Text(verbatim: "·")
-                                        .font(SeNocturneType.font(11.5))
-                                        .foregroundStyle(palette.inkTertiary)
-                                        .fixedSize()
-                                }
-                                if let path {
-                                    Text(verbatim: path)
-                                        .font(SeNocturneType.font(11.5, mono: true))
-                                        .foregroundStyle(palette.inkTertiary)
-                                        .lineLimit(1)
-                                        .truncationMode(.head)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(verbatim: project.name)
+                                    .font(SeNocturneType.font(15.5, weight: .semibold))
+                                    .foregroundStyle(palette.ink)
+                                    .lineLimit(1)
+                                    .layoutPriority(2)
+                                if let branch = shell.branch {
+                                    branchBadge(branch)
                                         .layoutPriority(0)
                                 }
+                                signalBadge(for: shell)
+                                    .fixedSize()
+                            }
+
+                            if command != nil || path != nil {
+                                HStack(spacing: 5) {
+                                    if let command {
+                                        Text(verbatim: command)
+                                            .font(SeNocturneType.font(12.5, weight: .medium))
+                                            .foregroundStyle(palette.inkSecondary)
+                                            .lineLimit(1)
+                                            .layoutPriority(1)
+                                    }
+                                    if command != nil && path != nil {
+                                        Text(verbatim: "·")
+                                            .font(SeNocturneType.font(11.5))
+                                            .foregroundStyle(palette.inkTertiary)
+                                            .fixedSize()
+                                    }
+                                    if let path {
+                                        Text(verbatim: path)
+                                            .font(SeNocturneType.font(11.5, mono: true))
+                                            .foregroundStyle(palette.inkTertiary)
+                                            .lineLimit(1)
+                                            .truncationMode(.head)
+                                            .layoutPriority(0)
+                                    }
+                                }
                             }
                         }
+                        Spacer(minLength: 0)
                     }
-                    Spacer(minLength: 0)
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(SePressable())
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(selected ? .isSelected : [])
+                .buttonStyle(SePressable())
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(selected ? .isSelected : [])
 
-            if index.canCreate, let projectID = project.projectID {
-                cardPlusButton(projectName: project.name) {
-                    actions.newTerminalInProject(projectID)
+                if index.canCreate, let projectID = project.projectID {
+                    cardPlusButton(projectName: project.name) {
+                        actions.newTerminalInProject(projectID)
+                    }
+                } else {
+                    SeIconView(icon: .chevron, size: 11, stroke: 1.6, color: palette.inkTertiary)
                 }
-            } else {
-                SeIconView(icon: .chevron, size: 11, stroke: 1.6, color: palette.inkTertiary)
+            }
+
+            if !ports.isEmpty {
+                listeningPortsRow(ports)
+                    .padding(.leading, 32)
             }
         }
         .padding(.horizontal, 14)
@@ -361,7 +375,13 @@ struct TerminalHubView<Header: View>: View {
             }
             .padding(.horizontal, 14)
             .padding(.top, 11)
-            .padding(.bottom, 9)
+            .padding(.bottom, project.listeningPorts.isEmpty ? 9 : 6)
+
+            if !project.listeningPorts.isEmpty {
+                listeningPortsRow(project.listeningPorts)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 9)
+            }
 
             ForEach(project.shells) { shell in
                 Rectangle()
@@ -390,9 +410,7 @@ struct TerminalHubView<Header: View>: View {
             actions.openShell(shell)
         } label: {
             HStack(alignment: .center, spacing: 10) {
-                Circle()
-                    .fill(shell.hasAgent ? palette.accent : palette.live)
-                    .frame(width: 7, height: 7)
+                AgentSignalIndicator(signal: shell.agentSignal, style: .compact)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: shell.title)
@@ -412,9 +430,7 @@ struct TerminalHubView<Header: View>: View {
                 if showBranch, let branch = shell.branch {
                     branchBadge(branch)
                 }
-                if shell.hasAgent {
-                    agentBadge
-                }
+                signalBadge(for: shell)
                 SeIconView(icon: .chevron, size: 10, stroke: 1.6, color: palette.inkTertiary)
             }
             .padding(.horizontal, 14)
@@ -479,9 +495,7 @@ struct TerminalHubView<Header: View>: View {
 
                         HStack(spacing: 6) {
                             if quick.isRunning {
-                                Circle()
-                                    .fill(quick.shells.contains(where: \.hasAgent) ? palette.accent : palette.live)
-                                    .frame(width: 6, height: 6)
+                                AgentSignalIndicator(signal: quick.highestSignal, style: .compact)
                             }
                             Text(verbatim: quick.subtitle)
                                 .font(SeNocturneType.font(12, mono: true))
@@ -503,6 +517,12 @@ struct TerminalHubView<Header: View>: View {
             .disabled(!quick.canOpen && quick.liveCount == 0)
             .accessibilityElement(children: .combine)
             .accessibilityHint(Text(quick.liveCount > 1 ? hubText("Shows its shells") : hubText("Opens the terminal")))
+
+            if !quick.listeningPorts.isEmpty {
+                listeningPortsRow(quick.listeningPorts)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
+            }
 
             if expanded {
                 ForEach(quick.shells) { shell in
@@ -642,16 +662,77 @@ struct TerminalHubView<Header: View>: View {
 
     // MARK: - Small Reusable Card Subviews
 
-    private func statusOrb(hasAgent: Bool) -> some View {
-        ZStack {
-            Circle()
-                .fill(hasAgent ? palette.accentSubtle : palette.liveSubtle)
-                .frame(width: 20, height: 20)
-            Circle()
-                .fill(hasAgent ? palette.accent : palette.live)
-                .frame(width: 8, height: 8)
+    @ViewBuilder
+    private func signalBadge(for shell: TerminalHubIndex.Shell) -> some View {
+        switch shell.agentSignal {
+        case .needsYou:
+            HStack(spacing: 3) {
+                Text(verbatim: "!")
+                    .font(SeNocturneType.font(10, weight: .bold, mono: true))
+                Text(verbatim: "Needs You")
+                    .font(SeNocturneType.font(10.5, weight: .semibold))
+            }
+            .foregroundStyle(palette.warning)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(palette.warningSubtle, in: Capsule(style: .continuous))
+            .overlay {
+                Capsule(style: .continuous)
+                    .strokeBorder(palette.warning.opacity(0.4), lineWidth: 1)
+            }
+        case .working:
+            let tint = AgentSignalIndicator.workingColor(for: mode, palette: palette)
+            Text(verbatim: hubText("Agent"))
+                .font(SeNocturneType.font(10.5, weight: .semibold))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(tint.opacity(mode.isNight ? 0.16 : 0.12), in: Capsule(style: .continuous))
+        case .doneUnread:
+            EmptyView()
+        case .idle:
+            if shell.hasAgent {
+                Text(verbatim: hubText("Agent"))
+                    .font(SeNocturneType.font(10.5, weight: .medium))
+                    .foregroundStyle(palette.inkSecondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(mode.insetFill, in: Capsule(style: .continuous))
+            }
         }
-        .accessibilityHidden(true)
+    }
+
+    private func listeningPortsRow(_ ports: [HostListeningPort]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(ports) { port in
+                    Button {
+                        actions.openPort(port)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(palette.live)
+                                .frame(width: 5, height: 5)
+                            Text(verbatim: port.badgeLabel)
+                                .font(SeNocturneType.font(11, weight: .semibold, mono: true))
+                                .foregroundStyle(palette.live)
+                            SeIconView(icon: .open, size: 9.5, stroke: 1.6, color: palette.live.opacity(0.85))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(palette.liveSubtle, in: Capsule(style: .continuous))
+                        .overlay {
+                            Capsule(style: .continuous)
+                                .strokeBorder(palette.live.opacity(0.32), lineWidth: 1)
+                        }
+                        .contentShape(Capsule(style: .continuous))
+                    }
+                    .buttonStyle(SePressable())
+                    .accessibilityLabel(Text(verbatim: "Open \(port.processName) on port \(port.port)"))
+                }
+            }
+        }
+        .scrollClipDisabled()
     }
 
     private func branchBadge(_ branch: String) -> some View {
@@ -669,15 +750,6 @@ struct TerminalHubView<Header: View>: View {
             Capsule(style: .continuous)
                 .strokeBorder(mode.hairline, lineWidth: 1)
         }
-    }
-
-    private var agentBadge: some View {
-        Text(verbatim: hubText("Agent"))
-            .font(SeNocturneType.font(10.5, weight: .semibold))
-            .foregroundStyle(palette.accent)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(palette.accentSubtle, in: Capsule(style: .continuous))
     }
 
     private func cardPlusButton(projectName: String, action: @escaping () -> Void) -> some View {
@@ -792,23 +864,41 @@ struct TerminalHubView<Header: View>: View {
     private func statusChip(_ filter: TerminalHubIndex.StatusFilter) -> some View {
         let on = query.status == filter
         let value = index.count(filter, in: query.segment)
+        let isNeedsYou = filter == .needsYou
+        let fg: Color = isNeedsYou
+            ? palette.warning
+            : (on ? palette.accent : palette.inkSecondary)
+        let bg: Color = isNeedsYou
+            ? palette.warningSubtle.opacity(on ? 1.0 : 0.72)
+            : (on ? palette.accentSubtle : mode.insetFill)
+        let border: Color = isNeedsYou
+            ? palette.warning.opacity(on ? 0.65 : 0.35)
+            : (on ? palette.accent.opacity(0.45) : mode.insetStroke)
+
         return Button {
             query.status = on && filter != .all ? .all : filter
         } label: {
             HStack(spacing: 5) {
+                if isNeedsYou {
+                    Text(verbatim: "!")
+                        .font(SeNocturneType.font(10, weight: .bold, mono: true))
+                        .foregroundStyle(palette.warning)
+                        .frame(width: 14, height: 14)
+                        .background(palette.warning.opacity(0.22), in: Circle())
+                }
                 Text(verbatim: filter.title)
-                    .font(SeNocturneType.font(12, weight: on ? .semibold : .regular))
+                    .font(SeNocturneType.font(12, weight: (on || isNeedsYou) ? .semibold : .regular))
                 Text(verbatim: "\(value)")
                     .font(SeNocturneType.font(11, mono: true))
-                    .opacity(0.72)
+                    .opacity(isNeedsYou ? 0.9 : 0.72)
             }
-            .foregroundStyle(on ? palette.accent : palette.inkSecondary)
+            .foregroundStyle(fg)
             .padding(.horizontal, 10)
             .frame(height: 28)
-            .background(on ? palette.accentSubtle : mode.insetFill, in: Capsule(style: .continuous))
+            .background(bg, in: Capsule(style: .continuous))
             .overlay {
                 Capsule(style: .continuous)
-                    .strokeBorder(on ? palette.accent.opacity(0.45) : mode.insetStroke, lineWidth: 1)
+                    .strokeBorder(border, lineWidth: 1)
             }
             .contentShape(Capsule(style: .continuous))
         }
@@ -939,6 +1029,132 @@ struct TerminalHubView<Header: View>: View {
         } else {
             expandedQuick.insert(quick.id)
         }
+    }
+}
+
+/// Unified 4-state Agent signal indicator (P0-6):
+/// - `needsYou`: amber exclamation/question badge with subtle pulse
+/// - `working`: active cyan/accent pulse
+/// - `doneUnread`: single calm emerald dot (never overlaps active)
+/// - `idle`: quiet muted dot
+struct AgentSignalIndicator: View {
+    enum Style {
+        case orb
+        case compact
+    }
+
+    let signal: AgentSignalState
+    var style: Style = .orb
+
+    @Environment(\.sePalette) private var palette
+    @Environment(\.seThemeMode) private var mode
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulsing = false
+
+    static func workingColor(for mode: SeThemeMode, palette: SePalette) -> Color {
+        mode.isNight ? Color(hex: 0x9CCFD8) : Color(hex: 0x2E7D9B)
+    }
+
+    var body: some View {
+        Group {
+            switch signal {
+            case .needsYou:
+                needsYouView
+            case .working:
+                workingView
+            case .doneUnread:
+                doneUnreadView
+            case .idle:
+                idleView
+            }
+        }
+        .onAppear { startPulseIfNeeded() }
+        .onChange(of: signal) { _, _ in startPulseIfNeeded() }
+        .accessibilityLabel(Text(verbatim: accessibilityText))
+    }
+
+    private var accessibilityText: String {
+        switch signal {
+        case .needsYou: "Needs You"
+        case .working: "Working"
+        case .doneUnread: "Done"
+        case .idle: "Idle"
+        }
+    }
+
+    private func startPulseIfNeeded() {
+        guard !reduceMotion, signal == .needsYou || signal == .working else {
+            pulsing = false
+            return
+        }
+        pulsing = false
+        withAnimation(.easeInOut(duration: 1.3).repeatForever(autoreverses: true)) {
+            pulsing = true
+        }
+    }
+
+    private var needsYouView: some View {
+        let outer: CGFloat = style == .orb ? 20 : 14
+        let fontSize: CGFloat = style == .orb ? 11.5 : 9
+        return ZStack {
+            Circle()
+                .fill(palette.warning.opacity(pulsing ? 0.34 : 0.16))
+                .frame(width: outer, height: outer)
+                .scaleEffect(pulsing ? 1.12 : 0.96)
+            Circle()
+                .strokeBorder(palette.warning.opacity(0.65), lineWidth: 1)
+                .frame(width: outer, height: outer)
+            Text(verbatim: "!")
+                .font(SeNocturneType.font(fontSize, weight: .bold, mono: true))
+                .foregroundStyle(palette.warning)
+        }
+    }
+
+    private var workingView: some View {
+        let tint = Self.workingColor(for: mode, palette: palette)
+        let outer: CGFloat = style == .orb ? 20 : 12
+        let core: CGFloat = style == .orb ? 8 : 6
+        return ZStack {
+            Circle()
+                .fill(tint.opacity(pulsing ? 0.28 : 0.12))
+                .frame(width: outer, height: outer)
+                .scaleEffect(pulsing ? 1.14 : 0.92)
+            Circle()
+                .fill(tint)
+                .frame(width: core, height: core)
+        }
+    }
+
+    private var doneUnreadView: some View {
+        let outer: CGFloat = style == .orb ? 20 : 12
+        let core: CGFloat = style == .orb ? 8 : 6.5
+        return ZStack {
+            Circle()
+                .fill(palette.live)
+                .frame(width: core, height: core)
+                .overlay {
+                    Circle()
+                        .strokeBorder(palette.live.opacity(0.35), lineWidth: 1.5)
+                        .frame(width: core + 3, height: core + 3)
+                }
+        }
+        .frame(width: outer, height: outer)
+    }
+
+    private var idleView: some View {
+        let outer: CGFloat = style == .orb ? 20 : 12
+        let core: CGFloat = style == .orb ? 7 : 5.5
+        return ZStack {
+            if style == .orb {
+                Circle()
+                    .fill(mode.insetFill)
+                    .frame(width: outer, height: outer)
+            }
+            Circle()
+                .fill(palette.inkTertiary.opacity(0.5))
+                .frame(width: core, height: core)
+        }
+        .frame(width: outer, height: outer)
     }
 }
 

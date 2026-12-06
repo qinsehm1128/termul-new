@@ -89,6 +89,85 @@ pub fn host_tools(provider: &str) -> Vec<Tool> {
                 false,
                 true,
             ),
+            tool(
+                "terminal_read",
+                "Read a bounded slice of screen or scrollback output from an authorized terminal. Requires explicit workspace terminal-open grant.",
+                &["terminalId"],
+                vec![
+                    ("terminalId", json!({"type":"string","minLength":1,"maxLength":128})),
+                    ("projectId", text()),
+                    ("maxLines", json!({"type":"integer","minimum":1,"maximum":2000})),
+                    ("maxBytes", json!({"type":"integer","minimum":1,"maximum":262144})),
+                    ("includeScrollback", flag()),
+                ],
+                true,
+                false,
+            ),
+            tool(
+                "terminal_send",
+                "Send bounded input text to an authorized terminal with optional idempotent requestId deduplication. Requires explicit workspace terminal-command grant.",
+                &["terminalId", "data"],
+                vec![
+                    ("terminalId", json!({"type":"string","minLength":1,"maxLength":128})),
+                    ("data", json!({"type":"string","minLength":1,"maxLength":4096})),
+                    ("projectId", text()),
+                    ("appendNewline", flag()),
+                    ("requestId", json!({"type":"string","minLength":1,"maxLength":128})),
+                ],
+                false,
+                true,
+            ),
+            tool(
+                "terminal_wait",
+                "Wait for an authorized terminal to exit or become idle up to a bounded timeout. Requires explicit workspace terminal-open grant.",
+                &["terminalId"],
+                vec![
+                    ("terminalId", json!({"type":"string","minLength":1,"maxLength":128})),
+                    ("projectId", text()),
+                    ("timeoutMs", json!({"type":"integer","minimum":100,"maximum":300000})),
+                    ("idleMs", json!({"type":"integer","minimum":100,"maximum":60000})),
+                    ("waitForExit", flag()),
+                ],
+                true,
+                false,
+            ),
+            tool(
+                "worktree_create",
+                "Create a git worktree for an authorized project and branch. Requires explicit workspace project-write grant.",
+                &["projectId", "branch"],
+                vec![
+                    ("projectId", text()),
+                    ("branch", json!({"type":"string","minLength":1,"maxLength":256})),
+                    ("baseRef", json!({"type":"string","minLength":1,"maxLength":256})),
+                    ("path", text()),
+                ],
+                false,
+                true,
+            ),
+            tool(
+                "file_open_diff",
+                "Open or retrieve a diff view for a file inside an authorized project directory. Rejects paths outside the project root.",
+                &["projectId", "filePath"],
+                vec![
+                    ("projectId", text()),
+                    ("filePath", text()),
+                    ("baseRef", json!({"type":"string","minLength":1,"maxLength":256})),
+                    ("focusWindow", flag()),
+                ],
+                true,
+                false,
+            ),
+            tool(
+                "ports_list",
+                "List active listening local ports observed for authorized workspace projects or terminals.",
+                &[],
+                vec![
+                    ("projectId", text()),
+                    ("terminalId", json!({"type":"string","minLength":1,"maxLength":128})),
+                ],
+                true,
+                false,
+            ),
         ];
     }
     if provider != "ssh" {
@@ -220,8 +299,8 @@ mod tests {
     }
 
     #[test]
-    fn schemas_have_exactly_six_workspace_and_thirteen_ssh_operations() {
-        assert_eq!(host_tools("workspace").len(), 6);
+    fn schemas_have_exactly_twelve_workspace_and_thirteen_ssh_operations() {
+        assert_eq!(host_tools("workspace").len(), 12);
         assert_eq!(host_tools("ssh").len(), 13);
         assert!(host_tools("unknown").is_empty());
         for provider in ["workspace", "ssh"] {

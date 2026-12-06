@@ -51,8 +51,14 @@ name = "se-mcp-fixture"
 path = "src/mcp_fixture_bin.rs"
 required-features = ["mcp-test-fixture"]
 
+[[bin]]
+name = "termul"
+path = "src/termul_cli_main.rs"
+required-features = ["termul-cli"]
+
 [features]
 default = []
+termul-cli = []
 ghostty-vt = ["se-ghostty-observer/ghostty-vt"]
 # Enables the se-server binary entry (server_main.rs, required-features on
 # the [[bin]] target). rust-embed is always-on (the desktop's in-process

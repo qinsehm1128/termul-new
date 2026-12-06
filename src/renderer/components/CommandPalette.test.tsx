@@ -4,11 +4,18 @@ import { toast } from 'sonner'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { pluginApi } from '@/features/plugins/plugin-api'
 import { i18n } from '@/i18n'
+import { openTerminalUrlInDedicatedBrowser } from '@/lib/browser/terminal-url-navigation'
 import { logFrontendError } from '@/lib/log-api'
 import { setRouterNavigate } from '@/lib/router-navigate'
+import { worktreeOpsApi } from '@/lib/worktree-ops-api'
+import { useAttentionStore } from '@/stores/attention-store'
+import { useBrowserSessionStore } from '@/stores/browser-session-store'
 import { usePluginsStore } from '@/stores/plugins-store'
-import type { Project } from '@/types/project'
-import { CommandPalette } from './CommandPalette'
+import { useProjectStore } from '@/stores/project-store'
+import { useTerminalStore } from '@/stores/terminal-store'
+import { useWorkspaceStore } from '@/stores/workspace-store'
+import type { Project, Terminal } from '@/types/project'
+import { CLOSE_LINGER_MS, CommandPalette, parsePastedUrl } from './CommandPalette'
 
 window.HTMLElement.prototype.scrollIntoView = vi.fn()
 
@@ -42,6 +49,23 @@ vi.mock('@/features/plugins/plugin-api', () => ({
   pluginApi: { executeCommand: vi.fn() }
 }))
 vi.mock('@/lib/log-api', () => ({ logFrontendError: vi.fn(async () => {}) }))
+vi.mock('@/lib/browser/terminal-url-navigation', () => ({
+  openTerminalUrlInDedicatedBrowser: vi.fn(async () => {})
+}))
+vi.mock('@/lib/worktree-ops-api', () => ({
+  worktreeOpsApi: {
+    searchGlobalMemory: vi.fn(async () => ({
+      success: true,
+      data: {
+        query: '',
+        projectsSearched: 0,
+        compactions: [],
+        hits: [],
+        staleHitsOmitted: 0
+      }
+    }))
+  }
+}))
 vi.mock('sonner', () => ({ toast: { error: vi.fn() } }))
 
 function activePlugin(overrides: Partial<PluginInfo> = {}): PluginInfo {
@@ -136,6 +160,23 @@ describe('CommandPalette', () => {
     })
     vi.mocked(logFrontendError).mockClear()
     vi.mocked(toast.error).mockClear()
+    vi.mocked(openTerminalUrlInDedicatedBrowser).mockClear()
+    vi.mocked(worktreeOpsApi.searchGlobalMemory).mockReset()
+    vi.mocked(worktreeOpsApi.searchGlobalMemory).mockResolvedValue({
+      success: true,
+      data: {
+        query: '',
+        projectsSearched: 0,
+        compactions: [],
+        hits: [],
+        staleHitsOmitted: 0
+      }
+    })
+    useTerminalStore.setState({ terminals: [], recentTerminalIds: [], activeTerminalId: null })
+    useAttentionStore.setState({ items: {} })
+    useBrowserSessionStore.setState({ tabs: new Map() })
+    useWorkspaceStore.getState().resetLayout()
+    useProjectStore.setState({ projects: [], activeProjectId: null })
     window.history.replaceState(null, '', '/')
     Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
   })
@@ -638,5 +679,184 @@ describe('CommandPalette', () => {
     expect(backdrop).not.toBeNull()
     fireEvent.click(backdrop as Element)
     expect(props.onClose).toHaveBeenCalledTimes(2)
+  })
+
+  it('merges active terminals sorted by MRU with live attention indicators', () => {
+    const terminals: Terminal[] = [
+      { id: 't1', name: 'api-server', projectId: 'alpha', shell: 'zsh', ptyId: 'pty-1' },
+      {
+        id: 't2',
+        name: 'claude-fix',
+        projectId: 'beta',
+        shell: 'zsh',
+        ptyId: 'pty-2',
+        needsAttention: true
+      }
+    ]
+    useTerminalStore.setState({
+      terminals,
+      recentTerminalIds: ['t2', 't1'],
+      activeTerminalId: 't1'
+    })
+
+    const { container } = renderPalette()
+
+    const headings = Array.from(container.querySelectorAll('[cmdk-group-heading]')).map(
+      (el) => el.textContent
+    )
+    expect(headings[0]).toBe('Terminals')
+    expect(screen.getByTestId('attention-badge-terminal:t2')).toBeInTheDocument()
+
+    const options = Array.from(container.querySelectorAll('[cmdk-item]')).map(
+      (el) => el.textContent ?? ''
+    )
+    expect(options[0]).toContain('claude-fix')
+    expect(options[1]).toContain('api-server')
+  })
+
+  it('floats the highest-quality matching section to the top via dynamic qualityClass', async () => {
+    const { container } = renderPalette()
+    const input = screen.getByPlaceholderText('Search commands, projects, settings...')
+
+    // "Command History" lives under Tools (normally below Projects, Workspace, Navigation).
+    // Typing an exact label match should float Tools to the very top.
+    fireEvent.change(input, { target: { value: 'Command History' } })
+
+    await waitFor(() => {
+      const headings = Array.from(container.querySelectorAll('[cmdk-group-heading]')).map(
+        (el) => el.textContent
+      )
+      expect(headings[0]).toBe('Tools')
+    })
+  })
+
+  it('renders quick-select badges on top 9 items and triggers item on Mod+1', async () => {
+    const { container, props } = renderPalette()
+    const badges = container.querySelectorAll('[data-quick-index]')
+    expect(badges.length).toBe(9)
+
+    // Item 1 in default render is Project "Alpha"
+    fireEvent.keyDown(window, { key: '1', ctrlKey: true, metaKey: true })
+
+    await waitFor(() => {
+      expect(props.onClose).toHaveBeenCalled()
+      expect(props.onSwitchProject).toHaveBeenCalledWith('alpha')
+    })
+  })
+
+  it('offers "Open in Built-in Browser" quick action when a URL is pasted', async () => {
+    expect(parsePastedUrl('https://example.com/docs')).toBe('https://example.com/docs')
+    expect(parsePastedUrl('localhost:3000/app')).toBe('http://localhost:3000/app')
+
+    const { props } = renderPalette()
+    const input = screen.getByPlaceholderText('Search commands, projects, settings...')
+
+    fireEvent.change(input, { target: { value: 'https://example.com/pr/42' } })
+    const openAction = await screen.findByText('Open in Built-in Browser')
+    fireEvent.click(openAction)
+
+    await waitFor(() => {
+      expect(openTerminalUrlInDedicatedBrowser).toHaveBeenCalledWith('https://example.com/pr/42')
+      expect(props.onClose).toHaveBeenCalled()
+    })
+  })
+
+  it('offers fallback "Create worktree <query>" when no worktree matches', async () => {
+    const onCreateWorktree = vi.fn()
+    const gitProjects: Project[] = [
+      { id: 'alpha', name: 'Alpha', color: 'blue', path: '/work/alpha', isGitRepo: true }
+    ]
+    useProjectStore.setState({ projects: gitProjects, activeProjectId: 'alpha' })
+
+    const { props } = renderPalette({ projects: gitProjects, onCreateWorktree })
+    const input = screen.getByPlaceholderText('Search commands, projects, settings...')
+
+    fireEvent.change(input, { target: { value: 'feat-new-billing' } })
+    const fallbackItem = await screen.findByText('Create worktree "feat-new-billing"')
+    fireEvent.click(fallbackItem)
+
+    await waitFor(() => {
+      expect(onCreateWorktree).toHaveBeenCalledWith('feat-new-billing', 'alpha')
+      expect(props.onClose).toHaveBeenCalled()
+    })
+  })
+
+  it('runs debounced Global Memory FTS search when query length >= 2', async () => {
+    const onSelectMemoryHit = vi.fn()
+    vi.mocked(worktreeOpsApi.searchGlobalMemory).mockResolvedValueOnce({
+      success: true,
+      data: {
+        query: 'oauth',
+        projectsSearched: 1,
+        compactions: [],
+        staleHitsOmitted: 0,
+        hits: [
+          {
+            messageKey: 'msg-1',
+            sessionKey: 'claude-code:/tmp/s1.jsonl',
+            rootSessionKey: 'claude-code:/tmp/s1.jsonl',
+            vendor: 'claude-code',
+            lineageDepth: 0,
+            ordinal: 1,
+            role: 'assistant',
+            timestampUtc: '2026-12-01T00:00:00Z',
+            timestampMs: 1764547200000,
+            timestampConfidence: 'native',
+            toolName: null,
+            toolCallId: null,
+            text: 'Fixed OAuth PKCE token refresh race condition',
+            sessionTitle: 'OAuth Refresh Debug',
+            sessionFirstMessageAtUtc: '2026-12-01T00:00:00Z',
+            sessionScope: 'scoped',
+            sourceFresh: true,
+            projectRoot: '/work/alpha',
+            projectKey: 'alpha',
+            source: {
+              filePath: '/tmp/s1.jsonl',
+              device: 0,
+              inode: 0,
+              sizeBytes: 100,
+              modifiedUnixMs: 1764547200000,
+              contentHash: 'abc',
+              byteOffset: 0,
+              byteLen: 100
+            }
+          }
+        ]
+      }
+    })
+
+    renderPalette({ onSelectMemoryHit })
+    const input = screen.getByPlaceholderText('Search commands, projects, settings...')
+    fireEvent.change(input, { target: { value: 'oauth' } })
+
+    const hitRow = await screen.findByText('OAuth Refresh Debug')
+    expect(worktreeOpsApi.searchGlobalMemory).toHaveBeenCalledWith({ query: 'oauth', limit: 8 })
+    fireEvent.click(hitRow)
+
+    await waitFor(() => {
+      expect(onSelectMemoryHit).toHaveBeenCalledWith(
+        expect.objectContaining({ messageKey: 'msg-1' })
+      )
+    })
+  })
+
+  it('keeps overlay lingering for 300ms on close and unmounts after guard expires', () => {
+    vi.useFakeTimers()
+    try {
+      const { container, rerender, props } = renderPalette({ isOpen: true })
+      expect(container.querySelector('.fixed.inset-0')).not.toBeNull()
+
+      rerender(<CommandPalette {...props} isOpen={false} />)
+      // Immediately after close: lingering guard keeps DOM inert for 300ms
+      expect(container.querySelector('[data-lingering="true"]')).not.toBeNull()
+
+      act(() => {
+        vi.advanceTimersByTime(CLOSE_LINGER_MS + 10)
+      })
+      expect(container.querySelector('.fixed.inset-0')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

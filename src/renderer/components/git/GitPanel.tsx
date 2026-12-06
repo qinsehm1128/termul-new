@@ -9,17 +9,21 @@ import {
   ChevronLeft,
   ClipboardPaste,
   Columns2,
+  Copy,
   FileCode,
   FileQuestion,
   FileText,
+  FolderOpen,
   GitBranch,
   GitCommit,
+  Layers,
   Minus,
   Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
+  Send,
   Sparkles,
   Trash2
 } from 'lucide-react'
@@ -27,8 +31,25 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/ConfirmDialog'
+import {
+  formatDiffReviewNotesForAgent,
+  selectNotesForFile,
+  selectNotesForRepo,
+  useDiffReviewNotesStore
+} from '@/components/git/diff-review-notes-store'
+import { GitCombinedDiffView } from '@/components/git/GitCombinedDiffView'
 import { GitDiffView } from '@/components/git/GitDiffView'
 import { Button } from '@/components/ui/button'
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
+  ContextMenuTrigger
+} from '@/components/ui/context-menu'
 import {
   Dialog,
   DialogContent,
@@ -44,19 +65,39 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import {
+  type AgentDeliveryTarget,
+  AgentStatusDot,
+  collectAgentTargets,
+  deliverToAgentTarget,
+  SendToAgentMenu
+} from '@/components/workspace/SendToAgentMenu'
 import { useAcpStore } from '@/features/agent-session/stores/acp-store'
 import { useMobileWebShell } from '@/hooks/use-mobile-web-shell'
 import { formatNumber } from '@/i18n/format'
+import { clipboardApi } from '@/lib/clipboard-api'
 import { gitApi } from '@/lib/git-api'
 import {
   type GitDiffViewMode,
   loadGitDiffViewMode,
   saveGitDiffViewMode
 } from '@/lib/parse-unified-diff'
+import { openerApi } from '@/lib/tauri-opener-api'
+import { isTauriContext } from '@/lib/tauri-runtime'
 import { cn } from '@/lib/utils'
+import { useAgentHookStateStore } from '@/stores/agent-hook-state-store'
 import { diffKey, useGitStatusStore } from '@/stores/git-status-store'
+import { useProjectStore } from '@/stores/project-store'
+import { useTerminalStore } from '@/stores/terminal-store'
 
 const MAX_COMMIT_MESSAGE_DIFF_CHARS = 120_000
+
+function joinRepoPath(cwd: string, relativePath: string): string {
+  const base = cwd.replace(/[\\/]+$/, '')
+  const rel = relativePath.replace(/^[\\/]+/, '')
+  const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/'
+  return `${base}${sep}${rel}`
+}
 
 interface GitPanelProps {
   cwd: string
@@ -140,6 +181,19 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
   const [isPushing, setIsPushing] = useState(false)
   const [confirmAmendOpen, setConfirmAmendOpen] = useState(false)
   const [diffViewMode, setDiffViewMode] = useState<GitDiffViewMode>(loadGitDiffViewMode)
+  const [diffLayoutMode, setDiffLayoutMode] = useState<'single' | 'combined'>('single')
+  const [noteScope, setNoteScope] = useState<'file' | 'all'>('file')
+  const pendingNoteIdsRef = React.useRef<string[]>([])
+
+  const allReviewNotes = useDiffReviewNotesStore((s) => s.notes)
+  const removeReviewNotes = useDiffReviewNotesStore((s) => s.removeNotes)
+
+  const acpSessions = useAcpStore((s) => s.sessions)
+  const acpPermissions = useAcpStore((s) => s.pendingPermissions)
+  const acpQuestions = useAcpStore((s) => s.pendingQuestions)
+  const terminals = useTerminalStore((s) => s.terminals)
+  const hookStates = useAgentHookStateStore((s) => s.states)
+  const activeProjectId = useProjectStore((s) => s.activeProjectId)
   // Synchronous in-flight guard so a same-tick double-click cannot dispatch two
   // commits before the isCommitting state has re-rendered.
   const commitInFlight = React.useRef(false)
@@ -211,6 +265,154 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
 
   const allStatuses = statuses[cwd] ?? []
   const hasUncommittedChanges = allStatuses.length > 0
+
+  const repoReviewNotes = useMemo(
+    () => selectNotesForRepo(allReviewNotes, cwd),
+    [allReviewNotes, cwd]
+  )
+  const fileReviewNotes = useMemo(
+    () => (selectedFile ? selectNotesForFile(repoReviewNotes, cwd, selectedFile) : []),
+    [repoReviewNotes, cwd, selectedFile]
+  )
+
+  const effectiveNoteScope: 'file' | 'all' =
+    diffLayoutMode === 'combined' ||
+    !selectedFile ||
+    (noteScope === 'file' && fileReviewNotes.length === 0)
+      ? 'all'
+      : noteScope
+  const activeReviewNotes = effectiveNoteScope === 'file' ? fileReviewNotes : repoReviewNotes
+
+  const buildReviewNotesPayload = useCallback(() => {
+    const targetNotes = activeReviewNotes
+    pendingNoteIdsRef.current = targetNotes.map((n) => n.id)
+    return formatDiffReviewNotesForAgent(targetNotes)
+  }, [activeReviewNotes])
+
+  const handleReviewNotesDelivered = useCallback(() => {
+    const ids = pendingNoteIdsRef.current
+    pendingNoteIdsRef.current = []
+    removeReviewNotes(ids)
+  }, [removeReviewNotes])
+
+  const reviewNoteScopes = useMemo(() => {
+    if (diffLayoutMode === 'single' && selectedFile) {
+      return [
+        { id: 'file', label: 'This file', count: fileReviewNotes.length },
+        { id: 'all', label: 'All unsent notes', count: repoReviewNotes.length }
+      ]
+    }
+    return [{ id: 'all', label: 'All unsent notes', count: repoReviewNotes.length }]
+  }, [diffLayoutMode, selectedFile, fileReviewNotes.length, repoReviewNotes.length])
+
+  const agentTargets = useMemo(() => {
+    const collected = collectAgentTargets({
+      sessions: acpSessions ?? {},
+      pendingPermissions: acpPermissions ?? {},
+      pendingQuestions: acpQuestions ?? {},
+      terminals: terminals ?? [],
+      hookStates: hookStates ?? {},
+      projectId: activeProjectId || undefined,
+      cwd
+    })
+    return [...collected.chats, ...collected.terminals]
+  }, [acpSessions, acpPermissions, acpQuestions, terminals, hookStates, activeProjectId, cwd])
+
+  const handleCopyRelativePath = useCallback(async (relativePath: string) => {
+    const res = await clipboardApi.writeText(relativePath)
+    if (res.success) {
+      toast.success(`Copied ${relativePath}`)
+    } else {
+      toast.error('Failed to copy path')
+    }
+  }, [])
+
+  const handleCopyAbsolutePath = useCallback(
+    async (relativePath: string) => {
+      const absPath = joinRepoPath(cwd, relativePath)
+      const res = await clipboardApi.writeText(absPath)
+      if (res.success) {
+        toast.success('Copied absolute path')
+      } else {
+        toast.error('Failed to copy path')
+      }
+    },
+    [cwd]
+  )
+
+  const handleRevealInFinder = useCallback(
+    async (relativePath: string) => {
+      const absPath = joinRepoPath(cwd, relativePath)
+      const res = await openerApi.revealInFileManager(absPath)
+      if (!res.success) {
+        toast.error(res.error || 'Failed to reveal in file manager')
+      }
+    },
+    [cwd]
+  )
+
+  const handleSendFileToAgent = useCallback(
+    async (relativePath: string, target: AgentDeliveryTarget) => {
+      try {
+        await deliverToAgentTarget(target, `@${relativePath}`, 'send')
+        toast.success(`Sent @${relativePath} to ${target.label}`)
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : 'Failed to send to agent')
+      }
+    },
+    []
+  )
+
+  const handleRequestCombinedDiff = useCallback(
+    (path: string, staged: boolean) => {
+      const key = diffKey(cwd, path, staged)
+      if (!Object.prototype.hasOwnProperty.call(diffs, key)) {
+        void fetchDiff(cwd, path, staged)
+      }
+    },
+    [cwd, diffs, fetchDiff]
+  )
+
+  const runStageHunkForFile = useCallback(
+    async (path: string, patch: string) => {
+      if (generationInFlight.current || hunkInFlight.current) return
+      hunkInFlight.current = true
+      setIsMutating(true)
+      try {
+        await stageHunk(cwd, path, patch)
+        await fetchDiff(cwd, path, false)
+      } catch (error) {
+        toast.error(t('errors.stageHunkFailed', { details: String(error) }))
+      } finally {
+        setIsMutating(false)
+        hunkInFlight.current = false
+      }
+    },
+    [cwd, stageHunk, fetchDiff, t]
+  )
+
+  const runUnstageHunkForFile = useCallback(
+    async (path: string, patch: string) => {
+      if (generationInFlight.current || hunkInFlight.current) return
+      hunkInFlight.current = true
+      setIsMutating(true)
+      try {
+        await unstageHunk(cwd, path, patch)
+        await fetchDiff(cwd, path, true)
+      } catch (error) {
+        toast.error(t('errors.unstageHunkFailed', { details: String(error) }))
+      } finally {
+        setIsMutating(false)
+        hunkInFlight.current = false
+      }
+    },
+    [cwd, unstageHunk, fetchDiff, t]
+  )
+
+  const combinedFiles = useMemo(
+    () => [...stagedFiles, ...unstagedFiles],
+    [stagedFiles, unstagedFiles]
+  )
 
   const clearSelection = useCallback(() => {
     setSelectedPaths(new Set())
@@ -733,6 +935,17 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                 <span className="text-sm font-medium truncate">{selectedFile}</span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
+                {repoReviewNotes.length > 0 && (
+                  <SendToAgentMenu
+                    itemCount={activeReviewNotes.length}
+                    buildPayload={buildReviewNotesPayload}
+                    onDelivered={handleReviewNotesDelivered}
+                    cwd={cwd}
+                    scopes={reviewNoteScopes}
+                    activeScope={effectiveNoteScope}
+                    onScopeChange={(scopeId) => setNoteScope(scopeId as 'file' | 'all')}
+                  />
+                )}
                 <div
                   className="flex items-center rounded-md bg-secondary/35 p-0.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]"
                   role="group"
@@ -784,6 +997,7 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                 <GitDiffView
                   diff={currentDiff}
                   mode={diffViewMode}
+                  cwd={cwd}
                   filePath={selectedFile ?? undefined}
                 />
               ) : (
@@ -911,6 +1125,21 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                           isActive={selectedFile === file.path && selectedStaged}
                           isSelected={inSelection}
                           onClick={(e) => handleFileClick(e, file.path, true, stagedFiles)}
+                          contextMenu={
+                            <GitFileContextMenuContent
+                              file={file}
+                              staged={true}
+                              disabled={isMutating || isGenerating}
+                              agentTargets={agentTargets}
+                              onToggleStage={() => runUnstage(targetsFor(file.path, 'staged'))}
+                              onCopyRelativePath={() => void handleCopyRelativePath(file.path)}
+                              onCopyAbsolutePath={() => void handleCopyAbsolutePath(file.path)}
+                              onRevealInFinder={() => void handleRevealInFinder(file.path)}
+                              onSendToAgent={(target) =>
+                                void handleSendFileToAgent(file.path, target)
+                              }
+                            />
+                          }
                         >
                           <RowAction
                             icon={<Minus size={13} />}
@@ -963,6 +1192,22 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                           isActive={selectedFile === file.path && !selectedStaged}
                           isSelected={inSelection}
                           onClick={(e) => handleFileClick(e, file.path, false, unstagedFiles)}
+                          contextMenu={
+                            <GitFileContextMenuContent
+                              file={file}
+                              staged={false}
+                              disabled={isMutating || isGenerating}
+                              agentTargets={agentTargets}
+                              onToggleStage={() => runStage(targetsFor(file.path, 'unstaged'))}
+                              onDiscard={() => requestDiscard(targetsFor(file.path, 'unstaged'))}
+                              onCopyRelativePath={() => void handleCopyRelativePath(file.path)}
+                              onCopyAbsolutePath={() => void handleCopyAbsolutePath(file.path)}
+                              onRevealInFinder={() => void handleRevealInFinder(file.path)}
+                              onSendToAgent={(target) =>
+                                void handleSendFileToAgent(file.path, target)
+                              }
+                            />
+                          }
                         >
                           <RowAction
                             icon={<RotateCcw size={13} />}
@@ -1029,7 +1274,7 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                               title={t('stash.drop')}
                               aria-label={t('stash.drop')}
                               onClick={() => handleDropStash(s.index)}
-                              className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-red-500/10 hover:text-red-400"
+                              className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                             >
                               <Trash2 size={11} />
                             </button>
@@ -1143,7 +1388,7 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
               >
                 <ArrowUp size={14} className={cn(isPushing && 'animate-pulse')} />
                 {isPushing ? t('push.pushing') : pushLabel}
-                {behind > 0 && <span className="text-3xs text-amber-500">↓{behind}</span>}
+                {behind > 0 && <span className="text-3xs text-warning">↓{behind}</span>}
               </Button>
             </div>
           </div>
@@ -1351,17 +1596,49 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
               </DropdownMenuContent>
             </DropdownMenu>
 
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8 text-muted-foreground hover:text-foreground hover:bg-secondary"
-              title={t('stash.action')}
-              aria-label={t('stash.action')}
-              onClick={() => setIsStashOpen(true)}
-              disabled={!hasUncommittedChanges || isGenerating}
-            >
-              <Archive size={14} />
-            </Button>
+            <div className="flex items-center gap-1">
+              <div
+                role="group"
+                aria-label="Diff layout mode"
+                className="flex items-center rounded-md bg-secondary/40 p-0.5"
+              >
+                <Button
+                  type="button"
+                  variant={diffLayoutMode === 'single' ? 'secondary' : 'ghost'}
+                  size="icon"
+                  className="h-7 w-7"
+                  title="Single file diff"
+                  aria-label="Single file diff"
+                  aria-pressed={diffLayoutMode === 'single'}
+                  onClick={() => setDiffLayoutMode('single')}
+                >
+                  <FileCode size={13} />
+                </Button>
+                <Button
+                  type="button"
+                  variant={diffLayoutMode === 'combined' ? 'secondary' : 'ghost'}
+                  size="icon"
+                  className="h-7 w-7"
+                  title="All changes combined"
+                  aria-label="All changes combined"
+                  aria-pressed={diffLayoutMode === 'combined'}
+                  onClick={() => setDiffLayoutMode('combined')}
+                >
+                  <Layers size={13} />
+                </Button>
+              </div>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8 text-muted-foreground hover:text-foreground hover:bg-secondary"
+                title={t('stash.action')}
+                aria-label={t('stash.action')}
+                onClick={() => setIsStashOpen(true)}
+                disabled={!hasUncommittedChanges || isGenerating}
+              >
+                <Archive size={14} />
+              </Button>
+            </div>
           </div>
 
           <div className="relative">
@@ -1404,7 +1681,23 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                       file={file}
                       isActive={selectedFile === file.path && selectedStaged}
                       isSelected={inSelection}
-                      onClick={(e) => handleFileClick(e, file.path, true, stagedFiles)}
+                      onClick={(e) => {
+                        setDiffLayoutMode('single')
+                        handleFileClick(e, file.path, true, stagedFiles)
+                      }}
+                      contextMenu={
+                        <GitFileContextMenuContent
+                          file={file}
+                          staged={true}
+                          disabled={isMutating || isGenerating}
+                          agentTargets={agentTargets}
+                          onToggleStage={() => runUnstage(targetsFor(file.path, 'staged'))}
+                          onCopyRelativePath={() => void handleCopyRelativePath(file.path)}
+                          onCopyAbsolutePath={() => void handleCopyAbsolutePath(file.path)}
+                          onRevealInFinder={() => void handleRevealInFinder(file.path)}
+                          onSendToAgent={(target) => void handleSendFileToAgent(file.path, target)}
+                        />
+                      }
                     >
                       <RowAction
                         icon={<Minus size={13} />}
@@ -1456,7 +1749,24 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                       file={file}
                       isActive={selectedFile === file.path && !selectedStaged}
                       isSelected={inSelection}
-                      onClick={(e) => handleFileClick(e, file.path, false, unstagedFiles)}
+                      onClick={(e) => {
+                        setDiffLayoutMode('single')
+                        handleFileClick(e, file.path, false, unstagedFiles)
+                      }}
+                      contextMenu={
+                        <GitFileContextMenuContent
+                          file={file}
+                          staged={false}
+                          disabled={isMutating || isGenerating}
+                          agentTargets={agentTargets}
+                          onToggleStage={() => runStage(targetsFor(file.path, 'unstaged'))}
+                          onDiscard={() => requestDiscard(targetsFor(file.path, 'unstaged'))}
+                          onCopyRelativePath={() => void handleCopyRelativePath(file.path)}
+                          onCopyAbsolutePath={() => void handleCopyAbsolutePath(file.path)}
+                          onRevealInFinder={() => void handleRevealInFinder(file.path)}
+                          onSendToAgent={(target) => void handleSendFileToAgent(file.path, target)}
+                        />
+                      }
                     >
                       <RowAction
                         icon={<RotateCcw size={13} />}
@@ -1638,7 +1948,78 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
 
       {/* Diff View */}
       <div className="flex min-w-0 flex-1 flex-col bg-background">
-        {selectedFile ? (
+        {diffLayoutMode === 'combined' ? (
+          <>
+            <div className="flex h-9 items-center justify-between gap-2 border-b border-border/70 bg-sidebar px-2.5 shadow-[inset_0_1px_0_hsl(var(--foreground)/0.025)]">
+              <div className="flex items-center gap-2 overflow-hidden min-w-0">
+                <Layers size={15} className="text-primary shrink-0" />
+                <span className="text-sm font-medium truncate">
+                  All Changes ({formatNumber(combinedFiles.length)})
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {repoReviewNotes.length > 0 && (
+                  <SendToAgentMenu
+                    itemCount={repoReviewNotes.length}
+                    buildPayload={buildReviewNotesPayload}
+                    onDelivered={handleReviewNotesDelivered}
+                    cwd={cwd}
+                    scopes={reviewNoteScopes}
+                    activeScope="all"
+                    onScopeChange={(scopeId) => setNoteScope(scopeId as 'file' | 'all')}
+                  />
+                )}
+                <div
+                  className="flex items-center rounded-md bg-secondary/35 p-0.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]"
+                  role="group"
+                  aria-label={t('diff.viewMode')}
+                >
+                  <Button
+                    type="button"
+                    variant={diffViewMode === 'inline' ? 'secondary' : 'ghost'}
+                    size="icon"
+                    className="h-7 w-7"
+                    title={t('diff.inline')}
+                    aria-label={t('diff.inline')}
+                    aria-pressed={diffViewMode === 'inline'}
+                    onClick={() => {
+                      setDiffViewMode('inline')
+                      saveGitDiffViewMode('inline')
+                    }}
+                  >
+                    <AlignLeft size={14} />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant={diffViewMode === 'split' ? 'secondary' : 'ghost'}
+                    size="icon"
+                    className="h-7 w-7"
+                    title={t('diff.sideBySide')}
+                    aria-label={t('diff.sideBySide')}
+                    aria-pressed={diffViewMode === 'split'}
+                    onClick={() => {
+                      setDiffViewMode('split')
+                      saveGitDiffViewMode('split')
+                    }}
+                  >
+                    <Columns2 size={14} />
+                  </Button>
+                </div>
+              </div>
+            </div>
+            <div className="min-h-0 flex-1 overflow-hidden">
+              <GitCombinedDiffView
+                cwd={cwd}
+                files={combinedFiles}
+                diffs={diffs}
+                mode={diffViewMode}
+                onRequestDiff={handleRequestCombinedDiff}
+                onStageHunk={(path, patch) => void runStageHunkForFile(path, patch)}
+                onUnstageHunk={(path, patch) => void runUnstageHunkForFile(path, patch)}
+              />
+            </div>
+          </>
+        ) : selectedFile ? (
           <>
             <div className="flex h-9 items-center justify-between gap-2 border-b border-border/70 bg-sidebar px-2.5 shadow-[inset_0_1px_0_hsl(var(--foreground)/0.025)]">
               <div className="flex items-center gap-3 overflow-hidden min-w-0">
@@ -1646,6 +2027,17 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                 <span className="text-sm font-medium truncate">{selectedFile}</span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
+                {repoReviewNotes.length > 0 && (
+                  <SendToAgentMenu
+                    itemCount={activeReviewNotes.length}
+                    buildPayload={buildReviewNotesPayload}
+                    onDelivered={handleReviewNotesDelivered}
+                    cwd={cwd}
+                    scopes={reviewNoteScopes}
+                    activeScope={effectiveNoteScope}
+                    onScopeChange={(scopeId) => setNoteScope(scopeId as 'file' | 'all')}
+                  />
+                )}
                 <div
                   className="flex items-center rounded-md bg-secondary/35 p-0.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]"
                   role="group"
@@ -1697,6 +2089,7 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                 <GitDiffView
                   diff={currentDiff}
                   mode={diffViewMode}
+                  cwd={cwd}
                   filePath={selectedFile ?? undefined}
                   diffSide={selectedStaged ? 'staged' : 'unstaged'}
                   onStageHunk={runStageHunk}
@@ -1722,6 +2115,18 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
             </div>
             <h3 className="text-sm font-medium text-foreground mb-1">{t('diff.selectFile')}</h3>
             <p className="text-xs max-w-[240px]">{t('diff.selectFileDescription')}</p>
+            {combinedFiles.length > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="mt-4 h-7 gap-1.5 text-xs"
+                onClick={() => setDiffLayoutMode('combined')}
+              >
+                <Layers size={13} />
+                View all changes combined ({formatNumber(combinedFiles.length)})
+              </Button>
+            )}
           </div>
         )}
       </div>
@@ -1932,7 +2337,7 @@ function SectionAction({
       className={cn(
         'flex h-6 w-6 items-center justify-center rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed',
         variant === 'danger'
-          ? 'text-muted-foreground hover:bg-red-500/10 hover:text-red-400'
+          ? 'text-muted-foreground hover:bg-destructive/10 hover:text-destructive'
           : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
       )}
     >
@@ -1970,7 +2375,7 @@ function RowAction({
       className={cn(
         'flex h-6 w-6 items-center justify-center rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed',
         variant === 'danger'
-          ? 'text-muted-foreground hover:bg-red-500/10 hover:text-red-400'
+          ? 'text-muted-foreground hover:bg-destructive/10 hover:text-destructive'
           : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
       )}
     >
@@ -1994,19 +2399,19 @@ function GitStatusBadge({ status }: { status: GitFileStatus }) {
   let icon: React.ReactNode
   switch (status) {
     case 'added':
-      icon = <Plus className="text-green-500" size={14} aria-hidden />
+      icon = <Plus className="text-success" size={14} aria-hidden />
       break
     case 'modified':
-      icon = <Pencil className="text-amber-500" size={14} aria-hidden />
+      icon = <Pencil className="text-warning" size={14} aria-hidden />
       break
     case 'deleted':
-      icon = <Minus className="text-red-500" size={14} aria-hidden />
+      icon = <Minus className="text-destructive" size={14} aria-hidden />
       break
     case 'renamed':
-      icon = <RotateCcw className="text-blue-500" size={14} aria-hidden />
+      icon = <RotateCcw className="text-connection" size={14} aria-hidden />
       break
     case 'untracked':
-      icon = <FileQuestion className="text-orange-500" size={14} aria-hidden />
+      icon = <FileQuestion className="text-warning" size={14} aria-hidden />
       break
     case 'staged':
       icon = <Check className="text-primary" size={14} aria-hidden />
@@ -2026,17 +2431,104 @@ function GitStatusBadge({ status }: { status: GitFileStatus }) {
   )
 }
 
+function GitFileContextMenuContent({
+  file,
+  staged,
+  disabled,
+  agentTargets,
+  onToggleStage,
+  onDiscard,
+  onCopyRelativePath,
+  onCopyAbsolutePath,
+  onRevealInFinder,
+  onSendToAgent
+}: {
+  file: { path: string; status: GitFileStatus }
+  staged: boolean
+  disabled: boolean
+  agentTargets: AgentDeliveryTarget[]
+  onToggleStage: () => void
+  onDiscard?: () => void
+  onCopyRelativePath: () => void
+  onCopyAbsolutePath: () => void
+  onRevealInFinder: () => void
+  onSendToAgent: (target: AgentDeliveryTarget) => void
+}) {
+  const { t } = useTranslation('git')
+
+  return (
+    <ContextMenuContent className="w-56">
+      <ContextMenuItem disabled={disabled} onSelect={onToggleStage}>
+        {staged ? <Minus className="mr-2 h-3.5 w-3.5" /> : <Plus className="mr-2 h-3.5 w-3.5" />}
+        {staged ? t('changes.unstage') : t('changes.stage')}
+      </ContextMenuItem>
+      {!staged && onDiscard && (
+        <ContextMenuItem variant="destructive" disabled={disabled} onSelect={onDiscard}>
+          <RotateCcw className="mr-2 h-3.5 w-3.5" />
+          {t('changes.discard')}
+        </ContextMenuItem>
+      )}
+      <ContextMenuSeparator />
+      {agentTargets.length > 0 ? (
+        <ContextMenuSub>
+          <ContextMenuSubTrigger>
+            <Send className="mr-2 h-3.5 w-3.5" />
+            Send @filepath to Agent
+          </ContextMenuSubTrigger>
+          <ContextMenuSubContent className="w-56">
+            {agentTargets.map((target) => (
+              <ContextMenuItem
+                key={target.id}
+                onSelect={() => onSendToAgent(target)}
+                className="flex items-center gap-2"
+              >
+                <AgentStatusDot status={target.status} />
+                <span className="truncate">{target.label}</span>
+              </ContextMenuItem>
+            ))}
+          </ContextMenuSubContent>
+        </ContextMenuSub>
+      ) : (
+        <ContextMenuItem disabled>
+          <Send className="mr-2 h-3.5 w-3.5" />
+          Send @filepath to Agent
+        </ContextMenuItem>
+      )}
+      <ContextMenuSeparator />
+      <ContextMenuItem onSelect={onCopyRelativePath}>
+        <Copy className="mr-2 h-3.5 w-3.5" />
+        Copy relative path
+      </ContextMenuItem>
+      <ContextMenuItem onSelect={onCopyAbsolutePath}>
+        <Copy className="mr-2 h-3.5 w-3.5" />
+        Copy absolute path
+      </ContextMenuItem>
+      {isTauriContext() && (
+        <>
+          <ContextMenuSeparator />
+          <ContextMenuItem onSelect={onRevealInFinder}>
+            <FolderOpen className="mr-2 h-3.5 w-3.5" />
+            Reveal in Finder
+          </ContextMenuItem>
+        </>
+      )}
+    </ContextMenuContent>
+  )
+}
+
 function FileItem({
   file,
   isActive,
   isSelected,
   onClick,
+  contextMenu,
   children
 }: {
   file: { path: string; status: GitFileStatus }
   isActive: boolean
   isSelected: boolean
   onClick: (e: React.MouseEvent | React.KeyboardEvent) => void
+  contextMenu?: React.ReactNode
   children?: React.ReactNode
 }) {
   const fileName = file.path.split('/').pop() || file.path
@@ -2052,12 +2544,15 @@ function FileItem({
     }
   }
 
-  return (
+  const row = (
     <div
       role="option"
       tabIndex={0}
       onClick={onClick}
       onKeyDown={handleKeyDown}
+      onContextMenu={(e) => {
+        if (contextMenu) e.stopPropagation()
+      }}
       aria-selected={isSelected || isActive}
       className={cn(
         'group/row flex h-7 w-full cursor-pointer select-none items-center gap-3 rounded-sm px-2 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring',
@@ -2082,5 +2577,16 @@ function FileItem({
         {children}
       </div>
     </div>
+  )
+
+  if (!contextMenu) {
+    return row
+  }
+
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>{row}</ContextMenuTrigger>
+      {contextMenu}
+    </ContextMenu>
   )
 }

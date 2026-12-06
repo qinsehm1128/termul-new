@@ -2,6 +2,7 @@
 mod acp;
 mod acp_binary_install;
 mod acp_registry_snapshot;
+pub mod agent_accounts;
 pub mod agent_chat;
 pub mod agent_hooks;
 mod agent_registry;
@@ -10,8 +11,11 @@ mod agent_registry;
 pub mod ai_channels;
 pub use se_foundation::brand;
 mod browser_tab_manager;
+pub mod cli;
 mod cli_session;
 mod commands;
+pub mod doctor;
+pub mod github;
 mod plugin_commands;
 mod plugin_ui_protocol;
 pub use se_agent_session as conversation;
@@ -78,8 +82,10 @@ use se_foundation::shell_paths;
 // Routes the manifest fetch through Rust (reqwest) so CSP/CORS do not block it.
 pub mod skills;
 pub mod ssh;
+pub mod system_hotkeys;
 use se_pty::trackers;
 mod updater_api;
+pub mod usage;
 pub mod web;
 pub use web::file_preview;
 pub mod webview_storage_handoff;
@@ -87,7 +93,8 @@ pub mod webview_storage_handoff;
 /// only: it relies on Darwin `libproc` (`proc_pid_rusage`, `proc_pidinfo`).
 #[cfg(target_os = "macos")]
 mod webview_memory;
-mod worktree;
+pub mod worktree;
+mod worktree_ops_commands;
 
 // The credential paths the brand migration has to be able to exercise for real.
 // `secure_storage` and `ssh` stay private: only the two credential surfaces are
@@ -4601,6 +4608,33 @@ pub fn run() {
             commands::workspace_manifest_get,
             commands::workspace_manifest_write,
             commands::workspace_manifest_delete,
+            // Agent Hooks permission-answered immediate inference (P0-1)
+            agent_hooks::commands::agent_hooks_infer_permission_answered_cmd,
+            // Worktree Ops Suite, Usage, Multi-Account, Doctor, GitHub, Global Memory & System Hotkeys
+            worktree_ops_commands::worktree_ports_scan,
+            worktree_ops_commands::worktree_ports_kill,
+            worktree_ops_commands::worktree_ports_probe,
+            worktree_ops_commands::worktree_config_load,
+            worktree_ops_commands::worktree_config_trust,
+            worktree_ops_commands::worktree_config_revoke,
+            worktree_ops_commands::worktree_config_env,
+            worktree_ops_commands::worktree_cleanup_scan,
+            worktree_ops_commands::worktree_cleanup_execute,
+            worktree_ops_commands::usage_scan,
+            worktree_ops_commands::agent_accounts_list,
+            worktree_ops_commands::agent_accounts_add,
+            worktree_ops_commands::agent_accounts_remove,
+            worktree_ops_commands::agent_accounts_set_active,
+            worktree_ops_commands::agent_accounts_mark_rate_limited,
+            worktree_ops_commands::agent_accounts_rotate,
+            worktree_ops_commands::doctor_run,
+            worktree_ops_commands::github_status,
+            worktree_ops_commands::github_parse_url,
+            worktree_ops_commands::github_work_item,
+            worktree_ops_commands::github_pr_status,
+            worktree_ops_commands::github_auto_merge,
+            worktree_ops_commands::memory_global_search,
+            worktree_ops_commands::system_hotkeys_scan,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

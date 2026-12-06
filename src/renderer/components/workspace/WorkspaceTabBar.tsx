@@ -40,7 +40,12 @@ import type { Terminal } from '@/types/project'
 import type { TabReorderPosition } from '@/types/workspace.types'
 import { EditorTab } from './EditorTab'
 import { type TabBulkCloseHandlers, TabContextMenu } from './tab-context-menu'
-import { TAB_STRIP_CLASS, tabCloseButtonClass, tabToneClass as tabTone } from './tab-tone'
+import {
+  TAB_STRIP_CLASS,
+  tabActiveIndicatorClass,
+  tabCloseButtonClass,
+  tabToneClass as tabTone
+} from './tab-tone'
 
 // Helper to compute drop position from mouse coordinates
 function computeTabPosition(target: HTMLElement, clientX: number): TabReorderPosition {
@@ -53,8 +58,8 @@ function computeTabPosition(target: HTMLElement, clientX: number): TabReorderPos
 const TAB_SURFACE =
   'group relative flex h-full min-w-[100px] cursor-grab select-none items-center px-2.5 transition-colors duration-150 ease-[var(--ease-out)]'
 
-function tabToneClass(isActive: boolean, isDragging: boolean): string {
-  return cn(TAB_SURFACE, tabTone(isActive), isDragging && 'opacity-50')
+function tabToneClass(isActive: boolean, isDragging: boolean, isFocusedPane = true): string {
+  return cn(TAB_SURFACE, tabTone(isActive, isFocusedPane), isDragging && 'opacity-50')
 }
 
 function TabDropMark({
@@ -109,6 +114,7 @@ function TabCloseButton({
 interface TerminalTabInlineProps extends TabBulkCloseHandlers {
   terminal: Terminal
   isActive: boolean
+  isFocusedPane?: boolean
   isDragging: boolean
   isDropTarget: boolean
   dropPosition: TabReorderPosition | null
@@ -126,6 +132,7 @@ interface TerminalTabInlineProps extends TabBulkCloseHandlers {
 function TerminalTabInline({
   terminal,
   isActive,
+  isFocusedPane = true,
   isDragging,
   isDropTarget,
   dropPosition,
@@ -215,7 +222,10 @@ function TerminalTabInline({
             onClose()
           }
         }}
-        className={cn(tabToneClass(isActive, isDragging), 'border-r border-border/50')}
+        className={cn(
+          tabToneClass(isActive, isDragging, isFocusedPane),
+          'border-r border-border/50'
+        )}
       >
         <TabDropMark isDropTarget={isDropTarget} dropPosition={dropPosition} />
         <TabRunMark
@@ -229,10 +239,16 @@ function TerminalTabInline({
           <AgentIcon
             agentId={terminal.agentId}
             name={terminal.agentName}
-            className="mr-2 size-3.5"
+            className={cn('mr-2 size-3.5', !isFocusedPane && 'opacity-70')}
           />
         ) : (
-          <TerminalIcon size={14} className={cn('mr-2', isActive ? 'text-primary' : '')} />
+          <TerminalIcon
+            size={14}
+            className={cn(
+              'mr-2',
+              isActive && (isFocusedPane ? 'text-primary' : 'text-muted-foreground/70')
+            )}
+          />
         )}
         {isEditing ? (
           <input
@@ -258,7 +274,7 @@ function TerminalTabInline({
             onDoubleClick={handleDoubleClick}
             className={cn(
               'max-w-[88px] truncate text-2xs font-medium',
-              isActive && 'text-foreground'
+              isActive && (isFocusedPane ? 'text-foreground' : 'text-muted-foreground')
             )}
           >
             {terminal.name}
@@ -288,6 +304,7 @@ function TerminalTabInline({
 interface EditorTabWrapperProps extends TabBulkCloseHandlers {
   tab: { type: 'editor'; id: string; filePath: string }
   isActive: boolean
+  isFocusedPane?: boolean
   isDragging: boolean
   isDropTarget: boolean
   dropPosition: TabReorderPosition | null
@@ -303,6 +320,7 @@ interface EditorTabWrapperProps extends TabBulkCloseHandlers {
 function EditorTabWrapper({
   tab,
   isActive,
+  isFocusedPane = true,
   isDragging,
   isDropTarget,
   dropPosition,
@@ -337,7 +355,10 @@ function EditorTabWrapper({
       className={cn(
         'relative h-full transition-colors duration-150 ease-out',
         '[&_.border-b-2]:border-b-transparent [&_.border-b-primary]:border-b-transparent [&_.border-r]:border-border/50',
-        isActive && 'z-[1] -mb-px shadow-[inset_0_1px_0_0_hsl(var(--primary)/0.55)]',
+        isActive &&
+          (isFocusedPane
+            ? 'z-[1] -mb-px shadow-[inset_0_1px_0_0_hsl(var(--primary)/0.55)]'
+            : 'z-[1] -mb-px opacity-75 shadow-[inset_0_1px_0_0_hsl(var(--border)/0.75)]'),
         isDragging && 'opacity-50'
       )}
     >
@@ -362,6 +383,7 @@ function EditorTabWrapper({
 interface BrowserTabInlineProps {
   tab: { type: 'browser'; id: string; browserTabId: string }
   isActive: boolean
+  isFocusedPane?: boolean
   isDragging: boolean
   isDropTarget: boolean
   dropPosition: TabReorderPosition | null
@@ -376,6 +398,7 @@ interface BrowserTabInlineProps {
 function BrowserTabInline({
   tab,
   isActive,
+  isFocusedPane = true,
   isDragging,
   isDropTarget,
   dropPosition,
@@ -417,12 +440,26 @@ function BrowserTabInline({
           e.stopPropagation()
           onClose()
         }}
-        className={cn(tabToneClass(isActive, isDragging), 'border-r border-border/50')}
+        className={cn(
+          tabToneClass(isActive, isDragging, isFocusedPane),
+          'border-r border-border/50'
+        )}
       >
         <TabDropMark isDropTarget={isDropTarget} dropPosition={dropPosition} />
 
-        <Globe size={14} className={cn('mr-2', isActive ? 'text-primary' : '')} />
-        <span className={cn('text-2xs font-medium truncate', isActive && 'text-foreground')}>
+        <Globe
+          size={14}
+          className={cn(
+            'mr-2',
+            isActive && (isFocusedPane ? 'text-primary' : 'text-muted-foreground/70')
+          )}
+        />
+        <span
+          className={cn(
+            'text-2xs font-medium truncate',
+            isActive && (isFocusedPane ? 'text-foreground' : 'text-muted-foreground')
+          )}
+        >
           {label}
         </span>
         <TabCloseButton onClose={onClose} isActive={isActive} />
@@ -434,6 +471,7 @@ function BrowserTabInline({
 function GitTabInline({
   tab,
   isActive,
+  isFocusedPane = true,
   isDragging,
   isDropTarget,
   dropPosition,
@@ -446,6 +484,7 @@ function GitTabInline({
 }: {
   tab: { type: 'git'; id: string; cwd: string }
   isActive: boolean
+  isFocusedPane?: boolean
   isDragging: boolean
   isDropTarget: boolean
   dropPosition: TabReorderPosition | null
@@ -471,18 +510,21 @@ function GitTabInline({
         onDrop={onDrop}
         onClick={onSelect}
         className={cn(
-          tabToneClass(isActive, isDragging),
+          tabToneClass(isActive, isDragging, isFocusedPane),
           'max-w-[200px] min-w-[120px] gap-2 border-r border-border/50'
         )}
       >
         <TabDropMark isDropTarget={isDropTarget} dropPosition={dropPosition} />
-        <GitBranch size={14} className={isActive ? 'text-primary' : ''} />
+        <GitBranch
+          size={14}
+          className={isActive ? (isFocusedPane ? 'text-primary' : 'text-muted-foreground/70') : ''}
+        />
         <span className="truncate text-2xs font-medium flex-1">{t('tabs.gitChanges')}</span>
         {totalChanges > 0 && (
           <span
             className={cn(
               'min-w-[1ch] text-3xs font-medium tabular-nums',
-              isActive ? 'text-primary' : 'text-muted-foreground'
+              isActive && isFocusedPane ? 'text-primary' : 'text-muted-foreground'
             )}
           >
             {totalChanges}
@@ -497,6 +539,7 @@ function GitTabInline({
 function GitHistoryTabInline({
   tab: _tab,
   isActive,
+  isFocusedPane = true,
   isDragging,
   isDropTarget,
   dropPosition,
@@ -509,6 +552,7 @@ function GitHistoryTabInline({
 }: {
   tab: { type: 'git-history'; id: string; cwd: string }
   isActive: boolean
+  isFocusedPane?: boolean
   isDragging: boolean
   isDropTarget: boolean
   dropPosition: TabReorderPosition | null
@@ -530,12 +574,15 @@ function GitHistoryTabInline({
         onDrop={onDrop}
         onClick={onSelect}
         className={cn(
-          tabToneClass(isActive, isDragging),
+          tabToneClass(isActive, isDragging, isFocusedPane),
           'max-w-[200px] min-w-[120px] gap-2 border-r border-border/50'
         )}
       >
         <TabDropMark isDropTarget={isDropTarget} dropPosition={dropPosition} />
-        <History size={14} className={isActive ? 'text-primary' : ''} />
+        <History
+          size={14}
+          className={isActive ? (isFocusedPane ? 'text-primary' : 'text-muted-foreground/70') : ''}
+        />
         <span className="truncate text-2xs font-medium flex-1">{t('tabs.gitHistory')}</span>
         <TabCloseButton onClose={onClose} isActive={isActive} />
       </div>
@@ -546,6 +593,7 @@ function GitHistoryTabInline({
 function AgentChatTabInline({
   tab,
   isActive,
+  isFocusedPane = true,
   isDragging,
   isDropTarget,
   dropPosition,
@@ -558,6 +606,7 @@ function AgentChatTabInline({
 }: {
   tab: AgentChatTab
   isActive: boolean
+  isFocusedPane?: boolean
   isDragging: boolean
   isDropTarget: boolean
   dropPosition: TabReorderPosition | null
@@ -624,7 +673,7 @@ function AgentChatTabInline({
         onClick={onSelect}
         aria-label={`${tabLabel}, ${connected ? t('tabs.connected') : t('tabs.disconnected')}`}
         className={cn(
-          tabToneClass(isActive, isDragging),
+          tabToneClass(isActive, isDragging, isFocusedPane),
           'max-w-[200px] min-w-[120px] gap-1.5 border-r border-border/50'
         )}
       >
@@ -635,13 +684,17 @@ function AgentChatTabInline({
               agentId={session.agentId}
               showName={false}
               iconSize={14}
-              className="shrink-0"
+              className={cn('shrink-0', !isFocusedPane && 'opacity-70')}
             />
             <span
               className={cn(
                 'min-w-0 flex-1 truncate text-2xs font-medium',
                 isClosed && 'line-through opacity-60',
-                isActive ? 'text-foreground' : 'text-inherit'
+                isActive
+                  ? isFocusedPane
+                    ? 'text-foreground'
+                    : 'text-muted-foreground'
+                  : 'text-inherit'
               )}
             >
               {tabLabel}
@@ -689,15 +742,18 @@ export function WorkspaceTabBar({
   defaultShell
 }: WorkspaceTabBarProps): React.JSX.Element {
   const { t } = useTranslation('workspace')
-  const { setActiveTab, setActivePane, fullscreenPaneId, togglePaneFullscreen } = useWorkspaceStore(
-    useShallow((state) => ({
-      setActiveTab: state.setActiveTab,
-      setActivePane: state.setActivePane,
-      fullscreenPaneId: state.fullscreenPaneId,
-      togglePaneFullscreen: state.togglePaneFullscreen
-    }))
-  )
+  const { setActiveTab, setActivePane, activePaneId, fullscreenPaneId, togglePaneFullscreen } =
+    useWorkspaceStore(
+      useShallow((state) => ({
+        setActiveTab: state.setActiveTab,
+        setActivePane: state.setActivePane,
+        activePaneId: state.activePaneId,
+        fullscreenPaneId: state.fullscreenPaneId,
+        togglePaneFullscreen: state.togglePaneFullscreen
+      }))
+    )
   const leafCount = useLeafCount()
+  const isFocusedPane = !(leafCount > 1 && Boolean(activePaneId) && activePaneId !== paneId)
   const {
     startTabDrag,
     dragPayload,
@@ -998,6 +1054,7 @@ export function WorkspaceTabBar({
   return (
     <div
       className={TAB_STRIP_CLASS}
+      data-pane-focused={isFocusedPane ? 'true' : 'false'}
       onDragOver={(e) => {
         e.preventDefault()
         e.dataTransfer.dropEffect = 'move'
@@ -1021,7 +1078,7 @@ export function WorkspaceTabBar({
                   {isTabActive && (
                     <SpringSlidingPill
                       layoutId={`workspace-tab-active-${paneId}`}
-                      className="inset-x-0 top-0 bottom-auto z-10 h-[2px] rounded-none bg-accent"
+                      className={tabActiveIndicatorClass(isFocusedPane)}
                     />
                   )}
                   {tab.type === 'terminal' ? (
@@ -1050,7 +1107,7 @@ export function WorkspaceTabBar({
                             }}
                             data-terminal-tab="missing"
                             className={cn(
-                              tabToneClass(tab.id === activeTabId, dragging),
+                              tabToneClass(tab.id === activeTabId, dragging, isFocusedPane),
                               'border-r border-border/50'
                             )}
                           >
@@ -1082,6 +1139,7 @@ export function WorkspaceTabBar({
                         <TerminalTabInline
                           terminal={terminal}
                           isActive={tab.id === activeTabId}
+                          isFocusedPane={isFocusedPane}
                           isDragging={dragging}
                           isDropTarget={isTarget}
                           dropPosition={position}
@@ -1113,6 +1171,7 @@ export function WorkspaceTabBar({
                     <EditorTabWrapper
                       tab={tab as { type: 'editor'; id: string; filePath: string }}
                       isActive={tab.id === activeTabId}
+                      isFocusedPane={isFocusedPane}
                       isDragging={dragging}
                       isDropTarget={isTarget}
                       dropPosition={position}
@@ -1132,6 +1191,7 @@ export function WorkspaceTabBar({
                     <GitTabInline
                       tab={tab as { type: 'git'; id: string; cwd: string }}
                       isActive={tab.id === activeTabId}
+                      isFocusedPane={isFocusedPane}
                       isDragging={dragging}
                       isDropTarget={isTarget}
                       dropPosition={position}
@@ -1151,6 +1211,7 @@ export function WorkspaceTabBar({
                     <GitHistoryTabInline
                       tab={tab as { type: 'git-history'; id: string; cwd: string }}
                       isActive={tab.id === activeTabId}
+                      isFocusedPane={isFocusedPane}
                       isDragging={dragging}
                       isDropTarget={isTarget}
                       dropPosition={position}
@@ -1170,6 +1231,7 @@ export function WorkspaceTabBar({
                     <AgentChatTabInline
                       tab={tab as AgentChatTab}
                       isActive={tab.id === activeTabId}
+                      isFocusedPane={isFocusedPane}
                       isDragging={dragging}
                       isDropTarget={isTarget}
                       dropPosition={position}
@@ -1189,6 +1251,7 @@ export function WorkspaceTabBar({
                     <BrowserTabInline
                       tab={tab as { type: 'browser'; id: string; browserTabId: string }}
                       isActive={tab.id === activeTabId}
+                      isFocusedPane={isFocusedPane}
                       isDragging={dragging}
                       isDropTarget={isTarget}
                       dropPosition={position}

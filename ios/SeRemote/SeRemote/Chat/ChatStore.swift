@@ -225,6 +225,11 @@ final class ChatStore {
     @ObservationIgnored private var pendingChunks = ChatChunkAccumulator()
     @ObservationIgnored private var chunkFlushTask: Task<Void, Never>?
     var onHostConversationsChanged: (@MainActor () -> Void)?
+    /// Fired when the host pushes a live `"agent-hooks-state"` delta/snapshot.
+    var onAgentHooksState: (@MainActor (Data) -> Void)?
+    /// Fired after a permission choice is acknowledged by the host so the
+    /// session can invoke `POST /api/agent-hooks/infer-permission-answered`.
+    var onPermissionApproved: (@MainActor (PermissionCard, String?) -> Void)?
 
     func attach(socket: AcpSocket) {
         self.socket = socket
@@ -708,6 +713,7 @@ final class ChatStore {
             _ = try await socket.request("respond_permission", payload: payload)
             permissionSubmissions[permission.id] = nil
             permissions.removeAll { $0.id == permission.id }
+            onPermissionApproved?(permission, optionId)
             return true
         } catch {
             HostLog.session.error("Permission response failed")
@@ -1335,6 +1341,8 @@ final class ChatStore {
             Task { await refreshSessions() }
             HostLog.session.info("Host conversation catalog changed")
             onHostConversationsChanged?()
+        case "agent-hooks-state":
+            onAgentHooksState?(payload)
         default:
             break
         }

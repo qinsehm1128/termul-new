@@ -23,6 +23,7 @@ import {
   FolderPlus,
   GitBranch,
   GripVertical,
+  LayoutGrid,
   Palette,
   Plus,
   RotateCcw,
@@ -45,6 +46,7 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router-dom'
+import { useShallow } from 'zustand/shallow'
 import { TerminalScreenEngineSetting } from '@/components/TerminalScreenEngineSetting'
 import { CollapseExpandMotion } from '@/components/ui/collapse-expand-motion'
 import {
@@ -67,6 +69,7 @@ import { TruncatedText } from '@/components/ui/truncated-text'
 import { useProjectsWithActiveAgentChat } from '@/features/agent-session/stores/acp-store'
 import { PluginMenuItems } from '@/features/plugins/PluginMenuItems'
 import { useUpdateAppSetting } from '@/hooks/use-app-settings'
+import { useAttentionBridge } from '@/hooks/use-attention-bridge'
 import { toast } from '@/hooks/use-toast'
 import { useWorktreeReconciler } from '@/hooks/use-worktree-reconciler'
 import { getAcpTransport } from '@/lib/acp-transport'
@@ -79,6 +82,12 @@ import { getCurrentAppVersion } from '@/lib/tauri-release-notes'
 import { cn } from '@/lib/utils'
 import { countActiveHookSessions, useAgentHookStateStore } from '@/stores/agent-hook-state-store'
 import { useAppSettingsStore } from '@/stores/app-settings-store'
+import {
+  computeAgentSignalState,
+  isAttentionItemMuted,
+  isUrgentAttentionKind,
+  useAttentionStore
+} from '@/stores/attention-store'
 import { isRejectedMove, useFileExplorerStore } from '@/stores/file-explorer-store'
 import { useProjectActions, useProjectStore } from '@/stores/project-store'
 import { useSSHPanelVisible } from '@/stores/ssh-panel-store'
@@ -88,8 +97,11 @@ import { ColorPickerPopover } from './ColorPickerPopover'
 import { ConfirmDialog } from './ConfirmDialog'
 import { NewGroupModal } from './NewGroupModal'
 import { NewWorktreeModal } from './NewWorktreeModal'
-import { ProjectWorktreeMenu } from './ProjectWorktreeMenu'
+import { getLinkedWorktrees, ProjectWorktreeMenu, WorktreeSubRows } from './ProjectWorktreeMenu'
 import { SSHPanel } from './ssh/SSHPanel'
+import { AgentStateDot } from './workspace/AgentStateDot'
+import { AgentStatusDrawer } from './workspace/AgentStatusDrawer'
+import { AttentionInboxPopover } from './workspace/AttentionInboxPopover'
 
 interface ColorPickerState {
   isOpen: boolean
@@ -155,6 +167,8 @@ export function ProjectSidebar({
   const { t } = useTranslation('projects')
   const { t: tSettings } = useTranslation('settings')
   const navigate = useNavigate()
+  useAttentionBridge()
+  const [statusDrawerOpen, setStatusDrawerOpen] = useState(false)
   const activeHookSessions = useAgentHookStateStore((state) =>
     countActiveHookSessions(state.states)
   )
@@ -1132,6 +1146,17 @@ export function ProjectSidebar({
       <div className="flex h-8 items-center justify-between border-b border-sidebar-border/70 px-2.5">
         <span className="label-section text-sidebar-foreground">{t('title')}</span>
         <div className="flex items-center gap-0.5">
+          <AttentionInboxPopover onOpenStatusDrawer={() => setStatusDrawerOpen(true)} />
+          <button
+            type="button"
+            onClick={() => setStatusDrawerOpen(true)}
+            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            title="Agent Status"
+            aria-label="Agent Status"
+            data-testid="header-agent-status-drawer"
+          >
+            <LayoutGrid size={14} />
+          </button>
           <button
             type="button"
             onClick={() =>
@@ -1686,6 +1711,9 @@ export function ProjectSidebar({
         </div>
       </div>
 
+      {/* Global 3-column Agent Status Drawer */}
+      <AgentStatusDrawer open={statusDrawerOpen} onOpenChange={setStatusDrawerOpen} />
+
       {/* Group Delete Confirmation Dialog */}
       <ConfirmDialog
         isOpen={groupDeleteConfirm.isOpen}
@@ -1965,6 +1993,37 @@ const ProjectItem = memo(function ProjectItem({
   const endEntryDrag = useFileExplorerStore((state) => state.endEntryDrag)
   const moveEntries = useFileExplorerStore((state) => state.moveEntries)
   const [isEntryDropTarget, setIsEntryDropTarget] = useState(false)
+  const linkedWorktrees = useMemo(() => getLinkedWorktrees(project), [project])
+  const [worktreesExpanded, setWorktreesExpanded] = useState<boolean>(() =>
+    Boolean(project.activeWorktreeId)
+  )
+  const isWorktreesExpanded = worktreesExpanded || Boolean(project.activeWorktreeId)
+
+  const { attentionItems, mutedScopeIds } = useAttentionStore(
+    useShallow((state) => ({
+      attentionItems: state.items,
+      mutedScopeIds: state.mutedScopeIds
+    }))
+  )
+
+  const projectSignalState = useMemo(() => {
+    let hasNeedsYou = Boolean(hasError)
+    let hasDoneUnread = false
+    for (const item of Object.values(attentionItems)) {
+      if (item.projectId !== project.id || item.read) continue
+      if (isAttentionItemMuted(item, mutedScopeIds)) continue
+      if (isUrgentAttentionKind(item.kind) || item.kind === 'error') {
+        hasNeedsYou = true
+      } else if (item.kind === 'done' || item.kind === 'exited') {
+        hasDoneUnread = true
+      }
+    }
+    return computeAgentSignalState({
+      hasNeedsYou,
+      isWorking: hasActivity,
+      hasDoneUnread
+    })
+  }, [attentionItems, hasActivity, hasError, mutedScopeIds, project.id])
 
   // Focus input when editing starts
   useEffect(() => {
@@ -2047,6 +2106,21 @@ const ProjectItem = memo(function ProjectItem({
                 : t('projectAria', { name: project.name })
             }
           >
+            {!isEditing && linkedWorktrees.length > 0 && onOpenWorktreeTerminal && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setWorktreesExpanded((prev) => !prev)
+                }}
+                aria-expanded={isWorktreesExpanded}
+                aria-label={`${isWorktreesExpanded ? 'Collapse' : 'Expand'} worktrees for ${project.name}`}
+                data-testid={`project-worktrees-toggle-${project.id}`}
+                className="mr-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                {isWorktreesExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+              </button>
+            )}
             {!isEditing && project.isGitRepo && onOpenWorktreeTerminal && (
               <ProjectWorktreeMenu
                 project={project}
@@ -2088,14 +2162,6 @@ const ProjectItem = memo(function ProjectItem({
                 )}
               />
             )}
-            {hasError && (
-              <span
-                className="mr-1 flex animate-pulse items-center text-warning"
-                title={t('terminalCrashed')}
-              >
-                <AlertTriangle size={12} />
-              </span>
-            )}
             {!isEditing && shortcut && (
               <span
                 className={cn(
@@ -2134,25 +2200,29 @@ const ProjectItem = memo(function ProjectItem({
                 <Settings size={12} />
               </button>
             )}
-            {!isEditing && hasActivity && (
-              <span
-                className="mr-1 flex items-center"
-                title={t('activity')}
-                style={{ isolation: 'isolate' }}
-              >
-                <MonochromeSpinner
-                  pattern="diagonal"
-                  cellSize={2}
-                  cellGap={1}
-                  cellRadius={0.5}
-                  label={t('projectActivity')}
-                />
-              </span>
+            {!isEditing && (
+              <AgentStateDot
+                state={projectSignalState}
+                workingVariant="matrix"
+                title={projectSignalState === 'working' ? t('activity') : undefined}
+                label={projectSignalState === 'working' ? t('projectActivity') : undefined}
+                className="mr-1"
+              />
             )}
           </div>
         </ContextMenuTrigger>
         {renderContextMenu?.(project)}
       </ContextMenu>
+      {!isEditing &&
+        isWorktreesExpanded &&
+        linkedWorktrees.length > 0 &&
+        onOpenWorktreeTerminal && (
+          <WorktreeSubRows
+            project={project}
+            worktrees={linkedWorktrees}
+            onOpenWorktreeTerminal={onOpenWorktreeTerminal}
+          />
+        )}
     </div>
   )
 })

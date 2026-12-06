@@ -1955,6 +1955,10 @@ mod v3 {
                     "pi" => ".pi/agent",
                     "claude-code" => ".claude",
                     "qin-code" => ".qin-code",
+                    "codex" => ".codex",
+                    "cursor" => ".cursor",
+                    "gemini" => ".gemini",
+                    "opencode" => ".config/opencode",
                     _ => {
                         return Err(error(
                             HookErrorCode::ValidationError,
@@ -1998,7 +2002,12 @@ mod v3 {
             ) || (origin(&adapter.manifest.id) == AdapterOrigin::Custom
                 && matches!(
                     first,
-                    "claude-code-hook.sh" | "pi-hook.sh" | "qin-code-hook.sh"
+                    "claude-code-hook.sh"
+                        | "codex-hook.sh"
+                        | "cursor-hook.sh"
+                        | "gemini-hook.sh"
+                        | "pi-hook.sh"
+                        | "qin-code-hook.sh"
                 ))
             {
                 return Err(error(

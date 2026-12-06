@@ -16,6 +16,7 @@ import type { FilePathResolutionContext } from '@/lib/file-path-links'
 import { cn } from '@/lib/utils'
 import { ChatEmptyState } from './ChatEmptyState'
 import { ChatMessage } from './ChatMessage'
+import { ChatMessageContextMenu } from './ChatMessageContextMenu'
 import {
   CHAT_CONTENT_WIDTH,
   CHAT_GUTTER_X,
@@ -129,6 +130,16 @@ interface ChatMessageListProps {
   onRetry?: () => void
   /** Filesystem roots used for safe file-path links in agent prose. */
   filePathContext?: FilePathResolutionContext
+  /** Optional SSH host for remote Open in… actions on detected file links. */
+  sshHost?: string
+  /** Add a quoted text selection from a message into the chat composer. */
+  onAddSelectionToChat?: (selectedText: string) => void
+  /** Reply to a specific message by seeding the composer with a quote. */
+  onReplyMessage?: (text: string) => void
+  /** Rewind the session to a specific message id (when supported). */
+  onRewindToMessage?: (messageId: string) => void
+  /** Inline reason shown when Rewind is unavailable. */
+  rewindDisabledReason?: string
 }
 
 /** Index of the last visible message item in the turn-grouped timeline. */
@@ -173,6 +184,11 @@ interface TimelineRenderProps {
   onEditMessage?: (text: string) => void
   onRetry?: () => void
   filePathContext?: FilePathResolutionContext
+  sshHost?: string
+  onAddSelectionToChat?: (selectedText: string) => void
+  onReplyMessage?: (text: string) => void
+  onRewindToMessage?: (messageId: string) => void
+  rewindDisabledReason?: string
   onLoadingOlderChange?: (loading: boolean) => void
 }
 
@@ -189,6 +205,11 @@ function VirtualizedTimeline({
   onEditMessage,
   onRetry,
   filePathContext,
+  sshHost,
+  onAddSelectionToChat,
+  onReplyMessage,
+  onRewindToMessage,
+  rewindDisabledReason,
   onLoadingOlderChange
 }: TimelineRenderProps): React.JSX.Element {
   const { viewportEl, pinned } = useMessageScroller()
@@ -269,19 +290,34 @@ function VirtualizedTimeline({
     if (item.kind === 'thought-group') {
       return <ThoughtGroup messages={item.messages} isLiveTail={false} />
     }
+    const messageText = item.message.blocks
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text ?? '')
+      .join('')
     return (
-      <ChatMessage
-        message={item.message}
-        showHeader
-        isLast={index === groupedItems.length - 1}
-        isTurnTail={item.isTurnTail}
-        turnText={item.turnText}
-        actionsPinned={index === lastMsgIndex}
-        animateEnter={item.isTurnTail ? false : shouldAnimateEnter(item.message.id)}
-        onEdit={onEditMessage}
-        onRetry={onRetry}
+      <ChatMessageContextMenu
+        messageId={item.message.id}
+        messageText={item.turnText ?? messageText}
         filePathContext={filePathContext}
-      />
+        sshHost={sshHost}
+        onAddSelectionToChat={onAddSelectionToChat ?? onEditMessage}
+        onReply={onReplyMessage ?? onEditMessage}
+        onRewindToHere={onRewindToMessage}
+        rewindDisabledReason={rewindDisabledReason}
+      >
+        <ChatMessage
+          message={item.message}
+          showHeader
+          isLast={index === groupedItems.length - 1}
+          isTurnTail={item.isTurnTail}
+          turnText={item.turnText}
+          actionsPinned={index === lastMsgIndex}
+          animateEnter={item.isTurnTail ? false : shouldAnimateEnter(item.message.id)}
+          onEdit={onEditMessage}
+          onRetry={onRetry}
+          filePathContext={filePathContext}
+        />
+      </ChatMessageContextMenu>
     )
   }
 
@@ -353,7 +389,12 @@ export function ChatMessageList({
   showRunningIndicator,
   onEditMessage,
   onRetry,
-  filePathContext
+  filePathContext,
+  sshHost,
+  onAddSelectionToChat,
+  onReplyMessage,
+  onRewindToMessage,
+  rewindDisabledReason
 }: ChatMessageListProps): React.JSX.Element {
   const groupedItems = useMemo(
     () => groupTurnActivity(items, showRunningIndicator),
@@ -384,8 +425,13 @@ export function ChatMessageList({
               lastMsgIndex={lastMsgIndex}
               shouldAnimateEnter={shouldAnimateEnter}
               filePathContext={filePathContext}
+              sshHost={sshHost}
               onEditMessage={onEditMessage}
               onRetry={onRetry}
+              onAddSelectionToChat={onAddSelectionToChat}
+              onReplyMessage={onReplyMessage}
+              onRewindToMessage={onRewindToMessage}
+              rewindDisabledReason={rewindDisabledReason}
               onLoadingOlderChange={setLoadingOlder}
             />
           </MessageScrollerViewport>

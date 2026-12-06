@@ -22,6 +22,7 @@ import {
   SidebarToggleButton,
   titlebarNoDragStyle
 } from '@/components/TitlebarPanelToggles'
+import { dispatchTerminalAgentViewAction } from '@/components/terminal/TerminalAgentSurface'
 import {
   Dialog,
   DialogContent,
@@ -32,14 +33,31 @@ import {
 import { SpringCollapsibleWidth, WorkspaceSkeleton } from '@/components/ui/motion-primitives'
 import { PanelFade } from '@/components/ui/panel-fade'
 import { Sheet, SheetContent } from '@/components/ui/sheet'
+import {
+  AgentStatusDrawer,
+  OPEN_AGENT_STATUS_DRAWER_EVENT
+} from '@/components/workspace/AgentStatusDrawer'
+import {
+  FloatingTerminalDrawer,
+  useFloatingTerminalDrawerStore
+} from '@/components/workspace/FloatingTerminalDrawer'
 import { HiddenTerminalPopover } from '@/components/workspace/HiddenTerminalPopover'
 import { LastSessionNotice } from '@/components/workspace/LastSessionNotice'
-import { PaneRenderer } from '@/components/workspace/PaneRenderer'
+import {
+  EQUALIZE_PANE_SIZES_EVENT,
+  PaneRenderer,
+  type PaneResizeDirection,
+  RESIZE_PANE_EVENT
+} from '@/components/workspace/PaneRenderer'
 import { ResizableRail } from '@/components/workspace/ResizableRail'
 import { RightInspectorRail } from '@/components/workspace/RightInspectorRail'
 import { TerminalListPanel } from '@/components/workspace/TerminalListPanel'
 import { TerminalSwitcherBar } from '@/components/workspace/TerminalSwitcherBar'
 import { WorkspaceConflictBanner } from '@/components/workspace/WorkspaceConflictBanner'
+import {
+  OPEN_PORTS_PANEL_EVENT,
+  WorktreePortsPanel
+} from '@/components/workspace/WorktreePortsPanel'
 import { AgentLauncher } from '@/features/agent-session/agents/AgentLauncher'
 import { ConversationSidebar } from '@/features/agent-session/conversation/ConversationSidebar'
 import { useAcpStore } from '@/features/agent-session/stores/acp-store'
@@ -56,6 +74,7 @@ import {
   useUpdatePanelVisibility,
   waitForPendingAppSettingsPersistence
 } from '@/hooks/use-app-settings'
+import { useAttentionBridge } from '@/hooks/use-attention-bridge'
 import {
   useAllCommandHistory,
   useCommandHistory,
@@ -111,6 +130,7 @@ import {
   peekPendingTerminalFocus
 } from '@/lib/terminal-board-navigation'
 import { terminalCloseIntent } from '@/lib/terminal-close-intent'
+import { maybeShowTerminalShortcutCaptureToast } from '@/lib/terminal-shortcut-capture-toast'
 import {
   activateAndOpenTerminal,
   spawnTerminalInPane,
@@ -135,8 +155,10 @@ import { useCommandHistoryStore } from '@/stores/command-history-store'
 import { useEditorStore } from '@/stores/editor-store'
 import { useFileExplorerStore, useFileExplorerVisible } from '@/stores/file-explorer-store'
 import {
+  canShortcutRunInContext,
   formatKeyForDisplay,
   matchesShortcut,
+  shouldAppHandleTerminalShortcut,
   useKeyboardShortcutsStore
 } from '@/stores/keyboard-shortcuts-store'
 import { useLastSessionStore } from '@/stores/last-session-store'
@@ -297,6 +319,7 @@ function MacOsTitlebarStrip(): React.JSX.Element | null {
 
 export default function WorkspaceLayout(): React.JSX.Element {
   usePluginKeyboardShortcuts()
+  const { jumpToNextAttention } = useAttentionBridge()
   const { t } = useTranslation('workspace')
   const location = useLocation()
   const navigate = useNavigate()
@@ -315,6 +338,8 @@ export default function WorkspaceLayout(): React.JSX.Element {
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false)
   const [isTerminalSwitcherOpen, setIsTerminalSwitcherOpen] = useState(false)
   const [isShortcutMenuOpen, setIsShortcutMenuOpen] = useState(false)
+  const [isPortsPanelOpen, setIsPortsPanelOpen] = useState(false)
+  const [isAgentStatusDrawerOpen, setIsAgentStatusDrawerOpen] = useState(false)
   const [isCreateSnapshotModalOpen, setIsCreateSnapshotModalOpen] = useState(false)
   const [closeConfirmTerminal, setCloseConfirmTerminal] = useState<{
     terminalId: string
@@ -346,6 +371,46 @@ export default function WorkspaceLayout(): React.JSX.Element {
   // Warm custom-agent cache so tab icons resolve before the launcher opens.
   useEffect(() => {
     void loadCustomAgents()
+  }, [])
+
+  // Window custom-event bridges for Wave 3B drawers & terminal/chat view toggles.
+  useEffect(() => {
+    const handleOpenPortsPanel = (event: Event): void => {
+      const detail = (event as CustomEvent<{ open?: boolean; toggle?: boolean }>).detail
+      if (detail?.toggle) {
+        setIsPortsPanelOpen((prev) => !prev)
+      } else {
+        setIsPortsPanelOpen(detail?.open ?? true)
+      }
+    }
+    const handleOpenAgentStatusDrawer = (event: Event): void => {
+      const detail = (event as CustomEvent<{ open?: boolean; toggle?: boolean }>).detail
+      if (detail?.toggle) {
+        setIsAgentStatusDrawerOpen((prev) => !prev)
+      } else {
+        setIsAgentStatusDrawerOpen(detail?.open ?? true)
+      }
+    }
+    const handleToggleFloatingTerminal = (): void => {
+      useFloatingTerminalDrawerStore.getState().toggle()
+    }
+    const handleToggleTerminalChatView = (event: Event): void => {
+      const detail = (event as CustomEvent<{ terminalId?: string }>).detail
+      const targetTerminalId = detail?.terminalId ?? useTerminalStore.getState().activeTerminalId
+      if (!targetTerminalId) return
+      dispatchTerminalAgentViewAction({ terminalId: targetTerminalId, action: 'toggle' })
+    }
+
+    window.addEventListener(OPEN_PORTS_PANEL_EVENT, handleOpenPortsPanel)
+    window.addEventListener(OPEN_AGENT_STATUS_DRAWER_EVENT, handleOpenAgentStatusDrawer)
+    window.addEventListener('se:toggle-floating-terminal', handleToggleFloatingTerminal)
+    window.addEventListener('se:toggle-terminal-chat-view', handleToggleTerminalChatView)
+    return () => {
+      window.removeEventListener(OPEN_PORTS_PANEL_EVENT, handleOpenPortsPanel)
+      window.removeEventListener(OPEN_AGENT_STATUS_DRAWER_EVENT, handleOpenAgentStatusDrawer)
+      window.removeEventListener('se:toggle-floating-terminal', handleToggleFloatingTerminal)
+      window.removeEventListener('se:toggle-terminal-chat-view', handleToggleTerminalChatView)
+    }
   }, [])
 
   const confirmTerminalClose = useConfirmTerminalClose()
@@ -1852,6 +1917,124 @@ export default function WorkspaceLayout(): React.JSX.Element {
       if (e.defaultPrevented) return
 
       const { isInEditor, isInTerminal, isInInput } = getShortcutTargetContext(e.target)
+      const shortcutState = useKeyboardShortcutsStore.getState()
+      const terminalShortcutPolicy = shortcutState.terminalShortcutPolicy
+      const canRunContextualShortcut = (id: string): boolean => {
+        const entry = shortcutState.shortcuts[id]
+        if (!canShortcutRunInContext(entry, { inTextField: isInInput || isInEditor })) {
+          return false
+        }
+        if (isInTerminal && !shouldAppHandleTerminalShortcut(id, terminalShortcutPolicy)) {
+          return false
+        }
+        return true
+      }
+      const notifyTerminalCaptureIfNeeded = (id: string): void => {
+        if (!isInTerminal || terminalShortcutPolicy !== 'app-first') return
+        const entry = shortcutState.shortcuts[id]
+        if (!entry) return
+        maybeShowTerminalShortcutCaptureToast({
+          actionId: id,
+          shortcutLabel: entry.label,
+          formattedKey: formatKeyForDisplay(entry.customKey ?? entry.defaultKey),
+          onOpenShortcutSettings: () =>
+            navigate('/preferences?section=shortcuts#terminal-shortcut-policy')
+        })
+      }
+
+      // Jump to next unread attention item (Mod+Shift+U)
+      if (
+        matchesShortcut(e, getActiveKey('jumpToNextAttention')) &&
+        canRunContextualShortcut('jumpToNextAttention')
+      ) {
+        e.preventDefault()
+        e.stopPropagation()
+        jumpToNextAttention()
+        return
+      }
+
+      // Toggle Terminal / Chat View (Mod+Shift+J)
+      if (
+        matchesShortcut(e, getActiveKey('toggleTerminalChatView')) &&
+        canRunContextualShortcut('toggleTerminalChatView')
+      ) {
+        e.preventDefault()
+        e.stopPropagation()
+        window.dispatchEvent(
+          new CustomEvent('se:toggle-terminal-chat-view', {
+            detail: { terminalId: activeTerminalId || undefined }
+          })
+        )
+        return
+      }
+
+      // Toggle Floating Quick Terminal Drawer (Mod+Alt+A)
+      if (
+        matchesShortcut(e, getActiveKey('toggleFloatingTerminal')) &&
+        canRunContextualShortcut('toggleFloatingTerminal')
+      ) {
+        e.preventDefault()
+        e.stopPropagation()
+        window.dispatchEvent(new CustomEvent('se:toggle-floating-terminal'))
+        return
+      }
+
+      // Open Worktree Ports Panel (Mod+Shift+I)
+      if (
+        matchesShortcut(e, getActiveKey('openPortsPanel')) &&
+        canRunContextualShortcut('openPortsPanel')
+      ) {
+        e.preventDefault()
+        e.stopPropagation()
+        notifyTerminalCaptureIfNeeded('openPortsPanel')
+        setIsPortsPanelOpen((open) => !open)
+        return
+      }
+
+      // Open Agent Status Drawer (Mod+Shift+A)
+      if (
+        matchesShortcut(e, getActiveKey('openAgentStatusDrawer')) &&
+        canRunContextualShortcut('openAgentStatusDrawer')
+      ) {
+        e.preventDefault()
+        e.stopPropagation()
+        setIsAgentStatusDrawerOpen((open) => !open)
+        return
+      }
+
+      // Equalize pane sizes (Mod+Shift+0) — workspace only
+      if (
+        isWorkspaceRoute &&
+        matchesShortcut(e, getActiveKey('equalizePaneSizes')) &&
+        canRunContextualShortcut('equalizePaneSizes')
+      ) {
+        e.preventDefault()
+        e.stopPropagation()
+        window.dispatchEvent(new CustomEvent(EQUALIZE_PANE_SIZES_EVENT))
+        return
+      }
+
+      // Keyboard pane resize (Mod+Shift+Alt+Arrows) — workspace only
+      if (isWorkspaceRoute) {
+        const resizeShortcuts: ReadonlyArray<readonly [string, PaneResizeDirection]> = [
+          ['resizePaneLeft', 'left'],
+          ['resizePaneRight', 'right'],
+          ['resizePaneUp', 'up'],
+          ['resizePaneDown', 'down']
+        ]
+        for (const [id, direction] of resizeShortcuts) {
+          if (matchesShortcut(e, getActiveKey(id)) && canRunContextualShortcut(id)) {
+            e.preventDefault()
+            e.stopPropagation()
+            window.dispatchEvent(
+              new CustomEvent<{ direction: PaneResizeDirection }>(RESIZE_PANE_EVENT, {
+                detail: { direction }
+              })
+            )
+            return
+          }
+        }
+      }
 
       // Close Tab (Ctrl+W / ⌘+W)
       // On macOS: ⌘+W closes tab, Ctrl+W is forwarded to shell (backward-kill-word)
@@ -2331,7 +2514,11 @@ export default function WorkspaceLayout(): React.JSX.Element {
         const didTerminate = await terminateTerminalResource(terminalId)
         if (!didTerminate) {
           toast.error(
-            runtimeT('terminal', 'lifecycle.terminateFailed', 'Failed to terminate terminal process.')
+            runtimeT(
+              'terminal',
+              'lifecycle.terminateFailed',
+              'Failed to terminate terminal process.'
+            )
           )
           return false
         }
@@ -2983,6 +3170,18 @@ export default function WorkspaceLayout(): React.JSX.Element {
         onConfirm={handleSaveAllAndClose}
         onCancel={handleCancelAppClose}
       />
+
+      {/* Worktree Ports Drawer (P1-1), Agent Status Drawer (P1-8), Floating Quick Terminal (P0-6) */}
+      {isPortsPanelOpen ? (
+        <WorktreePortsPanel open={isPortsPanelOpen} onOpenChange={setIsPortsPanelOpen} />
+      ) : null}
+      {isAgentStatusDrawerOpen ? (
+        <AgentStatusDrawer
+          open={isAgentStatusDrawerOpen}
+          onOpenChange={setIsAgentStatusDrawerOpen}
+        />
+      ) : null}
+      <FloatingTerminalDrawer listenToShortcut={false} />
     </>
   )
 

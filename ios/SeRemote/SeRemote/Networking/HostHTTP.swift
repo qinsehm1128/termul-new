@@ -458,3 +458,344 @@ struct HostHTTP: Sendable {
         return error.localizedDescription
     }
 }
+
+// MARK: - Wave 3C: Agent Hooks, Worktree Ports & Global Memory Search
+
+/// Host-reported hook identity snapshot (`HookIdentityDto`, snake_case wire).
+nonisolated struct HostHookIdentity: Equatable, Hashable, Decodable, Sendable {
+    let adapterId: String
+    let agentSessionId: String
+    let transcriptPath: String?
+    let cwd: String?
+    let source: String?
+
+    enum CodingKeys: String, CodingKey {
+        case adapterId = "adapter_id"
+        case agentSessionId = "agent_session_id"
+        case transcriptPath = "transcript_path"
+        case cwd
+        case source
+    }
+}
+
+/// Host-reported per-terminal hook state (`HookStateDto`, snake_case wire).
+nonisolated struct HostHookState: Equatable, Hashable, Decodable, Sendable {
+    let instanceId: String
+    let terminalId: String
+    let generation: UInt64
+    let adapterInstallId: String?
+    let agentSessionId: String
+    let projectId: String
+    /// `"busy" | "idle" | "needs_approval" | "blocked" | "error" | "ended"`
+    let state: String
+    let ready: Bool?
+    let identity: HostHookIdentity?
+    let restoreState: String?
+    let revision: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case instanceId = "instance_id"
+        case terminalId = "terminal_id"
+        case generation
+        case adapterInstallId = "adapter_install_id"
+        case agentSessionId = "agent_session_id"
+        case projectId = "project_id"
+        case state
+        case ready
+        case identity
+        case restoreState = "restore_state"
+        case revision
+    }
+
+    var isNeedsYouState: Bool {
+        switch state.lowercased() {
+        case "needs_approval", "blocked", "error", "waiting_permission", "permission_request":
+            true
+        default:
+            false
+        }
+    }
+
+    var isWorkingState: Bool {
+        switch state.lowercased() {
+        case "busy", "running", "compacting":
+            true
+        default:
+            false
+        }
+    }
+}
+
+nonisolated struct HostHookStateTombstone: Equatable, Hashable, Decodable, Sendable {
+    let instanceId: String
+    let terminalId: String
+    let revision: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case instanceId = "instance_id"
+        case terminalId = "terminal_id"
+        case revision
+    }
+}
+
+/// Snapshot or incremental delta from `GET /agent-hooks/state` or `"agent-hooks-state"` WS events.
+nonisolated struct HostHookStateSyncResponse: Equatable, Decodable, Sendable {
+    let kind: String
+    let instanceId: String
+    let currentRevision: UInt64
+    let states: [HostHookState]
+    let tombstones: [HostHookStateTombstone]
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case instanceId = "instance_id"
+        case currentRevision = "current_revision"
+        case states
+        case tombstones
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "snapshot"
+        instanceId = try c.decodeIfPresent(String.self, forKey: .instanceId) ?? ""
+        currentRevision = try c.decodeIfPresent(UInt64.self, forKey: .currentRevision) ?? 0
+        states = try c.decodeIfPresent([HostHookState].self, forKey: .states) ?? []
+        tombstones = try c.decodeIfPresent([HostHookStateTombstone].self, forKey: .tombstones) ?? []
+    }
+}
+
+/// Result from `POST /api/agent-hooks/infer-permission-answered`.
+nonisolated struct HostInferPermissionAnsweredResponse: Equatable, Decodable, Sendable {
+    let transitioned: Bool
+    let state: HostHookState?
+}
+
+/// One listening TCP port reported by `POST /worktree/ports/scan` (P1-1).
+nonisolated struct HostListeningPort: Identifiable, Hashable, Codable, Sendable {
+    let port: Int
+    let pid: Int
+    let processName: String
+    let cwd: String?
+    let worktreePath: String?
+    let url: String
+    let protocolName: String
+
+    var id: String { "\(port):\(pid)" }
+
+    var badgeLabel: String { ":\(port)" }
+
+    enum CodingKeys: String, CodingKey {
+        case port
+        case pid
+        case processName
+        case cwd
+        case worktreePath
+        case url
+        case protocolName = "protocol"
+    }
+}
+
+/// Source pointer attached to global memory search hits (`MemorySourcePointer`).
+nonisolated struct HostMemorySourcePointer: Equatable, Hashable, Codable, Sendable {
+    let filePath: String
+    let device: UInt64
+    let inode: UInt64
+    let sizeBytes: UInt64
+    let modifiedUnixMs: Int64
+    let contentHash: String
+    let byteOffset: UInt64
+    let byteLen: UInt64
+}
+
+/// Compaction summary returned alongside memory hits (`MemoryCompactionRecord`).
+nonisolated struct HostMemoryCompactionRecord: Identifiable, Equatable, Hashable, Codable, Sendable {
+    let schemaVersion: Int
+    let sessionKey: String
+    let rootSessionKey: String
+    let ordinal: Int
+    let summary: String
+    let tokensBefore: Int?
+    let firstKeptEntryId: String?
+    let timestampUtc: String?
+    let timestampMs: Int64?
+    let source: HostMemorySourcePointer?
+
+    var id: String { "\(sessionKey)#\(ordinal)" }
+}
+
+/// One hit from `POST /api/memory/search` (`GlobalMemorySearchHit`, P2-4).
+nonisolated struct HostGlobalMemorySearchHit: Identifiable, Equatable, Hashable, Codable, Sendable {
+    let projectRoot: String
+    let projectKey: String
+    let messageKey: String
+    let sessionKey: String
+    let rootSessionKey: String
+    let vendor: String
+    let lineageDepth: Int?
+    let ordinal: Int
+    let role: String
+    let timestampUtc: String?
+    let timestampMs: Int64?
+    let timestampConfidence: String?
+    let toolName: String?
+    let toolCallId: String?
+    let text: String
+    let sessionTitle: String?
+    let sessionFirstMessageAtUtc: String?
+    let sessionScope: String?
+    let source: HostMemorySourcePointer?
+    let sourceFresh: Bool
+
+    var id: String { "\(projectKey):\(messageKey)" }
+}
+
+/// Response from `POST /api/memory/search` (`GlobalMemorySearchResponse`, P2-4).
+nonisolated struct HostGlobalMemorySearchResponse: Equatable, Codable, Sendable {
+    let query: String
+    let projectsSearched: Int
+    let compactions: [HostMemoryCompactionRecord]
+    let hits: [HostGlobalMemorySearchHit]
+    let staleHitsOmitted: Int
+
+    nonisolated static func empty(query: String) -> HostGlobalMemorySearchResponse {
+        HostGlobalMemorySearchResponse(
+            query: query,
+            projectsSearched: 0,
+            compactions: [],
+            hits: [],
+            staleHitsOmitted: 0
+        )
+    }
+}
+
+extension HostHTTP {
+    /// Fetch per-terminal agent hook states (`GET /agent-hooks/state`).
+    /// Gracefully returns `nil` on older hosts that predate hook sync.
+    func syncAgentHookStates(
+        instanceID: String? = nil,
+        sinceRevision: UInt64? = nil
+    ) async -> HostHookStateSyncResponse? {
+        var query: [String: String] = [:]
+        if let instanceID, !instanceID.isEmpty {
+            query["instance_id"] = instanceID
+        }
+        if let sinceRevision {
+            query["since_revision"] = String(sinceRevision)
+        }
+        do {
+            return try await get("/agent-hooks/state", query: query)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Notify the host that a permission prompt was answered from iOS
+    /// (`POST /api/agent-hooks/infer-permission-answered`) so the waiting state
+    /// clears immediately on both Mac and iPhone. Gracefully degrades to `nil`
+    /// on older hosts that return 404 or do not support the endpoint.
+    @discardableResult
+    func inferPermissionAnswered(
+        terminalID: String,
+        instanceID: String? = nil,
+        sessionID: String? = nil,
+        baselineTimestamp: UInt64? = nil,
+        isExplicitYes: Bool = true,
+        soleAwaitedPermission: Bool = true,
+        isMcpElicitation: Bool = false
+    ) async -> HostInferPermissionAnsweredResponse? {
+        let trimmed = terminalID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var body: [String: Any] = [
+            "terminal_id": trimmed,
+            "is_explicit_yes": isExplicitYes,
+            "sole_awaited_permission": soleAwaitedPermission,
+            "is_mcp_elicitation": isMcpElicitation,
+        ]
+        if let instanceID, !instanceID.isEmpty {
+            body["instance_id"] = instanceID
+        }
+        if let sessionID, !sessionID.isEmpty {
+            body["session_id"] = sessionID
+        }
+        if let baselineTimestamp {
+            body["baseline_timestamp"] = baselineTimestamp
+        }
+        do {
+            return try await post("/api/agent-hooks/infer-permission-answered", body: body)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Scan listening local dev-server ports associated with the given worktree
+    /// paths (`POST /worktree/ports/scan`). Gracefully returns `[]` if an older
+    /// host returns 404 or cannot scan ports.
+    func scanWorktreePorts(worktreePaths: [String]) async -> [HostListeningPort] {
+        var seen = Set<String>()
+        let cleaned = worktreePaths
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !cleaned.isEmpty else { return [] }
+        do {
+            return try await post("/worktree/ports/scan", body: ["worktreePaths": cleaned])
+        } catch {
+            return []
+        }
+    }
+
+    /// Rewrite a host-local `http://localhost:<port>` listening URL into a
+    /// mobile-reachable URL using the connected host's LAN/Tailnet/origin host.
+    nonisolated static func previewURL(for port: HostListeningPort, origin: URL) -> URL? {
+        if let existing = URL(string: port.url),
+           let existingHost = existing.host()?.lowercased(),
+           !["localhost", "127.0.0.1", "::1", "0.0.0.0"].contains(existingHost) {
+            return existing
+        }
+        guard let host = origin.host(), !host.isEmpty else {
+            return URL(string: port.url)
+        }
+        var components = URLComponents()
+        let proto = port.protocolName.lowercased()
+        components.scheme = (proto == "https") ? "https" : "http"
+        components.host = host
+        components.port = port.port
+        components.path = "/"
+        return components.url
+    }
+
+    /// Search across indexed agent conversation memory on the connected host
+    /// (`POST /api/memory/search`, P2-4). When `projectRoot` is `nil`, searches
+    /// across all authorized registered project roots. Gracefully degrades to an
+    /// empty response on older hosts that predate the endpoint.
+    func searchGlobalMemory(
+        query: String,
+        projectRoot: String? = nil,
+        limit: Int? = nil,
+        agents: [String] = [],
+        includeUnscoped: Bool = false,
+        includeStale: Bool = false
+    ) async -> HostGlobalMemorySearchResponse {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .empty(query: "") }
+        var body: [String: Any] = [
+            "query": trimmed,
+            "includeUnscoped": includeUnscoped,
+            "includeStale": includeStale,
+        ]
+        if let projectRoot = projectRoot?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !projectRoot.isEmpty {
+            body["projectRoot"] = projectRoot
+        }
+        if let limit, limit > 0 {
+            body["limit"] = limit
+        }
+        if !agents.isEmpty {
+            body["agents"] = agents
+        }
+        do {
+            return try await post("/api/memory/search", body: body)
+        } catch {
+            return .empty(query: trimmed)
+        }
+    }
+}

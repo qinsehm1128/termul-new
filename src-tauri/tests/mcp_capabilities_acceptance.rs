@@ -183,7 +183,7 @@ async fn canonical_providers_invoke_the_host_and_preserve_execution_result() {
     let host = Arc::new(host);
     let workspace = HostBackedCapability::workspace(host.clone());
     let ssh = HostBackedCapability::ssh(host.clone());
-    assert_eq!(workspace.tools().len(), 6);
+    assert_eq!(workspace.tools().len(), 12);
     assert_eq!(ssh.tools().len(), 13);
     let projects = workspace
         .call_tool("project_list", Some(Map::new()), CancellationToken::new())
@@ -307,7 +307,7 @@ async fn http_mcp_routes_through_private_bridge_and_rechecks_revocation() {
     )
     .await
     .unwrap();
-    assert_eq!(client.list_tools(None).await.unwrap().tools.len(), 19);
+    assert_eq!(client.list_tools(None).await.unwrap().tools.len(), 25);
     let execute = || {
         CallToolRequestParams::new("ssh_execute").with_arguments(
             json!({"profileId":"fixture", "command":"fixture-only"})

@@ -201,16 +201,30 @@ describe('AnnotationPanel', () => {
       expect(screen.getByText(/<button>/i)).toBeInTheDocument()
     })
 
-    it('renders intent badge for each card', () => {
+    it('renders intent badge with semantic destructive token for fix intent', () => {
       addRegionAnnotation(DEFAULT_PROPS.url, 'tab-1', 'Fix alignment')
       renderWithProvider(<AnnotationPanel {...DEFAULT_PROPS} />)
       // Use getAllByText since tooltip may duplicate the text
       const intentElements = screen.getAllByText('Fix')
       // At least one should be the badge (not the tooltip portal content)
       expect(intentElements.length).toBeGreaterThanOrEqual(1)
-      // Filter to ensure we find the badge element specifically
-      const badgeElement = intentElements.find((el) => el.classList.contains('bg-red-100'))
+      const badgeElement = intentElements.find(
+        (el) =>
+          el.getAttribute('data-intent') === 'fix' && el.classList.contains('text-destructive')
+      )
       expect(badgeElement).toBeTruthy()
+    })
+
+    it('renders primary Send N notes trigger powered by SendToAgentMenu', () => {
+      addRegionAnnotation(DEFAULT_PROPS.url, 'tab-1', 'Fix alignment')
+      addElementAnnotation(DEFAULT_PROPS.url, 'tab-1', 'Check button')
+      renderWithProvider(<AnnotationPanel {...DEFAULT_PROPS} />)
+      expect(screen.getByRole('button', { name: 'Send 2 notes' })).toBeEnabled()
+    })
+
+    it('disables primary Send trigger when no annotations exist', () => {
+      renderWithProvider(<AnnotationPanel {...DEFAULT_PROPS} />)
+      expect(screen.getByRole('button', { name: 'Send to Agent' })).toBeDisabled()
     })
 
     it('renders severity label for each card', () => {

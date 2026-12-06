@@ -48,19 +48,41 @@ const TERMINAL_STYLE_MAC_BINDINGS: Record<string, SchemeBinding> = {
   prevTerminal: { mac: 'cmd+shift+[' }
 }
 
+// Shared defaults for navigation, view-switch, drawer, and pane-resize actions
+// across Se / iTerm2 / Ghostty schemes. `buildSchemeShortcuts` always preserves
+// user custom overrides layered on top.
+const EXTENDED_WORKSPACE_BINDINGS: Record<string, SchemeBinding> = {
+  jumpToNextAttention: { mac: 'cmd+shift+u', other: 'ctrl+shift+u' },
+  toggleTerminalChatView: { mac: 'cmd+shift+j', other: 'ctrl+shift+j' },
+  toggleFloatingTerminal: { mac: 'cmd+alt+a', other: 'ctrl+alt+a' },
+  equalizePaneSizes: { mac: 'cmd+shift+0', other: 'ctrl+shift+0' },
+  openPortsPanel: { mac: 'cmd+shift+i', other: 'ctrl+shift+i' },
+  openAgentStatusDrawer: { mac: 'cmd+shift+a', other: 'ctrl+shift+a' },
+  resizePaneLeft: { mac: 'cmd+shift+alt+arrowleft', other: 'ctrl+shift+alt+arrowleft' },
+  resizePaneRight: { mac: 'cmd+shift+alt+arrowright', other: 'ctrl+shift+alt+arrowright' },
+  resizePaneUp: { mac: 'cmd+shift+alt+arrowup', other: 'ctrl+shift+alt+arrowup' },
+  resizePaneDown: { mac: 'cmd+shift+alt+arrowdown', other: 'ctrl+shift+alt+arrowdown' }
+}
+
 export const BUILTIN_KEYBINDING_SCHEMES: readonly KeybindingScheme[] = [
-  { id: DEFAULT_SCHEME_ID, name: 'Se', builtin: true, bindings: {} },
+  {
+    id: DEFAULT_SCHEME_ID,
+    name: 'Se',
+    builtin: true,
+    bindings: { ...EXTENDED_WORKSPACE_BINDINGS }
+  },
   {
     id: 'iterm2',
     name: 'iTerm2',
     builtin: true,
-    bindings: { ...TERMINAL_STYLE_MAC_BINDINGS }
+    bindings: { ...EXTENDED_WORKSPACE_BINDINGS, ...TERMINAL_STYLE_MAC_BINDINGS }
   },
   {
     id: 'ghostty',
     name: 'Ghostty',
     builtin: true,
     bindings: {
+      ...EXTENDED_WORKSPACE_BINDINGS,
       ...TERMINAL_STYLE_MAC_BINDINGS,
       // Ghostty's Linux/Windows defaults.
       splitRight: { mac: 'cmd+d', other: 'ctrl+shift+o' },

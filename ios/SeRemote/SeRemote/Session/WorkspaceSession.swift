@@ -63,6 +63,11 @@ final class WorkspaceSession {
     let search = SearchStore()
     let liveAgents = LiveAgentSessionStore()
     let telemetry = ConnectionTelemetry()
+    /// Detected listening local dev-server ports on the connected host (P1-1).
+    private(set) var worktreePorts: [HostListeningPort] = []
+    /// Currently focused terminal id on iPhone so incoming idle transitions for
+    /// that terminal do not trigger an unread-done dot.
+    @ObservationIgnored var activeSignalTerminalID: String?
 
     var workspace: WorkspaceKind = .home
     var phase: SessionPhase = .idle
@@ -202,6 +207,35 @@ final class WorkspaceSession {
         chat.onHostConversationsChanged = { [weak self] in
             guard let self else { return }
             Task { await self.conversations.refresh() }
+        }
+        chat.onAgentHooksState = { [weak self] payload in
+            guard let self,
+                  let sync = try? JSONDecoder().decode(HostHookStateSyncResponse.self, from: payload) else {
+                return
+            }
+            self.liveAgents.applyHookSync(sync, activeTerminalID: self.activeSignalTerminalID)
+        }
+        chat.onPermissionApproved = { [weak self] card, optionID in
+            guard let self else { return }
+            let optionName = optionID.flatMap { id in card.options.first(where: { $0.id == id })?.name }
+            let feedback = WorkspaceChatPresentation.acknowledgedPermissionFeedback(
+                optionID: optionID,
+                optionName: optionName,
+                acknowledged: true
+            )
+            let isExplicitYes = feedback == .approval
+            let candidateTerminalID = self.activeSignalTerminalID
+                ?? self.terminals.activeId
+                ?? self.liveAgents.needsYouHooks.first?.terminalId
+            guard let terminalID = candidateTerminalID, !terminalID.isEmpty else { return }
+            let sole = self.chat.permissions.isEmpty && self.liveAgents.needsYouHooks.count <= 1
+            Task {
+                await self.inferPermissionAnswered(
+                    terminalID: terminalID,
+                    isExplicitYes: isExplicitYes,
+                    soleAwaitedPermission: sole
+                )
+            }
         }
         wireBackgroundNotifications()
         conversations.attach(http: http)
@@ -424,9 +458,11 @@ final class WorkspaceSession {
                 async let conversationsRefresh: Void = self.conversations.refresh()
                 async let projectsRefresh: Void = self.projects.refresh()
                 async let liveAgentsRefresh: Void = self.liveAgents.refresh()
+                async let hookStatesRefresh: Void = self.liveAgents.refreshHookStates(activeTerminalID: self.activeSignalTerminalID)
                 async let desktopRefresh: Void = self.refreshDesktopSupport()
-                _ = await (conversationsRefresh, projectsRefresh, liveAgentsRefresh, desktopRefresh)
+                _ = await (conversationsRefresh, projectsRefresh, liveAgentsRefresh, hookStatesRefresh, desktopRefresh)
                 guard !Task.isCancelled, self.startEpoch == epoch else { return }
+                await self.refreshWorktreePorts()
                 if wasEstablished {
                     await self.restoreWorkspaceAfterReconnect()
                 } else {
@@ -1508,6 +1544,8 @@ final class WorkspaceSession {
     private func refreshRunningState() async {
         await projects.refresh()
         await liveAgents.refresh()
+        await liveAgents.refreshHookStates(activeTerminalID: activeSignalTerminalID)
+        await refreshWorktreePorts()
     }
 
     /// Only the presented session page calls with `true`. A healthy desktop's
@@ -1998,5 +2036,91 @@ final class WorkspaceSession {
             terminals.terminals = []
             terminals.activeId = nil
         }
+    }
+
+    // MARK: - Wave 3C: Agent Signal, Worktree Ports & Global Memory Search
+
+    func markTerminalRead(_ terminalID: String) {
+        activeSignalTerminalID = terminalID
+        liveAgents.markTerminalRead(terminalID)
+    }
+
+    /// Notify the connected host that a permission prompt for `terminalID` was
+    /// answered from iOS (`POST /api/agent-hooks/infer-permission-answered`) so
+    /// the waiting state clears immediately on both Mac and iPhone.
+    func inferPermissionAnswered(
+        terminalID: String,
+        sessionID: String? = nil,
+        isExplicitYes: Bool = true,
+        soleAwaitedPermission: Bool = true
+    ) async {
+        let trimmed = terminalID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let response = await http.inferPermissionAnswered(
+            terminalID: trimmed,
+            instanceID: liveAgents.hookInstanceID,
+            sessionID: sessionID ?? liveAgents.hookStatesByTerminal[trimmed]?.agentSessionId,
+            isExplicitYes: isExplicitYes,
+            soleAwaitedPermission: soleAwaitedPermission
+        )
+        if let response, response.transitioned {
+            liveAgents.applyOptimisticPermissionAnswered(
+                terminalID: trimmed,
+                updatedState: response.state
+            )
+        }
+    }
+
+    /// Scan listening ports for explicit worktree paths (`POST /worktree/ports/scan`).
+    @discardableResult
+    func scanWorktreePorts(worktreePaths: [String]) async -> [HostListeningPort] {
+        let ports = await http.scanWorktreePorts(worktreePaths: worktreePaths)
+        worktreePorts = ports
+        return ports
+    }
+
+    /// Refresh listening ports across known project roots, quick terminals, and
+    /// any extra terminal cwds currently listed in the hub.
+    func refreshWorktreePorts(extraPaths: [String] = []) async {
+        guard phase == .connected else { return }
+        let paths = projects.projects.compactMap(\.path)
+            + quickTerminals.records.map(\.cwd)
+            + extraPaths
+        worktreePorts = await http.scanWorktreePorts(worktreePaths: paths)
+    }
+
+    /// Build a mobile-reachable preview URL for a detected host port, preferring
+    /// a known direct LAN/Tailnet host when the session is riding a public relay.
+    func previewURL(for port: HostListeningPort) -> URL? {
+        let activeHost = origin.host() ?? ""
+        let targetOrigin: URL
+        if RemoteLink.isPrivateNetworkHost(activeHost) || RemoteLink.isTailnetHost(activeHost) {
+            targetOrigin = origin
+        } else if let direct = knownEndpoints.first(where: { $0.kind == .lan || $0.kind == .tailnet }) {
+            targetOrigin = direct.originURL
+        } else {
+            targetOrigin = origin
+        }
+        return HostHTTP.previewURL(for: port, origin: targetOrigin)
+    }
+
+    /// Search indexed conversation memory across authorized project roots
+    /// (`POST /api/memory/search`, P2-4).
+    func searchGlobalMemory(
+        query: String,
+        projectRoot: String? = nil,
+        limit: Int? = nil,
+        agents: [String] = [],
+        includeUnscoped: Bool = false,
+        includeStale: Bool = false
+    ) async -> HostGlobalMemorySearchResponse {
+        await http.searchGlobalMemory(
+            query: query,
+            projectRoot: projectRoot,
+            limit: limit,
+            agents: agents,
+            includeUnscoped: includeUnscoped,
+            includeStale: includeStale
+        )
     }
 }

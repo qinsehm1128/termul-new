@@ -73,6 +73,7 @@ pub mod terminal_ws;
 pub mod upgraded_connections;
 pub mod workspace_api;
 pub mod worktree_api;
+pub mod worktree_ops_api;
 pub mod ws;
 
 #[cfg(test)]

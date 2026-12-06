@@ -560,10 +560,63 @@ pub fn resolve_spawn_program(program: &str) -> Result<ResolvedProgram, String> {
 use tokio::sync::Mutex as AsyncMutex;
 
 /// Every terminal writes through a queue; see `input_queue`.
-fn queued_input(id: &str, writer: Box<dyn Write + Send>) -> Result<Box<dyn Write + Send>, String> {
+fn queued_input(
+    id: &str,
+    writer: Box<dyn Write + Send>,
+) -> Result<(Box<dyn Write + Send>, Arc<AtomicUsize>), String> {
     crate::input_queue::QueuedInput::spawn(id, writer)
-        .map(|input| Box::new(input) as Box<dyn Write + Send>)
+        .map(|input| {
+            let pending = input.pending_counter();
+            (Box::new(input) as Box<dyn Write + Send>, pending)
+        })
         .map_err(|e| format!("Failed to start PTY input writer: {}", e))
+}
+
+/// Thresholds used by [`PtyManager::health`] to flag an I/O stall.
+pub const HEALTH_STALL_OUTPUT_MS: u64 = 5_000;
+pub const HEALTH_STALL_INPUT_BYTES: usize = crate::input_queue::MAX_PENDING_INPUT / 2;
+
+fn epoch_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FencedTerminateStatus {
+    Terminated,
+    AlreadyGone,
+    StaleGeneration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FencedTerminateOutcome {
+    pub terminal_id: String,
+    pub status: FencedTerminateStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_claim_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_claim_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<TerminalCleanupReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyHealthReport {
+    /// Total queued input + un-flushed output bytes across live PTY sessions.
+    pub queue_depth: usize,
+    /// True when any active PTY shows output or input I/O stall past thresholds.
+    pub stalled: bool,
+    /// Age in milliseconds of the oldest un-flushed pending output batch.
+    pub pending_output_ms: u64,
+    /// Number of currently active terminal sessions.
+    pub active_session_count: usize,
+    /// Number of quarantined (cleanup-failed) terminal sessions.
+    pub quarantined_session_count: usize,
 }
 
 #[cfg(target_os = "windows")]
@@ -863,7 +916,8 @@ impl TerminalLifecycleState {
 }
 
 /// Successful cleanup receipt. `released_slot` is true for exactly one caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TerminalCleanupReceipt {
     pub terminal_id: String,
     pub job_id: u64,
@@ -1456,6 +1510,10 @@ pub struct TerminalInstance {
     /// Modes in force at the oldest retained chunk; see [`crate::modes`].
     pub output_log_modes: Arc<parking_lot::Mutex<crate::modes::ModeTracker>>,
     pub next_output_seq: Arc<AtomicU64>,
+    /// Lock-free I/O health counters sampled by `PtyManager::health()`.
+    pub input_pending_bytes: Arc<AtomicUsize>,
+    pub pending_output_bytes: Arc<AtomicUsize>,
+    pub pending_output_since_ms: Arc<AtomicU64>,
     #[cfg(target_os = "windows")]
     pub conpty_handles: Option<Arc<ParkingMutex<Option<ConPtyHandles>>>>,
 }
@@ -2491,6 +2549,7 @@ impl PtyManager {
             };
 
             // Create terminal instance
+            let (queued_writer, input_pending_bytes) = queued_input(&id, writer)?;
             let instance = Arc::new(TerminalInstance {
                 id: id.clone(),
                 conversation_id: options
@@ -2508,7 +2567,7 @@ impl PtyManager {
                     }),
                 child: Arc::new(AsyncMutex::new(Some(Box::new(child)))),
                 master: Arc::new(AsyncMutex::new(None)), // No master for ConPTY
-                writer: Arc::new(AsyncMutex::new(Some(queued_input(&id, writer)?))),
+                writer: Arc::new(AsyncMutex::new(Some(queued_writer))),
                 reader_handle: Arc::new(AsyncMutex::new(None)),
                 flusher_handle: Arc::new(AsyncMutex::new(None)),
                 done_flag: Arc::new(AtomicBool::new(false)),
@@ -2536,6 +2595,9 @@ impl PtyManager {
                     crate::modes::ModeTracker::default(),
                 )),
                 next_output_seq: Arc::new(AtomicU64::new(0)),
+                input_pending_bytes,
+                pending_output_bytes: Arc::new(AtomicUsize::new(0)),
+                pending_output_since_ms: Arc::new(AtomicU64::new(0)),
                 conpty_handles: Some(Arc::new(ParkingMutex::new(Some(conpty_handles)))),
             });
 
@@ -2561,6 +2623,8 @@ impl PtyManager {
             let flusher_output_log_bytes = instance.output_log_bytes.clone();
             let flusher_output_log_modes = instance.output_log_modes.clone();
             let flusher_next_seq = instance.next_output_seq.clone();
+            let flusher_pending_bytes = instance.pending_output_bytes.clone();
+            let flusher_pending_since = instance.pending_output_since_ms.clone();
 
             let flusher_task = std::thread::spawn(move || {
                 log::info!("[PTY {}] Flusher thread starting", flusher_id);
@@ -2572,6 +2636,8 @@ impl PtyManager {
                     flusher_output_log_bytes,
                     flusher_output_log_modes,
                     flusher_next_seq,
+                    flusher_pending_bytes,
+                    flusher_pending_since,
                     flusher_channel,
                     flusher_id,
                 );
@@ -2715,6 +2781,7 @@ impl PtyManager {
                 .take_writer()
                 .map_err(|e| format!("Failed to get PTY writer: {}", e))?;
 
+            let (queued_writer, input_pending_bytes) = queued_input(&id, writer)?;
             let instance = Arc::new(TerminalInstance {
                 id: id.clone(),
                 conversation_id: options
@@ -2732,7 +2799,7 @@ impl PtyManager {
                     }),
                 child: Arc::new(AsyncMutex::new(Some(child))),
                 master: Arc::new(AsyncMutex::new(Some(pty_pair.master))),
-                writer: Arc::new(AsyncMutex::new(Some(queued_input(&id, writer)?))),
+                writer: Arc::new(AsyncMutex::new(Some(queued_writer))),
                 reader_handle: Arc::new(AsyncMutex::new(None)),
                 flusher_handle: Arc::new(AsyncMutex::new(None)),
                 done_flag: Arc::new(AtomicBool::new(false)),
@@ -2760,6 +2827,9 @@ impl PtyManager {
                     crate::modes::ModeTracker::default(),
                 )),
                 next_output_seq: Arc::new(AtomicU64::new(0)),
+                input_pending_bytes,
+                pending_output_bytes: Arc::new(AtomicUsize::new(0)),
+                pending_output_since_ms: Arc::new(AtomicU64::new(0)),
                 #[cfg(target_os = "windows")]
                 conpty_handles: None,
             });
@@ -2781,6 +2851,8 @@ impl PtyManager {
             let flusher_output_log_bytes = instance.output_log_bytes.clone();
             let flusher_output_log_modes = instance.output_log_modes.clone();
             let flusher_next_seq = instance.next_output_seq.clone();
+            let flusher_pending_bytes = instance.pending_output_bytes.clone();
+            let flusher_pending_since = instance.pending_output_since_ms.clone();
 
             let flusher_task = std::thread::spawn(move || {
                 log::info!("[PTY {}] Flusher thread starting", flusher_id);
@@ -2792,6 +2864,8 @@ impl PtyManager {
                     flusher_output_log_bytes,
                     flusher_output_log_modes,
                     flusher_next_seq,
+                    flusher_pending_bytes,
+                    flusher_pending_since,
                     flusher_channel,
                     flusher_id,
                 );
@@ -2910,10 +2984,12 @@ impl PtyManager {
         // ADR-002.5: DA filter — intercepts DA queries and responds to PTY writer
         let mut da_filter = crate::DaFilter::new();
         // Owned by this thread: one reader per terminal, so the OSC parse state
-        // needs no lock. Retained title lives in the event hub snapshot.
+        // needs no lock. Retained title and OSC 7501 status live in the event hub snapshot.
         let mut osc_title_tracker =
             crate::trackers::OscTitleTracker::new(id.clone(), terminal_events.clone());
-        // Clone writer Arc for the DA filter respond closure
+        let mut osc_program_status_tracker =
+            crate::trackers::OscProgramStatusTracker::new(id.clone(), terminal_events.clone());
+        // Clone writer Arc for DA filter and OSC 7501 probe replies
         let da_writer = instance.writer.clone();
 
         log::info!("[PTY {}] Reader thread starting", id);
@@ -2941,11 +3017,18 @@ impl PtyManager {
                 Ok(n) => {
                     instance.update_activity();
 
-                    // Scan for OSC 0/2 titles. Fed raw bytes rather than the
-                    // lossy string below because a title sequence can straddle
-                    // this read boundary, and a chunk ending mid-codepoint
-                    // would corrupt the status glyph the title carries.
+                    // Scan for OSC 0/2 titles and OSC 7501 program status. Fed raw bytes
+                    // rather than the lossy string below because OSC sequences can straddle
+                    // read boundaries and carry non-ASCII status glyphs or UTF-8 messages.
                     osc_title_tracker.observe(&buffer[..n]);
+                    let status_writer = da_writer.clone();
+                    osc_program_status_tracker.observe(&buffer[..n], move |reply| {
+                        let mut writer_guard = status_writer.blocking_lock();
+                        if let Some(writer) = writer_guard.as_mut() {
+                            let _ = writer.write_all(reply);
+                            let _ = writer.flush();
+                        }
+                    });
 
                     // Parse exit codes from output
                     let data_str = String::from_utf8_lossy(&buffer[..n]);
@@ -2980,6 +3063,7 @@ impl PtyManager {
                         }
                     };
 
+                    let was_empty = guard.is_empty();
                     if guard.len() + filtered.len() > MAX_PENDING {
                         // Overflow: clear buffer and insert notice
                         guard.clear();
@@ -2987,6 +3071,14 @@ impl PtyManager {
                         log::warn!("[PTY {}] Output buffer overflow — dropped data", id);
                     } else {
                         guard.extend_from_slice(&filtered);
+                    }
+                    instance
+                        .pending_output_bytes
+                        .store(guard.len(), Ordering::Release);
+                    if was_empty && !guard.is_empty() {
+                        instance
+                            .pending_output_since_ms
+                            .store(epoch_ms_now(), Ordering::Release);
                     }
                 }
                 Err(e) => {
@@ -3074,6 +3166,8 @@ impl PtyManager {
         output_log_bytes: Arc<AtomicUsize>,
         output_log_modes: Arc<parking_lot::Mutex<crate::modes::ModeTracker>>,
         next_output_seq: Arc<AtomicU64>,
+        pending_output_bytes: Arc<AtomicUsize>,
+        pending_output_since_ms: Arc<AtomicU64>,
         on_data: Option<Arc<dyn OutputSink>>,
         terminal_id: String,
     ) {
@@ -3112,7 +3206,12 @@ impl PtyManager {
             std::thread::sleep(FLUSH_INTERVAL);
 
             let chunk = match pending_buf.lock() {
-                Ok(mut guard) if !guard.is_empty() => Some(std::mem::take(&mut *guard)),
+                Ok(mut guard) if !guard.is_empty() => {
+                    let drained = std::mem::take(&mut *guard);
+                    pending_output_bytes.store(0, Ordering::Release);
+                    pending_output_since_ms.store(0, Ordering::Release);
+                    Some(drained)
+                }
                 _ => None,
             };
 
@@ -3139,6 +3238,8 @@ impl PtyManager {
                 if let Ok(mut guard) = pending_buf.lock() {
                     if !guard.is_empty() {
                         let final_data = std::mem::take(&mut *guard);
+                        pending_output_bytes.store(0, Ordering::Release);
+                        pending_output_since_ms.store(0, Ordering::Release);
                         publish(
                             final_data.clone(),
                             &broadcast_tx,
@@ -3345,6 +3446,119 @@ impl PtyManager {
                 cols,
                 rows,
             });
+    }
+
+    /// Latest OSC 7501 program status observed for `terminal_id`, if any.
+    #[must_use]
+    pub fn program_status(
+        &self,
+        terminal_id: &str,
+    ) -> Option<crate::trackers::ProgramStatusUpdate> {
+        self.terminal_events.program_status(terminal_id)
+    }
+
+    /// Lock-free async I/O health probe across all managed PTY sessions.
+    #[must_use]
+    pub fn health(&self) -> PtyHealthReport {
+        let now_ms = epoch_ms_now();
+        let terminals = self.terminals.read();
+        let mut queue_depth = 0usize;
+        let mut max_input_pending = 0usize;
+        let mut pending_output_ms = 0u64;
+        let mut active_session_count = 0usize;
+        let mut quarantined_session_count = 0usize;
+
+        for instance in terminals.values() {
+            match instance.lifecycle_state() {
+                TerminalLifecycleState::Active => {
+                    active_session_count += 1;
+                    let input_pending = instance.input_pending_bytes.load(Ordering::Acquire);
+                    let output_pending = instance.pending_output_bytes.load(Ordering::Acquire);
+                    queue_depth = queue_depth
+                        .saturating_add(input_pending)
+                        .saturating_add(output_pending);
+                    max_input_pending = max_input_pending.max(input_pending);
+                    let since = instance.pending_output_since_ms.load(Ordering::Acquire);
+                    if since > 0 && output_pending > 0 {
+                        pending_output_ms = pending_output_ms.max(now_ms.saturating_sub(since));
+                    }
+                }
+                TerminalLifecycleState::Quarantined => {
+                    quarantined_session_count += 1;
+                }
+                TerminalLifecycleState::Terminating | TerminalLifecycleState::Removed => {}
+            }
+        }
+
+        let stalled = pending_output_ms >= HEALTH_STALL_OUTPUT_MS
+            || max_input_pending >= HEALTH_STALL_INPUT_BYTES;
+
+        PtyHealthReport {
+            queue_depth,
+            stalled,
+            pending_output_ms,
+            active_session_count,
+            quarantined_session_count,
+        }
+    }
+
+    /// Generation-fenced termination: refuses to kill a recycled or reborn terminal
+    /// when `expected_claim_generation` does not match the current claim generation.
+    pub async fn terminate_fenced(
+        &self,
+        id: &str,
+        expected_claim_generation: Option<u64>,
+    ) -> Result<FencedTerminateOutcome, TerminalCleanupFailure> {
+        if let Some(expected) = expected_claim_generation {
+            let actual = self.claim_generation(id);
+            if self.get(id).is_none() && actual.is_none() {
+                return Ok(FencedTerminateOutcome {
+                    terminal_id: id.to_string(),
+                    status: FencedTerminateStatus::AlreadyGone,
+                    expected_claim_generation: Some(expected),
+                    actual_claim_generation: None,
+                    receipt: None,
+                });
+            }
+            if actual != Some(expected) {
+                log::info!(
+                    "[pty-cleanup] terminal_id={} fenced_terminate=refused reason=stale_generation expected={} actual={:?}",
+                    id,
+                    expected,
+                    actual
+                );
+                return Ok(FencedTerminateOutcome {
+                    terminal_id: id.to_string(),
+                    status: FencedTerminateStatus::StaleGeneration,
+                    expected_claim_generation: Some(expected),
+                    actual_claim_generation: actual,
+                    receipt: None,
+                });
+            }
+        }
+        let actual = self.claim_generation(id);
+        let receipt = self.terminate(id).await?;
+        let status = if receipt.already_removed {
+            FencedTerminateStatus::AlreadyGone
+        } else {
+            FencedTerminateStatus::Terminated
+        };
+        Ok(FencedTerminateOutcome {
+            terminal_id: id.to_string(),
+            status,
+            expected_claim_generation,
+            actual_claim_generation: actual,
+            receipt: Some(receipt),
+        })
+    }
+
+    /// Alias for [`Self::terminate_fenced`].
+    pub async fn kill_fenced(
+        &self,
+        id: &str,
+        expected_claim_generation: Option<u64>,
+    ) -> Result<FencedTerminateOutcome, TerminalCleanupFailure> {
+        self.terminate_fenced(id, expected_claim_generation).await
     }
 
     /// Explicitly terminate a terminal resource under one absolute five-second deadline.
@@ -5111,6 +5325,9 @@ mod tests {
                 crate::modes::ModeTracker::default(),
             )),
             next_output_seq: Arc::new(AtomicU64::new(0)),
+            input_pending_bytes: Arc::new(AtomicUsize::new(0)),
+            pending_output_bytes: Arc::new(AtomicUsize::new(0)),
+            pending_output_since_ms: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "windows")]
             conpty_handles: None,
         });
@@ -6936,6 +7153,9 @@ mod tests {
                 crate::modes::ModeTracker::default(),
             )),
             next_output_seq: Arc::new(AtomicU64::new(3)),
+            input_pending_bytes: Arc::new(AtomicUsize::new(0)),
+            pending_output_bytes: Arc::new(AtomicUsize::new(0)),
+            pending_output_since_ms: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "windows")]
             conpty_handles: None,
         });
@@ -7043,6 +7263,9 @@ mod tests {
                     crate::modes::ModeTracker::default(),
                 )),
                 next_output_seq: Arc::new(AtomicU64::new(1)),
+                input_pending_bytes: Arc::new(AtomicUsize::new(0)),
+                pending_output_bytes: Arc::new(AtomicUsize::new(0)),
+                pending_output_since_ms: Arc::new(AtomicU64::new(0)),
                 #[cfg(target_os = "windows")]
                 conpty_handles: None,
             });
@@ -7455,5 +7678,84 @@ mod tests {
         );
         assert_eq!(result, Err(TerminalCleanupFailureReason::DeadlineExceeded));
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn kill_fenced_refuses_stale_generation_and_allows_matching_generation() {
+        let manager = crate::test_pty_manager();
+        let _instance = install_cleanup_fixture(&manager, "term-fenced");
+        let gen1 = manager.claim_generation("term-fenced").unwrap();
+
+        // Stale generation must be refused without killing the PTY.
+        let stale = manager
+            .kill_fenced("term-fenced", Some(gen1 + 99))
+            .await
+            .expect("stale generation returns non-fatal outcome");
+        assert_eq!(stale.status, FencedTerminateStatus::StaleGeneration);
+        assert_eq!(stale.expected_claim_generation, Some(gen1 + 99));
+        assert_eq!(stale.actual_claim_generation, Some(gen1));
+        assert!(stale.receipt.is_none());
+        assert!(
+            manager.get("term-fenced").is_some(),
+            "refused fenced kill must leave terminal alive"
+        );
+
+        // Matching generation terminates cleanly.
+        let ok = manager
+            .kill_fenced("term-fenced", Some(gen1))
+            .await
+            .expect("matching generation terminates");
+        assert_eq!(ok.status, FencedTerminateStatus::Terminated);
+        assert!(ok.receipt.is_some());
+        assert!(manager.get("term-fenced").is_none());
+
+        // Subsequent fenced kill on gone terminal reports AlreadyGone.
+        let gone = manager
+            .kill_fenced("term-fenced", Some(gen1))
+            .await
+            .expect("missing terminal reports already_gone");
+        assert_eq!(gone.status, FencedTerminateStatus::AlreadyGone);
+    }
+
+    #[test]
+    fn health_reports_active_sessions_queue_depth_pending_output_and_stalled() {
+        let manager = crate::test_pty_manager();
+        let empty = manager.health();
+        assert_eq!(empty.active_session_count, 0);
+        assert_eq!(empty.queue_depth, 0);
+        assert_eq!(empty.pending_output_ms, 0);
+        assert!(!empty.stalled);
+
+        let instance = install_cleanup_fixture(&manager, "term-health");
+        instance.input_pending_bytes.store(512, Ordering::Release);
+        instance.pending_output_bytes.store(256, Ordering::Release);
+        instance
+            .pending_output_since_ms
+            .store(epoch_ms_now().saturating_sub(150), Ordering::Release);
+
+        let healthy = manager.health();
+        assert_eq!(healthy.active_session_count, 1);
+        assert_eq!(healthy.queue_depth, 768);
+        assert!(healthy.pending_output_ms >= 100);
+        assert!(!healthy.stalled);
+
+        // Simulate output stall exceeding HEALTH_STALL_OUTPUT_MS.
+        instance.pending_output_since_ms.store(
+            epoch_ms_now().saturating_sub(HEALTH_STALL_OUTPUT_MS + 1_000),
+            Ordering::Release,
+        );
+        let stalled_out = manager.health();
+        assert!(stalled_out.stalled);
+        assert!(stalled_out.pending_output_ms >= HEALTH_STALL_OUTPUT_MS);
+
+        // Clear output backlog, simulate input stall exceeding HEALTH_STALL_INPUT_BYTES.
+        instance.pending_output_bytes.store(0, Ordering::Release);
+        instance.pending_output_since_ms.store(0, Ordering::Release);
+        instance
+            .input_pending_bytes
+            .store(HEALTH_STALL_INPUT_BYTES, Ordering::Release);
+        let stalled_in = manager.health();
+        assert!(stalled_in.stalled);
+        assert_eq!(stalled_in.queue_depth, HEALTH_STALL_INPUT_BYTES);
     }
 }

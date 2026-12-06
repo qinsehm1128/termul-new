@@ -2,6 +2,8 @@ import type { AgentChatSnapshot } from '@shared/types/agent-chat.types'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useEffect } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useAgentHookStateStore } from '../../stores/agent-hook-state-store'
+import { useWorktreePromptQueueStore } from '../../stores/worktree-prompt-queue-store'
 import { TerminalAgentSurface } from './TerminalAgentSurface'
 
 const mocks = vi.hoisted(() => ({
@@ -14,6 +16,9 @@ const mocks = vi.hoisted(() => ({
   returnLatest: vi.fn(),
   send: vi.fn(),
   control: vi.fn(),
+  terminalWrite: vi.fn(),
+  inferPermissionAnswered: vi.fn(),
+  addAgentChatTab: vi.fn(),
   mount: vi.fn(),
   unmount: vi.fn(),
   chatThrows: false
@@ -32,6 +37,17 @@ vi.mock('../../hooks/use-terminal-agent-chat', () => ({
 vi.mock('../../lib/log-api', () => ({ logFrontendError: vi.fn() }))
 vi.mock('../../lib/agent-chat-api', () => ({
   agentChatApi: { send: mocks.send, control: mocks.control }
+}))
+vi.mock('../../lib/api', () => ({
+  terminalApi: { write: mocks.terminalWrite }
+}))
+vi.mock('../../lib/worktree-ops-api', () => ({
+  worktreeOpsApi: { inferPermissionAnswered: mocks.inferPermissionAnswered }
+}))
+vi.mock('../../stores/workspace-store', () => ({
+  useWorkspaceStore: {
+    getState: () => ({ addAgentChatTab: mocks.addAgentChatTab })
+  }
 }))
 vi.mock('../../stores/terminal-store', () => ({
   useTerminalStore: (select: (state: unknown) => unknown) => select({ terminals: [] })
@@ -83,12 +99,28 @@ beforeEach(() => {
   mocks.browsingOlder = false
   mocks.returnLatest.mockReset().mockResolvedValue(undefined)
   mocks.loadOlder.mockReset().mockResolvedValue(undefined)
-  for (const mock of [mocks.refresh, mocks.send, mocks.control, mocks.mount, mocks.unmount])
+  for (const mock of [
+    mocks.refresh,
+    mocks.send,
+    mocks.control,
+    mocks.terminalWrite,
+    mocks.inferPermissionAnswered,
+    mocks.addAgentChatTab,
+    mocks.mount,
+    mocks.unmount
+  ])
     mock.mockReset()
   mocks.refresh.mockResolvedValue(undefined)
   mocks.send.mockResolvedValue({})
   mocks.control.mockResolvedValue({})
+  mocks.terminalWrite.mockResolvedValue({ success: true })
+  mocks.inferPermissionAnswered.mockResolvedValue({
+    success: true,
+    data: { transitioned: true, state: null }
+  })
   mocks.chatThrows = false
+  useAgentHookStateStore.getState().reset()
+  useWorktreePromptQueueStore.getState().reset()
   localStorage.clear()
 })
 afterEach(cleanup)
@@ -269,5 +301,92 @@ describe('terminal agent surface', () => {
     fireEvent.click(screen.getByRole('button', { name: '发送', exact: true }))
     expect(await screen.findByRole('alert')).toHaveTextContent('不要重复发送')
     expect(mocks.send).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders inline hook permission approval bar and clears waiting state via PTY + inferPermissionAnswered', async () => {
+    useAgentHookStateStore.getState().applySync({
+      kind: 'snapshot',
+      instance_id: 'inst-1',
+      current_revision: 1,
+      states: [
+        {
+          instance_id: 'inst-1',
+          terminal_id: 'host-pty',
+          session_id: 's1',
+          agent: 'claude',
+          state: 'needs_approval',
+          revision: 1,
+          updated_at: 1000,
+          tool_name: 'Bash'
+        } as never
+      ],
+      tombstones: []
+    })
+
+    render(surface())
+    openChat()
+
+    expect(screen.getByTestId('hook-permission-approval-bar')).toBeInTheDocument()
+    expect(screen.queryByText('审批请在终端中处理')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve (Yes)' }))
+
+    await waitFor(() => {
+      expect(mocks.terminalWrite).toHaveBeenCalledWith('host-pty', 'y\r')
+      expect(mocks.inferPermissionAnswered).toHaveBeenCalledWith(
+        expect.objectContaining({
+          instance_id: 'inst-1',
+          terminal_id: 'host-pty',
+          is_explicit_yes: true,
+          sole_awaited_permission: true
+        })
+      )
+    })
+    await waitFor(() => {
+      expect(screen.queryByTestId('hook-permission-approval-bar')).not.toBeInTheDocument()
+    })
+  })
+
+  it('toggles between terminal and chat view on Mod+Shift+J and supports side-by-side split without remounting PTY', () => {
+    render(surface())
+    const pty = screen.getByTestId('pty')
+    expect(pty).toHaveAttribute('data-visible', 'true')
+
+    // Mod+Shift+J toggles to chat
+    fireEvent.keyDown(window, { key: 'J', shiftKey: true, ctrlKey: true, metaKey: true })
+    expect(screen.getByRole('button', { name: '对话', exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    )
+    expect(pty).toHaveAttribute('data-visible', 'false')
+
+    // Split mode keeps both terminal and chat mounted side-by-side with zero PTY remounts
+    fireEvent.click(screen.getByRole('button', { name: '分屏' }))
+    expect(screen.getByTestId('terminal-agent-split-chat')).toBeInTheDocument()
+    expect(pty).toHaveAttribute('data-visible', 'true')
+    expect(mocks.mount).toHaveBeenCalledTimes(1)
+    expect(mocks.unmount).not.toHaveBeenCalled()
+  })
+
+  it('supports editable local queued prompts and Adopt into Native Chat action', () => {
+    render(surface())
+    openChat()
+
+    // Enqueue and edit a queued prompt
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'initial queued task' } })
+    fireEvent.click(screen.getByRole('button', { name: '加入队列' }))
+    expect(screen.getByTestId('editable-queued-prompts')).toBeInTheDocument()
+    expect(screen.getByText('initial queued task')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑排队消息' }))
+    fireEvent.change(screen.getByLabelText('编辑排队消息'), {
+      target: { value: 'updated queued task' }
+    })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    expect(screen.getByText('updated queued task')).toBeInTheDocument()
+
+    // Adopt CLI session into native chat tab
+    fireEvent.click(screen.getByRole('button', { name: '接入原生对话' }))
+    expect(mocks.addAgentChatTab).toHaveBeenCalledWith('s1')
   })
 })

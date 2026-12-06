@@ -1,5 +1,6 @@
-import { render } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useDiffReviewNotesStore } from './diff-review-notes-store'
 import { GitDiffView } from './GitDiffView'
 
 // CAP-6 Row 5: GitDiffView renders a diff via the single consolidated static
@@ -16,6 +17,8 @@ import { GitDiffView } from './GitDiffView'
 
 beforeEach(() => {
   vi.useFakeTimers()
+  window.localStorage.clear()
+  useDiffReviewNotesStore.getState().reset()
 })
 
 afterEach(() => {
@@ -43,6 +46,9 @@ describe('GitDiffView', () => {
     expect(text).toContain('newLine')
     expect(text).toContain('const x = 1')
     expect(text).toContain('const y = 2')
+    // Semantic theme tokens (P0-7) instead of raw Tailwind green/red
+    expect(container.querySelector('.text-success')).toBeTruthy()
+    expect(container.querySelector('.text-destructive')).toBeTruthy()
   })
 
   it('renders diff lines in split mode', () => {
@@ -60,5 +66,31 @@ describe('GitDiffView', () => {
     const text = container.textContent ?? ''
     expect(text).toContain('oldLine')
     expect(text).toContain('newLine')
+  })
+
+  it('adds, edits, and deletes inline line-level review notes via + button and Mod+Shift+A (P0-4)', () => {
+    const { container } = render(
+      <GitDiffView diff={SAMPLE_DIFF} mode="inline" cwd="/repo" filePath="foo.ts" />
+    )
+
+    // Open composer via line + button on line 2
+    const addButtons = screen.getAllByLabelText('Add review note on line 2')
+    fireEvent.click(addButtons[addButtons.length - 1])
+
+    const textarea = screen.getByLabelText('Review note for line 2')
+    fireEvent.change(textarea, { target: { value: 'Rename newLine for clarity' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save note' }))
+
+    expect(screen.getByText('Rename newLine for clarity')).toBeInTheDocument()
+    expect(useDiffReviewNotesStore.getState().notes).toHaveLength(1)
+
+    // Delete note
+    fireEvent.click(screen.getByLabelText('Delete review note'))
+    expect(useDiffReviewNotesStore.getState().notes).toHaveLength(0)
+
+    // Mod+Shift+A opens composer when diff container is focused
+    const focusRoot = container.firstElementChild as HTMLElement
+    fireEvent.keyDown(focusRoot, { key: 'A', metaKey: true, shiftKey: true })
+    expect(screen.getByTestId('diff-note-composer')).toBeInTheDocument()
   })
 })

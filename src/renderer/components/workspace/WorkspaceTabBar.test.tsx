@@ -14,6 +14,7 @@ const mockRemoveBrowserTab = vi.fn()
 const mockClearAnnotationsForTab = vi.fn()
 
 const mockWorkspaceStoreState = {
+  activePaneId: null as string | null,
   fullscreenPaneId: null as string | null,
   setActiveTab: mockSetActiveTab,
   setActivePane: mockSetActivePane,
@@ -1179,5 +1180,48 @@ describe('plugin menu target wiring', () => {
     const closeBtn = screen.getByRole('button', { name: /close terminal/i })
     fireEvent.click(closeBtn)
     expect(onCloseTerminal).toHaveBeenCalledWith('orphan-id', 'term-orphan')
+  })
+
+  it('dims active tab text contrast and marks unfocused split panes when paneCount > 1', async () => {
+    mockWorkspaceStoreState.activePaneId = 'pane-other'
+    try {
+      const { container } = render(
+        <WorkspaceTabBar
+          paneId="pane-a"
+          tabs={[{ id: 'tab-1', type: 'terminal', terminalId: 'term-1' }]}
+          activeTabId="tab-1"
+        />
+      )
+      await flushShellEffect()
+
+      const strip = container.firstElementChild as HTMLElement
+      expect(strip).toHaveAttribute('data-pane-focused', 'false')
+      const label = screen.getByText('Terminal 1')
+      expect(label).toHaveClass('text-muted-foreground')
+      expect(label).not.toHaveClass('text-foreground')
+    } finally {
+      mockWorkspaceStoreState.activePaneId = null
+    }
+  })
+
+  it('keeps full active tab contrast on the focused split pane', async () => {
+    mockWorkspaceStoreState.activePaneId = 'pane-a'
+    try {
+      const { container } = render(
+        <WorkspaceTabBar
+          paneId="pane-a"
+          tabs={[{ id: 'tab-1', type: 'terminal', terminalId: 'term-1' }]}
+          activeTabId="tab-1"
+        />
+      )
+      await flushShellEffect()
+
+      const strip = container.firstElementChild as HTMLElement
+      expect(strip).toHaveAttribute('data-pane-focused', 'true')
+      const label = screen.getByText('Terminal 1')
+      expect(label).toHaveClass('text-foreground')
+    } finally {
+      mockWorkspaceStoreState.activePaneId = null
+    }
   })
 })

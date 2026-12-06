@@ -1,0 +1,69 @@
+schema_version = 1
+id = "opencode"
+display_name = "OpenCode"
+version = "3.0.1"
+[cli]
+binaries = ["opencode"]
+version_args = ["--version"]
+[cli.version_parser]
+kind = "anchored-regex"
+pattern = '^(?:opencode )?v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$'
+[[config]]
+id = "plugin"
+path = "home:.config/opencode/plugins/se-agent-status.ts"
+format = "owned-file"
+[payload]
+native_event = "/event"
+session_id = "/session_id"
+transcript_path = "/transcript_path"
+tool_name = "/tool_name"
+ok = "/ok"
+[[native_events]]
+name = "session.created"
+aliases = ["session_start"]
+hook_kind = "session_start"
+enabled_by_default = true
+[[native_events]]
+name = "session.busy"
+aliases = ["turn_start"]
+hook_kind = "prompt_submitted"
+enabled_by_default = true
+[[native_events]]
+name = "session.idle"
+aliases = ["turn_end"]
+hook_kind = "turn_done"
+enabled_by_default = true
+[[native_events]]
+name = "permission.asked"
+hook_kind = "needs_approval"
+enabled_by_default = true
+[[native_events]]
+name = "session.error"
+hook_kind = "error"
+enabled_by_default = true
+[[native_events]]
+name = "session.deleted"
+aliases = ["session_end"]
+hook_kind = "session_end"
+enabled_by_default = true
+[[native_events]]
+name = "tool.execute.before"
+hook_kind = "tool_start"
+enabled_by_default = false
+[[native_events]]
+name = "tool.execute.after"
+hook_kind = "tool_end"
+enabled_by_default = false
+[[files]]
+id = "hook"
+source = "files/plugin.ts.tmpl"
+target = "config:plugin"
+mode = "0600"
+[resume]
+requires = ["session_id"]
+path_root = "home"
+[[resume.variants]]
+id = "default"
+binary = "opencode"
+argv = ["--session", "{{session_id}}"]
+requires = ["session_id"]

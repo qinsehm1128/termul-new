@@ -14,7 +14,7 @@ use super::terminal::TerminalCoreClient;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use se_foundation::ids::ConversationId;
-use se_pty::{PtyManager, SpawnOptions};
+use se_pty::{FencedTerminateOutcome, PtyHealthReport, PtyManager, SpawnOptions};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Weak};
 
@@ -54,6 +54,21 @@ pub trait TerminalRuntimeHandle: Send + Sync {
         cell: Option<(u16, u16)>,
     ) -> Result<(), CoreError>;
     async fn terminate(&self, terminal_id: &str) -> Result<(), CoreError>;
+    async fn terminate_fenced(
+        &self,
+        terminal_id: &str,
+        expected_claim_generation: Option<u64>,
+    ) -> Result<FencedTerminateOutcome, CoreError> {
+        let _ = (terminal_id, expected_claim_generation);
+        Err(CoreError::InvalidRequest(
+            "fenced terminal termination is unavailable".into(),
+        ))
+    }
+    async fn health(&self) -> Result<PtyHealthReport, CoreError> {
+        Err(CoreError::InvalidRequest(
+            "terminal health probe is unavailable".into(),
+        ))
+    }
     async fn observe_conversation(
         &self,
         conversation_id: ConversationId,
@@ -208,6 +223,21 @@ impl TerminalRuntimeHandle for InProcessTerminalRuntime {
             .await
             .map(|_| ())
             .map_err(|error| CoreError::InvalidRequest(error.to_string()))
+    }
+
+    async fn terminate_fenced(
+        &self,
+        terminal_id: &str,
+        expected_claim_generation: Option<u64>,
+    ) -> Result<FencedTerminateOutcome, CoreError> {
+        self.manager()?
+            .terminate_fenced(terminal_id, expected_claim_generation)
+            .await
+            .map_err(|error| CoreError::InvalidRequest(error.to_string()))
+    }
+
+    async fn health(&self) -> Result<PtyHealthReport, CoreError> {
+        Ok(self.manager()?.health())
     }
 
     async fn observe_conversation(
@@ -453,6 +483,22 @@ impl TerminalRuntimeHandle for SwitchableTerminalRuntime {
     async fn terminate(&self, terminal_id: &str) -> Result<(), CoreError> {
         let runtime = Arc::clone(&self.current.read());
         runtime.terminate(terminal_id).await
+    }
+
+    async fn terminate_fenced(
+        &self,
+        terminal_id: &str,
+        expected_claim_generation: Option<u64>,
+    ) -> Result<FencedTerminateOutcome, CoreError> {
+        let runtime = Arc::clone(&self.current.read());
+        runtime
+            .terminate_fenced(terminal_id, expected_claim_generation)
+            .await
+    }
+
+    async fn health(&self) -> Result<PtyHealthReport, CoreError> {
+        let runtime = Arc::clone(&self.current.read());
+        runtime.health().await
     }
 
     async fn observe_conversation(

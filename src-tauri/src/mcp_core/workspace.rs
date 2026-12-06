@@ -1,13 +1,19 @@
 //! Read-only workspace catalog. Authorization precedes all derived metadata.
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::host_capabilities::HostCapabilityError;
-use super::host_service::{OpenTerminalRequest, WorkspaceHostActions};
+use super::host_service::{
+    FileOpenDiffRequest, OpenTerminalRequest, PortsListRequest, TerminalReadRequest,
+    TerminalSendOutcome, TerminalSendRequest, TerminalWaitRequest, WorkspaceHostActions,
+    WorktreeCreateRequest,
+};
 use crate::web::project_registry::{ProjectListPayload, ProjectRegistry, ProjectSummary};
 
 type Result<T> = std::result::Result<T, HostCapabilityError>;
@@ -50,14 +56,97 @@ impl Default for WorkspaceGrant {
     }
 }
 
+const TERMINAL_SEND_DEDUPE_LIMIT: usize = 512;
+const TERMINAL_SEND_DEDUPE_TTL: Duration = Duration::from_secs(300);
+
+/// Bounded, TTL-expiring idempotency cache for `terminal_send` `requestId` values.
+#[derive(Default)]
+pub struct TerminalSendDedupeCache {
+    inner: Mutex<DedupeInner>,
+}
+
+#[derive(Default)]
+struct DedupeInner {
+    entries: HashMap<(String, String), (Instant, TerminalSendOutcome)>,
+    order: VecDeque<(String, String)>,
+}
+
+impl TerminalSendDedupeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn trim(inner: &mut DedupeInner, now: Instant) {
+        while let Some(front) = inner.order.front() {
+            let expired = inner
+                .entries
+                .get(front)
+                .is_none_or(|(at, _)| now.duration_since(*at) > TERMINAL_SEND_DEDUPE_TTL);
+            if expired {
+                if let Some(key) = inner.order.pop_front() {
+                    inner.entries.remove(&key);
+                }
+            } else {
+                break;
+            }
+        }
+        while inner.entries.len() > TERMINAL_SEND_DEDUPE_LIMIT {
+            if let Some(key) = inner.order.pop_front() {
+                inner.entries.remove(&key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn lookup(&self, terminal_id: &str, request_id: &str) -> Option<TerminalSendOutcome> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        Self::trim(&mut inner, now);
+        inner
+            .entries
+            .get(&(terminal_id.to_string(), request_id.to_string()))
+            .map(|(_, outcome)| {
+                let mut dup = outcome.clone();
+                dup.deduplicated = true;
+                dup
+            })
+    }
+
+    pub fn record(&self, terminal_id: &str, request_id: &str, outcome: TerminalSendOutcome) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        Self::trim(&mut inner, now);
+        let key = (terminal_id.to_string(), request_id.to_string());
+        if !inner.entries.contains_key(&key) {
+            inner.order.push_back(key.clone());
+        }
+        inner.entries.insert(key, (now, outcome));
+        Self::trim(&mut inner, now);
+    }
+}
 
 pub struct WorkspaceCatalog {
     registry: Arc<ProjectRegistry>,
+    send_dedupe: Arc<TerminalSendDedupeCache>,
 }
 
 impl WorkspaceCatalog {
     pub fn new(registry: Arc<ProjectRegistry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            send_dedupe: Arc::new(TerminalSendDedupeCache::new()),
+        }
+    }
+
+    pub fn with_dedupe_cache(
+        registry: Arc<ProjectRegistry>,
+        send_dedupe: Arc<TerminalSendDedupeCache>,
+    ) -> Self {
+        Self {
+            registry,
+            send_dedupe,
+        }
     }
 
     pub fn call(
@@ -268,6 +357,12 @@ impl WorkspaceCatalog {
             "project_import" => self.project_import(args, grant, actions).await,
             "project_remove" => self.project_remove(args, grant, actions).await,
             "terminal_open" => self.terminal_open(args, grant, actions).await,
+            "terminal_read" => self.terminal_read(args, grant, actions).await,
+            "terminal_send" => self.terminal_send(args, grant, actions).await,
+            "terminal_wait" => self.terminal_wait(args, grant, actions).await,
+            "worktree_create" => self.worktree_create(args, grant, actions).await,
+            "file_open_diff" => self.file_open_diff(args, grant, actions).await,
+            "ports_list" => self.ports_list(args, grant, actions).await,
             _ => Err(HostCapabilityError::new(
                 "NOT_FOUND",
                 "workspace tool not found",
@@ -308,9 +403,9 @@ impl WorkspaceCatalog {
             is_default: false,
             live_terminal_count: 0,
         };
-        let (project, created, applied_group) =
-            self.registry
-                .upsert_imported_project(project, group_id, activate);
+        let (project, created, applied_group) = self
+            .registry
+            .upsert_imported_project(project, group_id, activate);
         if let Err(error) = actions
             .on_project_imported(&project, applied_group.as_deref(), activate)
             .await
@@ -422,8 +517,7 @@ impl WorkspaceCatalog {
                 // A project-scoped grant must not escape into arbitrary host
                 // directories when no explicit allowedRoots allowlist is set.
                 if grant.project_ids.is_some() && grant.allowed_roots.is_empty() {
-                    let authorized: BTreeSet<_> =
-                        grant.project_ids.clone().unwrap_or_default();
+                    let authorized: BTreeSet<_> = grant.project_ids.clone().unwrap_or_default();
                     let snapshot = self.registry.snapshot();
                     let inside = snapshot
                         .projects
@@ -450,6 +544,302 @@ impl WorkspaceCatalog {
                 title: title.map(str::to_string),
                 focus_window,
                 initial_command: initial_command.map(str::to_string),
+            })
+            .await?;
+        serde_json::to_value(outcome)
+            .map_err(|_| HostCapabilityError::new("INTERNAL", "workspace response failed"))
+    }
+
+    fn check_project_grant(&self, project_id: &str, grant: &WorkspaceGrant) -> Result<()> {
+        if grant
+            .project_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(project_id))
+        {
+            return Err(HostCapabilityError::new(
+                "FORBIDDEN",
+                "project is outside the workspace grant",
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_authorized_project_root(
+        &self,
+        project_id: &str,
+        grant: &WorkspaceGrant,
+    ) -> Result<PathBuf> {
+        self.check_project_grant(project_id, grant)?;
+        let registered = self.registry.find_path(project_id).ok_or_else(not_found)?;
+        validate_workspace_dir_path(Path::new(&registered), grant)
+    }
+
+    async fn terminal_read(
+        &self,
+        args: Map<String, Value>,
+        grant: &WorkspaceGrant,
+        actions: &dyn WorkspaceHostActions,
+    ) -> Result<Value> {
+        if !grant.allow_terminal_open {
+            return Err(HostCapabilityError::new(
+                "FORBIDDEN",
+                "workspace terminal access is not granted",
+            ));
+        }
+        reject_unknown(
+            &args,
+            &[
+                "terminalId",
+                "projectId",
+                "maxLines",
+                "maxBytes",
+                "includeScrollback",
+            ],
+        )?;
+        let terminal_id = terminal_id_arg(&args, "terminalId")?.ok_or_else(invalid)?;
+        let project_id = string(&args, "projectId")?;
+        if let Some(pid) = project_id {
+            self.check_project_grant(pid, grant)?;
+        }
+        let max_lines = bounded_usize(&args, "maxLines", 200, 1, 2000)?;
+        let max_bytes = bounded_usize(&args, "maxBytes", 65_536, 1, 262_144)?;
+        let include_scrollback = boolean(&args, "includeScrollback", true)?;
+        let outcome = actions
+            .read_terminal(TerminalReadRequest {
+                terminal_id: terminal_id.to_string(),
+                project_id: project_id.map(str::to_string),
+                max_lines,
+                max_bytes,
+                include_scrollback,
+            })
+            .await?;
+        serde_json::to_value(outcome)
+            .map_err(|_| HostCapabilityError::new("INTERNAL", "workspace response failed"))
+    }
+
+    async fn terminal_send(
+        &self,
+        args: Map<String, Value>,
+        grant: &WorkspaceGrant,
+        actions: &dyn WorkspaceHostActions,
+    ) -> Result<Value> {
+        if !grant.allow_terminal_command {
+            return Err(HostCapabilityError::new(
+                "FORBIDDEN",
+                "workspace terminal command send is not granted",
+            ));
+        }
+        reject_unknown(
+            &args,
+            &[
+                "terminalId",
+                "data",
+                "projectId",
+                "appendNewline",
+                "requestId",
+            ],
+        )?;
+        let terminal_id = terminal_id_arg(&args, "terminalId")?.ok_or_else(invalid)?;
+        let data = terminal_send_data_arg(&args)?;
+        let project_id = string(&args, "projectId")?;
+        if let Some(pid) = project_id {
+            self.check_project_grant(pid, grant)?;
+        }
+        let append_newline = boolean(&args, "appendNewline", false)?;
+        let request_id = match args.get("requestId") {
+            None => None,
+            Some(v) => {
+                let raw = v
+                    .as_str()
+                    .filter(|s| {
+                        !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+                    })
+                    .ok_or_else(invalid)?;
+                Some(raw)
+            }
+        };
+
+        if let Some(req_id) = request_id {
+            if let Some(cached) = self.send_dedupe.lookup(terminal_id, req_id) {
+                return serde_json::to_value(cached).map_err(|_| {
+                    HostCapabilityError::new("INTERNAL", "workspace response failed")
+                });
+            }
+        }
+
+        let mut outcome = actions
+            .send_terminal(TerminalSendRequest {
+                terminal_id: terminal_id.to_string(),
+                project_id: project_id.map(str::to_string),
+                data: data.to_string(),
+                append_newline,
+                request_id: request_id.map(str::to_string),
+            })
+            .await?;
+        outcome.deduplicated = false;
+        if let Some(req_id) = request_id {
+            outcome.request_id = Some(req_id.to_string());
+            self.send_dedupe
+                .record(terminal_id, req_id, outcome.clone());
+        }
+        serde_json::to_value(outcome)
+            .map_err(|_| HostCapabilityError::new("INTERNAL", "workspace response failed"))
+    }
+
+    async fn terminal_wait(
+        &self,
+        args: Map<String, Value>,
+        grant: &WorkspaceGrant,
+        actions: &dyn WorkspaceHostActions,
+    ) -> Result<Value> {
+        if !grant.allow_terminal_open {
+            return Err(HostCapabilityError::new(
+                "FORBIDDEN",
+                "workspace terminal access is not granted",
+            ));
+        }
+        reject_unknown(
+            &args,
+            &[
+                "terminalId",
+                "projectId",
+                "timeoutMs",
+                "idleMs",
+                "waitForExit",
+            ],
+        )?;
+        let terminal_id = terminal_id_arg(&args, "terminalId")?.ok_or_else(invalid)?;
+        let project_id = string(&args, "projectId")?;
+        if let Some(pid) = project_id {
+            self.check_project_grant(pid, grant)?;
+        }
+        let timeout_ms = bounded_u64(&args, "timeoutMs", 30_000, 100, 300_000)?;
+        let idle_ms = match args.get("idleMs") {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|n| (100..=60_000).contains(n))
+                    .ok_or_else(invalid)?,
+            ),
+        };
+        let wait_for_exit = boolean(&args, "waitForExit", true)?;
+        let outcome = actions
+            .wait_terminal(TerminalWaitRequest {
+                terminal_id: terminal_id.to_string(),
+                project_id: project_id.map(str::to_string),
+                timeout_ms,
+                idle_ms,
+                wait_for_exit,
+            })
+            .await?;
+        serde_json::to_value(outcome)
+            .map_err(|_| HostCapabilityError::new("INTERNAL", "workspace response failed"))
+    }
+
+    async fn worktree_create(
+        &self,
+        args: Map<String, Value>,
+        grant: &WorkspaceGrant,
+        actions: &dyn WorkspaceHostActions,
+    ) -> Result<Value> {
+        if !grant.allow_project_write {
+            return Err(project_write_forbidden());
+        }
+        reject_unknown(&args, &["projectId", "branch", "baseRef", "path"])?;
+        let project_id = string(&args, "projectId")?.ok_or_else(invalid)?;
+        let branch = string(&args, "branch")?.ok_or_else(invalid)?;
+        if !is_valid_git_ref(branch) {
+            return Err(invalid());
+        }
+        let base_ref = string(&args, "baseRef")?;
+        if let Some(r) = base_ref {
+            if !is_valid_git_ref(r) {
+                return Err(invalid());
+            }
+        }
+        let project_root = self.resolve_authorized_project_root(project_id, grant)?;
+        let target_path = match string(&args, "path")? {
+            None => None,
+            Some(raw) => {
+                let candidate = Path::new(raw);
+                if !candidate.is_absolute()
+                    || raw.contains('\0')
+                    || candidate
+                        .components()
+                        .any(|c| matches!(c, Component::ParentDir))
+                {
+                    return Err(invalid());
+                }
+                let parent = candidate.parent().ok_or_else(invalid)?;
+                let canonical_parent = validate_workspace_dir_path(parent, grant)?;
+                let leaf = candidate.file_name().ok_or_else(invalid)?;
+                let resolved = canonical_parent.join(leaf);
+                Some(resolved.to_str().ok_or_else(invalid)?.to_string())
+            }
+        };
+        let outcome = actions
+            .create_worktree(WorktreeCreateRequest {
+                project_id: project_id.to_string(),
+                project_root: project_root.to_str().ok_or_else(invalid)?.to_string(),
+                branch: branch.to_string(),
+                base_ref: base_ref.map(str::to_string),
+                target_path,
+            })
+            .await?;
+        serde_json::to_value(outcome)
+            .map_err(|_| HostCapabilityError::new("INTERNAL", "workspace response failed"))
+    }
+
+    async fn file_open_diff(
+        &self,
+        args: Map<String, Value>,
+        grant: &WorkspaceGrant,
+        actions: &dyn WorkspaceHostActions,
+    ) -> Result<Value> {
+        reject_unknown(&args, &["projectId", "filePath", "baseRef", "focusWindow"])?;
+        let project_id = string(&args, "projectId")?.ok_or_else(invalid)?;
+        let raw_file_path = string(&args, "filePath")?.ok_or_else(invalid)?;
+        let base_ref = string(&args, "baseRef")?;
+        if let Some(r) = base_ref {
+            if !is_valid_git_ref(r) {
+                return Err(invalid());
+            }
+        }
+        let focus_window = boolean(&args, "focusWindow", false)?;
+        let project_root = self.resolve_authorized_project_root(project_id, grant)?;
+        let file_path = validate_project_file_path(&project_root, Path::new(raw_file_path))?;
+        let outcome = actions
+            .open_file_diff(FileOpenDiffRequest {
+                project_id: project_id.to_string(),
+                project_root: project_root.to_str().ok_or_else(invalid)?.to_string(),
+                file_path: file_path.to_str().ok_or_else(invalid)?.to_string(),
+                base_ref: base_ref.map(str::to_string),
+                focus_window,
+            })
+            .await?;
+        serde_json::to_value(outcome)
+            .map_err(|_| HostCapabilityError::new("INTERNAL", "workspace response failed"))
+    }
+
+    async fn ports_list(
+        &self,
+        args: Map<String, Value>,
+        grant: &WorkspaceGrant,
+        actions: &dyn WorkspaceHostActions,
+    ) -> Result<Value> {
+        reject_unknown(&args, &["projectId", "terminalId"])?;
+        let project_id = string(&args, "projectId")?;
+        if let Some(pid) = project_id {
+            self.check_project_grant(pid, grant)?;
+            if self.registry.find_path(pid).is_none() {
+                return Err(not_found());
+            }
+        }
+        let terminal_id = terminal_id_arg(&args, "terminalId")?;
+        let outcome = actions
+            .list_ports(PortsListRequest {
+                project_id: project_id.map(str::to_string),
+                terminal_id: terminal_id.map(str::to_string),
             })
             .await?;
         serde_json::to_value(outcome)
@@ -533,7 +923,14 @@ fn is_sensitive_directory(canonical: &Path) -> bool {
         if canonical == home {
             return true;
         }
-        for relative in [".ssh", ".gnupg", ".aws", ".kube", ".config/gcloud", ".docker"] {
+        for relative in [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".kube",
+            ".config/gcloud",
+            ".docker",
+        ] {
             let sensitive = home.join(relative);
             let sensitive = std::fs::canonicalize(&sensitive).unwrap_or(sensitive);
             if canonical == sensitive || canonical.starts_with(&sensitive) {
@@ -556,7 +953,8 @@ fn is_sensitive_directory(canonical: &Path) -> bool {
         "/dev",
     ] {
         let root_path = Path::new(root);
-        let root_path = std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+        let root_path =
+            std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
         if canonical == root_path || canonical.starts_with(&root_path) {
             return true;
         }
@@ -608,7 +1006,6 @@ fn meta_value(state: &crate::web::project_registry::RegistrySnapshot) -> Value {
 }
 
 fn invalid() -> HostCapabilityError {
-
     HostCapabilityError::new("INVALID_ARGUMENTS", "invalid workspace arguments")
 }
 fn not_found() -> HostCapabilityError {
@@ -634,4 +1031,430 @@ fn page(total: usize, offset: usize, limit: usize) -> Result<(usize, Option<Stri
     }
     let end = offset.saturating_add(limit).min(total);
     Ok((end, (end < total).then(|| format!("offset:{end}"))))
+}
+
+fn terminal_id_arg<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+            .map(Some)
+            .ok_or_else(invalid),
+    }
+}
+
+fn terminal_send_data_arg(args: &Map<String, Value>) -> Result<&str> {
+    match args.get("data") {
+        Some(Value::String(raw))
+            if !raw.is_empty() && raw.len() <= MAX_INITIAL_COMMAND_BYTES && !raw.contains('\0') =>
+        {
+            Ok(raw.as_str())
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn bounded_usize(
+    args: &Map<String, Value>,
+    key: &str,
+    default: usize,
+    min: u64,
+    max: u64,
+) -> Result<usize> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (min..=max).contains(n))
+            .map(|n| n as usize)
+            .ok_or_else(invalid),
+    }
+}
+
+fn bounded_u64(
+    args: &Map<String, Value>,
+    key: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (min..=max).contains(n))
+            .ok_or_else(invalid),
+    }
+}
+
+fn is_valid_git_ref(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !value.starts_with('-')
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+        && !value.ends_with('.')
+        && !value.ends_with(".lock")
+        && !value.contains("..")
+        && !value.contains("//")
+        && !value.contains("@{")
+        && !value.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+}
+
+fn validate_project_file_path(project_root: &Path, raw: &Path) -> Result<PathBuf> {
+    if raw.to_string_lossy().contains('\0')
+        || raw
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(invalid());
+    }
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        project_root.join(raw)
+    };
+    // Canonicalize the target itself if it exists, otherwise its existing parent
+    // directory, so symlink escapes outside `project_root` are always rejected.
+    let resolved = if joined.exists() {
+        std::fs::canonicalize(&joined).map_err(|_| invalid())?
+    } else {
+        let parent = joined.parent().ok_or_else(invalid)?;
+        let leaf = joined.file_name().ok_or_else(invalid)?;
+        std::fs::canonicalize(parent)
+            .map_err(|_| invalid())?
+            .join(leaf)
+    };
+    if !resolved.starts_with(project_root) {
+        return Err(HostCapabilityError::new(
+            "FORBIDDEN",
+            "workspace path is not permitted",
+        ));
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp_core::host_service::{
+        FileOpenDiffOutcome, OpenTerminalOutcome, PortEntry, PortsListOutcome, TerminalReadOutcome,
+        TerminalWaitOutcome, WorktreeCreateOutcome,
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockWorkspaceActions {
+        send_calls: AtomicUsize,
+    }
+
+    impl MockWorkspaceActions {
+        fn new() -> Self {
+            Self {
+                send_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl WorkspaceHostActions for MockWorkspaceActions {
+        async fn on_project_imported(
+            &self,
+            _project: &ProjectSummary,
+            _group_id: Option<&str>,
+            _activate: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn on_project_removed(&self, _project_id: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn open_terminal(&self, request: OpenTerminalRequest) -> Result<OpenTerminalOutcome> {
+            Ok(OpenTerminalOutcome {
+                terminal_id: "term-1".into(),
+                project_id: request.project_id,
+                quick_terminal_id: None,
+                cwd: request.cwd,
+                title: request.title,
+                target_route: "/terminal/term-1".into(),
+                focused_window: request.focus_window,
+                command_dispatched: request.initial_command.is_some(),
+                host_mode: "test".into(),
+            })
+        }
+        async fn read_terminal(&self, request: TerminalReadRequest) -> Result<TerminalReadOutcome> {
+            Ok(TerminalReadOutcome {
+                terminal_id: request.terminal_id,
+                content: "hello\nworld\n".into(),
+                line_count: 2,
+                truncated: false,
+                latest_seq: 42,
+            })
+        }
+        async fn send_terminal(&self, request: TerminalSendRequest) -> Result<TerminalSendOutcome> {
+            self.send_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(TerminalSendOutcome {
+                terminal_id: request.terminal_id,
+                bytes_written: request.data.len() + usize::from(request.append_newline),
+                request_id: request.request_id,
+                deduplicated: false,
+            })
+        }
+        async fn wait_terminal(&self, request: TerminalWaitRequest) -> Result<TerminalWaitOutcome> {
+            Ok(TerminalWaitOutcome {
+                terminal_id: request.terminal_id,
+                reason: if request.wait_for_exit {
+                    "exited".into()
+                } else {
+                    "idle".into()
+                },
+                exit_code: Some(0),
+                elapsed_ms: 15,
+            })
+        }
+        async fn create_worktree(
+            &self,
+            request: WorktreeCreateRequest,
+        ) -> Result<WorktreeCreateOutcome> {
+            Ok(WorktreeCreateOutcome {
+                project_id: request.project_id,
+                branch: request.branch.clone(),
+                path: request.target_path.unwrap_or_else(|| {
+                    format!("{}/.worktrees/{}", request.project_root, request.branch)
+                }),
+                created: true,
+            })
+        }
+        async fn open_file_diff(
+            &self,
+            request: FileOpenDiffRequest,
+        ) -> Result<FileOpenDiffOutcome> {
+            Ok(FileOpenDiffOutcome {
+                project_id: request.project_id,
+                file_path: request.file_path,
+                opened: true,
+                diff: Some("--- a/x\n+++ b/x\n".into()),
+            })
+        }
+        async fn list_ports(&self, request: PortsListRequest) -> Result<PortsListOutcome> {
+            Ok(PortsListOutcome {
+                ports: vec![PortEntry {
+                    port: 3000,
+                    protocol: "tcp".into(),
+                    address: "127.0.0.1".into(),
+                    pid: Some(1234),
+                    process_name: Some("vite".into()),
+                    terminal_id: request.terminal_id,
+                    project_id: request.project_id,
+                }],
+            })
+        }
+    }
+
+    fn setup_catalog_with_project() -> (tempfile::TempDir, WorkspaceCatalog, WorkspaceGrant) {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("demo");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(project_dir.join("README.md"), "# demo\n").unwrap();
+        let canonical = std::fs::canonicalize(&project_dir).unwrap();
+
+        let registry = Arc::new(ProjectRegistry::new());
+        registry.set(
+            vec![ProjectSummary {
+                id: "proj-1".into(),
+                name: "Demo".into(),
+                color: "blue".into(),
+                path: Some(canonical.to_string_lossy().into_owned()),
+                is_archived: false,
+                terminal_screen_engine: Default::default(),
+                is_default: true,
+                live_terminal_count: 1,
+            }],
+            Some("proj-1".into()),
+        );
+        let grant = WorkspaceGrant {
+            enabled: true,
+            project_ids: Some(BTreeSet::from(["proj-1".to_string()])),
+            include_paths: true,
+            allow_project_write: true,
+            allow_terminal_open: true,
+            allow_terminal_command: true,
+            allowed_roots: vec![std::fs::canonicalize(dir.path()).unwrap()],
+        };
+        (dir, WorkspaceCatalog::new(registry), grant)
+    }
+
+    #[tokio::test]
+    async fn terminal_send_deduplicates_by_request_id_and_enforces_grant() {
+        let (_dir, catalog, mut grant) = setup_catalog_with_project();
+        let actions = MockWorkspaceActions::new();
+
+        // Denied without allow_terminal_command
+        grant.allow_terminal_command = false;
+        let err = catalog
+            .call_mutation(
+                "terminal_send",
+                json!({"terminalId": "term-1", "data": "echo hi", "requestId": "req-1"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &grant,
+                &actions,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "FORBIDDEN");
+        assert_eq!(actions.send_calls.load(Ordering::SeqCst), 0);
+
+        grant.allow_terminal_command = true;
+        let first = catalog
+            .call_mutation(
+                "terminal_send",
+                json!({"terminalId": "term-1", "data": "echo hi", "appendNewline": true, "requestId": "req-1"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &grant,
+                &actions,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["deduplicated"], false);
+        assert_eq!(first["bytesWritten"], 8);
+        assert_eq!(actions.send_calls.load(Ordering::SeqCst), 1);
+
+        // Second call with same (terminalId, requestId) returns cached response without sending again.
+        let second = catalog
+            .call_mutation(
+                "terminal_send",
+                json!({"terminalId": "term-1", "data": "echo hi", "appendNewline": true, "requestId": "req-1"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &grant,
+                &actions,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second["deduplicated"], true);
+        assert_eq!(second["bytesWritten"], 8);
+        assert_eq!(actions.send_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn expanded_workspace_primitives_validate_grants_paths_and_refs() {
+        let (_dir, catalog, grant) = setup_catalog_with_project();
+        let actions = MockWorkspaceActions::new();
+
+        // terminal_read
+        let read = catalog
+            .call_mutation(
+                "terminal_read",
+                json!({"terminalId": "term-1", "maxLines": 50})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &grant,
+                &actions,
+            )
+            .await
+            .unwrap();
+        assert_eq!(read["latestSeq"], 42);
+
+        // terminal_wait
+        let wait = catalog
+            .call_mutation(
+                "terminal_wait",
+                json!({"terminalId": "term-1", "timeoutMs": 5000, "idleMs": 500})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &grant,
+                &actions,
+            )
+            .await
+            .unwrap();
+        assert_eq!(wait["reason"], "exited");
+
+        // worktree_create: valid branch succeeds, malicious branch fails
+        let wt = catalog
+            .call_mutation(
+                "worktree_create",
+                json!({"projectId": "proj-1", "branch": "feat/wave-1a"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &grant,
+                &actions,
+            )
+            .await
+            .unwrap();
+        assert_eq!(wt["created"], true);
+        let bad_branch = catalog
+            .call_mutation(
+                "worktree_create",
+                json!({"projectId": "proj-1", "branch": "--evil"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &grant,
+                &actions,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_branch.code, "INVALID_ARGUMENTS");
+
+        // file_open_diff: inside project succeeds, traversal rejected
+        let diff = catalog
+            .call_mutation(
+                "file_open_diff",
+                json!({"projectId": "proj-1", "filePath": "README.md"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &grant,
+                &actions,
+            )
+            .await
+            .unwrap();
+        assert_eq!(diff["opened"], true);
+        let escape = catalog
+            .call_mutation(
+                "file_open_diff",
+                json!({"projectId": "proj-1", "filePath": "../outside.txt"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &grant,
+                &actions,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(escape.code, "INVALID_ARGUMENTS");
+
+        // ports_list
+        let ports = catalog
+            .call_mutation(
+                "ports_list",
+                json!({"projectId": "proj-1", "terminalId": "term-1"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &grant,
+                &actions,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ports["ports"][0]["port"], 3000);
+    }
 }

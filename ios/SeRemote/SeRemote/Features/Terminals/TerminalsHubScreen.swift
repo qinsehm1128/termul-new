@@ -9,6 +9,7 @@ import SwiftUI
 /// this view never attaches a PTY itself.
 struct TerminalsHubScreen: View {
     @Environment(\.sePalette) private var palette
+    @Environment(\.openURL) private var openURL
 
     @Bindable var session: WorkspaceSession
     @Bindable var store: TerminalsHubStore
@@ -63,12 +64,23 @@ struct TerminalsHubScreen: View {
     }
 
     private var index: TerminalHubIndex {
-        TerminalHubIndex.make(
+        let pendingAttentionIDs: Set<String> = {
+            guard !session.chat.permissions.isEmpty || !session.chat.questions.isEmpty,
+                  let activeID = lastTerminalID ?? session.terminals.activeId else {
+                return []
+            }
+            return [activeID]
+        }()
+        return TerminalHubIndex.make(
             summaries: store.summaries,
             projects: session.projects.projects,
             projectGroups: session.projects.groups,
             quickRecords: session.quickTerminals.records,
             agentTerminalIDs: Set(session.liveAgents.sessions.map(\.terminalId)),
+            agentSignalsByTerminal: session.liveAgents.signalsByTerminal(
+                pendingAttentionTerminalIDs: pendingAttentionIDs
+            ),
+            listeningPorts: session.worktreePorts,
             lastTerminalID: lastTerminalID,
             allowsCreate: allowsCreate,
             query: query
@@ -164,6 +176,46 @@ struct TerminalsHubScreen: View {
                 if isRefreshing {
                     ProgressView().controlSize(.small)
                 }
+                if index.totalNeedsYou > 0 {
+                    let needsSelected = query.status == .needsYou
+                    Button {
+                        if needsSelected {
+                            query.status = .all
+                        } else {
+                            if index.count(.needsYou, in: query.segment) == 0 {
+                                query.segment = query.segment == .projects ? .quick : .projects
+                            }
+                            query.status = .needsYou
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(verbatim: "!")
+                                .font(SeNocturneType.font(10.5, weight: .bold, mono: true))
+                                .foregroundStyle(palette.warning)
+                            Text(verbatim: "Needs You")
+                                .font(SeNocturneType.font(11.5, weight: .semibold))
+                                .foregroundStyle(palette.warning)
+                            Text(verbatim: "\(index.totalNeedsYou)")
+                                .font(SeNocturneType.font(11.5, weight: .semibold, mono: true))
+                                .foregroundStyle(palette.warning)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            palette.warningSubtle.opacity(needsSelected ? 1.0 : 0.8),
+                            in: Capsule(style: .continuous)
+                        )
+                        .overlay {
+                            Capsule(style: .continuous)
+                                .strokeBorder(
+                                    palette.warning.opacity(needsSelected ? 0.65 : 0.35),
+                                    lineWidth: 1
+                                )
+                        }
+                    }
+                    .buttonStyle(SePressable())
+                    .accessibilityLabel(Text(verbatim: "Needs You \(index.totalNeedsYou)"))
+                }
                 if index.totalRunning > 0 {
                     HStack(spacing: 6) {
                         Circle().fill(palette.live).frame(width: 7, height: 7)
@@ -190,8 +242,16 @@ struct TerminalsHubScreen: View {
 
     private var actions: TerminalHubActions {
         TerminalHubActions(
-            openShell: { shell in open { try await session.openRequest(for: shell) } },
-            openQuick: { quick in open { try await session.openRequest(forQuick: quick) } },
+            openShell: { shell in
+                session.markTerminalRead(shell.id)
+                open { try await session.openRequest(for: shell) }
+            },
+            openQuick: { quick in
+                if let first = quick.shells.first {
+                    session.markTerminalRead(first.id)
+                }
+                open { try await session.openRequest(forQuick: quick) }
+            },
             newTerminal: { newTerminal = NewTerminalRoute(projectID: nil) },
             newTerminalInProject: { id in newTerminal = NewTerminalRoute(projectID: id) },
             renameQuick: beginRename,
@@ -205,6 +265,10 @@ struct TerminalsHubScreen: View {
             },
             closeShell: { shell in
                 pendingDestruction = .closeShell(shell.quickID.flatMap { record($0) }, shell)
+            },
+            openPort: { port in
+                guard let url = session.previewURL(for: port) else { return }
+                openURL(url)
             },
             refresh: onRefresh
         )

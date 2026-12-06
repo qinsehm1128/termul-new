@@ -13,6 +13,7 @@ import {
 } from '@/components/settings/RemoteDesktopSettings'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
+import { useDeferredBusy } from '@/hooks/use-deferred-busy'
 import { requestConfirm } from '@/lib/in-app-confirm'
 import { logFrontendError } from '@/lib/log-api'
 import {
@@ -88,6 +89,7 @@ function ConnectionSettings(): React.JSX.Element {
   const settingsError = useRemoteAccessModel((s) => s.settingsError)
   const pairing = useRemoteAccessModel((s) => s.pairing)
   const pairingBusy = useRemoteAccessModel((s) => s.pairingBusy || s.revokingAll)
+  const showPairingBusy = useDeferredBusy(pairingBusy, 200)
   const pairingError = useRemoteAccessModel((s) => s.pairingError)
   const [copiedLink, setCopiedLink] = useState(false)
   const [showManualLink, setShowManualLink] = useState(false)
@@ -303,8 +305,10 @@ function ConnectionSettings(): React.JSX.Element {
                 disabled={busy || pairingBusy}
                 onClick={() => void useRemoteAccessModel.getState().issuePairing()}
               >
-                {accessUrl && <RefreshCw aria-hidden="true" />}
-                {pairingBusy ? '生成中…' : accessUrl ? '刷新配对码' : '生成一次性配对码'}
+                {accessUrl && (
+                  <RefreshCw className={cn(showPairingBusy && 'animate-spin')} aria-hidden="true" />
+                )}
+                {showPairingBusy ? '生成中…' : accessUrl ? '刷新配对码' : '生成一次性配对码'}
               </Button>
             )}
           </div>
@@ -447,6 +451,7 @@ function DevicesSettings(): React.JSX.Element {
     }))
   )
   const { refresh } = props
+  const showRefreshingDevices = useDeferredBusy(props.refreshing, 200)
   useEffect(() => {
     const poll = () => {
       if (!document.hidden) void refresh('devices')
@@ -459,13 +464,15 @@ function DevicesSettings(): React.JSX.Element {
       window.removeEventListener('focus', poll)
     }
   }, [refresh])
-  return <DeviceManagementPanel {...props} />
+  return <DeviceManagementPanel {...props} refreshing={showRefreshingDevices} />
 }
 
 function NativeSecurityActions(): React.JSX.Element {
   const [error, setError] = useState<string | null>(null)
   const revoking = useRemoteAccessModel((s) => s.revokingAll)
   const [exporting, setExporting] = useState(false)
+  const showRevokingBusy = useDeferredBusy(revoking, 200)
+  const showExportingBusy = useDeferredBusy(exporting, 200)
 
   const resetPairing = async () => {
     if (
@@ -527,8 +534,8 @@ function NativeSecurityActions(): React.JSX.Element {
           className="text-destructive hover:bg-destructive/10 hover:text-destructive"
           onClick={() => void resetPairing()}
         >
-          <RotateCcw aria-hidden="true" />
-          重置配对
+          <RotateCcw className={cn(showRevokingBusy && 'animate-spin')} aria-hidden="true" />
+          {showRevokingBusy ? '重置中…' : '重置配对'}
         </Button>
         <Button
           type="button"
@@ -537,8 +544,8 @@ function NativeSecurityActions(): React.JSX.Element {
           disabled={exporting}
           onClick={() => void exportDiagnostics()}
         >
-          <Download aria-hidden="true" />
-          导出脱敏诊断
+          <Download className={cn(showExportingBusy && 'animate-pulse')} aria-hidden="true" />
+          {showExportingBusy ? '导出中…' : '导出脱敏诊断'}
         </Button>
       </div>
       {error && (

@@ -19,6 +19,7 @@ struct ConnectedShellScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.duoVerticalEdge) private var duoVerticalEdge
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
 
     @Binding var navigation: ShellNavigationState
     let onOpenSettings: () -> Void
@@ -92,12 +93,40 @@ struct ConnectedShellScreen: View {
     }
 
     private var needs: [NeedsItem] {
-        LivePresentation.needs(
+        let chatNeeds = LivePresentation.needs(
             permissions: session.chat.permissions,
             questions: session.chat.questions,
             tools: session.chat.tools,
             context: session.conversations.active?.displayTitle ?? hostName
         )
+        let hookNeeds: [NeedsItem] = session.liveAgents.needsYouHooks.map { hook in
+            let summary = hub.summary(for: hook.terminalId)
+            let projectName = session.projects.projects.first(where: { $0.id == hook.projectId })?.name
+            let title = summary?.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? (summary?.title ?? hook.terminalId)
+                : (projectName ?? LivePresentation.agentLabel(hook.identity?.adapterId ?? "agent"))
+            let kind: NeedsItemKind = {
+                switch hook.state.lowercased() {
+                case "error": .failure
+                case "blocked": .question
+                default: .permission
+                }
+            }()
+            let meta = [projectName, LivePresentation.agentLabel(hook.identity?.adapterId ?? "")]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+            return NeedsItem(
+                id: "hook:\(hook.terminalId)",
+                kind: kind,
+                title: title,
+                meta: meta.isEmpty ? hostName : meta,
+                actionTitle: kind.actionTitle,
+                terminalID: hook.terminalId,
+                sessionID: hook.agentSessionId
+            )
+        }
+        return chatNeeds + hookNeeds
     }
 
     private var conversationEntries: [ConversationEntry] {
@@ -115,12 +144,23 @@ struct ConnectedShellScreen: View {
     /// The hub, the in-terminal switcher and the rail read one merged index,
     /// so every surface lists the same shells (quick-owned ones included).
     private func hubIndex(query: TerminalHubIndex.Query = .init()) -> TerminalHubIndex {
-        TerminalHubIndex.make(
+        let pendingAttentionIDs: Set<String> = {
+            guard !session.chat.permissions.isEmpty || !session.chat.questions.isEmpty,
+                  let activeID = terminalModel.activeID ?? session.terminals.activeId else {
+                return []
+            }
+            return [activeID]
+        }()
+        return TerminalHubIndex.make(
             summaries: hub.summaries,
             projects: session.projects.projects,
             projectGroups: session.projects.groups,
             quickRecords: session.quickTerminals.records,
             agentTerminalIDs: Set(session.liveAgents.sessions.map(\.terminalId)),
+            agentSignalsByTerminal: session.liveAgents.signalsByTerminal(
+                pendingAttentionTerminalIDs: pendingAttentionIDs
+            ),
+            listeningPorts: session.worktreePorts,
             lastTerminalID: terminalModel.activeID,
             allowsCreate: link.allows("terminal.create"),
             query: query
@@ -344,7 +384,11 @@ struct ConnectedShellScreen: View {
             showsDrawer = false
         }
         .sheet(isPresented: $showsNeeds) {
-            NeedsSheetView(items: needs, onOpen: openNeed)
+            NeedsSheetView(
+                items: needs,
+                onOpen: openNeed,
+                onQuickApprove: quickApproveNeed
+            )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.hidden)
         }
@@ -863,6 +907,10 @@ struct ConnectedShellScreen: View {
                         await refreshHub()
                     }
                 },
+                openPort: { port in
+                    guard let url = session.previewURL(for: port) else { return }
+                    openURL(url)
+                },
                 refresh: { await refreshHub() }
             )
         ) {
@@ -1196,6 +1244,8 @@ struct ConnectedShellScreen: View {
         refreshingHub = true
         await session.quickTerminals.refresh()
         await hub.refresh(projects: session.projects.projects)
+        await session.liveAgents.refreshHookStates(activeTerminalID: terminalModel.activeID)
+        await session.refreshWorktreePorts(extraPaths: hub.summaries.compactMap(\.cwd))
         refreshingHub = false
     }
 
@@ -1291,6 +1341,7 @@ struct ConnectedShellScreen: View {
         openGeneration &+= 1
         let generation = openGeneration
         preview = nil
+        session.markTerminalRead(request.terminalID)
         navigation.open(request, selectingDestination: selectingDestination)
         session.terminalSurfaceVisible = workbenchVisible
         // The surface is on screen now but nothing is watched yet: show the
@@ -1488,6 +1539,10 @@ struct ConnectedShellScreen: View {
 
     private func openNeed(_ item: NeedsItem) {
         showsNeeds = false
+        if let terminalID = item.terminalID, !terminalID.isEmpty {
+            openListed(terminalID: terminalID)
+            return
+        }
         if let request = navigation.openRequest {
             Task {
                 await open(request)
@@ -1497,6 +1552,44 @@ struct ConnectedShellScreen: View {
             }
         } else if session.workspace == .conversation, session.conversations.active != nil {
             showsChatCover = true
+        }
+    }
+
+    private func quickApproveNeed(_ item: NeedsItem) {
+        if item.id.hasPrefix("permission:") {
+            let permissionID = String(item.id.dropFirst("permission:".count))
+            guard let card = session.chat.permissions.first(where: { $0.id == permissionID }) else { return }
+            let allowOption = card.options.first { option in
+                let lower = option.name.lowercased()
+                return !lower.contains("deny") && !lower.contains("reject") && !lower.contains("cancel")
+            } ?? card.options.first
+            guard let optionID = allowOption?.id else { return }
+            Task {
+                let ok = await session.chat.respond(permission: card, optionId: optionID)
+                if ok, let terminalID = item.terminalID ?? terminalModel.activeID ?? session.terminals.activeId {
+                    await session.inferPermissionAnswered(
+                        terminalID: terminalID,
+                        sessionID: item.sessionID,
+                        isExplicitYes: true,
+                        soleAwaitedPermission: needs.filter { $0.kind == .permission }.count <= 1
+                    )
+                }
+            }
+            return
+        }
+        if let terminalID = item.terminalID, !terminalID.isEmpty {
+            let sole = needs.filter { $0.kind == .permission }.count <= 1
+            Task {
+                if link.allows("terminal.input") {
+                    try? await session.terminalSocket.write(terminalId: terminalID, data: "y\r")
+                }
+                await session.inferPermissionAnswered(
+                    terminalID: terminalID,
+                    sessionID: item.sessionID,
+                    isExplicitYes: true,
+                    soleAwaitedPermission: sole
+                )
+            }
         }
     }
 }

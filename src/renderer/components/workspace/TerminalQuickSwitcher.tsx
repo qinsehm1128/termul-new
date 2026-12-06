@@ -25,11 +25,11 @@ import { useTerminalStore } from '@/stores/terminal-store'
 import { isQuickTerminal, type Terminal } from '@/types/project'
 
 const STATUS_DOT: Record<TerminalBoardStatusKey, string> = {
-  live: 'bg-emerald-500',
+  live: 'bg-success',
   hidden: 'bg-muted-foreground/60',
   exited: 'bg-muted-foreground/60',
   disconnected: 'bg-destructive',
-  attention: 'bg-amber-500'
+  attention: 'bg-warning'
 }
 
 interface TerminalQuickSwitcherProps {

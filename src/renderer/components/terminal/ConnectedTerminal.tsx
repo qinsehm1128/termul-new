@@ -7,13 +7,20 @@ import { Terminal } from '@xterm/xterm'
 import {
   AlertTriangle,
   CircleCheck,
+  ClipboardCopy,
+  Columns2,
+  Eraser,
+  GitBranch,
+  MessageSquare,
+  MessageSquarePlus,
   PanelBottom,
   PanelLeft,
   PanelRight,
   PanelTop,
   RefreshCcw,
   SplitSquareHorizontal,
-  X
+  X,
+  Zap
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -22,17 +29,20 @@ import { TerminalScreenObservationStatus } from './TerminalScreenObservationStat
 import '@xterm/xterm/css/xterm.css'
 import type { PrimaryTerminalDataHandle, TerminalReplayCoverage } from '@shared/types/ipc.types'
 import { useShallow } from 'zustand/shallow'
+import * as ContextMenuPrimitives from '@/components/ui/context-menu'
 import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
   ContextMenuShortcut,
-  ContextMenuSub,
-  ContextMenuSubContent,
-  ContextMenuSubTrigger,
   ContextMenuTrigger
 } from '@/components/ui/context-menu'
+import {
+  LinkActionPopover,
+  type LinkActionPopoverAnchor
+} from '@/components/workspace/LinkActionPopover'
+import { OpenInContextSubmenu } from '@/components/workspace/OpenInContextSubmenu'
 import {
   getCurrentConversation,
   useConversationStore
@@ -45,9 +55,11 @@ import { useTerminalClipboard } from '@/hooks/use-terminal-clipboard'
 import { useTerminalColorTheme } from '@/hooks/use-terminal-color-theme'
 import { type TerminalLayoutChange, useTerminalResizeV2 } from '@/hooks/use-terminal-resize-v2'
 import { isTerminalPendingPtyAssignment } from '@/hooks/use-terminal-restore'
+import { agentChatApi } from '@/lib/agent-chat-api'
 import { systemApi, terminalApi } from '@/lib/api'
 import { openTerminalUrl } from '@/lib/browser/terminal-url-navigation'
 import { prepareCommandForHistory } from '@/lib/command-capture'
+import { copyText } from '@/lib/copy-text'
 import type { FilePathMatch, FilePathResolutionContext } from '@/lib/file-path-links'
 import {
   buildPathLinksFromMatches,
@@ -56,6 +68,13 @@ import {
   openFilePathFromTerminal,
   resolveExistingTerminalPathMatches
 } from '@/lib/file-path-links'
+import {
+  executeLinkAction,
+  parseLinkTarget,
+  type ResolvedLinkTarget,
+  resolveLinkTargetOnDisk,
+  resolveTerminalClickDecision
+} from '@/lib/link-actions'
 import { logFrontendError } from '@/lib/log-api'
 import { isMac, isPlatformModifier } from '@/lib/platform'
 import { addRendererRef, registerPrimaryTerminalData, removeRendererRef } from '@/lib/terminal-api'
@@ -63,6 +82,10 @@ import {
   getOrCreateProjectContinuityCorrelation,
   recordTerminalContinuityEvent
 } from '@/lib/terminal-continuity-instrumentation'
+import {
+  createOutputEpochScrollMemory,
+  scheduleDoubleRafTerminalFocus
+} from '@/lib/terminal-focus-guard'
 import { resyncRendererInputModes } from '@/lib/terminal-input-resync'
 import { buildTerminalUrlLinks, isSupportedTerminalUrl } from '@/lib/terminal-url-links'
 import { applyThemeToTerminal, getActiveTerminalTheme } from '@/lib/themes'
@@ -82,19 +105,33 @@ import {
   useTerminalScreenReaderMode,
   useTerminalSymbolFontFamily
 } from '@/stores/app-settings-store'
+import * as keyboardShortcutsStoreModule from '@/stores/keyboard-shortcuts-store'
 import { matchesShortcut, useKeyboardShortcutsStore } from '@/stores/keyboard-shortcuts-store'
+import {
+  DEFAULT_TERMINAL_LINK_BEHAVIOR_PREFS,
+  useOpenInAppsStore
+} from '@/stores/open-in-apps-store'
 import { useProjectStore } from '@/stores/project-store'
+import {
+  formatQuickCommandPayload,
+  SUGGESTED_QUICK_COMMANDS,
+  selectQuickCommandsForProject,
+  useQuickCommandsStore
+} from '@/stores/quick-commands-store'
 import { useTerminalStore } from '@/stores/terminal-store'
-import { retireTerminalRecord } from '@/stores/workspace-store'
+import { retireTerminalRecord, useWorkspaceStore } from '@/stores/workspace-store'
+import type { KeyboardShortcut, TerminalShortcutPolicy } from '@/types/settings'
 import type { TerminalModes, TerminalSpawnOptions } from '../../../shared/types/ipc.types'
 import {
   buildRehydrateSequences,
   buildScrollbackRestorePayload,
   captureScrollPosition,
+  extractScrollbackFromTerminal,
   registerTerminal,
   restoreScrollPosition,
   unregisterTerminal
 } from '../../utils/terminal-registry'
+import { dispatchTerminalAgentViewAction } from './TerminalAgentSurface'
 import { cacheTerminal, takeCachedTerminal } from './terminal-cache'
 import { readTerminalCellSize } from './terminal-cell-size'
 import { applyTerminalRenderOptions, getTerminalOptions } from './terminal-config'
@@ -244,20 +281,21 @@ function isReadlinePassthrough(event: KeyboardEvent): boolean {
   )
 }
 
-function isAppOwnedTerminalShortcut(
+function findAppOwnedTerminalShortcut(
   event: KeyboardEvent,
   shortcuts: ReturnType<typeof useKeyboardShortcutsStore.getState>['shortcuts']
-): boolean {
+): KeyboardShortcut | null {
+  if (!shortcuts || typeof shortcuts !== 'object') return null
   // 1. App shortcuts take priority over readline passthrough.
   // This ensures commandPalette, commandHistory, etc. work from terminal
   // focus even though their Ctrl+key also matches a readline binding.
   // Only global shortcuts: a file-explorer key such as Delete must still
   // reach the shell, and terminal-scoped ones are handled by the terminal.
   for (const shortcut of Object.values(shortcuts)) {
-    if ((shortcut.scope ?? 'global') !== 'global') continue
+    if (!shortcut || (shortcut.scope ?? 'global') !== 'global') continue
     const activeKey = shortcut.customKey ?? shortcut.defaultKey
-    if (matchesShortcut(event, activeKey)) {
-      return true
+    if (activeKey && matchesShortcut(event, activeKey)) {
+      return shortcut
     }
   }
 
@@ -266,11 +304,53 @@ function isAppOwnedTerminalShortcut(
   // On macOS the isMac guard in matchesShortcut already prevents Ctrl+key
   // from matching app shortcuts, so the readline behavior is preserved.
   if (isReadlinePassthrough(event)) {
-    return false
+    return null
   }
 
+  return null
+}
+
+function safeIsTuiConflictAction(actionId: string): boolean {
+  if (typeof keyboardShortcutsStoreModule.isTuiConflictAction === 'function') {
+    return keyboardShortcutsStoreModule.isTuiConflictAction(actionId)
+  }
   return false
 }
+
+function safeShouldAppHandleTerminalShortcut(
+  actionId: string,
+  policy: TerminalShortcutPolicy
+): boolean {
+  if (typeof keyboardShortcutsStoreModule.shouldAppHandleTerminalShortcut === 'function') {
+    return keyboardShortcutsStoreModule.shouldAppHandleTerminalShortcut(actionId, policy)
+  }
+  return policy !== 'terminal-first'
+}
+
+function triggerShortcutCaptureToast(
+  actionId: string,
+  shortcutLabel: string,
+  formattedKey: string
+): void {
+  if (!safeIsTuiConflictAction(actionId)) return
+  void import('@/lib/terminal-shortcut-capture-toast')
+    .then(({ maybeShowTerminalShortcutCaptureToast }) => {
+      try {
+        maybeShowTerminalShortcutCaptureToast({
+          actionId,
+          shortcutLabel,
+          formattedKey
+        })
+      } catch {
+        // Ignore toast failures in headless or stubbed test environments.
+      }
+    })
+    .catch(() => {
+      // Ignore lazy-load errors.
+    })
+}
+
+const CONTEXT_MENU_DISMISS_GUARD_MS = 100
 
 /**
  * Legacy keycodes xterm refuses to deliver a printable character for.
@@ -760,6 +840,9 @@ function ConnectedTerminalComponent({
     healthStatus,
     pluginTerminalId,
     pluginTerminalProjectId,
+    terminalCwd,
+    terminalKind,
+    terminalAgentId,
     cleanupRecovery,
     recordTerminalCleanupFailure,
     retryTerminalCleanup,
@@ -770,11 +853,14 @@ function ConnectedTerminalComponent({
       const recoveryId = cleanupRecoveryId ?? term?.ptyId ?? externalTerminalId ?? targetId
       return {
         healthStatus: term?.healthStatus || 'running',
-        // Only the two fields the context menu's plugin target needs. Returning
-        // the whole record made every 50 ms transcript commit a new selection,
-        // re-rendering every mounted terminal ~20×/s.
+        // Only the fields the context menu needs. Returning the whole record
+        // made every 50 ms transcript commit a new selection, re-rendering
+        // every mounted terminal ~20×/s.
         pluginTerminalId: term?.id,
         pluginTerminalProjectId: term?.projectId,
+        terminalCwd: term?.cwd,
+        terminalKind: term?.kind,
+        terminalAgentId: term?.agentId,
         cleanupRecovery: recoveryId ? state.cleanupRecoveries[recoveryId] : undefined,
         recordTerminalCleanupFailure: state.recordTerminalCleanupFailure,
         retryTerminalCleanup: state.retryTerminalCleanup,
@@ -788,6 +874,13 @@ function ConnectedTerminalComponent({
   const companionGeometry = useCompanionTerminalGeometry()
   const companionTextScale = useCompanionTerminalTextScale()
   const [parkedByPhone, setParkedByPhone] = useState(false)
+  const [linkPopover, setLinkPopover] = useState<{
+    target: ResolvedLinkTarget
+    anchor: LinkActionPopoverAnchor
+  } | null>(null)
+  const [chatTargets, setChatTargets] = useState<
+    Array<{ id: string; ptyId: string; label: string }>
+  >([])
   const fontSize = Math.max(
     6,
     Math.round(useTerminalFontSize() * (isMobileWebShell ? companionTextScale.scale : 1))
@@ -797,6 +890,16 @@ function ConnectedTerminalComponent({
   const screenReaderMode = useTerminalScreenReaderMode()
   const imagesEnabled = useTerminalImages()
   const shortcuts = useKeyboardShortcutsStore((state) => state.shortcuts)
+  const rawTerminalShortcutPolicy = useKeyboardShortcutsStore(
+    (state) => state?.terminalShortcutPolicy
+  )
+  const terminalShortcutPolicy: TerminalShortcutPolicy =
+    rawTerminalShortcutPolicy === 'terminal-first' ? 'terminal-first' : 'app-first'
+  const quickCommands = useQuickCommandsStore((state) => state.commands)
+  const scopedQuickCommands = useMemo(
+    () => selectQuickCommandsForProject(quickCommands, pluginTerminalProjectId),
+    [quickCommands, pluginTerminalProjectId]
+  )
 
   // 3. REFS
   const instanceIdRef = useRef<string>(`conn-${Math.random().toString(36).slice(2, 9)}`)
@@ -836,6 +939,15 @@ function ConnectedTerminalComponent({
   rendererPreferenceRef.current = rendererPreference
   const shortcutsRef = useRef(shortcuts)
   shortcutsRef.current = shortcuts
+  const terminalShortcutPolicyRef = useRef<TerminalShortcutPolicy>(terminalShortcutPolicy)
+  terminalShortcutPolicyRef.current = terminalShortcutPolicy
+  const kkpStackDepthRef = useRef(0)
+  const kkpDisposablesRef = useRef<IDisposable[]>([])
+  const hoveredLinkRef = useRef<{ kind: 'url' | 'file' | 'directory'; raw: string } | null>(null)
+  const contextMenuClosedAtRef = useRef<number>(0)
+  const wasHiddenRef = useRef<boolean>(!isVisible)
+  const outputEpochScrollMemoryRef = useRef(createOutputEpochScrollMemory())
+  const focusRestoreCancelRef = useRef<(() => void) | null>(null)
   const cleanupDataListenerRef = useRef<(() => void) | null>(null)
   const primaryDataHandleRef = useRef<PrimaryTerminalDataHandle | null>(null)
   const cleanupExitListenerRef = useRef<(() => void) | null>(null)
@@ -1425,17 +1537,72 @@ function ConnectedTerminalComponent({
       }
     }
 
+    const getTerminalLinkPrefs = () =>
+      useOpenInAppsStore.getState?.()?.terminalLinkPrefs ?? DEFAULT_TERMINAL_LINK_BEHAVIOR_PREFS
+
+    const isWithinContextMenuDismissGuard = (): boolean =>
+      Date.now() - contextMenuClosedAtRef.current < CONTEXT_MENU_DISMISS_GUARD_MS
+
+    const openPopoverForTarget = (target: ResolvedLinkTarget, event: MouseEvent): void => {
+      setLinkPopover({
+        target,
+        anchor: {
+          x: event.clientX || 120,
+          y: event.clientY || 120
+        }
+      })
+    }
+
     const handleFilePathActivate = async (event: MouseEvent, uri: string): Promise<void> => {
-      if (!event.ctrlKey && !event.metaKey) {
+      if (isWithinContextMenuDismissGuard()) return
+
+      const context = resolveLinkContext()
+      const parsed = parseLinkTarget(uri, { context })
+      const decision = resolveTerminalClickDecision({
+        kind: parsed?.kind ?? 'file',
+        event,
+        prefs: getTerminalLinkPrefs()
+      })
+
+      if (decision === 'pass-to-terminal') {
         return
       }
 
       event.preventDefault()
 
+      if (decision === 'popover' && parsed) {
+        const resolved = await resolveLinkTargetOnDisk(parsed, context)
+        openPopoverForTarget(resolved, event)
+        return
+      }
+
+      if (
+        parsed &&
+        (decision === 'open-with-system-default' ||
+          decision === 'reveal-in-finder' ||
+          decision === 'open-in-external')
+      ) {
+        const resolved = await resolveLinkTargetOnDisk(parsed, context)
+        const actionId = decision === 'open-in-external' ? 'open-in-app' : decision
+        const execResult = await executeLinkAction(actionId, resolved, { context })
+        if (!execResult.ok && execResult.error) {
+          toast.error(execResult.error)
+        }
+        return
+      }
+
       try {
-        const result = await openFilePathFromTerminal(uri, resolveLinkContext())
+        const result = await openFilePathFromTerminal(uri, context)
 
         if (!result.ok) {
+          if (result.reason === 'not-file' && parsed && parsed.kind !== 'url') {
+            const resolvedDir = await resolveLinkTargetOnDisk(
+              { ...parsed, kind: 'directory' },
+              context
+            )
+            openPopoverForTarget(resolvedDir, event)
+            return
+          }
           toast.error(result.message)
         }
       } catch {
@@ -1449,7 +1616,15 @@ function ConnectedTerminalComponent({
     }
 
     const handleUrlActivate = async (event: MouseEvent, url: string): Promise<void> => {
-      if (!event.ctrlKey && !event.metaKey) {
+      if (isWithinContextMenuDismissGuard()) return
+
+      const decision = resolveTerminalClickDecision({
+        kind: 'url',
+        event,
+        prefs: getTerminalLinkPrefs()
+      })
+
+      if (decision === 'pass-to-terminal') {
         return
       }
 
@@ -1457,6 +1632,34 @@ function ConnectedTerminalComponent({
 
       if (!isSupportedTerminalUrl(url)) {
         toast.error(tRef.current('links.unsupportedUrl'))
+        return
+      }
+
+      const parsed = parseLinkTarget(url, { kindHint: 'url' })
+
+      if (decision === 'popover' && parsed) {
+        openPopoverForTarget(parsed, event)
+        return
+      }
+
+      if (decision === 'copy' && parsed) {
+        const copied = await executeLinkAction('copy-link', parsed)
+        if (copied.ok) {
+          toast.success?.('Link copied')
+        }
+        return
+      }
+
+      if (parsed && (decision === 'open-in-app-browser' || decision === 'open-in-system-browser')) {
+        const execResult = await executeLinkAction(decision, parsed)
+        if (!execResult.ok) {
+          void logFrontendError({
+            level: 'error',
+            source: 'ConnectedTerminal.links',
+            message: 'Terminal URL link activation failed'
+          })
+          toast.error(tRef.current('links.openUrlFailed'))
+        }
         return
       }
 
@@ -1481,8 +1684,33 @@ function ConnectedTerminalComponent({
       y: number,
       pathMatches: FilePathMatch[]
     ): ILink[] => {
-      const urlLinks = buildTerminalUrlLinks(logicalLine.text, y, handleUrlActivate)
-      const pathLinks = buildPathLinksFromMatches(pathMatches, y, handleFilePathActivate)
+      const urlLinks = buildTerminalUrlLinks(logicalLine.text, y, handleUrlActivate).map(
+        (link) => ({
+          ...link,
+          hover: () => {
+            hoveredLinkRef.current = { kind: 'url', raw: link.text }
+          },
+          leave: () => {
+            if (hoveredLinkRef.current?.raw === link.text) {
+              hoveredLinkRef.current = null
+            }
+          }
+        })
+      )
+      const pathLinks = buildPathLinksFromMatches(pathMatches, y, handleFilePathActivate).map(
+        (link) => ({
+          ...link,
+          hover: () => {
+            const isDirHint = link.text.endsWith('/') || link.text.endsWith('\\')
+            hoveredLinkRef.current = { kind: isDirHint ? 'directory' : 'file', raw: link.text }
+          },
+          leave: () => {
+            if (hoveredLinkRef.current?.raw === link.text) {
+              hoveredLinkRef.current = null
+            }
+          }
+        })
+      )
       const withoutOverlap = pathLinks.filter(
         (pathLink) =>
           !urlLinks.some(
@@ -1596,28 +1824,68 @@ function ConnectedTerminalComponent({
     const pixelScroll = attachPixelSmoothScroll(terminal)
     pixelScrollRef.current = pixelScroll
 
+    // Passively track Kitty Keyboard Protocol (KKP / CSI-u) stack push/pop so
+    // Shift+Enter emits CSI-u `\x1b[13;2u` when the active TUI enabled KKP,
+    // and plain LF (`\n`) otherwise.
+    kkpStackDepthRef.current = 0
+    for (const d of kkpDisposablesRef.current) d.dispose()
+    kkpDisposablesRef.current = []
+    const parserSurface = (
+      terminal as unknown as {
+        parser?: {
+          registerCsiHandler?: (
+            id: { prefix?: string; final: string },
+            cb: (params: (number | number[])[]) => boolean
+          ) => IDisposable
+        }
+      }
+    ).parser
+    if (parserSurface && typeof parserSurface.registerCsiHandler === 'function') {
+      kkpDisposablesRef.current.push(
+        parserSurface.registerCsiHandler({ prefix: '>', final: 'u' }, () => {
+          kkpStackDepthRef.current += 1
+          return false
+        }),
+        parserSurface.registerCsiHandler({ prefix: '<', final: 'u' }, (params) => {
+          const count = typeof params[0] === 'number' && params[0] > 0 ? params[0] : 1
+          kkpStackDepthRef.current = Math.max(0, kkpStackDepthRef.current - count)
+          return false
+        })
+      )
+    }
+
     // Intercept keyboard shortcuts before xterm processes them
     // Return false to prevent xterm from handling, true to let xterm handle
     terminal.attachCustomKeyEventHandler((event: KeyboardEvent) => {
       if (event.type !== 'keydown') return true
 
       const shortcuts = shortcutsRef.current
+      const shortcutPolicy = terminalShortcutPolicyRef.current
 
       const clearShortcut = shortcuts.clearTerminal
       if (
         clearShortcut &&
         matchesShortcut(event, clearShortcut.customKey ?? clearShortcut.defaultKey)
       ) {
+        if (!safeShouldAppHandleTerminalShortcut('clearTerminal', shortcutPolicy)) {
+          return true
+        }
         // preventDefault keeps a global shortcut on the same key from also firing.
         event.preventDefault()
         terminal.clear()
+        triggerShortcutCaptureToast(
+          'clearTerminal',
+          clearShortcut.label || 'Clear Terminal',
+          clearShortcut.customKey ?? clearShortcut.defaultKey
+        )
         return false
       }
 
       // Check if this key matches any app shortcut
       // On macOS: Ctrl+key shortcuts should pass through to the shell (not intercepted by app)
       // Only ⌘+key shortcuts are intercepted by the app on macOS
-      if (isAppOwnedTerminalShortcut(event, shortcuts)) {
+      const matchedAppShortcut = findAppOwnedTerminalShortcut(event, shortcuts)
+      if (matchedAppShortcut) {
         // On macOS inside a terminal, don't intercept ctrl+... shortcuts from the app config.
         // These are ctrl-key combos that should go to the shell (e.g., ctrl+r = reverse-i-search).
         // The ⌘ equivalent is handled by the clipboardModifier block above.
@@ -1625,6 +1893,17 @@ function ConnectedTerminalComponent({
           // Passthrough: let xterm send the raw ctrl sequence to the shell
           return true
         }
+
+        // Honor terminalShortcutPolicy (`app-first` vs `terminal-first`) for TUI-conflicting actions.
+        if (!safeShouldAppHandleTerminalShortcut(matchedAppShortcut.id, shortcutPolicy)) {
+          return true
+        }
+
+        triggerShortcutCaptureToast(
+          matchedAppShortcut.id,
+          matchedAppShortcut.label || matchedAppShortcut.id,
+          matchedAppShortcut.customKey ?? matchedAppShortcut.defaultKey
+        )
 
         // Don't call stopPropagation() - let event bubble to window handler
         // Return false to prevent xterm from handling the event
@@ -1695,13 +1974,9 @@ function ConnectedTerminalComponent({
         return true
       }
 
-      // Shift+Enter → newline (LF). xterm.js sends \r for Enter regardless of
-      // Shift, so multiline TUI apps (Claude Code, Ink, etc.) can't tell it
-      // apart from a plain Enter and treat it as "submit". Send \n (LF) — the
-      // same byte Ctrl+J produces — so Shift+Enter inserts a newline instead.
-      // Pure Shift+Enter only: ignore it when other modifiers are held (so
-      // Cmd/Ctrl+Shift+Enter app shortcuts are unaffected) and during IME
-      // composition.
+      // Shift+Enter → CSI-u (`\x1b[13;2u`) when Kitty Keyboard Protocol is active,
+      // otherwise newline (LF `\n`) so multiline TUI apps (Claude Code, Ink, etc.)
+      // insert a newline instead of submitting.
       if (
         event.key === 'Enter' &&
         event.shiftKey &&
@@ -1711,7 +1986,7 @@ function ConnectedTerminalComponent({
         !event.isComposing
       ) {
         event.preventDefault()
-        handleTerminalData('\n')
+        handleTerminalData(kkpStackDepthRef.current > 0 ? '\x1b[13;2u' : '\n')
         return false
       }
 
@@ -2016,6 +2291,7 @@ function ConnectedTerminalComponent({
     let cachedTerminalId: string | null = null
     const handleTerminalOutput = (id: string, data: Uint8Array): void => {
       if (id === ptyIdRef.current && terminalRef.current) {
+        outputEpochScrollMemoryRef.current.markOutput()
         if (replayHold) {
           replayHold.push(data)
           replayHoldBytes += data.length
@@ -2737,6 +3013,17 @@ function ConnectedTerminalComponent({
         fileLinkProviderDisposableRef.current.dispose()
         fileLinkProviderDisposableRef.current = null
       }
+      for (const d of kkpDisposablesRef.current) {
+        try {
+          d.dispose()
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      kkpDisposablesRef.current = []
+      kkpStackDepthRef.current = 0
+      focusRestoreCancelRef.current?.()
+      focusRestoreCancelRef.current = null
 
       // Cache the terminal for reuse on project-switch-back instead of
       // disposing it. This preserves all xterm internal state (scrollback,
@@ -2828,6 +3115,12 @@ function ConnectedTerminalComponent({
       // clamp, so we re-assert the position once the show sequence settles.
       const scrollKey = ptyIdRef.current || externalTerminalIdRef.current
       if (scrollKey) captureScrollPosition(scrollKey)
+      if (terminalRef.current?.buffer?.active) {
+        outputEpochScrollMemoryRef.current.capture(terminalRef.current.buffer.active)
+      }
+      wasHiddenRef.current = true
+      focusRestoreCancelRef.current?.()
+      focusRestoreCancelRef.current = null
       // Still needed even though the context survives: the show path re-fits,
       // and xterm's Viewport clamps the scroll position against the stale
       // dimensions that re-fit briefly reports.
@@ -2860,40 +3153,31 @@ function ConnectedTerminalComponent({
 
   // Trigger fit + PTY resize when terminal becomes visible
   // Uses the two-stage resize pipeline via forceResizeFit,
-  // which skips both debounces for immediate responsiveness.
+  // Orca's double-rAF focus guard + macOS CJK IME refresh, and outputEpoch scroll memory.
   useEffect(() => {
     if (isVisible && fitAddonRef.current && terminalRef.current) {
-      // Double RAF ensures DOM is fully rendered after pane transition
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
+      const terminal = terminalRef.current
+      const restoredFromHidden = wasHiddenRef.current
+      const cancelFocus = scheduleDoubleRafTerminalFocus({
+        terminal,
+        isStillVisible: () => isVisibleRef.current,
+        wasHidden: restoredFromHidden,
+        onBeforeFocus: () => {
           // Use forceResizeFit for immediate fit + PTY resize
           // This bypasses both debounce stages for visibility changes
           forceResizeFit()
-
-          const terminal = terminalRef.current
-          if (!terminal) return
-
-          // Only focus if no interactive element (button, input, etc.) currently has focus.
-          // This prevents stealing focus from TitleBar window controls when tab switch happens.
-          const active = document.activeElement
-          const isInteractiveElementFocused =
-            active &&
-            active !== document.body &&
-            (active.tagName === 'BUTTON' ||
-              active.tagName === 'INPUT' ||
-              active.tagName === 'TEXTAREA' ||
-              active.tagName === 'SELECT' ||
-              active.tagName === 'A')
-          if (!isInteractiveElementFocused) {
-            terminal.focus()
-          }
+        },
+        onAfterFocus: () => {
+          wasHiddenRef.current = false
+          const currentTerminal = terminalRef.current
+          if (!currentTerminal) return
 
           if (needsSurfaceRestoreRef.current) {
             needsSurfaceRestoreRef.current = false
             restoreVisibleTerminalSurface({
               resetPixelOffset: () => pixelScrollRef.current?.reset(),
               repair: webglScrollRepairRef.current,
-              terminal
+              terminal: currentTerminal
             })
           }
 
@@ -2902,15 +3186,39 @@ function ConnectedTerminalComponent({
           // be re-clamped. Asserting the position ahead of it would just be
           // overwritten.
           const ptyId = ptyIdRef.current
+          const epochAction = currentTerminal.buffer?.active
+            ? outputEpochScrollMemoryRef.current.computeRestoreAction(currentTerminal.buffer.active)
+            : { action: 'none' as const }
+
           if (ptyId) {
-            restoreScrollPosition(ptyId, terminal)
+            const restoredFromRegistry = restoreScrollPosition(ptyId, currentTerminal)
+            if (!restoredFromRegistry) {
+              if (epochAction.action === 'scrollToBottom') {
+                currentTerminal.scrollToBottom?.()
+              } else if (epochAction.action === 'scrollToLine') {
+                currentTerminal.scrollToLine?.(epochAction.line)
+              }
+            }
           } else {
+            if (epochAction.action === 'scrollToBottom') {
+              currentTerminal.scrollToBottom?.()
+            } else if (epochAction.action === 'scrollToLine') {
+              currentTerminal.scrollToLine?.(epochAction.line)
+            }
             // PTY not ready yet — defer resize until spawn completes
             needsResizeOnReadyRef.current = true
           }
-        })
+        }
       })
+      focusRestoreCancelRef.current = cancelFocus
+      return () => {
+        cancelFocus()
+        if (focusRestoreCancelRef.current === cancelFocus) {
+          focusRestoreCancelRef.current = null
+        }
+      }
     }
+    return undefined
   }, [isVisible, forceResizeFit])
 
   // Shared terminal recovery logic - re-fit once layout is stable, then nudge
@@ -3081,12 +3389,168 @@ function ConnectedTerminalComponent({
   }, [performTerminalRecovery])
 
   const handleContainerClick = useCallback((): void => {
+    if (Date.now() - contextMenuClosedAtRef.current < CONTEXT_MENU_DISMISS_GUARD_MS) {
+      return
+    }
     terminalRef.current?.focus()
+  }, [])
+
+  const handleContainerAuxClick = useCallback((event: React.MouseEvent): void => {
+    if (event.button !== 1) return
+    const hovered = hoveredLinkRef.current
+    if (hovered?.kind !== 'url') return
+
+    const prefs =
+      useOpenInAppsStore.getState?.()?.terminalLinkPrefs ?? DEFAULT_TERMINAL_LINK_BEHAVIOR_PREFS
+    const decision = resolveTerminalClickDecision({
+      kind: 'url',
+      event: event.nativeEvent,
+      prefs
+    })
+    if (decision === 'pass-to-terminal') return
+
+    event.preventDefault()
+    event.stopPropagation()
+
+    const parsed = parseLinkTarget(hovered.raw, { kindHint: 'url' })
+    if (!parsed) return
+
+    if (decision === 'popover') {
+      setLinkPopover({
+        target: parsed,
+        anchor: { x: event.clientX, y: event.clientY }
+      })
+      return
+    }
+
+    if (decision === 'copy') {
+      void executeLinkAction('copy-link', parsed).then((res) => {
+        if (res.ok) toast.success?.('Link copied')
+      })
+      return
+    }
+
+    if (decision === 'open-in-app-browser' || decision === 'open-in-system-browser') {
+      void executeLinkAction(decision, parsed).then((res) => {
+        if (!res.ok) toast.error(tRef.current('links.openUrlFailed'))
+      })
+    }
   }, [])
 
   const handleSelectAll = useCallback((): void => {
     terminalRef.current?.selectAll()
   }, [])
+
+  const handleClearTerminal = useCallback((): void => {
+    terminalRef.current?.clear()
+  }, [])
+
+  const handleContextMenuOpenChange = useCallback((open: boolean) => {
+    if (open) {
+      const terminals = useTerminalStore.getState?.()?.terminals ?? []
+      const targets = terminals
+        .filter(
+          (term) => Boolean(term.ptyId) && (term.kind === 'agent' || Boolean(term.agentSession))
+        )
+        .map((term) => ({
+          id: term.id,
+          ptyId: term.ptyId!,
+          label: term.agentName || term.name || term.agentId || term.id
+        }))
+      setChatTargets(targets)
+      return
+    }
+    contextMenuClosedAtRef.current = Date.now()
+    const terminal = terminalRef.current
+    if (terminal) {
+      scheduleDoubleRafTerminalFocus({
+        terminal,
+        isStillVisible: () => isVisibleRef.current
+      })
+    }
+  }, [])
+
+  const handleSendSelectionToChat = useCallback((targetPtyId: string) => {
+    const selection = terminalRef.current?.getSelection()?.trim()
+    if (!selection) return
+    const payload = `\`\`\`\n${selection}\n\`\`\`\n`
+    void agentChatApi
+      .send(targetPtyId, payload)
+      .then(() => {
+        toast.success?.('Selection sent to chat')
+      })
+      .catch(() => {
+        void terminalApi.write(targetPtyId, `${selection}\r`)
+        toast.success?.('Selection sent to terminal')
+      })
+  }, [])
+
+  const handleRunQuickCommand = useCallback((entry: { command: string; appendEnter: boolean }) => {
+    const activePtyId = ptyIdRef.current
+    if (!activePtyId) return
+    const wire = formatQuickCommandPayload(entry)
+    void terminalApi.write(activePtyId, wire)
+    terminalRef.current?.focus()
+  }, [])
+
+  const handleCopySessionContext = useCallback(() => {
+    const terminal = terminalRef.current
+    const lines = terminal ? (extractScrollbackFromTerminal?.(terminal, 80) ?? []) : []
+    const header = [
+      terminalCwd ? `cwd: ${terminalCwd}` : null,
+      terminalAgentId ? `agent: ${terminalAgentId}` : null
+    ]
+      .filter(Boolean)
+      .join(' | ')
+    const snippet = lines.slice(-60).join('\n')
+    const formatted = header
+      ? `<!-- ${header} -->\n\`\`\`\n${snippet}\n\`\`\``
+      : `\`\`\`\n${snippet}\n\`\`\``
+    void copyText(formatted).then((ok) => {
+      if (ok) toast.success?.('Session context copied')
+    })
+  }, [terminalCwd, terminalAgentId])
+
+  const handleForkOrContinueSession = useCallback(() => {
+    if (onSplit) {
+      onSplit('right')
+      return
+    }
+    const activePtyId = ptyIdRef.current
+    if (!activePtyId) return
+    if (terminalAgentId?.toLowerCase().includes('claude')) {
+      void terminalApi.write(activePtyId, 'claude --continue\r')
+    } else if (terminalAgentId?.toLowerCase().includes('codex')) {
+      void terminalApi.write(activePtyId, 'codex resume --last\r')
+    } else {
+      toast.success?.('Ready to continue session')
+    }
+  }, [onSplit, terminalAgentId])
+
+  const handleEqualizePanes = useCallback(() => {
+    const ws = useWorkspaceStore.getState?.()
+    const root = ws?.root
+    if (!ws || !root || root.type !== 'split') return
+    const equalSize = 100 / root.children.length
+    ws.updatePaneSizes(
+      root.id,
+      root.children.map(() => equalSize)
+    )
+  }, [])
+
+  const hasContextMenuSub =
+    Object.hasOwn(ContextMenuPrimitives, 'ContextMenuSub') &&
+    Object.hasOwn(ContextMenuPrimitives, 'ContextMenuSubTrigger') &&
+    Object.hasOwn(ContextMenuPrimitives, 'ContextMenuSubContent')
+  const ContextMenuSub = hasContextMenuSub ? ContextMenuPrimitives.ContextMenuSub : null
+  const ContextMenuSubTrigger = hasContextMenuSub
+    ? ContextMenuPrimitives.ContextMenuSubTrigger
+    : null
+  const ContextMenuSubContent = hasContextMenuSub
+    ? ContextMenuPrimitives.ContextMenuSubContent
+    : null
+  const effectiveQuickCommands =
+    scopedQuickCommands.all.length > 0 ? scopedQuickCommands.all : SUGGESTED_QUICK_COMMANDS
 
   useImperativeHandle(searchRef, () => {
     const searchDecorations = {
@@ -3121,224 +3585,332 @@ function ConnectedTerminalComponent({
     : ''
 
   return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>
-        <div className="relative isolate h-full w-full overflow-hidden group">
-          {/* biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/useKeyWithClickEvents: xterm owns the focusable textarea; this wrapper only forwards pointer focus. */}
-          <div
-            className={`w-full h-full bg-terminal-bg px-4 py-0.5 pb-1 ${className}`}
-            onClick={handleContainerClick}
-            onMouseDown={(e) => {
-              // Prevent event from bubbling to window/parent handlers
-              // that might steal focus back or interfere with UI
-              e.stopPropagation()
-              if (terminalRef.current) {
-                terminalRef.current.focus()
-              }
-            }}
-          >
-            <div ref={containerRef} className="w-full h-full" />
-          </div>
-          <TerminalScreenObservationStatus terminalId={externalTerminalId ?? targetId} />
-          {parkedByPhone && !isMobileWebShell ? (
+    <>
+      <ContextMenu onOpenChange={handleContextMenuOpenChange}>
+        <ContextMenuTrigger asChild>
+          <div className="relative isolate h-full w-full overflow-hidden group">
+            {/* biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/useKeyWithClickEvents: xterm owns the focusable textarea; this wrapper only forwards pointer focus. */}
             <div
-              className="pointer-events-none absolute inset-x-3 top-3 z-40 flex justify-center"
-              role="status"
-              aria-live="polite"
+              className={`w-full h-full bg-terminal-bg px-4 py-0.5 pb-1 ${className}`}
+              onClick={handleContainerClick}
+              onAuxClick={handleContainerAuxClick}
+              onMouseDown={(e) => {
+                // Prevent event from bubbling to window/parent handlers
+                // that might steal focus back or interfere with UI
+                e.stopPropagation()
+                if (terminalRef.current) {
+                  terminalRef.current.focus()
+                }
+              }}
             >
-              <div className="pointer-events-auto w-full max-w-sm rounded-md border border-border bg-card p-4 text-foreground shadow-lg">
-                <h3 className="text-sm font-semibold tracking-[-0.01em]">
-                  {t('parkedByPhone.title')}
-                </h3>
-                <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-                  {t('parkedByPhone.description')}
-                </p>
-                <button
-                  type="button"
-                  className="mt-3 inline-flex h-8 items-center justify-center rounded-md bg-foreground px-3 text-xs font-medium text-background transition-colors hover:bg-foreground/88"
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    const ptyId = ptyIdRef.current
-                    if (!ptyId || !terminalApi.setDisplayMode) return
-                    void terminalApi.setDisplayMode(ptyId, 'desktop', { force: true })
-                  }}
-                >
-                  {t('parkedByPhone.resume')}
-                </button>
-              </div>
+              <div ref={containerRef} className="w-full h-full" />
             </div>
-          ) : null}
-          {cleanupRecovery && (
-            <div className="absolute inset-x-3 top-3 z-[60]" role="alert" aria-live="polite">
-              <div className="flex items-start gap-3 rounded-md border border-destructive/35 bg-card p-3 text-foreground shadow-[0_12px_36px_hsl(var(--background)/0.55),inset_0_1px_0_0_hsl(var(--foreground)/0.05)]">
-                <AlertTriangle className="mt-0.5 shrink-0 text-destructive" size={16} />
-                <div className="min-w-0 flex-1">
-                  <h3 className="text-xs font-semibold tracking-[-0.01em]">{t('cleanup.title')}</h3>
-                  <p className="mt-1 text-2xs text-muted-foreground">
-                    {t('cleanup.description', {
-                      terminalId: cleanupRecovery.terminalId,
-                      stage: cleanupStageLabel
-                    })}
-                  </p>
-                  {cleanupRecovery.retryFailed && (
-                    <p className="mt-1.5 text-2xs text-destructive">{t('cleanup.retryFailed')}</p>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  disabled={cleanupRecovery.retrying}
-                  aria-label={t('cleanup.retryTerminationFor', {
-                    terminalId: cleanupRecovery.terminalId
-                  })}
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    void retryTerminalCleanup(cleanupRecovery.terminalId)
-                  }}
-                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-destructive px-2.5 text-2xs font-medium text-destructive-foreground transition-colors hover:bg-destructive/90 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-wait disabled:opacity-60"
-                >
-                  <RefreshCcw
-                    size={13}
-                    className={cleanupRecovery.retrying ? 'animate-spin' : undefined}
-                  />
-                  {cleanupRecovery.retrying
-                    ? t('cleanup.retryInProgress')
-                    : t('cleanup.retryTermination')}
-                </button>
-              </div>
-            </div>
-          )}
-          {showProcessEnded && !cleanupRecovery && (
-            // Anchored banner, not `inset-0`. A full-bleed overlay sat on top of
-            // the xterm surface without `pointer-events-none`, so it ate every
-            // click, wheel and drag while leaving the scrollback legible through
-            // its 78% background — the terminal looked frozen when the only
-            // thing actually gone was the process. The output stays readable,
-            // selectable and scrollable after the shell ends.
-            <div
-              className="pointer-events-none absolute inset-x-3 top-3 z-[60] flex animate-in justify-center fade-in duration-150"
-              role="status"
-              aria-live="polite"
-            >
-              <div className="pointer-events-auto flex w-full max-w-md items-start gap-3 rounded-md border border-border bg-card p-3 shadow-[0_12px_36px_hsl(var(--background)/0.55),inset_0_1px_0_0_hsl(var(--foreground)/0.05)]">
-                <div
-                  className={`flex size-8 shrink-0 items-center justify-center rounded-md ${
-                    isCrashed ? 'bg-destructive/10' : 'bg-muted'
-                  }`}
-                >
-                  {isCrashed ? (
-                    <AlertTriangle className="text-destructive" size={16} />
-                  ) : (
-                    <CircleCheck className="text-muted-foreground" size={16} />
-                  )}
-                </div>
-                <div className="min-w-0 flex-1">
-                  {isCrashed && (
-                    <div className="mb-1 text-2xs font-medium text-destructive">
-                      {t('crash.criticalError')} · {t('crash.paneException')}
-                    </div>
-                  )}
+            <TerminalScreenObservationStatus terminalId={externalTerminalId ?? targetId} />
+            {parkedByPhone && !isMobileWebShell ? (
+              <div
+                className="pointer-events-none absolute inset-x-3 top-3 z-40 flex justify-center"
+                role="status"
+                aria-live="polite"
+              >
+                <div className="pointer-events-auto w-full max-w-sm rounded-md border border-border bg-card p-4 text-foreground shadow-lg">
                   <h3 className="text-sm font-semibold tracking-[-0.01em]">
-                    {isCrashed ? t('crash.sessionInterrupted') : t('crash.exitedTitle')}
+                    {t('parkedByPhone.title')}
                   </h3>
                   <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-                    {isCrashed ? t('crash.description') : t('crash.exitedDescription')}
+                    {t('parkedByPhone.description')}
                   </p>
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        if (targetId) void restartTerminalResource(targetId)
-                      }}
-                      className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md bg-foreground px-3 text-xs font-medium text-background transition-colors hover:bg-foreground/88 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    >
-                      <RefreshCcw size={14} />{' '}
-                      {isCrashed ? t('crash.reconnect') : t('crash.restart')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        if (onClose) {
-                          onClose()
-                        } else if (targetId) {
-                          retireTerminalRecord(targetId)
-                        }
-                      }}
-                      className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-border/70 bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-secondary focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    >
-                      <X size={14} aria-hidden="true" /> {t('crash.close')}
-                    </button>
-                    <div className="font-mono text-3xs text-muted-foreground/60">
-                      REF::{targetId?.slice(0, 8)}
+                  <button
+                    type="button"
+                    className="mt-3 inline-flex h-8 items-center justify-center rounded-md bg-foreground px-3 text-xs font-medium text-background transition-colors hover:bg-foreground/88"
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      const ptyId = ptyIdRef.current
+                      if (!ptyId || !terminalApi.setDisplayMode) return
+                      void terminalApi.setDisplayMode(ptyId, 'desktop', { force: true })
+                    }}
+                  >
+                    {t('parkedByPhone.resume')}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            {cleanupRecovery && (
+              <div className="absolute inset-x-3 top-3 z-[60]" role="alert" aria-live="polite">
+                <div className="flex items-start gap-3 rounded-md border border-destructive/35 bg-card p-3 text-foreground shadow-[0_12px_36px_hsl(var(--background)/0.55),inset_0_1px_0_0_hsl(var(--foreground)/0.05)]">
+                  <AlertTriangle className="mt-0.5 shrink-0 text-destructive" size={16} />
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-xs font-semibold tracking-[-0.01em]">
+                      {t('cleanup.title')}
+                    </h3>
+                    <p className="mt-1 text-2xs text-muted-foreground">
+                      {t('cleanup.description', {
+                        terminalId: cleanupRecovery.terminalId,
+                        stage: cleanupStageLabel
+                      })}
+                    </p>
+                    {cleanupRecovery.retryFailed && (
+                      <p className="mt-1.5 text-2xs text-destructive">{t('cleanup.retryFailed')}</p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={cleanupRecovery.retrying}
+                    aria-label={t('cleanup.retryTerminationFor', {
+                      terminalId: cleanupRecovery.terminalId
+                    })}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      void retryTerminalCleanup(cleanupRecovery.terminalId)
+                    }}
+                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-destructive px-2.5 text-2xs font-medium text-destructive-foreground transition-colors hover:bg-destructive/90 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-wait disabled:opacity-60"
+                  >
+                    <RefreshCcw
+                      size={13}
+                      className={cleanupRecovery.retrying ? 'animate-spin' : undefined}
+                    />
+                    {cleanupRecovery.retrying
+                      ? t('cleanup.retryInProgress')
+                      : t('cleanup.retryTermination')}
+                  </button>
+                </div>
+              </div>
+            )}
+            {showProcessEnded && !cleanupRecovery && (
+              // Anchored banner, not `inset-0`. A full-bleed overlay sat on top of
+              // the xterm surface without `pointer-events-none`, so it ate every
+              // click, wheel and drag while leaving the scrollback legible through
+              // its 78% background — the terminal looked frozen when the only
+              // thing actually gone was the process. The output stays readable,
+              // selectable and scrollable after the shell ends.
+              <div
+                className="pointer-events-none absolute inset-x-3 top-3 z-[60] flex animate-in justify-center fade-in duration-150"
+                role="status"
+                aria-live="polite"
+              >
+                <div className="pointer-events-auto flex w-full max-w-md items-start gap-3 rounded-md border border-border bg-card p-3 shadow-[0_12px_36px_hsl(var(--background)/0.55),inset_0_1px_0_0_hsl(var(--foreground)/0.05)]">
+                  <div
+                    className={`flex size-8 shrink-0 items-center justify-center rounded-md ${
+                      isCrashed ? 'bg-destructive/10' : 'bg-muted'
+                    }`}
+                  >
+                    {isCrashed ? (
+                      <AlertTriangle className="text-destructive" size={16} />
+                    ) : (
+                      <CircleCheck className="text-muted-foreground" size={16} />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    {isCrashed && (
+                      <div className="mb-1 text-2xs font-medium text-destructive">
+                        {t('crash.criticalError')} · {t('crash.paneException')}
+                      </div>
+                    )}
+                    <h3 className="text-sm font-semibold tracking-[-0.01em]">
+                      {isCrashed ? t('crash.sessionInterrupted') : t('crash.exitedTitle')}
+                    </h3>
+                    <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                      {isCrashed ? t('crash.description') : t('crash.exitedDescription')}
+                    </p>
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (targetId) void restartTerminalResource(targetId)
+                        }}
+                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md bg-foreground px-3 text-xs font-medium text-background transition-colors hover:bg-foreground/88 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        <RefreshCcw size={14} />{' '}
+                        {isCrashed ? t('crash.reconnect') : t('crash.restart')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (onClose) {
+                            onClose()
+                          } else if (targetId) {
+                            retireTerminalRecord(targetId)
+                          }
+                        }}
+                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-border/70 bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-secondary focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        <X size={14} aria-hidden="true" /> {t('crash.close')}
+                      </button>
+                      <div className="font-mono text-3xs text-muted-foreground/60">
+                        REF::{targetId?.slice(0, 8)}
+                      </div>
                     </div>
                   </div>
                 </div>
               </div>
-            </div>
+            )}
+          </div>
+        </ContextMenuTrigger>
+        <ContextMenuContent className="w-56">
+          <ContextMenuItem
+            onSelect={copySelection}
+            disabled={!hasSelection}
+            className="cursor-pointer"
+          >
+            {t('contextMenu.copy')} <ContextMenuShortcut>{SHORTCUT_MOD}+C</ContextMenuShortcut>
+          </ContextMenuItem>
+          <ContextMenuItem onSelect={pasteFromClipboard} className="cursor-pointer">
+            {t('contextMenu.paste')} <ContextMenuShortcut>{SHORTCUT_MOD}+V</ContextMenuShortcut>
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem onSelect={handleSelectAll} className="cursor-pointer">
+            {t('contextMenu.selectAll')} <ContextMenuShortcut>{SHORTCUT_MOD}+A</ContextMenuShortcut>
+          </ContextMenuItem>
+          {ContextMenuSub &&
+            ContextMenuSubTrigger &&
+            ContextMenuSubContent &&
+            hasSelection &&
+            chatTargets.length > 0 && (
+              <ContextMenuSub>
+                <ContextMenuSubTrigger className="cursor-pointer">
+                  <MessageSquarePlus size={14} className="mr-2" />
+                  Add selection to Chat
+                </ContextMenuSubTrigger>
+                <ContextMenuSubContent className="w-52">
+                  {chatTargets.map((target) => (
+                    <ContextMenuItem
+                      key={target.id}
+                      onSelect={() => handleSendSelectionToChat(target.ptyId)}
+                      className="cursor-pointer"
+                    >
+                      <MessageSquare size={14} className="mr-2" />
+                      <span className="truncate">{target.label}</span>
+                    </ContextMenuItem>
+                  ))}
+                </ContextMenuSubContent>
+              </ContextMenuSub>
+            )}
+          {ContextMenuSub &&
+            ContextMenuSubTrigger &&
+            ContextMenuSubContent &&
+            effectiveQuickCommands.length > 0 && (
+              <ContextMenuSub>
+                <ContextMenuSubTrigger className="cursor-pointer">
+                  <Zap size={14} className="mr-2" />
+                  Quick Commands
+                </ContextMenuSubTrigger>
+                <ContextMenuSubContent className="w-56">
+                  {scopedQuickCommands.project.map((cmd) => (
+                    <ContextMenuItem
+                      key={cmd.id}
+                      onSelect={() => handleRunQuickCommand(cmd)}
+                      className="cursor-pointer"
+                    >
+                      <span className="truncate">{cmd.label}</span>
+                    </ContextMenuItem>
+                  ))}
+                  {scopedQuickCommands.project.length > 0 &&
+                    scopedQuickCommands.global.length > 0 && <ContextMenuSeparator />}
+                  {(scopedQuickCommands.all.length > 0
+                    ? scopedQuickCommands.global
+                    : SUGGESTED_QUICK_COMMANDS
+                  ).map((cmd) => (
+                    <ContextMenuItem
+                      key={'id' in cmd ? String(cmd.id) : cmd.label}
+                      onSelect={() => handleRunQuickCommand(cmd)}
+                      className="cursor-pointer"
+                    >
+                      <span className="truncate">{cmd.label}</span>
+                    </ContextMenuItem>
+                  ))}
+                </ContextMenuSubContent>
+              </ContextMenuSub>
+            )}
+          <ContextMenuSeparator />
+          <ContextMenuItem
+            onSelect={() =>
+              dispatchTerminalAgentViewAction({
+                terminalId: targetId,
+                ptyId: ptyIdRef.current ?? undefined,
+                action: 'toggle'
+              })
+            }
+            className="cursor-pointer"
+          >
+            <MessageSquare size={14} className="mr-2" /> Toggle Terminal / Chat View
+          </ContextMenuItem>
+          {(terminalKind === 'agent' || Boolean(terminalAgentId) || Boolean(onSplit)) && (
+            <ContextMenuItem onSelect={handleForkOrContinueSession} className="cursor-pointer">
+              <GitBranch size={14} className="mr-2" /> Fork / Continue Session
+            </ContextMenuItem>
           )}
-        </div>
-      </ContextMenuTrigger>
-      <ContextMenuContent className="w-40">
-        <ContextMenuItem
-          onSelect={copySelection}
-          disabled={!hasSelection}
-          className="cursor-pointer"
-        >
-          {t('contextMenu.copy')} <ContextMenuShortcut>{SHORTCUT_MOD}+C</ContextMenuShortcut>
-        </ContextMenuItem>
-        <ContextMenuItem onSelect={pasteFromClipboard} className="cursor-pointer">
-          {t('contextMenu.paste')} <ContextMenuShortcut>{SHORTCUT_MOD}+V</ContextMenuShortcut>
-        </ContextMenuItem>
-        <ContextMenuSeparator />
-        <ContextMenuItem onSelect={handleSelectAll} className="cursor-pointer">
-          {t('contextMenu.selectAll')} <ContextMenuShortcut>{SHORTCUT_MOD}+A</ContextMenuShortcut>
-        </ContextMenuItem>
-        {onSplit && (
-          <>
-            <ContextMenuSeparator />
-            <ContextMenuSub>
-              <ContextMenuSubTrigger className="cursor-pointer">
-                <SplitSquareHorizontal size={14} className="mr-2" />
-                {t('contextMenu.split.label')}
-              </ContextMenuSubTrigger>
-              <ContextMenuSubContent>
-                <ContextMenuItem onSelect={() => onSplit('left')} className="cursor-pointer">
-                  <PanelLeft size={14} className="mr-2" /> {t('contextMenu.split.left')}
-                </ContextMenuItem>
-                <ContextMenuItem onSelect={() => onSplit('right')} className="cursor-pointer">
-                  <PanelRight size={14} className="mr-2" /> {t('contextMenu.split.right')}
-                </ContextMenuItem>
-                <ContextMenuItem onSelect={() => onSplit('top')} className="cursor-pointer">
-                  <PanelTop size={14} className="mr-2" /> {t('contextMenu.split.up')}
-                </ContextMenuItem>
-                <ContextMenuItem onSelect={() => onSplit('bottom')} className="cursor-pointer">
-                  <PanelBottom size={14} className="mr-2" /> {t('contextMenu.split.down')}
-                </ContextMenuItem>
-              </ContextMenuSubContent>
-            </ContextMenuSub>
-          </>
-        )}
-        <ContextMenuSeparator />
-        <ContextMenuItem
-          onSelect={() => {
-            if (targetId) void restartTerminalResource(targetId)
-          }}
-          className="cursor-pointer text-primary focus:text-primary"
-        >
-          <RefreshCcw size={14} className="mr-2" /> {t('contextMenu.restart')}
-        </ContextMenuItem>
-        {pluginTerminalId && (
-          <PluginMenuItems
-            location="terminal.context"
-            target={{
-              terminalId: pluginTerminalId,
-              ...(pluginTerminalProjectId ? { projectId: pluginTerminalProjectId } : {})
+          <ContextMenuItem onSelect={handleCopySessionContext} className="cursor-pointer">
+            <ClipboardCopy size={14} className="mr-2" /> Copy Session Context
+          </ContextMenuItem>
+          {terminalCwd && <OpenInContextSubmenu path={terminalCwd} isDirectory />}
+          {onSplit && ContextMenuSub && ContextMenuSubTrigger && ContextMenuSubContent && (
+            <>
+              <ContextMenuSeparator />
+              <ContextMenuSub>
+                <ContextMenuSubTrigger className="cursor-pointer">
+                  <SplitSquareHorizontal size={14} className="mr-2" />
+                  {t('contextMenu.split.label')}
+                </ContextMenuSubTrigger>
+                <ContextMenuSubContent>
+                  <ContextMenuItem onSelect={() => onSplit('left')} className="cursor-pointer">
+                    <PanelLeft size={14} className="mr-2" /> {t('contextMenu.split.left')}
+                  </ContextMenuItem>
+                  <ContextMenuItem onSelect={() => onSplit('right')} className="cursor-pointer">
+                    <PanelRight size={14} className="mr-2" /> {t('contextMenu.split.right')}
+                  </ContextMenuItem>
+                  <ContextMenuItem onSelect={() => onSplit('top')} className="cursor-pointer">
+                    <PanelTop size={14} className="mr-2" /> {t('contextMenu.split.up')}
+                  </ContextMenuItem>
+                  <ContextMenuItem onSelect={() => onSplit('bottom')} className="cursor-pointer">
+                    <PanelBottom size={14} className="mr-2" /> {t('contextMenu.split.down')}
+                  </ContextMenuItem>
+                </ContextMenuSubContent>
+              </ContextMenuSub>
+              <ContextMenuItem onSelect={handleEqualizePanes} className="cursor-pointer">
+                <Columns2 size={14} className="mr-2" /> Equalize Panes
+              </ContextMenuItem>
+            </>
+          )}
+          <ContextMenuSeparator />
+          <ContextMenuItem onSelect={handleClearTerminal} className="cursor-pointer">
+            <Eraser size={14} className="mr-2" /> Clear Terminal
+          </ContextMenuItem>
+          <ContextMenuItem
+            onSelect={() => {
+              if (targetId) void restartTerminalResource(targetId)
             }}
-          />
-        )}
-      </ContextMenuContent>
-    </ContextMenu>
+            className="cursor-pointer text-primary focus:text-primary"
+          >
+            <RefreshCcw size={14} className="mr-2" /> {t('contextMenu.restart')}
+          </ContextMenuItem>
+          {pluginTerminalId && (
+            <PluginMenuItems
+              location="terminal.context"
+              target={{
+                terminalId: pluginTerminalId,
+                ...(pluginTerminalProjectId ? { projectId: pluginTerminalProjectId } : {})
+              }}
+            />
+          )}
+        </ContextMenuContent>
+      </ContextMenu>
+      <LinkActionPopover
+        target={linkPopover?.target ?? null}
+        anchor={linkPopover?.anchor ?? null}
+        context={terminalCwd ? { cwd: terminalCwd } : undefined}
+        onClose={() => setLinkPopover(null)}
+        onRestoreFocus={() => {
+          const terminal = terminalRef.current
+          if (terminal) {
+            scheduleDoubleRafTerminalFocus({
+              terminal,
+              isStillVisible: () => isVisibleRef.current
+            })
+          }
+        }}
+      />
+    </>
   )
 }
 

@@ -40,7 +40,9 @@ import { CliResumeDefaultsSettings } from '@/components/settings/CliResumeDefaul
 import { CoreRuntimeSettings } from '@/components/settings/CoreRuntimeSettings'
 import { DataMigrationSettings } from '@/components/settings/DataMigrationSettings'
 import { MacosPermissionsSettings } from '@/components/settings/MacosPermissionsSettings'
+import { OpenInAndLinksSettings } from '@/components/settings/OpenInAndLinksSettings'
 import { RemoteAccessCenter } from '@/components/settings/RemoteAccessCenter'
+import { SettingsGroup, SettingsRow } from '@/components/settings/SettingsGroup'
 import {
   type SettingsCategory,
   SettingsDivider,
@@ -48,6 +50,7 @@ import {
   SettingsSection
 } from '@/components/settings/SettingsLayout'
 import { UpdateComponentDiff } from '@/components/settings/UpdateComponentDiff'
+import { WorkspaceOpsSettings } from '@/components/settings/WorkspaceOpsSettings'
 import { useResetAppSettings, useUpdateAppSetting } from '@/hooks/use-app-settings'
 import {
   useResetAllShortcuts,
@@ -79,6 +82,7 @@ import {
   translateUpdateCopy
 } from '@/lib/updater-status'
 import { cn } from '@/lib/utils'
+import { type SystemHotkeyConflict, worktreeOpsApi } from '@/lib/worktree-ops-api'
 import {
   useAcpFirstPromptWarmup,
   useAcpPreferLocalNpmInstall,
@@ -160,12 +164,24 @@ const APP_PREF_CATEGORY_DEFS = [
   { id: 'shell', labelKey: 'categories.shell', icon: <Terminal size={16} /> },
   { id: 'behavior', labelKey: 'categories.behavior', icon: <Sliders size={16} /> },
   {
+    id: 'open-in-links',
+    labelKey: 'categories.openInLinks',
+    defaultLabel: 'Open In & Links',
+    icon: <ExternalLink size={16} />
+  },
+  {
     id: 'project-defaults',
     labelKey: 'categories.projectDefaults',
     icon: <Monitor size={16} />
   },
   { id: 'ai-agents', labelKey: 'categories.aiAgents', icon: <Bot size={16} /> },
   { id: 'agent-hooks', labelKey: 'categories.hooks', icon: <Webhook size={16} /> },
+  {
+    id: 'workspace-ops',
+    labelKey: 'categories.workspaceOps',
+    defaultLabel: 'Usage & Ops',
+    icon: <Activity size={16} />
+  },
   { id: 'remote-access', labelKey: 'categories.remoteAccess', icon: <Monitor size={16} /> },
   { id: 'shortcuts', labelKey: 'categories.shortcuts', icon: <Keyboard size={16} /> },
   { id: 'updates', labelKey: 'categories.updates', icon: <Download size={16} /> },
@@ -357,10 +373,43 @@ const APP_PREF_SEARCH_DEFS = [
     keywords: ['tunnel', 'cloudflare', 'frp', 'remote', 'qr', 'ios']
   },
   {
+    categoryId: 'open-in-links',
+    labelKey: 'categories.openInLinks',
+    defaultLabel: 'Open In & Links',
+    descriptionKey: 'openInLinks.description',
+    defaultDescription: 'External apps and terminal link click behavior',
+    keywords: ['open in', 'finder', 'cursor', 'vscode', 'zed', 'ghostty', 'iterm', 'url', 'link']
+  },
+  {
+    categoryId: 'workspace-ops',
+    labelKey: 'categories.workspaceOps',
+    defaultLabel: 'Usage & Ops',
+    descriptionKey: 'workspaceOps.description',
+    defaultDescription: 'Token usage, multi-account profiles, doctor, worktree cleanup, GitHub PR',
+    keywords: [
+      'usage',
+      'tokens',
+      'cost',
+      'accounts',
+      'doctor',
+      'cleanup',
+      'worktree',
+      'github',
+      'pr'
+    ]
+  },
+  {
     categoryId: 'shortcuts',
     labelKey: 'categories.shortcuts',
     descriptionKey: 'shortcuts.description',
-    keywords: ['hotkeys', 'bindings', 'keybindings']
+    keywords: [
+      'hotkeys',
+      'bindings',
+      'keybindings',
+      'terminal-first',
+      'app-first',
+      'mission control'
+    ]
   },
   {
     categoryId: 'updates',
@@ -474,9 +523,13 @@ export default function AppPreferences(): React.JSX.Element {
     () =>
       APP_PREF_CATEGORY_DEFS.filter((category) =>
         isSettingsCategoryAvailable(category.id, HOST)
-      ).map(({ labelKey, ...category }) => ({
-        ...category,
-        label: tSettings(labelKey)
+      ).map((category) => ({
+        id: category.id,
+        icon: category.icon,
+        label:
+          'defaultLabel' in category
+            ? tSettings(category.labelKey, { defaultValue: category.defaultLabel })
+            : tSettings(category.labelKey)
       })),
     [tSettings]
   )
@@ -484,11 +537,17 @@ export default function AppPreferences(): React.JSX.Element {
     () =>
       APP_PREF_SEARCH_DEFS.filter((entry) =>
         isSettingsCategoryAvailable(entry.categoryId, HOST)
-      ).map(({ labelKey, descriptionKey, ...entry }) => ({
-        ...entry,
+      ).map((entry) => ({
+        categoryId: entry.categoryId,
         keywords: [...entry.keywords],
-        label: tSettings(labelKey),
-        description: tSettings(descriptionKey)
+        label:
+          'defaultLabel' in entry
+            ? tSettings(entry.labelKey, { defaultValue: entry.defaultLabel })
+            : tSettings(entry.labelKey),
+        description:
+          'defaultDescription' in entry
+            ? tSettings(entry.descriptionKey, { defaultValue: entry.defaultDescription })
+            : tSettings(entry.descriptionKey)
       })),
     [tSettings]
   )
@@ -554,8 +613,37 @@ export default function AppPreferences(): React.JSX.Element {
 
   // Keyboard shortcuts
   const shortcuts = useKeyboardShortcutsStore((state) => state.shortcuts)
+  const terminalShortcutPolicy = useKeyboardShortcutsStore((state) => state.terminalShortcutPolicy)
+  const setTerminalShortcutPolicy = useKeyboardShortcutsStore(
+    (state) => state.setTerminalShortcutPolicy
+  )
   const pluginShortcuts = useKeyboardShortcutsStore((state) => state.pluginShortcuts) ?? {}
   const pluginConflicts = useKeyboardShortcutsStore((state) => state.pluginConflicts) ?? {}
+  const [systemHotkeyConflicts, setSystemHotkeyConflicts] = useState<SystemHotkeyConflict[]>([])
+
+  useEffect(() => {
+    let active = true
+    void worktreeOpsApi
+      .scanSystemHotkeys()
+      .then((result) => {
+        if (!active || !result.success || !Array.isArray(result.data)) return
+        setSystemHotkeyConflicts(result.data.filter((conflict) => conflict.enabled))
+      })
+      .catch(() => {
+        // Non-macOS or unavailable backend; leave conflict list empty.
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!location.hash) return
+    const targetId = location.hash.slice(1)
+    if (!targetId) return
+    const element = document.getElementById(targetId)
+    element?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }, [location.hash])
   const shortcutConflicts = useMemo(
     () => ({ ...detectShortcutConflicts(shortcuts), ...pluginConflicts }),
     [shortcuts, pluginConflicts]
@@ -2058,6 +2146,52 @@ export default function AppPreferences(): React.JSX.Element {
             </div>
           </SettingsSection>
 
+          {/* Open In & Links Section */}
+          <SettingsSection id="open-in-links">
+            <div className="flex flex-col gap-6 border-b border-border/70 pb-6 lg:flex-row lg:items-start">
+              <div className="w-full pt-1 lg:w-1/3">
+                <div className="flex items-center gap-2">
+                  <ExternalLink size={16} className="text-primary" />
+                  <h2 className="text-lg font-medium text-foreground">
+                    {tSettings('categories.openInLinks', 'Open In & Links')}
+                  </h2>
+                </div>
+                <p className="text-sm text-muted-foreground mt-1">
+                  {tSettings(
+                    'openInLinks.description',
+                    'Manage external apps and terminal URL/file link click actions.'
+                  )}
+                </p>
+              </div>
+              <div className="w-full lg:w-2/3">
+                <OpenInAndLinksSettings />
+              </div>
+            </div>
+          </SettingsSection>
+
+          {/* Workspace Operations Section (Usage, Multi-Account, Doctor, Cleanup, GitHub) */}
+          <SettingsSection id="workspace-ops">
+            <div className="flex flex-col gap-6 border-b border-border/70 pb-6 lg:flex-row lg:items-start">
+              <div className="w-full pt-1 lg:w-1/3">
+                <div className="flex items-center gap-2">
+                  <Activity size={16} className="text-primary" />
+                  <h2 className="text-lg font-medium text-foreground">
+                    {tSettings('categories.workspaceOps', 'Usage & Ops')}
+                  </h2>
+                </div>
+                <p className="text-sm text-muted-foreground mt-1">
+                  {tSettings(
+                    'workspaceOps.description',
+                    'Usage metering, multi-account profiles, environment doctor, worktree cleanup, and GitHub CLI bridge.'
+                  )}
+                </p>
+              </div>
+              <div className="w-full lg:w-2/3">
+                <WorkspaceOpsSettings />
+              </div>
+            </div>
+          </SettingsSection>
+
           <SettingsDivider label="Remote & diagnostics" />
 
           <SettingsSection id="remote-access">
@@ -2104,6 +2238,87 @@ export default function AppPreferences(): React.JSX.Element {
                 </button>
               </div>
               <div className="w-2/3 space-y-4">
+                {/* Terminal Shortcut Policy (P0-8) */}
+                <SettingsGroup title="Terminal Shortcut Policy" id="terminal-shortcut-policy">
+                  <SettingsRow
+                    label="Conflict Priority"
+                    hint={
+                      terminalShortcutPolicy === 'app-first'
+                        ? 'Se handles overlapping shortcuts while a terminal is focused'
+                        : 'Overlapping shortcuts pass through to the terminal PTY (vim, tmux, fzf)'
+                    }
+                  >
+                    <fieldset
+                      aria-label="Terminal Shortcut Policy"
+                      className="inline-flex rounded-md border border-border/70 bg-secondary/35 p-0.5"
+                    >
+                      {(
+                        [
+                          { value: 'app-first', label: 'App-First' },
+                          { value: 'terminal-first', label: 'Terminal-First' }
+                        ] as const
+                      ).map((option) => {
+                        const active = terminalShortcutPolicy === option.value
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => setTerminalShortcutPolicy(option.value)}
+                            className={cn(
+                              'rounded px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                              active
+                                ? 'bg-background text-foreground shadow-sm'
+                                : 'text-muted-foreground hover:text-foreground'
+                            )}
+                          >
+                            {option.label}
+                          </button>
+                        )
+                      })}
+                    </fieldset>
+                  </SettingsRow>
+                </SettingsGroup>
+
+                {/* macOS AppleSymbolicHotKeys (118–126) Conflict Warning (P2-5) */}
+                {systemHotkeyConflicts.length > 0 ? (
+                  <div
+                    role="status"
+                    data-testid="system-hotkey-conflicts"
+                    className="rounded-lg border border-warning/40 bg-warning/10 px-3.5 py-3 space-y-2"
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertCircle
+                        size={15}
+                        className="mt-0.5 shrink-0 text-warning"
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="text-xs font-medium text-foreground">
+                          macOS System Hotkey Conflicts ({systemHotkeyConflicts.length})
+                        </div>
+                        <p className="text-2xs text-muted-foreground">
+                          macOS Mission Control shortcuts intercept these chords before Se receives
+                          them. Disable them in System Settings → Keyboard → Keyboard Shortcuts →
+                          Mission Control.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 pl-6">
+                      {systemHotkeyConflicts.map((conflict) => (
+                        <span
+                          key={conflict.id}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-warning/40 bg-background/80 px-2 py-0.5 text-2xs text-foreground"
+                          title={`${conflict.source} #${conflict.id}: ${conflict.action}`}
+                        >
+                          <kbd className="font-mono font-medium text-warning">{conflict.chord}</kbd>
+                          <span className="text-muted-foreground">{conflict.action}</span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
                 <KeybindingSchemePicker />
                 <div className="relative">
                   <Search

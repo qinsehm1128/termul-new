@@ -33,6 +33,8 @@ struct NeedsItem: Identifiable, Equatable, Sendable {
     let title: String
     let meta: String
     let actionTitle: String
+    var terminalID: String? = nil
+    var sessionID: String? = nil
 }
 
 // MARK: - Screen
@@ -42,6 +44,7 @@ struct NeedsItem: Identifiable, Equatable, Sendable {
 struct NeedsSheetView: View {
     var items: [NeedsItem]
     var onOpen: (NeedsItem) -> Void = { _ in }
+    var onQuickApprove: ((NeedsItem) -> Void)? = nil
 
     @Environment(\.sePalette) private var palette
     @Environment(\.seThemeMode) private var mode
@@ -88,35 +91,55 @@ struct NeedsSheetView: View {
     }
 
     private func row(_ item: NeedsItem) -> some View {
-        Button {
-            onOpen(item)
-        } label: {
-            HStack(spacing: 10) {
-                badge(item.kind)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(item.title)
-                        .font(SeNocturneType.font(11.5, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                    Text(item.meta)
-                        .font(SeNocturneType.font(8.5, mono: true))
-                        .foregroundStyle(palette.inkTertiary)
-                        .lineLimit(1)
+        HStack(spacing: 8) {
+            Button {
+                onOpen(item)
+            } label: {
+                HStack(spacing: 10) {
+                    badge(item.kind)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title)
+                            .font(SeNocturneType.font(11.5, weight: .semibold))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                        Text(item.meta)
+                            .font(SeNocturneType.font(8.5, mono: true))
+                            .foregroundStyle(palette.inkTertiary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    Text(item.kind.actionTitle)
+                        .font(SeNocturneType.font(9, mono: true))
+                        .foregroundStyle(palette.accent)
                 }
-                Spacer(minLength: 6)
-                Text(item.kind.actionTitle)
-                    .font(SeNocturneType.font(9, mono: true))
-                    .foregroundStyle(palette.accent)
+                .contentShape(Rectangle())
             }
-            .padding(10)
-            .background(palette.card, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(mode.hairline, lineWidth: 1)
+            .buttonStyle(SePressable())
+
+            if item.kind == .permission, let onQuickApprove {
+                Button {
+                    onQuickApprove(item)
+                } label: {
+                    Text(verbatim: "Approve")
+                        .font(SeNocturneType.font(9.5, weight: .semibold, mono: true))
+                        .foregroundStyle(palette.warning)
+                        .padding(.horizontal, 9)
+                        .frame(height: 26)
+                        .background(palette.warningSubtle, in: Capsule(style: .continuous))
+                        .overlay {
+                            Capsule(style: .continuous)
+                                .strokeBorder(palette.warning.opacity(0.45), lineWidth: 1)
+                        }
+                }
+                .buttonStyle(SePressable())
             }
-            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
-        .buttonStyle(SePressable())
+        .padding(10)
+        .background(palette.card, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(mode.hairline, lineWidth: 1)
+        }
     }
 
     private func badge(_ kind: NeedsItemKind) -> some View {

@@ -18,12 +18,22 @@
  * already present here — never a remote URL.
  */
 
+import ampIcon from '@/assets/agent-icons/acp/amp-acp.svg?raw'
+import clineIcon from '@/assets/agent-icons/acp/cline.svg?raw'
+import copilotIcon from '@/assets/agent-icons/acp/github-copilot-cli.svg?raw'
+import gooseIcon from '@/assets/agent-icons/acp/goose.svg?raw'
+import grokIcon from '@/assets/agent-icons/acp/grok-build.svg?raw'
+import kimiIcon from '@/assets/agent-icons/acp/kimi.svg?raw'
+import qwenCodeIcon from '@/assets/agent-icons/acp/qwen-code.svg?raw'
 import claudeCodeIcon from '@/assets/agent-icons/claude-code.svg?raw'
+import codeIcon from '@/assets/agent-icons/code.svg?raw'
 import codexIcon from '@/assets/agent-icons/codex.svg?raw'
 import cursorIcon from '@/assets/agent-icons/cursor.svg?raw'
 import geminiIcon from '@/assets/agent-icons/gemini-cli.svg?raw'
 import opencodeIcon from '@/assets/agent-icons/opencode.svg?raw'
 import piIcon from '@/assets/agent-icons/pi.svg?raw'
+import sparklesIcon from '@/assets/agent-icons/sparkles.svg?raw'
+import terminalIcon from '@/assets/agent-icons/terminal.svg?raw'
 
 /**
  * How the user's prompt is supplied to the agent's argv.
@@ -122,6 +132,18 @@ export const BUILT_IN_AGENTS: readonly TerminalAgentDefinition[] = [
     resumeMode: { kind: 'flag', token: '--resume' }
   },
   {
+    id: 'claude-agent-teams',
+    name: 'Claude Agent Teams',
+    command: 'claude',
+    baseArgs: [],
+    promptMode: 'positional',
+    env: { CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: '1' },
+    registryId: 'claude-acp',
+    icon: claudeCodeIcon as string,
+    isBuiltIn: true,
+    resumeMode: { kind: 'flag', token: '--resume' }
+  },
+  {
     id: 'codex',
     name: 'Codex',
     command: 'codex',
@@ -180,6 +202,117 @@ export const BUILT_IN_AGENTS: readonly TerminalAgentDefinition[] = [
     icon: piIcon as string,
     isBuiltIn: true,
     resumeMode: { kind: 'file-flag', token: '--session' }
+  },
+  {
+    id: 'aider',
+    name: 'Aider',
+    command: 'aider',
+    baseArgs: [],
+    promptMode: 'flag',
+    promptFlag: '--message',
+    icon: codeIcon as string,
+    isBuiltIn: true,
+    resumeMode: { kind: 'flag', token: '--restore-chat-history' }
+  },
+  {
+    id: 'goose',
+    name: 'Goose',
+    command: 'goose',
+    baseArgs: ['session'],
+    promptMode: 'none',
+    registryId: 'goose',
+    icon: gooseIcon as string,
+    isBuiltIn: true,
+    resumeMode: { kind: 'flag', token: '--resume' }
+  },
+  {
+    id: 'amp',
+    name: 'Amp',
+    command: 'amp',
+    baseArgs: [],
+    promptMode: 'positional',
+    registryId: 'amp-acp',
+    icon: ampIcon as string,
+    isBuiltIn: true,
+    resumeMode: { kind: 'subcommand', token: 'threads' }
+  },
+  {
+    id: 'cline',
+    name: 'Cline',
+    command: 'cline',
+    baseArgs: [],
+    promptMode: 'positional',
+    registryId: 'cline',
+    icon: clineIcon as string,
+    isBuiltIn: true,
+    resumeMode: { kind: 'flag', token: '--resume' }
+  },
+  {
+    id: 'kimi',
+    name: 'Kimi',
+    command: 'kimi',
+    baseArgs: [],
+    promptMode: 'flag',
+    promptFlag: '--prompt',
+    registryId: 'kimi',
+    icon: kimiIcon as string,
+    isBuiltIn: true,
+    resumeMode: { kind: 'flag', token: '--continue' }
+  },
+  {
+    id: 'qwen-code',
+    name: 'Qwen Code',
+    command: 'qwen',
+    baseArgs: [],
+    promptMode: 'flag',
+    promptFlag: '-i',
+    registryId: 'qwen-code',
+    icon: qwenCodeIcon as string,
+    isBuiltIn: true,
+    resumeMode: { kind: 'flag', token: '--resume' }
+  },
+  {
+    id: 'copilot-cli',
+    name: 'Copilot CLI',
+    command: 'copilot',
+    baseArgs: [],
+    promptMode: 'flag',
+    promptFlag: '-i',
+    registryId: 'github-copilot-cli',
+    icon: copilotIcon as string,
+    isBuiltIn: true,
+    resumeMode: { kind: 'flag', token: '--resume' }
+  },
+  {
+    id: 'crush',
+    name: 'Crush',
+    command: 'crush',
+    baseArgs: [],
+    promptMode: 'positional',
+    icon: terminalIcon as string,
+    isBuiltIn: true,
+    resumeMode: { kind: 'flag', token: '--continue' }
+  },
+  {
+    id: 'kiro',
+    name: 'Kiro',
+    command: 'kiro-cli',
+    baseArgs: ['chat'],
+    promptMode: 'positional',
+    icon: sparklesIcon as string,
+    isBuiltIn: true,
+    resumeMode: { kind: 'flag', token: '--resume' }
+  },
+  {
+    id: 'grok',
+    name: 'Grok',
+    command: 'grok',
+    baseArgs: [],
+    promptMode: 'positional',
+    registryId: 'grok-build',
+    icon: grokIcon as string,
+    isBuiltIn: true,
+    resumeMode: { kind: 'flag', token: '--resume' }
   }
 ] as const
 
