@@ -1,10 +1,12 @@
-import { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo } from 'react'
+import { create } from 'zustand'
+import { useShallow } from 'zustand/shallow'
 import { useEditorStore } from '@/stores/editor-store'
 import type { WorkspaceTab } from '@/stores/workspace-store'
 import { editorTabId, findPaneById, useWorkspaceStore } from '@/stores/workspace-store'
 import type { DragPayload, DropPosition, TabReorderPosition } from '@/types/workspace.types'
 
-interface DropPreviewTarget {
+export interface DropPreviewTarget {
   paneId: string
   position: DropPosition
 }
@@ -15,13 +17,16 @@ export interface ReorderPreview {
   position: TabReorderPosition
 }
 
-interface PaneDndContextValue {
+export interface PaneDndState {
   isDragging: boolean
   dragPayload: DragPayload | null
   previewTarget: DropPreviewTarget | null
+  reorderPreview: ReorderPreview | null
+}
+
+export interface PaneDndActions {
   setPreviewTarget: (paneId: string, position: DropPosition) => void
   clearPreviewTarget: (paneId?: string, position?: DropPosition) => void
-  reorderPreview: ReorderPreview | null
   setReorderPreview: (paneId: string, targetTabId: string, position: TabReorderPosition) => void
   clearReorderPreview: () => void
   startTabDrag: (tabId: string, paneId: string, event: React.DragEvent) => void
@@ -43,18 +48,27 @@ interface PaneDndContextValue {
   ) => void
 }
 
-const PaneDndContext = createContext<PaneDndContextValue | null>(null)
+export interface PaneDndContextValue extends PaneDndState, PaneDndActions {}
 
-const noop = (): void => {}
-const noopPane = (): void => {}
-
-const fallbackContext: PaneDndContextValue = {
+/**
+ * Lightweight Zustand store holding volatile drag state so `dragOver` / preview
+ * target updates only re-render the specific pane/tab subscribed to that slice,
+ * never cascading through `WorkspaceLayout`, `FileTreeNode`, or non-hovered panes.
+ */
+export const usePaneDndStore = create<PaneDndState>(() => ({
   isDragging: false,
   dragPayload: null,
   previewTarget: null,
+  reorderPreview: null
+}))
+
+const PaneDndActionsContext = createContext<PaneDndActions | null>(null)
+
+const noop = (): void => {}
+
+const fallbackActions: PaneDndActions = {
   setPreviewTarget: noop,
-  clearPreviewTarget: noopPane,
-  reorderPreview: null,
+  clearPreviewTarget: noop,
   setReorderPreview: noop,
   clearReorderPreview: noop,
   startTabDrag: noop,
@@ -63,13 +77,12 @@ const fallbackContext: PaneDndContextValue = {
   handleTabReorder: noop
 }
 
-export function usePaneDnd(): PaneDndContextValue {
-  const ctx = useContext(PaneDndContext)
-  return ctx ?? fallbackContext
-}
-
-interface PaneDndProviderProps {
-  children: React.ReactNode
+const fallbackContext: PaneDndContextValue = {
+  isDragging: false,
+  dragPayload: null,
+  previewTarget: null,
+  reorderPreview: null,
+  ...fallbackActions
 }
 
 function parseDragPayload(raw: string): DragPayload | null {
@@ -108,266 +121,345 @@ function parseDragPayload(raw: string): DragPayload | null {
   }
 }
 
-export function PaneDndProvider({ children }: PaneDndProviderProps): React.JSX.Element {
-  const [isDragging, setIsDragging] = useState(false)
-  const [dragPayload, setDragPayload] = useState<DragPayload | null>(null)
-  const [previewTarget, setPreviewTargetState] = useState<DropPreviewTarget | null>(null)
-  const [reorderPreview, setReorderPreviewState] = useState<ReorderPreview | null>(null)
+function clearPreviewTargetAction(paneId?: string, position?: DropPosition): void {
+  const current = usePaneDndStore.getState().previewTarget
+  if (!current) return
+  if (paneId && current.paneId !== paneId) return
+  if (position && current.position !== position) return
+  usePaneDndStore.setState({ previewTarget: null })
+}
 
-  const clearPreviewTarget = useCallback((paneId?: string, position?: DropPosition) => {
-    setPreviewTargetState((current) => {
-      if (!current) return null
-      if (paneId && current.paneId !== paneId) return current
-      if (position && current.position !== position) return current
-      return null
+function setPreviewTargetAction(paneId: string, position: DropPosition): void {
+  const current = usePaneDndStore.getState().previewTarget
+  if (current?.paneId === paneId && current.position === position) return
+  usePaneDndStore.setState({ previewTarget: { paneId, position } })
+}
+
+function setReorderPreviewAction(
+  paneId: string,
+  targetTabId: string,
+  position: TabReorderPosition
+): void {
+  const current = usePaneDndStore.getState().reorderPreview
+  if (
+    current?.paneId === paneId &&
+    current.targetTabId === targetTabId &&
+    current.position === position
+  ) {
+    return
+  }
+  usePaneDndStore.setState({ reorderPreview: { paneId, targetTabId, position } })
+}
+
+function clearReorderPreviewAction(): void {
+  if (usePaneDndStore.getState().reorderPreview === null) return
+  usePaneDndStore.setState({ reorderPreview: null })
+}
+
+function endDragAction(): void {
+  const state = usePaneDndStore.getState()
+  if (
+    !state.isDragging &&
+    state.dragPayload === null &&
+    state.previewTarget === null &&
+    state.reorderPreview === null
+  ) {
+    return
+  }
+  usePaneDndStore.setState({
+    isDragging: false,
+    dragPayload: null,
+    previewTarget: null,
+    reorderPreview: null
+  })
+}
+
+function startTabDragAction(tabId: string, paneId: string, event: React.DragEvent): void {
+  const payload: DragPayload = {
+    type: 'tab',
+    tabId,
+    sourcePaneId: paneId
+  }
+  event.dataTransfer.setData('application/json', JSON.stringify(payload))
+  event.dataTransfer.effectAllowed = 'move'
+  usePaneDndStore.setState({
+    dragPayload: payload,
+    isDragging: true,
+    previewTarget: null
+  })
+}
+
+function startFileDragAction(filePath: string, event: React.DragEvent): void {
+  const payload: DragPayload = {
+    type: 'file',
+    filePath
+  }
+  event.dataTransfer.setData('application/json', JSON.stringify(payload))
+  event.dataTransfer.effectAllowed = 'move'
+  usePaneDndStore.setState({
+    dragPayload: payload,
+    isDragging: true,
+    previewTarget: null
+  })
+}
+
+function handleDropAction(
+  targetPaneId: string,
+  position: DropPosition,
+  event: React.DragEvent
+): void {
+  let payload = usePaneDndStore.getState().dragPayload
+
+  if (!payload) {
+    const raw = event.dataTransfer.getData('application/json')
+    if (raw) {
+      payload = parseDragPayload(raw)
+    }
+  }
+
+  if (!payload) {
+    usePaneDndStore.setState({
+      isDragging: false,
+      dragPayload: null,
+      previewTarget: null
     })
-  }, [])
+    return
+  }
 
-  const setPreviewTarget = useCallback((paneId: string, position: DropPosition) => {
-    setPreviewTargetState((current) => {
-      if (current?.paneId === paneId && current.position === position) {
-        return current
-      }
-      return { paneId, position }
-    })
-  }, [])
+  const store = useWorkspaceStore.getState()
 
-  const setReorderPreview = useCallback(
-    (paneId: string, targetTabId: string, position: TabReorderPosition) => {
-      setReorderPreviewState((current) => {
-        if (
-          current?.paneId === paneId &&
-          current.targetTabId === targetTabId &&
-          current.position === position
-        ) {
-          return current
-        }
-        return { paneId, targetTabId, position }
-      })
-    },
-    []
-  )
-
-  const clearReorderPreview = useCallback(() => {
-    setReorderPreviewState(null)
-  }, [])
-
-  const endDrag = useCallback(() => {
-    setIsDragging(false)
-    setDragPayload(null)
-    clearPreviewTarget()
-    clearReorderPreview()
-  }, [clearPreviewTarget, clearReorderPreview])
-
-  // Track drag state via document-level events
-  useEffect(() => {
-    document.addEventListener('dragend', endDrag)
-    return () => {
-      document.removeEventListener('dragend', endDrag)
+  if (payload.type === 'tab' && payload.tabId && payload.sourcePaneId) {
+    if (position === 'center') {
+      store.moveTabToPane(payload.tabId, payload.sourcePaneId, targetPaneId)
+    } else {
+      store.moveTabToNewSplit(payload.tabId, payload.sourcePaneId, targetPaneId, position)
     }
-  }, [endDrag])
+  }
 
-  // `dragend` is dispatched on the drag source. When the drop removed that
-  // element (a tab moved to another pane), the event never reaches `document`,
-  // and every pane kept its drop overlay: terminals went on printing beneath
-  // it while scrolling, selection and paste stopped working. The page gets no
-  // pointer events during a drag, so a pointer event with no button held means
-  // the drag is long over.
-  useEffect(() => {
-    if (!isDragging) return
-    const endStaleDrag = (event: PointerEvent): void => {
-      if (event.type === 'pointerdown' || event.buttons === 0) endDrag()
-    }
-    document.addEventListener('pointermove', endStaleDrag)
-    document.addEventListener('pointerdown', endStaleDrag)
-    return () => {
-      document.removeEventListener('pointermove', endStaleDrag)
-      document.removeEventListener('pointerdown', endStaleDrag)
-    }
-  }, [isDragging, endDrag])
+  if (payload.type === 'file' && payload.filePath) {
+    const filePath = payload.filePath
+    void useEditorStore
+      .getState()
+      .openFile(filePath)
+      .then(() => {
+        const currentStore = useWorkspaceStore.getState()
+        const tabId = editorTabId(filePath)
+        const tab: WorkspaceTab = { type: 'editor', id: tabId, filePath }
 
-  const startTabDrag = useCallback(
-    (tabId: string, paneId: string, event: React.DragEvent) => {
-      const payload: DragPayload = {
-        type: 'tab',
-        tabId,
-        sourcePaneId: paneId
-      }
-      event.dataTransfer.setData('application/json', JSON.stringify(payload))
-      event.dataTransfer.effectAllowed = 'move'
-      setDragPayload(payload)
-      setIsDragging(true)
-      clearPreviewTarget()
-    },
-    [clearPreviewTarget]
-  )
-
-  const startFileDrag = useCallback(
-    (filePath: string, event: React.DragEvent) => {
-      const payload: DragPayload = {
-        type: 'file',
-        filePath
-      }
-      event.dataTransfer.setData('application/json', JSON.stringify(payload))
-      event.dataTransfer.effectAllowed = 'move'
-      setDragPayload(payload)
-      setIsDragging(true)
-      clearPreviewTarget()
-    },
-    [clearPreviewTarget]
-  )
-
-  const handleDrop = useCallback(
-    (targetPaneId: string, position: DropPosition, event: React.DragEvent) => {
-      let payload = dragPayload
-
-      if (!payload) {
-        const raw = event.dataTransfer.getData('application/json')
-        if (raw) {
-          payload = parseDragPayload(raw)
-        }
-      }
-
-      if (!payload) {
-        setIsDragging(false)
-        setDragPayload(null)
-        clearPreviewTarget()
-        return
-      }
-
-      const store = useWorkspaceStore.getState()
-
-      if (payload.type === 'tab' && payload.tabId && payload.sourcePaneId) {
         if (position === 'center') {
-          store.moveTabToPane(payload.tabId, payload.sourcePaneId, targetPaneId)
-        } else {
-          store.moveTabToNewSplit(payload.tabId, payload.sourcePaneId, targetPaneId, position)
+          currentStore.addTabToPane(targetPaneId, tab)
+          return
         }
-      }
 
-      if (payload.type === 'file' && payload.filePath) {
-        const filePath = payload.filePath
-        void useEditorStore
-          .getState()
-          .openFile(filePath)
-          .then(() => {
-            const currentStore = useWorkspaceStore.getState()
-            const tabId = editorTabId(filePath)
-            const tab: WorkspaceTab = { type: 'editor', id: tabId, filePath }
+        const direction = position === 'left' || position === 'right' ? 'horizontal' : 'vertical'
+        currentStore.splitPane(targetPaneId, direction, tab, position)
+      })
+      .catch(() => {
+        // File couldn't be opened (binary, too large, etc.) — silently ignore
+      })
+  }
 
-            if (position === 'center') {
-              currentStore.addTabToPane(targetPaneId, tab)
-              return
-            }
+  usePaneDndStore.setState({
+    isDragging: false,
+    dragPayload: null,
+    previewTarget: null
+  })
+}
 
-            const direction =
-              position === 'left' || position === 'right' ? 'horizontal' : 'vertical'
-            currentStore.splitPane(targetPaneId, direction, tab, position)
-          })
-          .catch(() => {
-            // File couldn't be opened (binary, too large, etc.) — silently ignore
-          })
-      }
+function handleTabReorderAction(
+  targetPaneId: string,
+  targetTabId: string,
+  position: TabReorderPosition
+): void {
+  const dragPayload = usePaneDndStore.getState().dragPayload
+  if (dragPayload?.type !== 'tab' || !dragPayload.tabId || !dragPayload.sourcePaneId) {
+    return
+  }
 
-      setIsDragging(false)
-      setDragPayload(null)
-      clearPreviewTarget()
-    },
-    [dragPayload, clearPreviewTarget]
+  const sourceTabId = dragPayload.tabId
+  const sourcePaneId = dragPayload.sourcePaneId
+
+  // Don't reorder if dropping on self
+  if (sourceTabId === targetTabId) {
+    return
+  }
+
+  const store = useWorkspaceStore.getState()
+  const targetPane = findPaneById(store.root, targetPaneId)
+
+  if (targetPane?.type !== 'leaf') {
+    return
+  }
+
+  const tabs = targetPane.tabs
+  const targetIndex = tabs.findIndex((t: WorkspaceTab) => t.id === targetTabId)
+
+  if (targetIndex === -1) {
+    return
+  }
+
+  // Cross-pane: the tab is not in this list yet, so the drop index is read
+  // straight off the target — nothing is being removed ahead of it first.
+  if (sourcePaneId !== targetPaneId) {
+    store.moveTabToPane(
+      sourceTabId,
+      sourcePaneId,
+      targetPaneId,
+      position === 'after' ? targetIndex + 1 : targetIndex
+    )
+    // The source tab unmounts with this move, so its `dragend` never
+    // reaches `document`; end the drag here.
+    endDragAction()
+    return
+  }
+
+  const sourceIndex = tabs.findIndex((t: WorkspaceTab) => t.id === sourceTabId)
+  if (sourceIndex === -1) {
+    return
+  }
+
+  // Calculate new order
+  const newTabs = [...tabs]
+  const [movedTab] = newTabs.splice(sourceIndex, 1)
+
+  // Adjust target index if source was before target
+  let insertIndex = targetIndex
+  if (sourceIndex < targetIndex) {
+    insertIndex = targetIndex - 1
+  }
+
+  // Add offset for 'after' position
+  if (position === 'after') {
+    insertIndex += 1
+  }
+
+  newTabs.splice(insertIndex, 0, movedTab)
+
+  store.reorderTabsInPane(
+    targetPaneId,
+    newTabs.map((t: WorkspaceTab) => t.id)
+  )
+  clearReorderPreviewAction()
+}
+
+/** Stable singleton actions reference — never changes across renders. */
+const stablePaneDndActions: PaneDndActions = {
+  setPreviewTarget: setPreviewTargetAction,
+  clearPreviewTarget: clearPreviewTargetAction,
+  setReorderPreview: setReorderPreviewAction,
+  clearReorderPreview: clearReorderPreviewAction,
+  startTabDrag: startTabDragAction,
+  startFileDrag: startFileDragAction,
+  handleDrop: handleDropAction,
+  handleTabReorder: handleTabReorderAction
+}
+
+/**
+ * Subscribe ONLY to stable drag-and-drop actions (zero re-renders on drag state
+ * changes or parent layout updates). Preferred for drag sources such as `FileTreeNode`.
+ */
+export function usePaneDndActions(): PaneDndActions {
+  const ctx = useContext(PaneDndActionsContext)
+  return ctx ?? fallbackActions
+}
+
+/** Granular selector: true only while this specific pane is the active drop preview target. */
+export function useIsPaneDropTarget(paneId: string): boolean {
+  const mounted = useContext(PaneDndActionsContext) !== null
+  const isTarget = usePaneDndStore((state) => state.previewTarget?.paneId === paneId)
+  return mounted && isTarget
+}
+
+/** Granular selector: returns the tab reorder preview only when it targets this specific pane. */
+export function useTabReorderPreview(paneId: string): ReorderPreview | null {
+  const mounted = useContext(PaneDndActionsContext) !== null
+  const preview = usePaneDndStore((state) =>
+    state.reorderPreview?.paneId === paneId ? state.reorderPreview : null
+  )
+  return mounted ? preview : null
+}
+
+/**
+ * Backwards-compatible combined hook. Returns a memoized value combining
+ * volatile drag state from `usePaneDndStore` with stable actions.
+ */
+export function usePaneDnd(): PaneDndContextValue {
+  const actions = useContext(PaneDndActionsContext)
+  const { isDragging, dragPayload, previewTarget, reorderPreview } = usePaneDndStore(
+    useShallow((state) => ({
+      isDragging: state.isDragging,
+      dragPayload: state.dragPayload,
+      previewTarget: state.previewTarget,
+      reorderPreview: state.reorderPreview
+    }))
   )
 
-  const handleTabReorder = useCallback(
-    (targetPaneId: string, targetTabId: string, position: TabReorderPosition) => {
-      if (dragPayload?.type !== 'tab' || !dragPayload.tabId || !dragPayload.sourcePaneId) {
-        return
+  return useMemo<PaneDndContextValue>(() => {
+    if (!actions) return fallbackContext
+    return {
+      isDragging,
+      dragPayload,
+      previewTarget,
+      reorderPreview,
+      ...actions
+    }
+  }, [actions, isDragging, dragPayload, previewTarget, reorderPreview])
+}
+
+interface PaneDndProviderProps {
+  children: React.ReactNode
+}
+
+export function PaneDndProvider({ children }: PaneDndProviderProps): React.JSX.Element {
+  // Track drag state via document-level events without subscribing the provider
+  // itself to volatile drag state (preventing full-tree provider re-renders).
+  useEffect(() => {
+    let staleListenersAttached = false
+
+    const endStaleDrag = (event: PointerEvent): void => {
+      if (event.type === 'pointerdown' || event.buttons === 0) {
+        endDragAction()
       }
+    }
 
-      const sourceTabId = dragPayload.tabId
-      const sourcePaneId = dragPayload.sourcePaneId
-
-      // Don't reorder if dropping on self
-      if (sourceTabId === targetTabId) {
-        return
+    const syncStaleDragListeners = (dragging: boolean): void => {
+      if (dragging && !staleListenersAttached) {
+        staleListenersAttached = true
+        // `dragend` is dispatched on the drag source. When the drop removed that
+        // element (a tab moved to another pane), the event never reaches `document`,
+        // and every pane kept its drop overlay: terminals went on printing beneath
+        // it while scrolling, selection and paste stopped working. The page gets no
+        // pointer events during a drag, so a pointer event with no button held means
+        // the drag is long over.
+        document.addEventListener('pointermove', endStaleDrag)
+        document.addEventListener('pointerdown', endStaleDrag)
+      } else if (!dragging && staleListenersAttached) {
+        staleListenersAttached = false
+        document.removeEventListener('pointermove', endStaleDrag)
+        document.removeEventListener('pointerdown', endStaleDrag)
       }
+    }
 
-      const store = useWorkspaceStore.getState()
-      const targetPane = findPaneById(store.root, targetPaneId)
+    document.addEventListener('dragend', endDragAction)
+    syncStaleDragListeners(usePaneDndStore.getState().isDragging)
 
-      if (targetPane?.type !== 'leaf') {
-        return
+    const unsubscribe = usePaneDndStore.subscribe((state, prev) => {
+      if (state.isDragging !== prev.isDragging) {
+        syncStaleDragListeners(state.isDragging)
       }
+    })
 
-      const tabs = targetPane.tabs
-      const targetIndex = tabs.findIndex((t: WorkspaceTab) => t.id === targetTabId)
-
-      if (targetIndex === -1) {
-        return
-      }
-
-      // Cross-pane: the tab is not in this list yet, so the drop index is read
-      // straight off the target — nothing is being removed ahead of it first.
-      if (sourcePaneId !== targetPaneId) {
-        store.moveTabToPane(
-          sourceTabId,
-          sourcePaneId,
-          targetPaneId,
-          position === 'after' ? targetIndex + 1 : targetIndex
-        )
-        // The source tab unmounts with this move, so its `dragend` never
-        // reaches `document`; end the drag here.
-        endDrag()
-        return
-      }
-
-      const sourceIndex = tabs.findIndex((t: WorkspaceTab) => t.id === sourceTabId)
-      if (sourceIndex === -1) {
-        return
-      }
-
-      // Calculate new order
-      const newTabs = [...tabs]
-      const [movedTab] = newTabs.splice(sourceIndex, 1)
-
-      // Adjust target index if source was before target
-      let insertIndex = targetIndex
-      if (sourceIndex < targetIndex) {
-        insertIndex = targetIndex - 1
-      }
-
-      // Add offset for 'after' position
-      if (position === 'after') {
-        insertIndex += 1
-      }
-
-      newTabs.splice(insertIndex, 0, movedTab)
-
-      store.reorderTabsInPane(
-        targetPaneId,
-        newTabs.map((t: WorkspaceTab) => t.id)
-      )
-      clearReorderPreview()
-    },
-    [dragPayload, clearReorderPreview, endDrag]
-  )
+    return () => {
+      unsubscribe()
+      document.removeEventListener('dragend', endDragAction)
+      syncStaleDragListeners(false)
+      endDragAction()
+    }
+  }, [])
 
   return (
-    <PaneDndContext.Provider
-      value={{
-        isDragging,
-        dragPayload,
-        previewTarget,
-        setPreviewTarget,
-        clearPreviewTarget,
-        reorderPreview,
-        setReorderPreview,
-        clearReorderPreview,
-        startTabDrag,
-        startFileDrag,
-        handleDrop,
-        handleTabReorder
-      }}
-    >
+    <PaneDndActionsContext.Provider value={stablePaneDndActions}>
       {children}
-    </PaneDndContext.Provider>
+    </PaneDndActionsContext.Provider>
   )
 }

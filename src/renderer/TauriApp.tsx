@@ -61,7 +61,7 @@ function MainRoot(): React.JSX.Element {
 
   return (
     <QueryClientProvider client={queryClient}>
-      <TooltipProvider>
+      <TooltipProvider delayDuration={80} skipDelayDuration={300}>
         <GlobalContextMenu>
           <ErrorBoundary context="appRoot">
             <RemoteDesktopBanner />

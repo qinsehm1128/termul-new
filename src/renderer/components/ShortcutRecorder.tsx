@@ -333,13 +333,13 @@ export function ShortcutRecorder({
             onBlur={handleBlur}
             onKeyDown={handleKeyboardActivate}
             className={`
-              min-w-[88px] shrink-0 rounded-md border px-2 py-1 text-center font-mono text-2xs transition-all cursor-pointer
+              min-w-[88px] shrink-0 rounded-md border px-2 py-1 text-center font-mono text-2xs transition-colors cursor-pointer
               ${
                 isRecording
                   ? 'border-primary bg-primary/10 ring-2 ring-primary/30'
                   : 'border-border bg-secondary/50 hover:bg-secondary'
               }
-              ${conflict || reservedConflict ? 'border-red-500' : savedConflictMessages.length > 0 ? 'border-amber-500' : ''}
+              ${conflict || reservedConflict ? 'border-destructive' : savedConflictMessages.length > 0 ? 'border-warning' : ''}
               ${isCustomized ? 'text-primary' : 'text-foreground'}
             `}
           >
@@ -352,13 +352,13 @@ export function ShortcutRecorder({
         </div>
 
         {savedConflictMessages.map((message) => (
-          <div key={message} className="mt-1 text-2xs text-amber-600 dark:text-amber-400">
+          <div key={message} className="mt-1 text-2xs text-warning">
             {message}
           </div>
         ))}
 
         {pendingConflictMessage && (
-          <div className="mt-1 text-2xs text-red-500">
+          <div className="mt-1 text-2xs text-destructive">
             {pendingConflictMessage}{' '}
             <button
               type="button"
@@ -404,13 +404,13 @@ export function ShortcutRecorder({
             onBlur={handleBlur}
             onKeyDown={handleKeyboardActivate}
             className={`
-              min-w-0 flex-1 rounded-md border px-3 py-2 text-sm font-mono cursor-pointer transition-all
+              min-w-0 flex-1 rounded-md border px-3 py-2 text-sm font-mono cursor-pointer transition-colors
               ${
                 isRecording
                   ? 'border-primary bg-primary/10 ring-2 ring-primary/30'
                   : 'border-border bg-secondary/50 hover:bg-secondary'
               }
-              ${conflict || reservedConflict ? 'border-red-500' : savedConflictMessages.length > 0 ? 'border-amber-500' : ''}
+              ${conflict || reservedConflict ? 'border-destructive' : savedConflictMessages.length > 0 ? 'border-warning' : ''}
               ${isCustomized ? 'text-primary' : 'text-foreground'}
             `}
           >
@@ -435,13 +435,13 @@ export function ShortcutRecorder({
         </div>
 
         {savedConflictMessages.map((message) => (
-          <div key={message} className="mt-2 text-xs text-amber-600 dark:text-amber-400">
+          <div key={message} className="mt-2 text-xs text-warning">
             {message}
           </div>
         ))}
 
         {pendingConflictMessage && (
-          <div className="mt-2 text-xs text-red-500">
+          <div className="mt-2 text-xs text-destructive">
             {pendingConflictMessage}{' '}
             <button
               type="button"

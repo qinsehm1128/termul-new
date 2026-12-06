@@ -181,9 +181,9 @@ function CloneProgressCard({
         <div
           role="alert"
           data-testid="clone-progress-stalled"
-          className="mt-2 flex items-start gap-1.5 rounded border border-amber-500/20 bg-amber-500/10 px-2 py-1.5"
+          className="mt-2 flex items-start gap-1.5 rounded border border-warning/25 bg-warning/10 px-2 py-1.5"
         >
-          <AlertTriangle size={12} className="mt-0.5 flex-shrink-0 text-amber-500" />
+          <AlertTriangle size={12} className="mt-0.5 flex-shrink-0 text-warning" />
           <p className="text-3xs text-foreground">
             {i18n.t('cloneProgress.stalled', {
               ns: 'projects',

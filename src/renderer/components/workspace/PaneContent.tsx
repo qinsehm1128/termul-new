@@ -6,6 +6,7 @@ import { useLocation } from 'react-router-dom'
 // Import useShallow for selective re-rendering
 import { useShallow } from 'zustand/shallow'
 import { TerminalAgentSurface } from '@/components/terminal/TerminalAgentSurface'
+import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AgentIcon } from '@/features/agent-session/agents/AgentIcon'
 import { AgentLauncher } from '@/features/agent-session/agents/AgentLauncher'
@@ -26,6 +27,9 @@ import type { LeafNode } from '@/types/workspace.types'
 import { DropZoneOverlay } from './DropZoneOverlay'
 import { SplitPaneLanding } from './SplitPaneLanding'
 import { WorkspaceTabBar } from './WorkspaceTabBar'
+
+/** Dispatched by SplitPaneLanding Quick Open File to open the Command Palette cleanly across all OSes. */
+export const OPEN_COMMAND_PALETTE_EVENT = 'se:open-command-palette'
 
 /** Inactive tabs stay mounted but must not intercept clicks on the active tab beneath. */
 const INACTIVE_TAB_PANE_CLASS = 'w-full h-full absolute inset-0 invisible pointer-events-none'
@@ -447,17 +451,6 @@ export function PaneContent({
     }
   }, [])
 
-  const previewSpaceClass =
-    panePreviewPosition === 'left'
-      ? 'pl-6'
-      : panePreviewPosition === 'right'
-        ? 'pr-6'
-        : panePreviewPosition === 'top'
-          ? 'pt-6'
-          : panePreviewPosition === 'bottom'
-            ? 'pb-6'
-            : ''
-
   const previewTranslateClass =
     panePreviewPosition === 'left'
       ? 'translate-x-2'
@@ -523,12 +516,7 @@ export function PaneContent({
       )}
 
       <div className="flex-1 overflow-hidden bg-terminal-bg relative h-full">
-        <div
-          className={cn(
-            'w-full h-full relative transition-all duration-150 ease-out',
-            previewSpaceClass
-          )}
-        >
+        <div className="w-full h-full relative" style={{ contain: 'layout style' }}>
           {(panePreviewPosition === 'left' || panePreviewPosition === 'right') && (
             <div
               className={cn(
@@ -569,8 +557,8 @@ export function PaneContent({
                       aria-labelledby={missingTitleId}
                       data-terminal-health="missing"
                     >
-                      <div className="flex w-full max-w-md flex-col items-center gap-3 border border-border/50 bg-card/40 px-5 py-6 text-center">
-                        <span className="flex h-10 w-10 items-center justify-center bg-muted text-muted-foreground">
+                      <div className="flex w-full max-w-md flex-col items-center gap-3 rounded-lg border border-border/50 bg-card/40 px-5 py-6 text-center">
+                        <span className="flex h-10 w-10 items-center justify-center rounded-md bg-muted text-muted-foreground">
                           <Unplug className="h-5 w-5" aria-hidden="true" />
                         </span>
                         <div className="space-y-2">
@@ -586,14 +574,15 @@ export function PaneContent({
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center justify-center gap-2">
-                          <button
+                          <Button
                             type="button"
-                            className="inline-flex min-h-9 items-center justify-center gap-1.5 border border-border/60 bg-background px-3 py-1.5 text-sm font-medium text-foreground transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                            variant="outline"
+                            size="lg"
                             onClick={() => closeDeadTerminal(tab.terminalId, tab.id)}
                           >
                             <X className="h-4 w-4" aria-hidden="true" />
                             {t('resume.closeTerminal', { ns: 'terminal' })}
-                          </button>
+                          </Button>
                         </div>
                       </div>
                     </section>
@@ -612,8 +601,8 @@ export function PaneContent({
                       aria-labelledby={disconnectedTitleId}
                       data-terminal-health="disconnected"
                     >
-                      <div className="flex w-full max-w-md flex-col items-center gap-3 border border-border/50 bg-card/40 px-5 py-6 text-center">
-                        <span className="flex h-10 w-10 items-center justify-center bg-muted text-muted-foreground">
+                      <div className="flex w-full max-w-md flex-col items-center gap-3 rounded-lg border border-border/50 bg-card/40 px-5 py-6 text-center">
+                        <span className="flex h-10 w-10 items-center justify-center rounded-md bg-muted text-muted-foreground">
                           <Unplug className="h-5 w-5" aria-hidden="true" />
                         </span>
                         <div className="space-y-2">
@@ -629,9 +618,10 @@ export function PaneContent({
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center justify-center gap-2">
-                          <button
+                          <Button
                             type="button"
-                            className="inline-flex min-h-9 items-center justify-center gap-2 bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+                            variant="default"
+                            size="lg"
                             disabled={isRetrying}
                             onClick={() => void retryDisconnectedTerminal(terminal.id)}
                           >
@@ -642,15 +632,16 @@ export function PaneContent({
                             {isRetrying
                               ? t('resume.retrying', { ns: 'terminal' })
                               : t('resume.retry', { ns: 'terminal' })}
-                          </button>
-                          <button
+                          </Button>
+                          <Button
                             type="button"
-                            className="inline-flex min-h-9 items-center justify-center gap-1.5 border border-border/60 bg-background px-3 py-1.5 text-sm font-medium text-foreground transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                            variant="outline"
+                            size="lg"
                             onClick={() => closeDeadTerminal(terminal.id, tab.id)}
                           >
                             <X className="h-4 w-4" aria-hidden="true" />
                             {t('resume.closeTerminal', { ns: 'terminal' })}
-                          </button>
+                          </Button>
                         </div>
                       </div>
                     </section>
@@ -852,14 +843,7 @@ export function PaneContent({
               }
               const handleQuickOpenFile = (): void => {
                 useWorkspaceStore.getState?.()?.setActivePane?.(pane.id)
-                window.dispatchEvent(
-                  new KeyboardEvent('keydown', {
-                    key: 'k',
-                    ctrlKey: true,
-                    metaKey: true,
-                    bubbles: true
-                  })
-                )
+                window.dispatchEvent(new CustomEvent(OPEN_COMMAND_PALETTE_EVENT))
               }
               return (
                 <SplitPaneLanding

@@ -243,11 +243,11 @@ export function MermaidBlock({ source }: MermaidBlockProps): React.JSX.Element {
 
   if (error) {
     return (
-      <div className="p-4 border rounded border-red-300 bg-red-50 dark:bg-red-950 dark:border-red-800">
-        <p className="mb-2 text-sm font-medium text-red-600 dark:text-red-400">
+      <div className="p-4 border rounded border-destructive/30 bg-destructive/10">
+        <p className="mb-2 text-sm font-medium text-destructive">
           {settingsT('editor.mermaidSyntaxError')}
         </p>
-        <pre className="overflow-auto text-xs text-red-700 dark:text-red-300">
+        <pre className="overflow-auto text-xs text-destructive/90">
           <code>{source}</code>
         </pre>
       </div>

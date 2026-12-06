@@ -62,7 +62,7 @@ export function BoardTerminalPreview({
     >
       <header className="flex items-center gap-2 border-b border-border/60 px-3 py-2">
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[13px] font-medium text-foreground">{terminal.name}</div>
+          <div className="truncate text-sm font-medium text-foreground">{terminal.name}</div>
           <div className="truncate text-2xs text-muted-foreground">
             {t(`board.state.${facts.state}`)}
             {projectLabel ? ` · ${projectLabel}` : ''}

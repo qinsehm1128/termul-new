@@ -46,7 +46,7 @@ export function ConversationHostStatus(): React.JSX.Element | null {
         visibleState === 'ready' && 'pointer-events-none opacity-0',
         visibleState === 'ready' && 'border-border text-muted-foreground',
         visibleState === 'migrating' && 'border-border text-foreground',
-        visibleState === 'hybrid' && 'border-amber-500/40 text-foreground',
+        visibleState === 'hybrid' && 'border-warning/40 text-foreground',
         visibleState === 'recovery' && 'border-destructive/40 text-destructive',
         visibleState === 'error' && 'border-destructive text-destructive'
       )}
@@ -56,9 +56,7 @@ export function ConversationHostStatus(): React.JSX.Element | null {
         className={cn('size-4 shrink-0', visibleState === 'migrating' && 'animate-spin')}
       />
       <span className="truncate font-medium">{t(labelKeyByState[visibleState])}</span>
-      <code className="max-w-[45vw] truncate font-mono text-[10px] opacity-80 sm:text-xs">
-        {code}
-      </code>
+      <code className="max-w-[45vw] truncate font-mono text-3xs opacity-80 sm:text-xs">{code}</code>
       {status && status.recoveryItemCount > 0 && (
         <span className="shrink-0">
           <span className="sr-only">

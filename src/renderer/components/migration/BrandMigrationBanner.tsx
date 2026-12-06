@@ -213,7 +213,7 @@ export function BrandMigrationBanner(): React.JSX.Element | null {
       {showMergePrompt && (
         <div className="space-y-2">
           <h2 id={headingId} className="flex items-center gap-2 font-medium">
-            <AlertTriangle aria-hidden="true" className="size-4 shrink-0 text-amber-500" />
+            <AlertTriangle aria-hidden="true" className="size-4 shrink-0 text-warning" />
             {t('brandMigration.title')}
           </h2>
           <p className="text-muted-foreground">{t('brandMigration.description')}</p>
@@ -235,7 +235,7 @@ export function BrandMigrationBanner(): React.JSX.Element | null {
                 >
                   <span className="min-w-0">
                     <span className="font-medium">{signal.label}</span>{' '}
-                    <span className="break-all font-mono text-[10px] text-muted-foreground sm:text-xs">
+                    <span className="break-all font-mono text-3xs text-muted-foreground sm:text-xs">
                       {signal.path ?? t('brandMigration.pathUnavailable')}
                     </span>
                   </span>
@@ -262,7 +262,7 @@ export function BrandMigrationBanner(): React.JSX.Element | null {
           {receipt !== null && (
             <p
               data-testid="brand-migration-done"
-              className="flex items-center gap-2 font-medium text-emerald-600"
+              className="flex items-center gap-2 font-medium text-success"
             >
               <CheckCircle2 aria-hidden="true" className="size-4 shrink-0" />
               {t('brandMigration.doneTitle')}
@@ -324,7 +324,7 @@ export function BrandMigrationBanner(): React.JSX.Element | null {
             {t('brandMigration.ssh.failedTitle')}
           </h3>
           <p>{t('brandMigration.ssh.failedBody')}</p>
-          <p className="break-all font-mono text-[10px] sm:text-xs">
+          <p className="break-all font-mono text-3xs sm:text-xs">
             {t('brandMigration.reason', { reason: sshFailure.reason })}
           </p>
         </div>

@@ -62,9 +62,9 @@ export function RemoteDesktopBanner(): React.JSX.Element | null {
     <div
       role="status"
       aria-live="polite"
-      className="fixed left-1/2 top-2 z-[100] flex max-w-[calc(100vw-1rem)] -translate-x-1/2 items-center gap-2 rounded-md border border-amber-500/40 bg-background px-3 py-2 text-xs shadow-lg"
+      className="fixed left-1/2 top-2 z-[100] flex max-w-[calc(100vw-1rem)] -translate-x-1/2 items-center gap-2 rounded-md border border-warning/40 bg-background px-3 py-2 text-xs shadow-lg"
     >
-      <span className="h-2 w-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+      <span className="h-2 w-2 shrink-0 rounded-full bg-warning" aria-hidden="true" />
       <span>
         {state.controllers > 0 ? 'SeRemote 正在控制' : 'SeRemote 正在查看'}
         {state.display !== null && ` · 屏幕 ${state.display}`}

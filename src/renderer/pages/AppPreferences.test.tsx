@@ -127,6 +127,8 @@ vi.mock('@/lib/tauri-safe-update', () => ({
 }))
 
 vi.mock('@/stores/updater-store', () => ({
+  useUpdaterStore: <T,>(selector: (state: typeof updaterFixture & typeof updaterActions) => T): T =>
+    selector({ ...updaterFixture, ...updaterActions }),
   useUpdaterState: () => updaterFixture,
   useUpdaterActions: () => updaterActions
 }))
@@ -793,13 +795,18 @@ describe('AppPreferences update component diff and forced install', () => {
     }
   })
 
-  it.each([['devices', '设备'], ['invalid', '连接']])('scrolls and focuses remote access %s', async (remoteSection, label) => {
+  it.each([
+    ['devices', '设备'],
+    ['invalid', '连接']
+  ])('scrolls and focuses remote access %s', async (remoteSection, label) => {
     const original = window.HTMLElement.prototype.scrollIntoView
     const scrollIntoView = vi.fn()
     window.HTMLElement.prototype.scrollIntoView = scrollIntoView
     try {
       render(
-        <MemoryRouter initialEntries={[`/preferences?section=remote-access&remoteSection=${remoteSection}`]}>
+        <MemoryRouter
+          initialEntries={[`/preferences?section=remote-access&remoteSection=${remoteSection}`]}
+        >
           <AppPreferences />
         </MemoryRouter>
       )
@@ -971,7 +978,9 @@ describe('AppPreferences updates and runtime grouping', () => {
     diagnosticsTitle
   }) => {
     const { container, coreRuntimeApi, i18n } = await renderHostPage({ language })
-    const nav = screen.getByRole('navigation', { name: i18n.t('layout.categoriesAria', { ns: 'settings' }) })
+    const nav = screen.getByRole('navigation', {
+      name: i18n.t('layout.categoriesAria', { ns: 'settings' })
+    })
     const updatesButton = within(nav).getByRole('button', {
       name: i18n.t('categories.updates', { ns: 'settings' }),
       exact: true
@@ -1080,7 +1089,9 @@ describe('AppPreferences updates and runtime grouping', () => {
     const { container, i18n, search } = await renderHostPage()
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'runtime' } })
     const runtimeLabel = i18n.t('categories.runtime', { ns: 'settings' })
-    const result = within(screen.getByRole('navigation', { name: 'Settings categories' })).getByRole('button', {
+    const result = within(
+      screen.getByRole('navigation', { name: 'Settings categories' })
+    ).getByRole('button', {
       name: `${runtimeLabel}${runtimeLabel}`,
       exact: true
     })
@@ -1110,7 +1121,10 @@ describe('AppPreferences updates and runtime grouping', () => {
     expect(scrollIntoView.mock.contexts).toContain(target)
     const label = i18n.t(`categories.${section}`, { ns: 'settings' })
     expect(
-      within(screen.getByRole('navigation', { name: 'Settings categories' })).getByRole('button', { name: label, exact: true })
+      within(screen.getByRole('navigation', { name: 'Settings categories' })).getByRole('button', {
+        name: label,
+        exact: true
+      })
     ).toHaveAttribute('aria-current', 'true')
   })
 

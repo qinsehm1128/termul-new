@@ -1,5 +1,5 @@
-import { AlertTriangle, ArrowUpRight, CircleStop, RotateCw, Square, Unplug } from 'lucide-react'
 import type { TFunction } from 'i18next'
+import { AlertTriangle, ArrowUpRight, CircleStop, RotateCw, Square, Unplug } from 'lucide-react'
 import { formatRelative } from '@/i18n/format'
 import {
   type BoardRowFacts,
@@ -16,13 +16,13 @@ export function boardRowDomId(terminalId: string): string {
 function StateIcon({ state }: { state: TerminalRowState }): React.JSX.Element {
   switch (state) {
     case 'attention':
-      return <AlertTriangle className="size-3.5 text-amber-500" aria-hidden="true" />
+      return <AlertTriangle className="size-3.5 text-warning" aria-hidden="true" />
     case 'disconnected':
       return <Unplug className="size-3.5 text-destructive" aria-hidden="true" />
     case 'working':
       return (
         <span className="flex size-3.5 items-center justify-center" aria-hidden="true">
-          <span className="size-2 animate-pulse rounded-full bg-emerald-500" />
+          <span className="size-2 rounded-full bg-success" />
         </span>
       )
     case 'idle':
@@ -128,7 +128,7 @@ export function BoardTerminalRow({
       onClick={onSelect}
       onDoubleClick={onOpen}
       className={cn(
-        'group/board-row flex h-9 cursor-default items-center gap-2 rounded-md px-2 text-[13px] transition-colors duration-100',
+        'group/board-row flex h-9 cursor-default items-center gap-2 rounded-md px-2 text-sm transition-colors duration-100',
         selected ? 'bg-sidebar-accent text-foreground' : 'hover:bg-sidebar-accent/50'
       )}
     >

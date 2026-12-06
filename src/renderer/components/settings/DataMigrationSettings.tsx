@@ -51,11 +51,11 @@ void _everyKindIsDisplayed
 type RowStatus = BrandMigrationRootStatus | 'pending'
 
 const STATUS_STYLES: Record<RowStatus, string> = {
-  pending: 'bg-amber-500/10 text-amber-500 ring-amber-500/20',
-  migrated: 'bg-green-500/10 text-green-500 ring-green-500/20',
+  pending: 'bg-warning/10 text-warning ring-warning/20',
+  migrated: 'bg-success/10 text-success ring-success/20',
   skipped: 'bg-secondary/50 text-muted-foreground ring-border/70',
   notApplicable: 'bg-secondary/50 text-muted-foreground ring-border/70',
-  failed: 'bg-red-500/10 text-red-500 ring-red-500/20'
+  failed: 'bg-destructive/10 text-destructive ring-destructive/20'
 }
 
 interface PanelState {
@@ -136,7 +136,7 @@ export function DataMigrationSettings(): React.JSX.Element {
   const failed = hasFailedRoots(lastRun)
 
   return (
-    <div className="w-2/3 space-y-4" data-testid="data-migration-settings">
+    <div className="w-full max-w-[720px] space-y-4" data-testid="data-migration-settings">
       <div className="rounded-md bg-secondary/25 px-3 py-2.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
         <p className="text-xs text-muted-foreground" data-testid="data-migration-summary">
           {lastRun === null
@@ -151,9 +151,9 @@ export function DataMigrationSettings(): React.JSX.Element {
       {failed && (
         <div
           role="alert"
-          className="flex items-start gap-2 rounded-md border border-red-500/20 bg-red-500/10 px-3 py-2.5"
+          className="flex items-start gap-2 rounded-md border border-destructive/25 bg-destructive/10 px-3 py-2.5"
         >
-          <AlertTriangle size={14} className="mt-0.5 flex-shrink-0 text-red-500" />
+          <AlertTriangle size={14} className="mt-0.5 flex-shrink-0 text-destructive" />
           <p className="text-xs text-foreground">{t('dataMigration.lastRunFailed')}</p>
         </div>
       )}
@@ -162,9 +162,9 @@ export function DataMigrationSettings(): React.JSX.Element {
         <div
           role="alert"
           data-testid="data-migration-error"
-          className="flex items-start gap-2 rounded-md border border-red-500/20 bg-red-500/10 px-3 py-2.5"
+          className="flex items-start gap-2 rounded-md border border-destructive/25 bg-destructive/10 px-3 py-2.5"
         >
-          <AlertTriangle size={14} className="mt-0.5 flex-shrink-0 text-red-500" />
+          <AlertTriangle size={14} className="mt-0.5 flex-shrink-0 text-destructive" />
           <p className="text-xs text-foreground">{error}</p>
         </div>
       )}

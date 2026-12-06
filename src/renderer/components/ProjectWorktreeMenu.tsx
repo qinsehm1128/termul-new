@@ -7,7 +7,6 @@ import {
   FolderOpen,
   GitBranch,
   Plus,
-  Terminal as TerminalIcon,
   Trash2
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
@@ -26,6 +25,7 @@ import { AgentStateDot } from '@/components/workspace/AgentStateDot'
 import { reconcileProjectWorktreesNow } from '@/hooks/use-projects-persistence'
 import { toast } from '@/hooks/use-toast'
 import { worktreeApi } from '@/lib/api'
+import { requestConfirm } from '@/lib/in-app-confirm'
 import { openerApi } from '@/lib/tauri-opener-api'
 import { cn } from '@/lib/utils'
 import { type ListeningPort, worktreeOpsApi } from '@/lib/worktree-ops-api'
@@ -249,8 +249,19 @@ export function WorktreeSubRows({
       setRemovingId(worktree.id)
       try {
         const dirty = await worktreeApi.checkDirty(worktree.path)
-        const force = Boolean(dirty.success && dirty.data?.hasChanges)
-        const res = await worktreeApi.remove(project.path, worktree.path, force)
+        const hasChanges = Boolean(dirty.success && dirty.data?.hasChanges)
+        const displayName = worktree.branch || worktree.name
+        const confirmed = await requestConfirm({
+          title: `Delete worktree "${displayName}"?`,
+          message: hasChanges
+            ? `This worktree has uncommitted changes at ${worktree.path}. Force-deleting will permanently discard all uncommitted work.`
+            : `Remove the worktree at ${worktree.path}?`,
+          confirmLabel: hasChanges ? 'Force delete' : 'Delete worktree',
+          cancelLabel: 'Cancel',
+          variant: 'danger'
+        })
+        if (!confirmed) return
+        const res = await worktreeApi.remove(project.path, worktree.path, hasChanges)
         if (!res.success) {
           toast({
             title: res.error ?? 'Failed to remove worktree',
@@ -410,7 +421,7 @@ export function WorktreeSubRows({
                 {/* Listening ports */}
                 {listeningPorts.length > 0 && (
                   <div className="space-y-1">
-                    <span className="text-3xs font-medium uppercase tracking-wide text-muted-foreground">
+                    <span className="text-3xs font-medium text-muted-foreground">
                       Listening Ports
                     </span>
                     <div className="flex flex-wrap gap-1">
@@ -437,16 +448,7 @@ export function WorktreeSubRows({
                 )}
 
                 {/* Quick actions */}
-                <div className="flex items-center gap-1 border-t border-border/60 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => onOpenWorktreeTerminal(project.id, worktree.id)}
-                    className="inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-sm bg-secondary px-2 text-2xs font-medium text-foreground transition-colors hover:bg-secondary/80"
-                    title="Open Terminal"
-                  >
-                    <TerminalIcon className="size-3" aria-hidden="true" />
-                    <span>Terminal</span>
-                  </button>
+                <div className="flex items-center justify-end gap-1 border-t border-border/60 pt-2">
                   <button
                     type="button"
                     onClick={() => void handleRevealInFinder(worktree.path)}

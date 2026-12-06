@@ -1,5 +1,5 @@
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   MessageScroller,
   MessageScrollerButton,
@@ -172,7 +172,7 @@ function useAnimateEnter(sessionId: SessionId, items: TimelineItem[]): (id: stri
     initialIdsRef.current = new Set(items.map(timelineItemId))
   }
 
-  return (id: string) => !initialIdsRef.current.has(id)
+  return useCallback((id: string) => !initialIdsRef.current.has(id), [])
 }
 
 /** Props shared between the list and its virtualized inner timeline. */

@@ -78,14 +78,18 @@ vi.mock('@/features/agent-session/stores/acp-store', () => ({
   useAcpStore: Object.assign(
     (selector: (state: typeof acpState) => unknown) => selector(acpState),
     { getState: () => acpState }
-  )
+  ),
+  useAcpMessages: () => [],
+  useSessionAgentIdentity: () => ({ name: 'Claude', templateId: 'claude-code' }),
+  useSessionUsage: () => null
 }))
 
 vi.mock('@/stores/terminal-store', () => ({
   useTerminalStore: Object.assign(
     (selector: (state: typeof terminalState) => unknown) => selector(terminalState),
     { getState: () => terminalState }
-  )
+  ),
+  useConversationTerminals: () => []
 }))
 
 vi.mock('@/stores/agent-hook-state-store', () => ({
@@ -109,9 +113,27 @@ vi.mock('@/lib/terminal-api', () => ({
 vi.mock('@/lib/persistence-api', () => ({
   persistenceApi: {
     read: mockPersistRead,
-    write: mockPersistWrite
+    write: mockPersistWrite,
+    writeDebounced: mockPersistWrite,
+    delete: vi.fn().mockResolvedValue({ success: true })
   }
 }))
+
+vi.mock('@/lib/api', () => ({
+  persistenceApi: {
+    read: mockPersistRead,
+    write: mockPersistWrite,
+    writeDebounced: mockPersistWrite,
+    delete: vi.fn().mockResolvedValue({ success: true })
+  }
+}))
+
+import { TooltipProvider } from '@/components/ui/tooltip'
+import { ChatInputBar } from '@/features/agent-session/chat/ChatInputBar'
+import {
+  getComposerValue,
+  setComposerValue
+} from '@/features/agent-session/chat/composer/chat-composer-test-helpers'
 
 import {
   AGENT_DRAFT_APPEND_EVENT,
@@ -255,8 +277,9 @@ describe('SendToAgentMenu', () => {
     expect(result.terminals[1].status).toBe('idle')
   })
 
-  it('uses semantic design token classes for all 4 live status dot states', () => {
+  it('uses semantic design token classes without animate-pulse for all 4 live status dot states', () => {
     expect(AGENT_STATUS_DOT_CLASS.working).toContain('bg-primary')
+    expect(AGENT_STATUS_DOT_CLASS.working).not.toContain('animate-pulse')
     expect(AGENT_STATUS_DOT_CLASS.waiting).toContain('bg-warning')
     expect(AGENT_STATUS_DOT_CLASS.idle).toContain('bg-success')
     expect(AGENT_STATUS_DOT_CLASS.error).toContain('bg-destructive')
@@ -372,5 +395,65 @@ describe('SendToAgentMenu', () => {
     const allScopeBtn = screen.getByRole('button', { name: 'All unsent notes (3)' })
     fireEvent.click(allScopeBtn)
     expect(onScopeChange).toHaveBeenCalledWith('all')
+  })
+
+  it('appends review notes into an already-mounted ChatInputBar without losing live unsent text', async () => {
+    mockPersistRead.mockResolvedValue({ success: true, data: '' })
+    const session = {
+      id: 'sess-waiting',
+      agentId: 'agent-2',
+      conversationId: 'conv-1',
+      cwd: '/repo',
+      projectId: 'proj-1',
+      status: 'active' as const,
+      title: 'Codex Review',
+      activeTurn: false,
+      openTurnId: null,
+      modes: null,
+      configOptions: [],
+      lastError: null,
+      createdAt: 2
+    }
+
+    render(
+      <TooltipProvider>
+        <ChatInputBar
+          session={session}
+          busy={false}
+          disabled={false}
+          onSend={vi.fn()}
+          onSendBlocks={vi.fn()}
+          onCancel={vi.fn()}
+          commands={[]}
+          configOptions={[]}
+          modes={null}
+          onSetConfig={vi.fn()}
+          onSetMode={vi.fn()}
+          onSetModel={vi.fn()}
+        />
+        <SendToAgentMenu itemCount={1} payload="Review note: fix null check" />
+      </TooltipProvider>
+    )
+
+    // Wait for initial draft hydration, then type live unsent text into the mounted composer.
+    await waitFor(() => {
+      expect(mockPersistRead).toHaveBeenCalledWith('chat-draft/proj-1/sess-waiting')
+    })
+    act(() => {
+      setComposerValue('Live unsent context')
+    })
+    expect(getComposerValue()).toBe('Live unsent context')
+
+    // Click "Add to draft" -> target the mounted session.
+    fireEvent.click(screen.getByRole('button', { name: 'Add to draft' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /Codex Review/i }))
+
+    await waitFor(() => {
+      expect(getComposerValue()).toBe('Live unsent context\n\nReview note: fix null check')
+    })
+    expect(mockPersistWrite).toHaveBeenCalledWith(
+      'chat-draft/proj-1/sess-waiting',
+      'Live unsent context\n\nReview note: fix null check'
+    )
   })
 })

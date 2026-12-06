@@ -114,4 +114,35 @@ describe('FloatingTerminalDrawer', () => {
     expect(useFloatingTerminalDrawerStore.getState().isOpen).toBe(false)
     expect(screen.queryByTestId('floating-terminal-drawer')).toBeNull()
   })
+
+  it('mutates drawer height directly during drag and commits to localStorage once on pointerup', () => {
+    useFloatingTerminalDrawerStore.setState({ isOpen: true })
+    const renderTerminal = vi.fn(() => <div data-testid="mock-terminal" />)
+
+    render(<FloatingTerminalDrawer renderTerminal={renderTerminal} />)
+    const drawer = screen.getByTestId('floating-terminal-drawer')
+    const handle = screen.getByLabelText('Resize quick terminal')
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+
+    const initialRenderCount = renderTerminal.mock.calls.length
+    fireEvent.pointerDown(handle, { clientY: 500 })
+    const afterDownRenderCount = renderTerminal.mock.calls.length
+
+    // Multiple pointer moves update the DOM height directly without re-rendering or writing localStorage
+    fireEvent.pointerMove(window, { clientY: 460 })
+    fireEvent.pointerMove(window, { clientY: 420 })
+    expect(drawer.style.height).toBe(`${DEFAULT_FLOATING_TERMINAL_HEIGHT + 80}px`)
+    expect(renderTerminal.mock.calls.length).toBe(afterDownRenderCount)
+    expect(setItemSpy).not.toHaveBeenCalled()
+
+    // Single commit on pointerup
+    fireEvent.pointerUp(window)
+    expect(setItemSpy).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(localStorage.getItem(FLOATING_TERMINAL_STORAGE_KEY) ?? '{}')).toEqual({
+      heightPx: DEFAULT_FLOATING_TERMINAL_HEIGHT + 80,
+      maximized: false
+    })
+    expect(initialRenderCount).toBeGreaterThan(0)
+    setItemSpy.mockRestore()
+  })
 })

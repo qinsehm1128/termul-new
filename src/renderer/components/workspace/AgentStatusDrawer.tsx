@@ -1,5 +1,5 @@
 import { Search, X } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useShallow } from 'zustand/shallow'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { jumpToAttentionItem } from '@/hooks/use-attention-bridge'
@@ -12,12 +12,6 @@ import {
   selectOrderedAttentionItems,
   useAttentionStore
 } from '@/stores/attention-store'
-import {
-  canShortcutRunInContext,
-  matchesShortcut,
-  shouldAppHandleTerminalShortcut,
-  useKeyboardShortcutsStore
-} from '@/stores/keyboard-shortcuts-store'
 import { useProjectStore } from '@/stores/project-store'
 import { useTerminalStore } from '@/stores/terminal-store'
 import { AgentStateDot } from './AgentStateDot'
@@ -52,12 +46,6 @@ export interface AgentStatusDrawerProps {
     worktreeId?: string
     attentionItem?: AttentionItem
   }) => void
-}
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  const tag = target.tagName
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
 }
 
 function formatRelativeTime(timestamp: number): string {
@@ -97,40 +85,6 @@ export function AgentStatusDrawer({
   const hookStates = useAgentHookStateStore((state) => state.states)
   const projects = useProjectStore((state) => state.projects)
   const terminals = useTerminalStore((state) => state.terminals)
-
-  // Listen for Mod+Shift+A (`openAgentStatusDrawer`) and custom event
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented) return
-      const shortcutStore = useKeyboardShortcutsStore.getState()
-      const shortcut = shortcutStore.shortcuts.openAgentStatusDrawer
-      const activeKey = shortcut?.customKey ?? shortcut?.defaultKey
-      if (!activeKey || !matchesShortcut(event, activeKey)) return
-      if (!canShortcutRunInContext(shortcut, { inTextField: isEditableTarget(event.target) }))
-        return
-      if (
-        !shouldAppHandleTerminalShortcut(
-          'openAgentStatusDrawer',
-          shortcutStore.terminalShortcutPolicy
-        )
-      ) {
-        return
-      }
-      event.preventDefault()
-      onOpenChange(!open)
-    }
-
-    const handleCustomOpen = (): void => {
-      onOpenChange(true)
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-    window.addEventListener(OPEN_AGENT_STATUS_DRAWER_EVENT, handleCustomOpen)
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown)
-      window.removeEventListener(OPEN_AGENT_STATUS_DRAWER_EVENT, handleCustomOpen)
-    }
-  }, [open, onOpenChange])
 
   const entries = useMemo<StatusCardEntry[]>(() => {
     const projectMap = new Map(projects.map((p) => [p.id, p]))
@@ -363,7 +317,7 @@ export function AgentStatusDrawer({
         <SheetHeader className="flex-row items-center justify-between space-y-0 pr-8">
           <div className="flex items-center gap-2">
             <SheetTitle className="text-sm font-semibold">Agent Status</SheetTitle>
-            <span className="rounded-full bg-secondary px-2 py-0.5 font-mono text-3xs text-secondary-foreground">
+            <span className="font-mono text-2xs tabular-nums text-muted-foreground">
               {filteredEntries.length}
             </span>
           </div>
@@ -404,10 +358,8 @@ export function AgentStatusDrawer({
               className="flex min-h-0 flex-col rounded-md border border-border/60 bg-muted/20"
             >
               <header className="flex h-8 shrink-0 items-center justify-between border-b border-border/50 px-2.5">
-                <span className="text-2xs font-semibold uppercase tracking-wide text-muted-foreground">
-                  {column.label}
-                </span>
-                <span className="font-mono text-3xs text-muted-foreground">
+                <span className="text-xs font-medium text-foreground">{column.label}</span>
+                <span className="font-mono text-2xs tabular-nums text-muted-foreground">
                   {column.items.length}
                 </span>
               </header>

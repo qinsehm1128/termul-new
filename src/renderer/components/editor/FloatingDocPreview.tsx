@@ -93,12 +93,12 @@ function BallBadge({ count, dirty }: { count: number; dirty: boolean }): React.J
   return (
     <>
       {count > 0 ? (
-        <span className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold leading-none text-primary-foreground shadow">
+        <span className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1 text-3xs font-semibold leading-none text-primary-foreground shadow">
           {count > 9 ? '9+' : count}
         </span>
       ) : null}
       {dirty ? (
-        <span className="absolute -left-0.5 -top-0.5 h-2.5 w-2.5 rounded-full bg-amber-500 shadow" />
+        <span className="absolute -left-0.5 -top-0.5 h-2.5 w-2.5 rounded-full bg-warning shadow" />
       ) : null}
     </>
   )
@@ -407,7 +407,7 @@ export function FloatingDocPreview(): React.JSX.Element | null {
                 <span className="max-w-[10rem] truncate">{fileNameOf(path)}</span>
                 {file?.isDirty ? (
                   <span
-                    className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                    className="h-1.5 w-1.5 rounded-full bg-warning"
                     role="img"
                     aria-label={t('floatingDoc.unsavedDot')}
                     title={t('floatingDoc.unsavedDot')}
@@ -467,7 +467,7 @@ export function FloatingDocPreview(): React.JSX.Element | null {
             size="sm"
             className={cn(
               'h-7 px-2 text-xs hover:text-foreground',
-              activeFile?.isDirty ? 'text-amber-600' : 'text-muted-foreground'
+              activeFile?.isDirty ? 'text-warning' : 'text-muted-foreground'
             )}
             disabled={!activePath || !activeFile?.isDirty}
             aria-label={t('floatingDoc.save')}

@@ -72,32 +72,58 @@ function MessageScrollerProvider({
 
   React.useEffect(() => {
     if (!viewportEl) return
-    const update = (): void => {
-      const distance = viewportEl.scrollHeight - viewportEl.scrollTop - viewportEl.clientHeight
+    let rafId: number | null = null
+    let pendingFollow = false
+
+    const flush = (): void => {
+      rafId = null
+      const shouldFollow = pendingFollow
+      pendingFollow = false
+
+      // Read phase: measure geometry once before any DOM writes to prevent
+      // forced synchronous layout reflows during streaming.
+      const scrollHeight = viewportEl.scrollHeight
+      const clientHeight = viewportEl.clientHeight
+      const currentScrollTop = viewportEl.scrollTop
+
+      if (shouldFollow && autoScroll && pinnedRef.current) {
+        // Write phase: jump to live bottom without triggering a second read.
+        if (currentScrollTop < scrollHeight) {
+          viewportEl.scrollTop = scrollHeight
+        }
+        setPinned(true)
+        setShowButton(false)
+        return
+      }
+
+      const distance = scrollHeight - currentScrollTop - clientHeight
       const isPinned = distance <= BOTTOM_THRESHOLD_PX
-      const overflowing = viewportEl.scrollHeight - viewportEl.clientHeight > BOTTOM_THRESHOLD_PX
+      const overflowing = scrollHeight - clientHeight > BOTTOM_THRESHOLD_PX
       setPinned(isPinned)
       setShowButton(overflowing && !isPinned)
     }
 
-    const onScroll = (): void => update()
-    viewportEl.addEventListener('scroll', onScroll, { passive: true })
-
-    const follow = (): void => {
-      if (autoScroll && pinnedRef.current) {
-        viewportEl.scrollTop = viewportEl.scrollHeight
-      }
-      update()
+    const schedule = (follow: boolean): void => {
+      if (follow) pendingFollow = true
+      if (rafId !== null) return
+      rafId = window.requestAnimationFrame(flush)
     }
 
+    const onScroll = (): void => schedule(false)
+    viewportEl.addEventListener('scroll', onScroll, { passive: true })
+
     const content = viewportEl.firstElementChild
-    const ro = new ResizeObserver(follow)
+    const ro = new ResizeObserver(() => schedule(true))
     ro.observe(viewportEl)
     if (content) ro.observe(content)
 
-    update()
+    schedule(false)
 
     return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId)
+        rafId = null
+      }
       viewportEl.removeEventListener('scroll', onScroll)
       ro.disconnect()
     }
@@ -142,7 +168,7 @@ function MessageScrollerViewport({
       ref={registerViewport}
       data-slot="message-scroller-viewport"
       className={cn(
-        'size-full min-h-0 min-w-0 overflow-y-auto overscroll-contain [scrollbar-gutter:stable_both-edges]',
+        'size-full min-h-0 min-w-0 overflow-y-auto overscroll-contain [contain:layout_style] [scrollbar-gutter:stable_both-edges]',
         className
       )}
       {...props}
@@ -209,9 +235,6 @@ function MessageScrollerButton({
             exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.8, y: 8 }}
             transition={CHAT_SPRING}
           >
-            {hasNew && (
-              <span className="pointer-events-none absolute inset-0 animate-ping rounded-full bg-primary/30 motion-reduce:animate-none" />
-            )}
             {hasNew && (
               <span className="pointer-events-none absolute -top-1.5 left-1/2 z-10 -translate-x-1/2 rounded-full bg-primary px-1.5 text-3xs font-semibold tabular-nums text-primary-foreground shadow-sm">
                 {newCount > 99 ? '99+' : newCount}

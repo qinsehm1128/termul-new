@@ -52,13 +52,13 @@ void _everyIdIsDisplayed
 const STATE_STYLES: Record<PermissionState, { icon: React.ReactNode; className: string }> = {
   granted: {
     icon: <CheckCircle2 size={14} />,
-    className: 'bg-green-500/10 text-green-500 ring-green-500/20'
+    className: 'bg-success/10 text-success ring-success/20'
   },
-  // Amber, not red: for the preflight probes "denied" and "never asked" are the
+  // Warning, not destructive: for the preflight probes "denied" and "never asked" are the
   // same return value, so this is a prompt to look, not a failure.
   denied: {
     icon: <AlertTriangle size={14} />,
-    className: 'bg-amber-500/10 text-amber-500 ring-amber-500/20'
+    className: 'bg-warning/10 text-warning ring-warning/20'
   },
   unknown: {
     icon: <HelpCircle size={14} />,
@@ -131,7 +131,7 @@ export function MacosPermissionsSettings(): React.JSX.Element {
   const signing = report?.signing ?? null
 
   return (
-    <div className="w-2/3 space-y-4">
+    <div className="w-full max-w-[720px] space-y-4">
       {/* Identity first: it explains why a grant the user already gave can be
           gone again after an update, which no per-row state can convey. */}
       <div className="rounded-md bg-secondary/25 px-3 py-2.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
@@ -153,8 +153,8 @@ export function MacosPermissionsSettings(): React.JSX.Element {
           </span>
         </div>
         {signing && !signing.grantsSurviveRebuild && (
-          <div className="mt-2 flex items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/10 px-2.5 py-2">
-            <AlertTriangle size={14} className="mt-0.5 flex-shrink-0 text-amber-500" />
+          <div className="mt-2 flex items-start gap-2 rounded-md border border-warning/25 bg-warning/10 px-2.5 py-2">
+            <AlertTriangle size={14} className="mt-0.5 flex-shrink-0 text-warning" />
             <p className="text-xs text-foreground">{t('macosPrivacy.unstableIdentity')}</p>
           </div>
         )}
@@ -163,9 +163,9 @@ export function MacosPermissionsSettings(): React.JSX.Element {
       {error && (
         <div
           role="alert"
-          className="flex items-start gap-2 rounded-md border border-red-500/20 bg-red-500/10 px-3 py-2.5"
+          className="flex items-start gap-2 rounded-md border border-destructive/25 bg-destructive/10 px-3 py-2.5"
         >
-          <AlertTriangle size={14} className="mt-0.5 flex-shrink-0 text-red-500" />
+          <AlertTriangle size={14} className="mt-0.5 flex-shrink-0 text-destructive" />
           <p className="text-xs text-foreground">{error}</p>
         </div>
       )}

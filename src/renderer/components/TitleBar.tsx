@@ -7,6 +7,8 @@ import {
   SidebarToggleButton,
   titlebarNoDragStyle
 } from '@/components/TitlebarPanelToggles'
+import { OPEN_AGENT_STATUS_DRAWER_EVENT } from '@/components/workspace/AgentStatusDrawer'
+import { AttentionInboxPopover } from '@/components/workspace/AttentionInboxPopover'
 import { windowApi } from '@/lib/api'
 import { isMac } from '@/lib/platform'
 import { useActiveProject } from '@/stores/project-store'
@@ -44,7 +46,7 @@ export function TitleBar(): React.JSX.Element | null {
 
   return (
     <header
-      className="relative flex h-8 shrink-0 select-none items-center border-b border-border/70 bg-sidebar shadow-[inset_0_1px_0_hsl(var(--foreground)/0.025)]"
+      className="relative flex h-9 shrink-0 select-none items-center border-b border-border/70 bg-sidebar shadow-[inset_0_1px_0_hsl(var(--foreground)/0.025)]"
       data-tauri-drag-region
     >
       {/* Left-sidebar toggle — top-left of the content column. */}
@@ -62,6 +64,13 @@ export function TitleBar(): React.JSX.Element | null {
 
       {/* Right-sidebar toggle + window controls — top-right. */}
       <div className="relative z-10 flex h-full items-center" style={titlebarNoDragStyle}>
+        <AttentionInboxPopover
+          onOpenStatusDrawer={() =>
+            window.dispatchEvent(
+              new CustomEvent(OPEN_AGENT_STATUS_DRAWER_EVENT, { detail: { open: true } })
+            )
+          }
+        />
         <CliSessionPanelToggleButton />
         <FileExplorerToggleButton />
 

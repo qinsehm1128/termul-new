@@ -695,7 +695,7 @@ export function MobileFileExplorer({
         <AlertDialogFooter>
           <AlertDialogCancel>{t('files.cancel')}</AlertDialogCancel>
           <AlertDialogAction
-            className="bg-red-500 text-white hover:bg-red-600"
+            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             onClick={() => {
               if (pendingDelete) void handleDelete(pendingDelete)
               setPendingDelete(null)

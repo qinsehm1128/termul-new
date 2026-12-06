@@ -62,15 +62,11 @@ export function AgentStateDot({
         title={title ?? ariaLabel}
         data-agent-signal="needs_you"
         className={cn(
-          'relative inline-flex size-3.5 shrink-0 items-center justify-center rounded-full bg-warning/20 text-warning',
+          'relative inline-flex size-3.5 shrink-0 items-center justify-center rounded-full bg-warning/20 text-warning ring-1 ring-warning/40',
           className
         )}
       >
-        <span
-          aria-hidden="true"
-          className="absolute inset-0 rounded-full bg-warning/35 motion-safe:animate-ping"
-        />
-        <span aria-hidden="true" className="relative font-mono text-4xs font-bold leading-none">
+        <span aria-hidden="true" className="font-mono text-4xs font-bold leading-none">
           ?
         </span>
       </span>

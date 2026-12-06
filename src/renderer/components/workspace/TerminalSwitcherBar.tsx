@@ -1,5 +1,5 @@
-import { PanelRight, Terminal as TerminalIcon } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Terminal as TerminalIcon } from 'lucide-react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useMatch, useNavigate } from 'react-router-dom'
 import { SpringSlidingPill, TERMINAL_STATUS_DOT_CLASS } from '@/components/ui/motion-primitives'
@@ -38,10 +38,9 @@ interface TerminalSwitcherBarProps {
   onToggleList?: () => void
 }
 
-export function TerminalSwitcherBar({
-  isListOpen = false,
-  onToggleList
-}: TerminalSwitcherBarProps = {}): React.JSX.Element | null {
+export const TerminalSwitcherBar = memo(function TerminalSwitcherBar(
+  _props: TerminalSwitcherBarProps = {}
+): React.JSX.Element | null {
   const { t } = useTranslation('terminal')
   const navigate = useNavigate()
 
@@ -82,22 +81,38 @@ export function TerminalSwitcherBar({
     lastGroupIdRef.current = activeGroupId
   }, [activeGroupId])
 
-  const context: TerminalSwitcherContext = { terminals, activeProjectId, activeGroup }
-  const conversationNames = buildConversationTerminalNames(
-    terminals,
-    conversationSummaries,
-    t('switcher.untitledConversation', { defaultValue: 'Untitled conversation' })
+  const untitledConversationLabel = t('switcher.untitledConversation', {
+    defaultValue: 'Untitled conversation'
+  })
+  const unassignedLabel = t('switcher.unassigned')
+
+  const conversationNames = useMemo(
+    () =>
+      buildConversationTerminalNames(terminals, conversationSummaries, untitledConversationLabel),
+    [terminals, conversationSummaries, untitledConversationLabel]
   )
   // `group` stops being selectable when no group is selected; fall back rather
   // than blank the row.
   const effectiveScope: TerminalBarScope = scope === 'group' && !activeGroup ? 'all' : scope
-  const visible = groupTerminalsByProject(
-    scopeTerminals(effectiveScope, context),
+  const visible = useMemo(() => {
+    const context: TerminalSwitcherContext = { terminals, activeProjectId, activeGroup }
+    return groupTerminalsByProject(
+      scopeTerminals(effectiveScope, context),
+      projects,
+      recentTerminalIds,
+      unassignedLabel,
+      conversationNames
+    )
+  }, [
+    terminals,
+    activeProjectId,
+    activeGroup,
+    effectiveScope,
     projects,
     recentTerminalIds,
-    t('switcher.unassigned'),
+    unassignedLabel,
     conversationNames
-  )
+  ])
 
   // Both steps are always on screen, with `group` disabled until a group is
   // selected. Hiding it instead made the control look absent rather than
@@ -168,24 +183,6 @@ export function TerminalSwitcherBar({
       </fieldset>
 
       <div className="h-3.5 w-px shrink-0 bg-border/60" aria-hidden="true" />
-
-      {onToggleList ? (
-        <button
-          type="button"
-          onClick={onToggleList}
-          aria-pressed={isListOpen}
-          title={t(isListOpen ? 'switcher.hideList' : 'switcher.showList')}
-          aria-label={t(isListOpen ? 'switcher.hideList' : 'switcher.showList')}
-          className={cn(
-            'order-last shrink-0 rounded-md p-1 transition-colors duration-150',
-            isListOpen
-              ? 'bg-secondary text-foreground shadow-[inset_0_0_0_1px_hsl(var(--border)/0.85)]'
-              : 'text-muted-foreground hover:bg-secondary/60 hover:text-foreground'
-          )}
-        >
-          <PanelRight className="size-3.5" aria-hidden="true" />
-        </button>
-      ) : null}
 
       {visible.length === 0 ? (
         <span className="truncate text-2xs text-muted-foreground">{t('switcher.empty')}</span>
@@ -259,4 +256,4 @@ export function TerminalSwitcherBar({
       )}
     </div>
   )
-}
+})

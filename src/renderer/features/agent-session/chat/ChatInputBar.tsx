@@ -4,6 +4,10 @@ import { ArrowUp, Folder, FolderGit2, GitBranch, Paperclip, Square } from 'lucid
 import { type DragEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
+import {
+  AGENT_DRAFT_APPEND_EVENT,
+  type AgentDraftAppendEventDetail
+} from '@/components/workspace/SendToAgentMenu'
 import type { AcpSession, QueuedPrompt } from '@/features/agent-session/stores/acp-store'
 import {
   useAcpMessages,
@@ -508,6 +512,37 @@ export function ChatInputBar({
     // throws against a destroyed editor.
     scheduleRestoreCaret(next.length)
   }, [seedNonce, scheduleRestoreCaret, updateMentionsStable, setValue])
+
+  // Listen for "Add to draft" events dispatched by SendToAgentMenu so an
+  // already-mounted composer appends incoming review notes into live state,
+  // persists immediately, and focuses the input without losing existing text.
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const handleDraftAppend = (event: Event): void => {
+      const detail = (event as CustomEvent<AgentDraftAppendEventDetail>).detail
+      if (!detail || detail.sessionId !== session.id) return
+      const incoming = typeof detail.text === 'string' ? detail.text.trim() : ''
+      if (!incoming) return
+
+      const current = draftValueRef.current
+      const next = current.trim().length > 0 ? `${current.trimEnd()}\n\n${incoming}` : incoming
+      draftValueRef.current = next
+      hydratedRef.current = true
+      setValue(next)
+      if (canPersistDraft && seedNonce === undefined) {
+        void persistenceApi.write(draftKey, next).catch(() => {})
+      }
+      scheduleRestoreCaret(next.length)
+      try {
+        editorRef.current?.view.focus()
+      } catch {
+        composerInputRef.current?.focus()
+      }
+    }
+
+    window.addEventListener(AGENT_DRAFT_APPEND_EVENT, handleDraftAppend)
+    return () => window.removeEventListener(AGENT_DRAFT_APPEND_EVENT, handleDraftAppend)
+  }, [session.id, draftKey, canPersistDraft, seedNonce, scheduleRestoreCaret])
 
   // Story 5.3 (T2.3): on mobile web, scroll the editor into view once per
   // OSK-open window so iOS Safari doesn't leave the input under the keyboard.

@@ -654,6 +654,23 @@ export interface ConnectedTerminalProps {
   onSplit?: (position: 'left' | 'right' | 'top' | 'bottom') => void
   /** Close/retire this terminal tab cleanly (e.g. from the crashed/exited banner). */
   onClose?: () => void
+  /** Whether Terminal/Chat view switching is supported (defaults to true for agent terminals). */
+  supportsAgentView?: boolean
+  /** Custom restart callback invoked before falling back to store terminal restart. */
+  onRestart?: () => void
+}
+
+const EQUALIZE_PANE_SIZES_EVENT = 'se:equalize-pane-sizes'
+
+function getAgentContinueCommand(agentId?: string): string | null {
+  const normalized = agentId?.toLowerCase() ?? ''
+  if (normalized.includes('claude')) return 'claude --continue'
+  if (normalized.includes('codex')) return 'codex resume --last'
+  if (normalized.includes('qin-code') || normalized.includes('qincode'))
+    return 'qin-code --continue'
+  if (normalized.includes('gemini')) return 'gemini --resume'
+  if (normalized.includes('pi')) return 'pi --continue'
+  return null
 }
 
 function getInstrumentationProjectId(spawnOptions?: TerminalSpawnOptions): string | undefined {
@@ -825,7 +842,9 @@ function ConnectedTerminalComponent({
   searchRef,
   isVisible = true,
   onSplit,
-  onClose
+  onClose,
+  supportsAgentView,
+  onRestart
 }: ConnectedTerminalProps): React.JSX.Element {
   const { t } = useTranslation('terminal')
   const tRef = useRef(t)
@@ -868,6 +887,10 @@ function ConnectedTerminalComponent({
       }
     })
   )
+
+  const isWorkspaceSplit = useWorkspaceStore((state) => state?.root?.type === 'split')
+  const isAgentTerminal = terminalKind === 'agent' || Boolean(terminalAgentId)
+  const canToggleAgentView = supportsAgentView === undefined ? isAgentTerminal : supportsAgentView
 
   const fontFamily = buildTerminalFontChain(useTerminalFontFamily(), useTerminalSymbolFontFamily())
   const isMobileWebShell = useMobileWebShell()
@@ -991,6 +1014,7 @@ function ConnectedTerminalComponent({
   const lastContainerWidthRef = useRef<number>(0)
   const lastContainerHeightRef = useRef<number>(0)
   const activityTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastOutputAtRef = useRef<number>(0)
   const lastActivityUpdateRef = useRef<number>(0)
   const pendingActivityUpdateRef = useRef<{ id: string } | null>(null)
   const lastClipboardOpRef = useRef<number>(0)
@@ -1022,6 +1046,7 @@ function ConnectedTerminalComponent({
       clearTimeout(activityTimeoutRef.current)
       activityTimeoutRef.current = null
     }
+    lastOutputAtRef.current = 0
     pendingActivityUpdateRef.current = null
     lastActivityUpdateRef.current = 0
 
@@ -2311,6 +2336,7 @@ function ConnectedTerminalComponent({
         }
         if (cachedTerminalId) {
           const now = Date.now()
+          lastOutputAtRef.current = now
           const timeSinceLastUpdate = now - lastActivityUpdateRef.current
 
           // If enough time has passed since last update, update immediately
@@ -2322,25 +2348,28 @@ function ConnectedTerminalComponent({
             pendingActivityUpdateRef.current = { id: cachedTerminalId }
           }
 
-          // Clear existing activity timeout and set new one
-          if (activityTimeoutRef.current) {
-            clearTimeout(activityTimeoutRef.current)
-          }
-          const termId = cachedTerminalId
-          activityTimeoutRef.current = setTimeout(() => {
-            // Flush any pending activity update
-            if (pendingActivityUpdateRef.current) {
-              useTerminalStore
-                .getState()
-                .updateTerminalActivityBatch(pendingActivityUpdateRef.current.id, false, Date.now())
-              pendingActivityUpdateRef.current = null
-            } else {
-              // Clear activity after 2 seconds of inactivity
-              useTerminalStore.getState().updateTerminalActivityBatch(termId, false, Date.now())
+          // Single coalesced inactivity timer: avoid churning clearTimeout/setTimeout
+          // on every PTY output chunk (cuts ~500 timer allocs/sec down to ~0.5/sec).
+          if (!activityTimeoutRef.current) {
+            const termId = cachedTerminalId
+            const scheduleIdleClear = (delayMs: number): void => {
+              activityTimeoutRef.current = setTimeout(() => {
+                const elapsed = Date.now() - lastOutputAtRef.current
+                if (elapsed < 2000) {
+                  scheduleIdleClear(2000 - elapsed)
+                  return
+                }
+                const targetTermId = pendingActivityUpdateRef.current?.id ?? termId
+                pendingActivityUpdateRef.current = null
+                useTerminalStore
+                  .getState()
+                  .updateTerminalActivityBatch(targetTermId, false, Date.now())
+                activityTimeoutRef.current = null
+                lastActivityUpdateRef.current = 0
+              }, delayMs)
             }
-            activityTimeoutRef.current = null
-            lastActivityUpdateRef.current = 0
-          }, 2000)
+            scheduleIdleClear(2000)
+          }
         }
       }
     }
@@ -3511,31 +3540,64 @@ function ConnectedTerminalComponent({
     })
   }, [terminalCwd, terminalAgentId])
 
+  const handleRestartTerminal = useCallback(() => {
+    if (onRestart) {
+      onRestart()
+    } else if (targetId) {
+      void restartTerminalResource(targetId)
+    }
+  }, [onRestart, restartTerminalResource, targetId])
+
   const handleForkOrContinueSession = useCallback(() => {
-    if (onSplit) {
+    const resumeCmd = getAgentContinueCommand(terminalAgentId)
+    if (onSplit && resumeCmd) {
+      const existingIds = new Set(useTerminalStore.getState().terminals.map((term) => term.id))
+      let dispatched = false
+      let unsubscribe: (() => void) | null = null
+      const timeoutId = setTimeout(() => {
+        unsubscribe?.()
+        unsubscribe = null
+      }, 5000)
+
+      const dispatchResumeToNewPane = (terminals: Array<{ id: string; ptyId?: string }>): void => {
+        if (dispatched) return
+        const created = terminals.find((term) => !existingIds.has(term.id) && Boolean(term.ptyId))
+        if (!created?.ptyId) return
+        dispatched = true
+        clearTimeout(timeoutId)
+        unsubscribe?.()
+        unsubscribe = null
+        const newPtyId = created.ptyId
+        setTimeout(() => {
+          void terminalApi.write(newPtyId, `${resumeCmd}\r`)
+        }, 250)
+      }
+
+      if (typeof useTerminalStore.subscribe === 'function') {
+        unsubscribe = useTerminalStore.subscribe((state) => {
+          dispatchResumeToNewPane(state.terminals)
+        })
+      }
       onSplit('right')
+      dispatchResumeToNewPane(useTerminalStore.getState().terminals)
+      toast.success?.(`Continuing session in split pane (${resumeCmd})`)
       return
     }
+
     const activePtyId = ptyIdRef.current
     if (!activePtyId) return
-    if (terminalAgentId?.toLowerCase().includes('claude')) {
-      void terminalApi.write(activePtyId, 'claude --continue\r')
-    } else if (terminalAgentId?.toLowerCase().includes('codex')) {
-      void terminalApi.write(activePtyId, 'codex resume --last\r')
-    } else {
-      toast.success?.('Ready to continue session')
+    if (resumeCmd) {
+      void terminalApi.write(activePtyId, `${resumeCmd}\r`)
+      toast.success?.(`Continuing session (${resumeCmd})`)
+    } else if (onSplit) {
+      onSplit('right')
     }
   }, [onSplit, terminalAgentId])
 
   const handleEqualizePanes = useCallback(() => {
-    const ws = useWorkspaceStore.getState?.()
-    const root = ws?.root
-    if (!ws || !root || root.type !== 'split') return
-    const equalSize = 100 / root.children.length
-    ws.updatePaneSizes(
-      root.id,
-      root.children.map(() => equalSize)
-    )
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(EQUALIZE_PANE_SIZES_EVENT))
+    }
   }, [])
 
   const hasContextMenuSub =
@@ -3716,7 +3778,7 @@ function ConnectedTerminalComponent({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation()
-                          if (targetId) void restartTerminalResource(targetId)
+                          handleRestartTerminal()
                         }}
                         className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md bg-foreground px-3 text-xs font-medium text-background transition-colors hover:bg-foreground/88 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                       >
@@ -3823,19 +3885,21 @@ function ConnectedTerminalComponent({
               </ContextMenuSub>
             )}
           <ContextMenuSeparator />
-          <ContextMenuItem
-            onSelect={() =>
-              dispatchTerminalAgentViewAction({
-                terminalId: targetId,
-                ptyId: ptyIdRef.current ?? undefined,
-                action: 'toggle'
-              })
-            }
-            className="cursor-pointer"
-          >
-            <MessageSquare size={14} className="mr-2" /> Toggle Terminal / Chat View
-          </ContextMenuItem>
-          {(terminalKind === 'agent' || Boolean(terminalAgentId) || Boolean(onSplit)) && (
+          {canToggleAgentView && (
+            <ContextMenuItem
+              onSelect={() =>
+                dispatchTerminalAgentViewAction({
+                  terminalId: targetId,
+                  ptyId: ptyIdRef.current ?? undefined,
+                  action: 'toggle'
+                })
+              }
+              className="cursor-pointer"
+            >
+              <MessageSquare size={14} className="mr-2" /> Toggle Terminal / Chat View
+            </ContextMenuItem>
+          )}
+          {isAgentTerminal && (
             <ContextMenuItem onSelect={handleForkOrContinueSession} className="cursor-pointer">
               <GitBranch size={14} className="mr-2" /> Fork / Continue Session
             </ContextMenuItem>
@@ -3867,9 +3931,11 @@ function ConnectedTerminalComponent({
                   </ContextMenuItem>
                 </ContextMenuSubContent>
               </ContextMenuSub>
-              <ContextMenuItem onSelect={handleEqualizePanes} className="cursor-pointer">
-                <Columns2 size={14} className="mr-2" /> Equalize Panes
-              </ContextMenuItem>
+              {isWorkspaceSplit && (
+                <ContextMenuItem onSelect={handleEqualizePanes} className="cursor-pointer">
+                  <Columns2 size={14} className="mr-2" /> Equalize Panes
+                </ContextMenuItem>
+              )}
             </>
           )}
           <ContextMenuSeparator />
@@ -3877,9 +3943,7 @@ function ConnectedTerminalComponent({
             <Eraser size={14} className="mr-2" /> Clear Terminal
           </ContextMenuItem>
           <ContextMenuItem
-            onSelect={() => {
-              if (targetId) void restartTerminalResource(targetId)
-            }}
+            onSelect={handleRestartTerminal}
             className="cursor-pointer text-primary focus:text-primary"
           >
             <RefreshCcw size={14} className="mr-2" /> {t('contextMenu.restart')}

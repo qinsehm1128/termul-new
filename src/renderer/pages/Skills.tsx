@@ -329,7 +329,7 @@ export default function Skills(): React.JSX.Element {
             onChange={(event) => setQuery(event.target.value)}
             aria-label={t('skills.search')}
           />
-          <label className="block text-[11px] text-muted-foreground">
+          <label className="block text-2xs text-muted-foreground">
             {t('skills.project')}
             <select
               className="mt-1 h-8 w-full rounded-md border border-input bg-background px-2 text-sm"
@@ -347,7 +347,7 @@ export default function Skills(): React.JSX.Element {
                 ))}
             </select>
           </label>
-          <label className="block text-[11px] text-muted-foreground">
+          <label className="block text-2xs text-muted-foreground">
             {t('skills.provider')}
             <select
               className="mt-1 h-8 w-full rounded-md border border-input bg-background px-2 text-sm"
@@ -400,15 +400,15 @@ export default function Skills(): React.JSX.Element {
             >
               <div className="flex items-center justify-between gap-2 text-sm">
                 <span className="truncate font-medium">{skill.name}</span>
-                <span className="flex gap-1 text-[10px]">
+                <span className="flex gap-1 text-3xs">
                   {skill.conflict ? (
-                    <span className="text-amber-500">{t('skills.badges.conflict')}</span>
+                    <span className="text-warning">{t('skills.badges.conflict')}</span>
                   ) : null}
                   {skill.drift ? (
-                    <span className="text-amber-500">{t('skills.badges.drift')}</span>
+                    <span className="text-warning">{t('skills.badges.drift')}</span>
                   ) : null}
                   {skill.managed ? (
-                    <span className="text-sky-500">{t('skills.badges.managed')}</span>
+                    <span className="text-connection">{t('skills.badges.managed')}</span>
                   ) : null}
                 </span>
               </div>
@@ -423,7 +423,7 @@ export default function Skills(): React.JSX.Element {
         {status?.stale ? (
           <div
             role="status"
-            className="mb-4 rounded-md border border-amber-500/40 p-3 text-sm text-amber-700"
+            className="mb-4 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm text-warning"
           >
             {t('skills.catalogStale')}
           </div>

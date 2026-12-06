@@ -421,7 +421,7 @@ export function ActivityRail({
                 />
                 {liveTerminalCount > 0 ? (
                   <span
-                    className="absolute right-0.5 top-0.5 min-w-3 rounded-sm bg-primary px-0.5 text-center text-[9px] leading-3 text-primary-foreground"
+                    className="absolute right-0.5 top-0.5 min-w-3 rounded-sm bg-primary px-0.5 text-center text-3xs tabular-nums leading-3 text-primary-foreground"
                     aria-hidden="true"
                   >
                     {liveTerminalCount > 99 ? '99+' : liveTerminalCount}
@@ -904,7 +904,7 @@ export function ActivityRail({
             >
               <Chevron size={12} aria-hidden="true" />
               {collapsed ? (
-                <span className="text-[9px] leading-none" aria-hidden="true">
+                <span className="text-3xs tabular-nums leading-none" aria-hidden="true">
                   {hiddenCount}
                 </span>
               ) : (
@@ -992,7 +992,7 @@ export function ActivityRail({
     <TooltipProvider delayDuration={120} skipDelayDuration={200}>
       <nav
         ref={navRef}
-        className="flex w-11 shrink-0 select-none flex-col items-center border-r border-sidebar-border/70 bg-sidebar shadow-[inset_-1px_0_0_hsl(var(--background)/0.35)]"
+        className="flex w-12 shrink-0 select-none flex-col items-center border-r border-sidebar-border/70 bg-sidebar shadow-[inset_-1px_0_0_hsl(var(--background)/0.35)]"
         aria-label={t('activityRail.globalActions')}
       >
         <p id={REORDER_HINT_ID} className="sr-only">
@@ -1004,7 +1004,7 @@ export function ActivityRail({
 
         {/* Brand mark. Fixed: not a layout entry and not a reorder target. */}
         <div
-          className="flex h-9 w-11 shrink-0 items-center justify-center text-foreground/90"
+          className="flex h-9 w-12 shrink-0 items-center justify-center text-foreground/90"
           data-tauri-drag-region={isMac ? true : undefined}
           data-rail-brand="true"
         >

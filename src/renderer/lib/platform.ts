@@ -13,11 +13,10 @@ export const isMac: boolean = _platform.includes('mac')
 
 /**
  * Full-width macOS titlebar clearance strip above workspace chrome.
- * Height matches Windows `TitleBar` (`h-8`) so content starts at the same
- * vertical offset on both platforms.
+ * Unified `h-9` (36px) optical baseline matching panel headers and Windows chrome.
  */
 export const macOsTitlebarStripClass =
-  'relative flex h-8 shrink-0 items-center border-b border-border/70 bg-sidebar shadow-[inset_0_1px_0_hsl(var(--foreground)/0.025)]'
+  'relative flex h-9 shrink-0 items-center border-b border-border/70 bg-sidebar shadow-[inset_0_1px_0_hsl(var(--foreground)/0.025)]'
 /** True when running on Windows. */
 export const isWindows: boolean = _platform.includes('win')
 

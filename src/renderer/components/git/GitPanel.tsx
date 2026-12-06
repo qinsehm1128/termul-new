@@ -17,6 +17,7 @@ import {
   GitBranch,
   GitCommit,
   Layers,
+  Loader2,
   Minus,
   Pencil,
   Plus,
@@ -1322,7 +1323,11 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                       : t('commit.generateTitle')
                 }
               >
-                <Sparkles size={14} className={cn(isGenerating && 'animate-pulse')} />
+                {isGenerating ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : (
+                  <Sparkles size={14} />
+                )}
                 {isGenerating ? t('commit.generating') : t('commit.generate')}
               </Button>
               <label
@@ -1386,7 +1391,7 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                         : t('push.nothingToPush')
                 }
               >
-                <ArrowUp size={14} className={cn(isPushing && 'animate-pulse')} />
+                {isPushing ? <Loader2 size={14} className="animate-spin" /> : <ArrowUp size={14} />}
                 {isPushing ? t('push.pushing') : pushLabel}
                 {behind > 0 && <span className="text-3xs text-warning">↓{behind}</span>}
               </Button>
@@ -1829,7 +1834,7 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                           title={t('stash.drop')}
                           aria-label={t('stash.drop')}
                           onClick={() => handleDropStash(s.index)}
-                          className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-red-500/10 hover:text-red-400"
+                          className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                         >
                           <Trash2 size={11} />
                         </button>
@@ -1877,7 +1882,7 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                   : t('commit.generateTitle')
             }
           >
-            <Sparkles size={14} className={cn(isGenerating && 'animate-pulse')} />
+            {isGenerating ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
             {isGenerating ? t('commit.generating') : t('commit.generate')}
           </Button>
           <label
@@ -1939,9 +1944,9 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                     : t('push.nothingToPush')
             }
           >
-            <ArrowUp size={14} className={cn(isPushing && 'animate-pulse')} />
+            {isPushing ? <Loader2 size={14} className="animate-spin" /> : <ArrowUp size={14} />}
             {isPushing ? t('push.pushing') : pushLabel}
-            {behind > 0 && <span className="text-3xs text-amber-500">↓{behind}</span>}
+            {behind > 0 && <span className="text-3xs text-warning">↓{behind}</span>}
           </Button>
         </div>
       </div>

@@ -366,9 +366,7 @@ export function MobileChatShell({
           <div className="min-w-0 flex-1 text-center">
             <h1 className="truncate text-sm font-medium text-foreground">{headerTitle}</h1>
             {headerSubtitle && headerSubtitle !== headerTitle ? (
-              <p className="truncate font-mono text-[11px] text-muted-foreground">
-                {headerSubtitle}
-              </p>
+              <p className="truncate font-mono text-2xs text-muted-foreground">{headerSubtitle}</p>
             ) : null}
           </div>
 
@@ -454,7 +452,7 @@ export function MobileChatShell({
                 aria-selected={selected}
                 aria-label={label}
                 className={cn(
-                  'relative flex min-h-11 flex-1 flex-col items-center justify-center gap-0.5 text-[11px]',
+                  'relative flex min-h-11 flex-1 flex-col items-center justify-center gap-0.5 text-2xs',
                   selected ? 'text-primary' : 'text-muted-foreground'
                 )}
                 onClick={() => selectSurface(id)}

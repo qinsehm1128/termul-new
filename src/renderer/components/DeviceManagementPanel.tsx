@@ -125,14 +125,14 @@ function DeviceRow({
         <span
           className={cn(
             'inline-flex shrink-0 items-center gap-1.5 text-2xs',
-            online ? 'text-emerald-400' : 'text-muted-foreground'
+            online ? 'text-success' : 'text-muted-foreground'
           )}
         >
           <span
             aria-hidden="true"
             className={cn(
               'size-1.5 rounded-full',
-              online ? 'bg-emerald-400' : 'bg-muted-foreground/40'
+              online ? 'bg-success' : 'bg-muted-foreground/40'
             )}
           />
           {revoked

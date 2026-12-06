@@ -103,7 +103,7 @@ export function KeybindingSchemePicker(): React.JSX.Element {
         </details>
       )}
       {schemeIssues.length > 0 && (
-        <ul className="space-y-0.5 text-xs text-amber-600 dark:text-amber-400">
+        <ul className="space-y-0.5 text-xs text-warning">
           {schemeIssues.map((issue) => (
             <li key={`${issue.file}:${issue.message}`}>
               {issue.file ? `${issue.file}: ${issue.message}` : issue.message}

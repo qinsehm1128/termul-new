@@ -125,4 +125,32 @@ describe('AttentionInboxPopover', () => {
     expect(useAttentionStore.getState().soundPrefs.enabled).toBe(false)
     expect(screen.queryByTestId('attention-sound-volume')).not.toBeInTheDocument()
   })
+
+  it('resolves worktree names instead of raw UUIDs in muted scope chips', () => {
+    useProjectStore.setState({
+      projects: [
+        {
+          id: 'proj-1',
+          name: 'Alpha',
+          color: 'blue',
+          worktrees: [
+            {
+              id: 'wt-uuid-1234',
+              name: 'feat-auth',
+              branch: 'feat/auth',
+              path: '/repo/alpha-wt'
+            }
+          ]
+        }
+      ],
+      activeProjectId: 'proj-1'
+    })
+    useAttentionStore.getState().toggleMuteScope('wt-uuid-1234')
+
+    render(<AttentionInboxPopover open={true} onOpenChange={vi.fn()} />)
+
+    const chip = screen.getByTestId('attention-unmute-chip-wt-uuid-1234')
+    expect(chip).toHaveTextContent('feat-auth')
+    expect(chip).not.toHaveTextContent('wt-uuid-1234')
+  })
 })

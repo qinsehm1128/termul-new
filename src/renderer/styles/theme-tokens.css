@@ -3,52 +3,71 @@
    these custom properties via applyColorTheme. */
 @layer base {
   :root {
-    /* Se Velvet Plum — velvety moonlit plum-obsidian surfaces with iris accent. */
+    /* Se Velvet Plum — velvety moonlit plum-obsidian surfaces with iris accent.
+       3-tier surface elevation:
+         Tier 0 (recessed): --sidebar-background / --status-bar (~2.5% darker than canvas)
+         Tier 1 (canvas):   --background (#181523)
+         Tier 2 (elevated): --card (#1f1c2a) / --popover (#24212e) */
     --background: 253 25% 11%; /* #181523 */
     --foreground: 253 64% 95%; /* #ece8fa */
 
-    /* Surfaces stay close together; hairline borders and typography carry hierarchy. */
-    --card: 253 24% 14%; /* #201c2e */
+    /* Tier 2 elevated surfaces; hairline borders and typography carry hierarchy. */
+    --card: 253 20% 14%; /* #1f1c2a */
     --card-foreground: 253 64% 95%;
 
-    --popover: 253 24% 16%; /* #242034 */
+    --popover: 254 16% 15%; /* #24212e */
     --popover-foreground: 253 64% 95%;
 
     /* Velvet plum primary CTA; iris lavender accent for focus and highlights. */
     --primary: 275 49% 59%; /* #9f63c9 */
-    --primary-foreground: 266 100% 99%; /* #fcf9ff */
+    --primary-foreground: 275 50% 7%; /* high-contrast dark ink on #9f63c9 (>= 4.5:1) */
 
-    --secondary: 253 24% 18%; /* #29243b */
+    --secondary: 254 15% 16%; /* #25222f */
     --secondary-foreground: 253 24% 73%; /* #b0a9c9 */
 
-    --muted: 253 20% 20%;
+    --muted: 254 14% 18%;
     --muted-foreground: 253 16% 54%; /* #7f779b */
 
     --accent: 267 57% 78%; /* #c4a7e7 */
-    --accent-foreground: 253 35% 12%;
+    --accent-foreground: 267 57% 9%; /* dark plum ink on #c4a7e7 (>= 8:1) */
 
     /* Status colors — harmonized with Velvet Plum (Rosé Pine Moon inspired) */
     --destructive: 343 76% 68%; /* #eb6f92 */
-    --destructive-foreground: 266 100% 99%;
+    --destructive-foreground: 343 76% 8%;
     /* Confirmation / completed (soft pine jade) */
     --success: 164 36% 67%; /* #8bc9b8 */
-    --success-foreground: 253 35% 12%;
+    --success-foreground: 164 36% 8%;
     /* Live connection lamp (calm foam cyan) */
     --connection: 189 43% 73%; /* #9ccfd8 */
     --warning: 35 88% 72%; /* #f6c177 */
-    --warning-foreground: 253 25% 11%;
+    --warning-foreground: 35 88% 9%;
 
-    --border: 253 20% 23%;
-    --input: 253 20% 24%;
+    --border: 252 12% 20%;
+    --input: 252 12% 20%;
     --ring: 275 49% 59%;
 
     --radius: 0.4375rem;
 
-    /* Custom easing & spring curves — snappy intentional feel without sluggishness. */
-    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    /* 120fps GPU-composited motion token system */
+    --duration-instant: 75ms;
+    --duration-fast: 140ms;
+    --duration-normal: 200ms;
+    --duration-panel: 260ms;
+    --duration-popper-in: 160ms;
+    --duration-popper-out: 100ms;
+    --duration-sheet-in: 240ms;
+    --duration-sheet-out: 160ms;
+
+    --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+    --ease-spring-snappy: cubic-bezier(0.34, 1.28, 0.64, 1);
+    --ease-press: cubic-bezier(0.2, 0, 0, 1);
+
+    /* Legacy easing aliases kept for existing call sites. */
+    --ease-out: var(--ease-out-expo);
     --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
-    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
-    --ease-panel: cubic-bezier(0.22, 1, 0.36, 1);
+    --ease-drawer: var(--ease-out-expo);
+    --ease-panel: var(--ease-out-expo);
     --spring-snappy: linear(
       0,
       0.013 0.8%,
@@ -69,22 +88,23 @@
     /* Transitions.dev tooltip open/close tokens (Radix maps delay via
        TooltipProvider delayDuration — do not also set CSS transition-delay
        on open, or tips double-wait). */
-    --tt-in-dur: 150ms;
+    --tt-in-dur: 140ms;
     --tt-out-dur: 50ms;
     --tt-scale: 0.98;
     --tt-delay: 80ms;
-    --tt-in-ease: ease-out;
-    --tt-out-ease: ease-out;
+    --tt-in-ease: var(--ease-out-expo);
+    --tt-out-ease: var(--ease-out-quart);
 
     /* Terminal-specific */
     --terminal-bg: 253 25% 11%;
     --terminal-fg: 253 64% 95%;
 
     /* Surface layers */
-    --surface-dark: 253 24% 14%;
+    --surface-dark: 253 20% 14%;
     --surface-darker: 253 25% 11%;
 
-    --status-bar: 253 26% 12%;
+    /* Tier 0 recessed status bar — aligned with --sidebar-background to avoid hydration jump */
+    --status-bar: 256 26% 8%; /* #13101b */
     --status-bar-foreground: 253 22% 72%;
 
     /* Shimmer text (transitions.dev) */
@@ -104,13 +124,30 @@
     --project-pink: 334 52% 70%;
     --project-orange: 24 68% 66%;
 
-    --sidebar-background: 253 25% 12%;
+    /* Tier 0 recessed sidebar / rail */
+    --sidebar-background: 256 26% 8%; /* #13101b */
     --sidebar-foreground: 253 24% 74%;
     --sidebar-primary: 275 49% 59%;
-    --sidebar-primary-foreground: 266 100% 99%;
-    --sidebar-accent: 253 24% 18%;
+    --sidebar-primary-foreground: 275 50% 7%;
+    --sidebar-accent: 254 15% 16%;
     --sidebar-accent-foreground: 253 64% 95%;
-    --sidebar-border: 253 20% 22%;
+    --sidebar-border: 252 12% 20%;
     --sidebar-ring: 275 49% 59%;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :root {
+      --duration-instant: 0.01ms;
+      --duration-fast: 0.01ms;
+      --duration-normal: 0.01ms;
+      --duration-panel: 0.01ms;
+      --duration-popper-in: 0.01ms;
+      --duration-popper-out: 0.01ms;
+      --duration-sheet-in: 0.01ms;
+      --duration-sheet-out: 0.01ms;
+      --tt-in-dur: 0.01ms;
+      --tt-out-dur: 0.01ms;
+      --shimmer-dur: 0.01ms;
+    }
   }
 }

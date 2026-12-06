@@ -12,10 +12,10 @@ const statusConfig = {
     labelKey: 'status.offline',
     color: 'bg-muted-foreground/30 text-muted-foreground'
   },
-  connecting: { labelKey: 'status.connecting', color: 'bg-yellow-500/20 text-yellow-600' },
-  connected: { labelKey: 'status.connected', color: 'bg-green-500/20 text-green-600' },
-  reconnecting: { labelKey: 'status.reconnecting', color: 'bg-orange-500/20 text-orange-600' },
-  failed: { labelKey: 'status.failed', color: 'bg-red-500/20 text-red-600' }
+  connecting: { labelKey: 'status.connecting', color: 'bg-warning/20 text-warning' },
+  connected: { labelKey: 'status.connected', color: 'bg-success/20 text-success' },
+  reconnecting: { labelKey: 'status.reconnecting', color: 'bg-warning/20 text-warning' },
+  failed: { labelKey: 'status.failed', color: 'bg-destructive/20 text-destructive' }
 } as const satisfies Record<SSHConnectionStatus, { labelKey: string; color: string }>
 
 export function SSHStatusBadge({ status, className }: SSHStatusBadgeProps): React.JSX.Element {
@@ -31,9 +31,9 @@ export function SSHStatusBadge({ status, className }: SSHStatusBadgeProps): Reac
       )}
     >
       {(status === 'connecting' || status === 'reconnecting') && (
-        <span className="mr-1 h-1.5 w-1.5 rounded-full bg-current animate-pulse" />
+        <span className="mr-1 h-1.5 w-1.5 rounded-full bg-current" />
       )}
-      {status === 'connected' && <span className="mr-1 h-1.5 w-1.5 rounded-full bg-green-500" />}
+      {status === 'connected' && <span className="mr-1 h-1.5 w-1.5 rounded-full bg-success" />}
       {t(config.labelKey)}
     </span>
   )

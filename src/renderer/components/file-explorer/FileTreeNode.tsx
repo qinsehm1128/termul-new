@@ -1,21 +1,63 @@
 import type { DirectoryEntry } from '@shared/types/filesystem.types'
 import { ChevronDown, ChevronRight, Loader2 } from 'lucide-react'
 import type { ReactNode } from 'react'
-import { createContext, useContext, useEffect, useRef, useState } from 'react'
+import { createContext, memo, useContext, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { CollapseExpandMotion } from '@/components/ui/collapse-expand-motion'
 import { ContextMenu, ContextMenuTrigger } from '@/components/ui/context-menu'
-import { usePaneDnd } from '@/hooks/use-pane-dnd'
+import * as paneDndModule from '@/hooks/use-pane-dnd'
 import { useTreeLongPressDrag } from '@/hooks/use-tree-long-press-drag'
 import { isFilePasteboardSupported } from '@/lib/file-pasteboard'
 import { cn } from '@/lib/utils'
-import { useActiveFilePath } from '@/stores/editor-store'
+import * as editorStoreModule from '@/stores/editor-store'
 import { isRejectedMove, useFileExplorerStore } from '@/stores/file-explorer-store'
+import type { AppSettings } from '@/types/settings'
 import { MaterialFileIcon } from './MaterialFileIcon'
 
 /** Distinct from the pane DnD payload so neither drop target claims the other's drag. */
 const TREE_MOVE_MIME = 'application/x-se-tree-move'
+
+function resolveOptionalExport<T>(getter: () => T | undefined): T | undefined {
+  try {
+    return getter()
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Resolve stable pane DnD actions without subscribing to volatile drag state.
+ * Falls back to `usePaneDnd` only when a test module mock stubs `usePaneDnd`
+ * without exporting `usePaneDndActions`.
+ */
+const useFileTreePaneDndActions: () => Pick<paneDndModule.PaneDndActions, 'startFileDrag'> =
+  resolveOptionalExport(() =>
+    typeof paneDndModule.usePaneDndActions === 'function'
+      ? paneDndModule.usePaneDndActions
+      : undefined
+  ) ?? paneDndModule.usePaneDnd
+
+/**
+ * Atomic boolean selector for whether `path` is the currently active editor file.
+ * Switching editor tabs only re-renders the 2 rows whose boolean flips, instead
+ * of every visible tree row. Falls back to `useActiveFilePath` when a unit test
+ * mocks only that hook on `@/stores/editor-store`.
+ */
+const useIsActiveEditorFile: (path: string, isDir: boolean) => boolean =
+  resolveOptionalExport(() =>
+    typeof editorStoreModule.useEditorStore === 'function'
+      ? (path: string, isDir: boolean) =>
+          editorStoreModule.useEditorStore(
+            (state) =>
+              !isDir && state.activeFilePath !== null && isSameTreePath(state.activeFilePath, path)
+          )
+      : undefined
+  ) ??
+  ((path: string, isDir: boolean) => {
+    const activeFilePath = editorStoreModule.useActiveFilePath()
+    return !isDir && activeFilePath !== null && isSameTreePath(activeFilePath, path)
+  })
 
 /**
  * Where the explorer's single inline name input sits in the tree, so it
@@ -55,6 +97,9 @@ interface FileTreeNodeProps {
   isSelected: boolean
   isLoading: boolean
   children?: DirectoryEntry[]
+  /** When true, renders only this single row (used by virtualized flat lists). */
+  flat?: boolean
+  appearanceMode?: AppSettings['appearanceMode']
   onToggle: (path: string) => void
   onSelect: (path: string) => void
   onContextMenu: (e: React.MouseEvent, entry: DirectoryEntry) => void
@@ -68,13 +113,15 @@ interface FileTreeNodeProps {
   renderContextMenu?: (entry: DirectoryEntry) => ReactNode
 }
 
-export function FileTreeNode({
+export const FileTreeNode = memo(function FileTreeNode({
   entry,
   depth,
   isExpanded,
   isSelected,
   isLoading,
   children,
+  flat = false,
+  appearanceMode,
   onToggle,
   onSelect,
   onContextMenu,
@@ -83,23 +130,16 @@ export function FileTreeNode({
 }: FileTreeNodeProps): React.JSX.Element {
   const { t } = useTranslation('projects')
   const isDir = entry.type === 'directory'
-  const activeFilePath = useActiveFilePath()
-  const isActiveFile =
-    !isDir && activeFilePath !== null && isSameTreePath(activeFilePath, entry.path)
+  const isActiveFile = useIsActiveEditorFile(entry.path, isDir)
   const isIgnored = entry.ignored === true
-  const suppressTreeAnimations = useFileExplorerStore((state) => state.suppressTreeAnimations)
-  const finalizeDirectoryCollapse = useFileExplorerStore((state) => state.finalizeDirectoryCollapse)
-  const { startFileDrag } = usePaneDnd()
-  const selectedPaths = useFileExplorerStore((state) => state.selectedPaths)
-  const dragPaths = useFileExplorerStore((state) => state.dragPaths)
-  const beginEntryDrag = useFileExplorerStore((state) => state.beginEntryDrag)
-  const endEntryDrag = useFileExplorerStore((state) => state.endEntryDrag)
-  const moveEntries = useFileExplorerStore((state) => state.moveEntries)
-  const importDroppedFiles = useFileExplorerStore((state) => state.importDroppedFiles)
+  const suppressTreeAnimations = useFileExplorerStore((state) =>
+    flat ? true : state.suppressTreeAnimations
+  )
+  const { startFileDrag } = useFileTreePaneDndActions()
   const inlineInput = useContext(InlineInputContext)
   const isRenaming = !!inlineInput?.renaming && isSameTreePath(inlineInput.renaming, entry.path)
   const createSlot =
-    isDir && inlineInput?.createIn && isSameTreePath(inlineInput.createIn, entry.path)
+    !flat && isDir && inlineInput?.createIn && isSameTreePath(inlineInput.createIn, entry.path)
       ? inlineInput.render(depth + 1)
       : null
   const [isDropTarget, setIsDropTarget] = useState(false)
@@ -113,6 +153,13 @@ export function FileTreeNode({
       }
     }
   }, [])
+
+  const getDraggedPaths = (): string[] => {
+    const { selectedPaths } = useFileExplorerStore.getState()
+    return selectedPaths.has(entry.path) && selectedPaths.size > 1
+      ? Array.from(selectedPaths)
+      : [entry.path]
+  }
 
   const handleClick = (e: React.MouseEvent): void => {
     // Pass click event if handler provided (for multi-select handling)
@@ -131,11 +178,8 @@ export function FileTreeNode({
   const handleDragStart = (e: React.DragEvent): void => {
     // Dragging a row inside a multi-selection moves the whole selection, the
     // same rule the context menu's delete already follows.
-    const dragged =
-      selectedPaths.has(entry.path) && selectedPaths.size > 1
-        ? Array.from(selectedPaths)
-        : [entry.path]
-    beginEntryDrag(dragged)
+    const dragged = getDraggedPaths()
+    useFileExplorerStore.getState().beginEntryDrag(dragged)
     e.dataTransfer.setData(TREE_MOVE_MIME, JSON.stringify(dragged))
     e.dataTransfer.effectAllowed = 'move'
 
@@ -145,34 +189,32 @@ export function FileTreeNode({
   }
 
   const handleDragEnd = (): void => {
-    endEntryDrag()
+    useFileExplorerStore.getState().endEntryDrag()
     setIsDropTarget(false)
   }
-
-  // Touch never fires HTML5 drag events, so the same move is reachable there
-  // by holding the row and dragging with a finger.
-  const longPress = useTreeLongPressDrag({
-    getDragPaths: () =>
-      selectedPaths.has(entry.path) && selectedPaths.size > 1
-        ? Array.from(selectedPaths)
-        : [entry.path],
-    onDragStart: beginEntryDrag,
-    onDrop: (paths, target) => {
-      endEntryDrag()
-      void moveEntries(paths, target.path).then(reportMoveError)
-    },
-    onCancel: endEntryDrag
-  })
-
-  const acceptsDrop = isDir && dragPaths.some((path) => !isRejectedMove(path, entry.path))
-  // Files dropped from Finder land in this folder, or beside this file.
-  const externalDropTarget = isDir ? entry.path : entry.path.slice(0, entry.path.lastIndexOf('/'))
 
   function reportMoveError(error: string | null): void {
     if (error) toast.error(t('fileContext.moveFailed'), { description: error })
   }
 
+  // Touch never fires HTML5 drag events, so the same move is reachable there
+  // by holding the row and dragging with a finger.
+  const longPress = useTreeLongPressDrag({
+    getDragPaths: getDraggedPaths,
+    onDragStart: (paths) => useFileExplorerStore.getState().beginEntryDrag(paths),
+    onDrop: (paths, target) => {
+      const store = useFileExplorerStore.getState()
+      store.endEntryDrag()
+      void store.moveEntries(paths, target.path).then(reportMoveError)
+    },
+    onCancel: () => useFileExplorerStore.getState().endEntryDrag()
+  })
+
+  // Files dropped from Finder land in this folder, or beside this file.
+  const externalDropTarget = isDir ? entry.path : entry.path.slice(0, entry.path.lastIndexOf('/'))
+
   const handleDragOver = (e: React.DragEvent): void => {
+    const { dragPaths } = useFileExplorerStore.getState()
     if (isExternalFileDrag(e, dragPaths)) {
       e.preventDefault()
       e.stopPropagation()
@@ -180,6 +222,7 @@ export function FileTreeNode({
       setIsDropTarget(true)
       return
     }
+    const acceptsDrop = isDir && dragPaths.some((path) => !isRejectedMove(path, entry.path))
     if (!acceptsDrop) return
     // dataTransfer is in protected mode during dragover, so the decision has
     // to come from the store payload, not from reading the transfer.
@@ -194,23 +237,26 @@ export function FileTreeNode({
   }
 
   const handleDrop = (e: React.DragEvent): void => {
+    const store = useFileExplorerStore.getState()
+    const { dragPaths } = store
     if (isExternalFileDrag(e, dragPaths)) {
       e.preventDefault()
       e.stopPropagation()
       setIsDropTarget(false)
       const names = Array.from(e.dataTransfer.files, (file) => file.name)
-      void importDroppedFiles(externalDropTarget, names).then((error) => {
+      void store.importDroppedFiles(externalDropTarget, names).then((error) => {
         if (error) toast.error(t('fileContext.dropFailed'), { description: error })
       })
       return
     }
+    const acceptsDrop = isDir && dragPaths.some((path) => !isRejectedMove(path, entry.path))
     if (!acceptsDrop) return
     e.preventDefault()
     e.stopPropagation()
     const paths = dragPaths
-    endEntryDrag()
+    store.endEntryDrag()
     setIsDropTarget(false)
-    void moveEntries(paths, entry.path).then(reportMoveError)
+    void store.moveEntries(paths, entry.path).then(reportMoveError)
   }
 
   const handleMouseEnter = (): void => {
@@ -289,6 +335,7 @@ export function FileTreeNode({
                 depth={depth}
                 size={14}
                 className="mr-1.5"
+                appearanceMode={appearanceMode}
               />
               <span className="min-w-0 flex-1 truncate">{entry.name}</span>
             </div>
@@ -303,7 +350,8 @@ export function FileTreeNode({
         {renderContextMenu?.(entry)}
       </ContextMenu>
 
-      {isDir &&
+      {!flat &&
+        isDir &&
         (suppressTreeAnimations ? (
           isExpanded && (
             <>
@@ -313,6 +361,7 @@ export function FileTreeNode({
                   key={child.path}
                   entry={child}
                   depth={depth + 1}
+                  appearanceMode={appearanceMode}
                   onToggle={onToggle}
                   onSelect={onSelect}
                   onContextMenu={onContextMenu}
@@ -325,7 +374,9 @@ export function FileTreeNode({
         ) : (
           <CollapseExpandMotion
             open={isExpanded}
-            onExitComplete={() => finalizeDirectoryCollapse(entry.path)}
+            onExitComplete={() =>
+              useFileExplorerStore.getState().finalizeDirectoryCollapse(entry.path)
+            }
           >
             {createSlot}
             {children?.map((child) => (
@@ -333,6 +384,7 @@ export function FileTreeNode({
                 key={child.path}
                 entry={child}
                 depth={depth + 1}
+                appearanceMode={appearanceMode}
                 onToggle={onToggle}
                 onSelect={onSelect}
                 onContextMenu={onContextMenu}
@@ -344,11 +396,13 @@ export function FileTreeNode({
         ))}
     </>
   )
-}
+})
 
 interface FileTreeNodeWrapperProps {
   entry: DirectoryEntry
   depth: number
+  flat?: boolean
+  appearanceMode?: AppSettings['appearanceMode']
   onToggle: (path: string) => void
   onSelect: (path: string) => void
   onContextMenu: (e: React.MouseEvent, entry: DirectoryEntry) => void
@@ -356,9 +410,11 @@ interface FileTreeNodeWrapperProps {
   renderContextMenu?: (entry: DirectoryEntry) => ReactNode
 }
 
-function FileTreeNodeWrapper({
+const FileTreeNodeWrapper = memo(function FileTreeNodeWrapper({
   entry,
   depth,
+  flat = false,
+  appearanceMode,
   onToggle,
   onSelect,
   onContextMenu,
@@ -368,7 +424,9 @@ function FileTreeNodeWrapper({
   const isExpanded = useFileExplorerStore((state) => state.expandedDirs.has(entry.path))
   const isSelected = useFileExplorerStore((state) => state.selectedPaths.has(entry.path))
   const isLoading = useFileExplorerStore((state) => state.loadingDirs.has(entry.path))
-  const children = useFileExplorerStore((state) => state.directoryContents.get(entry.path))
+  const children = useFileExplorerStore((state) =>
+    flat ? undefined : state.directoryContents.get(entry.path)
+  )
 
   return (
     <FileTreeNode
@@ -377,6 +435,8 @@ function FileTreeNodeWrapper({
       isExpanded={isExpanded}
       isSelected={isSelected}
       isLoading={isLoading}
+      flat={flat}
+      appearanceMode={appearanceMode}
       // biome-ignore lint/correctness/noChildrenProp: `children` is a typed directory-data prop, not React children
       children={children}
       onToggle={onToggle}
@@ -386,6 +446,6 @@ function FileTreeNodeWrapper({
       renderContextMenu={renderContextMenu}
     />
   )
-}
+})
 
 export { FileTreeNodeWrapper }

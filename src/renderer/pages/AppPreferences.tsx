@@ -51,6 +51,7 @@ import {
 } from '@/components/settings/SettingsLayout'
 import { UpdateComponentDiff } from '@/components/settings/UpdateComponentDiff'
 import { WorkspaceOpsSettings } from '@/components/settings/WorkspaceOpsSettings'
+import { Switch } from '@/components/ui/switch'
 import { useResetAppSettings, useUpdateAppSetting } from '@/hooks/use-app-settings'
 import {
   useResetAllShortcuts,
@@ -113,7 +114,6 @@ import {
   useTerminalRenderer,
   useTerminalScreenReaderMode,
   useTerminalSymbolFontFamily,
-  useTerminalUrlOpenMode,
   useUiContrast,
   useUiLanguage,
   useUiZoomLevel
@@ -121,10 +121,12 @@ import {
 import {
   detectShortcutConflicts,
   formatKeyForDisplay,
+  type PluginShortcutRegistration,
+  type ShortcutConflict,
   useKeyboardShortcutsStore
 } from '@/stores/keyboard-shortcuts-store'
 import { useProjectStore } from '@/stores/project-store'
-import { useUpdaterActions, useUpdaterState } from '@/stores/updater-store'
+import { useUpdaterStore } from '@/stores/updater-store'
 import type { ProjectColor } from '@/types/project'
 import {
   ACP_FIRST_PROMPT_WARMUP_OPTIONS,
@@ -140,15 +142,12 @@ import {
   type KeyboardShortcut,
   LOG_RETENTION_OPTIONS,
   MAX_TERMINALS_OPTIONS,
-  normalizeTerminalUrlOpenMode,
   ORPHAN_TIMEOUT_OPTIONS,
   SIDEBAR_FONT_SIZE_DEFAULT,
   SIDEBAR_FONT_SIZE_MAX,
   SIDEBAR_FONT_SIZE_MIN,
   SYMBOL_FONT_OPTIONS,
   TERMINAL_RENDERER_OPTIONS,
-  TERMINAL_URL_OPEN_MODE_OPTIONS,
-  type TerminalUrlOpenMode,
   UI_CONTRAST_DEFAULT,
   UI_CONTRAST_MAX,
   UI_CONTRAST_MIN,
@@ -158,6 +157,9 @@ import {
   UI_ZOOM_STEP,
   type UiLanguagePreference
 } from '@/types/settings'
+
+const EMPTY_PLUGIN_SHORTCUTS: Readonly<Record<string, PluginShortcutRegistration>> = {}
+const EMPTY_PLUGIN_CONFLICTS: Readonly<Record<string, ShortcutConflict[]>> = {}
 
 const APP_PREF_CATEGORY_DEFS = [
   { id: 'appearance', labelKey: 'categories.appearance', icon: <Palette size={16} /> },
@@ -267,7 +269,8 @@ const APP_PREF_SEARCH_DEFS = [
     keywords: ['bash', 'zsh', 'powershell', 'fish']
   },
   {
-    categoryId: 'behavior',
+    categoryId: 'open-in-links',
+    anchorId: 'terminal-link-behavior',
     labelKey: 'behavior.openLinks',
     descriptionKey: 'behavior.openLinksHint',
     keywords: ['url', 'links', 'browser']
@@ -499,225 +502,76 @@ const TERMINAL_RENDERER_TRANSLATION_KEYS = {
   dom: 'options.renderer.dom'
 } as const
 
-export default function AppPreferences(): React.JSX.Element {
-  const navigate = useNavigate()
-  const location = useLocation()
-  const query = new URLSearchParams(location.search)
-  const initialSectionId = query.get('section') ?? undefined
-  const remoteSection = normalizeRemoteAccessSection(query.get('remoteSection'))
-  const isRemoteTabSwitch =
-    typeof location.state === 'object' &&
-    location.state !== null &&
-    'remoteTabSwitch' in location.state &&
-    Boolean((location.state as { remoteTabSwitch?: unknown }).remoteTabSwitch)
-  const scrollSectionId = isRemoteTabSwitch ? undefined : initialSectionId
-  const sectionRequestKey = isRemoteTabSwitch ? undefined : location.key
+/** Isolated reactive slice so download progress ticks never re-render unrelated settings. */
+function UpdateDownloadControl(): React.JSX.Element {
+  const { t: tShell } = useTranslation('shell')
+  const isDownloading = useUpdaterStore((state) => state.isDownloading)
+  const isPreparingDownload = useUpdaterStore((state) => state.isPreparingDownload)
+  const downloadProgress = useUpdaterStore((state) => state.downloadProgress)
+  const downloadUpdate = useUpdaterStore((state) => state.downloadUpdate)
+
+  return (
+    <div className="space-y-2">
+      <button
+        type="button"
+        onClick={() => void downloadUpdate()}
+        disabled={isDownloading}
+        className="inline-flex h-8 items-center gap-2 rounded-md bg-primary px-3 text-sm text-primary-foreground transition-colors duration-150 hover:bg-primary/90 disabled:cursor-not-allowed disabled:bg-primary/50"
+      >
+        <HardDriveDownload size={16} />
+        <span className="tabular-nums">
+          {isPreparingDownload
+            ? tShell('updates.preparingDownload')
+            : isDownloading
+              ? tShell('updates.complete', {
+                  progress: String(Math.round(downloadProgress))
+                })
+              : tShell('updates.downloadUpdate')}
+        </span>
+      </button>
+      {isDownloading && (
+        <div
+          className="h-1.5 w-full overflow-hidden rounded-full bg-secondary"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(downloadProgress)}
+        >
+          <div
+            className="h-full bg-primary transition-[width] duration-150"
+            style={{ width: `${downloadProgress}%` }}
+          />
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Isolated updates section using narrow store selectors so updater state changes stay local. */
+function UpdatesSettingsSection(): React.JSX.Element {
   const { t: tSettings } = useTranslation('settings')
   const { t: tShell } = useTranslation('shell')
   const { t: tCommon } = useTranslation('common')
   const isAurUpdater = isAurUpdateMode()
-  // The privacy section reports macOS TCC grants and has no counterpart on
-  // Windows or Linux. Filtered out of the sidebar *and* the search index so it
-  // cannot be reached by a search that scrolls to a section that isn't rendered.
-  const categories = useMemo<SettingsCategory[]>(
-    () =>
-      APP_PREF_CATEGORY_DEFS.filter((category) =>
-        isSettingsCategoryAvailable(category.id, HOST)
-      ).map((category) => ({
-        id: category.id,
-        icon: category.icon,
-        label:
-          'defaultLabel' in category
-            ? tSettings(category.labelKey, { defaultValue: category.defaultLabel })
-            : tSettings(category.labelKey)
-      })),
-    [tSettings]
-  )
-  const searchIndex = useMemo<SettingsSearchEntry[]>(
-    () =>
-      APP_PREF_SEARCH_DEFS.filter((entry) =>
-        isSettingsCategoryAvailable(entry.categoryId, HOST)
-      ).map((entry) => ({
-        categoryId: entry.categoryId,
-        keywords: [...entry.keywords],
-        label:
-          'defaultLabel' in entry
-            ? tSettings(entry.labelKey, { defaultValue: entry.defaultLabel })
-            : tSettings(entry.labelKey),
-        description:
-          'defaultDescription' in entry
-            ? tSettings(entry.descriptionKey, { defaultValue: entry.defaultDescription })
-            : tSettings(entry.descriptionKey)
-      })),
-    [tSettings]
-  )
 
-  const formatDurationOption = (seconds: number): string => {
-    if (seconds >= 31536000 && seconds % 31536000 === 0) {
-      return tSettings('options.years', { count: seconds / 31536000 })
-    }
-    if (seconds >= 3600 && seconds % 3600 === 0) {
-      return tSettings('options.hours', { count: seconds / 3600 })
-    }
-    if (seconds >= 60 && seconds % 60 === 0) {
-      return tSettings('options.minutes', { count: seconds / 60 })
-    }
-    return tSettings('options.seconds', { count: seconds })
-  }
+  const isChecking = useUpdaterStore((state) => state.isChecking)
+  const updateAvailable = useUpdaterStore((state) => state.updateAvailable)
+  const downloaded = useUpdaterStore((state) => state.downloaded)
+  const version = useUpdaterStore((state) => state.version)
+  const lastChecked = useUpdaterStore((state) => state.lastChecked)
+  const autoUpdateEnabled = useUpdaterStore((state) => state.autoUpdateEnabled)
+  const skippedVersion = useUpdaterStore((state) => state.skippedVersion)
+  const updateError = useUpdaterStore((state) => state.error)
+  const isManualUpdateMode = useUpdaterStore((state) => state.isManualUpdateMode)
+  const updateChannel = useUpdaterStore((state) => state.updateChannel)
+  const componentPolicy = useUpdaterStore((state) => state.componentPolicy)
+  const pendingUpdatePlan = useUpdaterStore((state) => state.pendingUpdatePlan)
+  const checkForUpdates = useUpdaterStore((state) => state.checkForUpdates)
+  const installAndRestart = useUpdaterStore((state) => state.installAndRestart)
+  const forceInstallAndRestart = useUpdaterStore((state) => state.forceInstallAndRestart)
+  const setAutoUpdateEnabled = useUpdaterStore((state) => state.setAutoUpdateEnabled)
+  const setUpdateChannel = useUpdaterStore((state) => state.setUpdateChannel)
 
-  const formatEditorDelayOption = (milliseconds: number): string =>
-    milliseconds === 500
-      ? tSettings('options.halfSecond')
-      : tSettings('options.seconds', { count: milliseconds / 1000 })
-  const fontFamily = useTerminalFontFamily()
-  const symbolFontFamily = useTerminalSymbolFontFamily()
-  const fontSize = useTerminalFontSize()
-  const uiZoomLevel = useUiZoomLevel()
-  const sidebarFontSize = useSidebarFontSize()
-  const uiContrast = useUiContrast()
-  const languagePreference = useUiLanguage()
-  const bufferSize = useTerminalBufferSize()
-  const terminalRenderer = useTerminalRenderer()
-  const terminalScreenReaderMode = useTerminalScreenReaderMode()
-  const terminalImages = useTerminalImages()
-  const defaultShell = useDefaultShell()
-  const defaultProjectColor = useDefaultProjectColor() as ProjectColor
-  const maxTerminals = useMaxTerminalsPerProject()
-  const orphanDetectionEnabled = useOrphanDetectionEnabled()
-  const orphanDetectionTimeout = useOrphanDetectionTimeout()
-  const logRetentionDays = useLogRetentionDays()
-  const confirmTerminalClose = useConfirmTerminalClose()
-  const resumeAgentSessionsOnRestore = useResumeAgentSessionsOnRestore()
-  const confirmTerminalTerminate = useConfirmTerminalTerminate()
-  const terminalUrlOpenMode = useTerminalUrlOpenMode()
-  const acpTurnTimeoutSecs = useAcpTurnTimeout()
-  const editorAutoSave = useEditorAutoSave()
-  const editorAutoSaveDelayMs = useEditorAutoSaveDelayMs()
-  const acpTurnIdleTimeoutSecs = useAcpTurnIdleTimeout()
-  const acpSessionNewTimeoutSecs = useAcpSessionNewTimeout()
-  const acpSessionReopenTimeoutSecs = useAcpSessionReopenTimeout()
-  const acpFirstPromptWarmupSecs = useAcpFirstPromptWarmup()
-  const acpPreferLocalNpmInstall = useAcpPreferLocalNpmInstall()
-  const acpPrewarm = useAcpPrewarm()
-  const externalFileDefaultProjectId = useExternalFileDefaultProjectId()
-  const externalFileOpenTarget = useExternalFileOpenTarget()
-  const terminalFileOpenTarget = useTerminalFileOpenTarget()
-  const projects = useProjectStore((state) => state.projects)
-  const updateSetting = useUpdateAppSetting()
-  const resetSettings = useResetAppSettings()
-
-  const [availableShells, setAvailableShells] = useState<DetectedShells | null>(null)
-  const [isResetDialogOpen, setIsResetDialogOpen] = useState(false)
-  const [isResetShortcutsDialogOpen, setIsResetShortcutsDialogOpen] = useState(false)
-  const [shortcutQuery, setShortcutQuery] = useState('')
-
-  // Keyboard shortcuts
-  const shortcuts = useKeyboardShortcutsStore((state) => state.shortcuts)
-  const terminalShortcutPolicy = useKeyboardShortcutsStore((state) => state.terminalShortcutPolicy)
-  const setTerminalShortcutPolicy = useKeyboardShortcutsStore(
-    (state) => state.setTerminalShortcutPolicy
-  )
-  const pluginShortcuts = useKeyboardShortcutsStore((state) => state.pluginShortcuts) ?? {}
-  const pluginConflicts = useKeyboardShortcutsStore((state) => state.pluginConflicts) ?? {}
-  const [systemHotkeyConflicts, setSystemHotkeyConflicts] = useState<SystemHotkeyConflict[]>([])
-
-  useEffect(() => {
-    let active = true
-    void worktreeOpsApi
-      .scanSystemHotkeys()
-      .then((result) => {
-        if (!active || !result.success || !Array.isArray(result.data)) return
-        setSystemHotkeyConflicts(result.data.filter((conflict) => conflict.enabled))
-      })
-      .catch(() => {
-        // Non-macOS or unavailable backend; leave conflict list empty.
-      })
-    return () => {
-      active = false
-    }
-  }, [])
-
-  useEffect(() => {
-    if (!location.hash) return
-    const targetId = location.hash.slice(1)
-    if (!targetId) return
-    const element = document.getElementById(targetId)
-    element?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  }, [location.hash])
-  const shortcutConflicts = useMemo(
-    () => ({ ...detectShortcutConflicts(shortcuts), ...pluginConflicts }),
-    [shortcuts, pluginConflicts]
-  )
-  const shortcutGroups = useMemo(() => {
-    const query = shortcutQuery.trim().toLowerCase()
-    const groups = new Map<ShortcutCategoryId, KeyboardShortcut[]>()
-    for (const category of SHORTCUT_CATEGORIES) groups.set(category, [])
-    for (const stored of Object.values(shortcuts)) {
-      const plugin = pluginShortcuts[stored.id]
-      const shortcut: KeyboardShortcut = plugin
-        ? {
-            ...stored,
-            label: `${stored.label} — ${plugin.pluginName}`,
-            description: `${plugin.pluginId} · ${plugin.bindingId}`
-          }
-        : stored
-      if (query) {
-        const label = tShell(`shortcuts.items.${shortcut.id}.label`, {
-          defaultValue: shortcut.label
-        })
-        const description = tShell(`shortcuts.items.${shortcut.id}.description`, {
-          defaultValue: shortcut.description
-        })
-        const activeKey = shortcut.customKey ?? shortcut.defaultKey
-        const haystack = [
-          label,
-          description,
-          shortcut.id,
-          activeKey,
-          shortcut.defaultKey,
-          formatKeyForDisplay(activeKey)
-        ]
-          .join(' ')
-          .toLowerCase()
-        if (!haystack.includes(query)) continue
-      }
-      groups.get(shortcutCategory(shortcut))?.push(shortcut)
-    }
-    return SHORTCUT_CATEGORIES.map((category) => ({
-      category,
-      items: groups.get(category) ?? []
-    })).filter((group) => group.items.length > 0)
-  }, [pluginShortcuts, shortcutQuery, shortcuts, tShell])
-  const updateShortcut = useUpdateShortcut()
-  const resetShortcut = useResetShortcut()
-  const resetAllShortcuts = useResetAllShortcuts()
-
-  // Updater state
-  const {
-    isChecking,
-    updateAvailable,
-    downloaded,
-    version,
-    lastChecked,
-    autoUpdateEnabled,
-    skippedVersion,
-    error: updateError,
-    isManualUpdateMode,
-    updateChannel,
-    componentPolicy,
-    pendingUpdatePlan,
-    isDownloading,
-    isPreparingDownload,
-    downloadProgress
-  } = useUpdaterState()
-  const {
-    checkForUpdates,
-    downloadUpdate,
-    installAndRestart,
-    forceInstallAndRestart,
-    setAutoUpdateEnabled,
-    setUpdateChannel
-  } = useUpdaterActions()
   const [isInstallingUpdate, setIsInstallingUpdate] = useState(false)
   const pendingUpdate = presentPendingUpdate(pendingUpdatePlan, translateUpdateCopy)
   // The two ways to install are shown from the moment an update is found, not
@@ -794,6 +648,461 @@ export default function AppPreferences(): React.JSX.Element {
       setIsInstallingUpdate(false)
     }
   }
+
+  const formatLastChecked = (date: Date | null): string => {
+    if (!date) return tCommon('status.never')
+    return formatDateTime(date)
+  }
+
+  return (
+    <SettingsSection id="updates">
+      <div className="space-y-4 border-b border-border/70 pb-6">
+        <div className="flex items-center gap-2">
+          <Download size={16} className="text-primary" />
+          <h2 className="text-base font-medium text-foreground">
+            {tSettings('categories.updates')}
+          </h2>
+        </div>
+
+        <div className="max-w-[720px] space-y-4">
+          <SettingsGroup>
+            <SettingsRow label={tSettings('updates.currentVersion')}>
+              <span className="font-mono tabular-nums text-xs text-foreground">
+                v{import.meta.env.PACKAGE_VERSION || '0.1.0'}
+              </span>
+            </SettingsRow>
+            <SettingsRow
+              label={tSettings('updates.autoUpdateLabel')}
+              hint={tSettings('updates.autoUpdateHint')}
+              htmlFor="auto-update-switch"
+            >
+              <Switch
+                id="auto-update-switch"
+                checked={autoUpdateEnabled}
+                onCheckedChange={(checked) => void setAutoUpdateEnabled(checked)}
+              />
+            </SettingsRow>
+          </SettingsGroup>
+
+          {/* Release Channel */}
+          {!isAurUpdater && (
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-muted-foreground">
+                {tSettings('updates.releaseChannel')}
+              </label>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {(['stable', 'insider', 'nightly'] as const).map((channel) => {
+                  const active = updateChannel === channel
+                  return (
+                    <button
+                      key={channel}
+                      type="button"
+                      onClick={() => void setUpdateChannel(channel)}
+                      aria-pressed={active}
+                      disabled={isChecking}
+                      className={cn(
+                        'flex flex-col items-start gap-0.5 rounded-md px-3 py-2.5 text-left transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50',
+                        active
+                          ? 'bg-secondary text-foreground shadow-[inset_0_1px_0_hsl(var(--foreground)/0.035)] ring-1 ring-inset ring-primary/35'
+                          : 'bg-secondary/25 hover:bg-secondary/50'
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'text-sm font-medium',
+                          active ? 'text-primary' : 'text-foreground'
+                        )}
+                      >
+                        {tSettings(`updates.channels.${channel}`)}
+                      </span>
+                      <span className="text-3xs font-normal text-muted-foreground">
+                        {tSettings(`updates.channels.${channel}Description`)}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+              {updateChannel !== 'stable' && (
+                <div className="flex items-start gap-2 rounded-md border border-warning/25 bg-warning/10 px-3 py-2.5">
+                  <AlertCircle size={14} className="mt-0.5 flex-shrink-0 text-warning" />
+                  <div className="text-xs text-foreground">
+                    {updateChannel === 'nightly'
+                      ? tSettings('updates.nightlyWarning')
+                      : tSettings('updates.insiderWarning')}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Update Status */}
+          {updateAvailable && version && (
+            <div
+              className={cn(
+                'flex items-center gap-3 rounded-md border px-4 py-3',
+                isManualUpdateMode
+                  ? 'border-warning/25 bg-warning/10'
+                  : 'border-success/25 bg-success/10'
+              )}
+            >
+              <CheckCircle2
+                size={18}
+                className={cn(
+                  'flex-shrink-0',
+                  isManualUpdateMode ? 'text-warning' : 'text-success'
+                )}
+              />
+              <div className="flex-1">
+                <div className="text-sm font-medium text-foreground">
+                  {tSettings('updates.versionAvailable', { version })}
+                </div>
+                <div className="mt-0.5 text-xs text-muted-foreground">
+                  {isAurUpdater
+                    ? tSettings('updates.aurHint')
+                    : isManualUpdateMode
+                      ? tSettings('updates.manualHint')
+                      : tSettings('updates.downloadHint')}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {updateAvailable && version && !downloaded && !isManualUpdateMode && !isAurUpdater && (
+            <UpdateDownloadControl />
+          )}
+
+          {(updateAvailable || downloaded) &&
+            !isManualUpdateMode &&
+            componentPolicy &&
+            isTauriContext() && (
+              <UpdateComponentDiff key={componentPolicy.targetVersion} policy={componentPolicy} />
+            )}
+
+          {updateAvailable && version && (
+            <div className="space-y-1 rounded-md bg-secondary/25 px-3 py-2.5 text-xs text-muted-foreground">
+              {getUpdateImpactLines(componentPolicy, translateUpdateCopy).map((line) => (
+                <div key={line}>{line}</div>
+              ))}
+            </div>
+          )}
+
+          {pendingUpdate && (
+            <div
+              className={cn(
+                'rounded-md border px-3 py-2.5 text-xs text-foreground',
+                pendingUpdate.tone === 'danger'
+                  ? 'border-destructive/25 bg-destructive/10'
+                  : pendingUpdate.tone === 'success'
+                    ? 'border-success/25 bg-success/10'
+                    : pendingUpdate.tone === 'progress'
+                      ? 'border-primary/25 bg-primary/5'
+                      : 'border-warning/25 bg-warning/10'
+              )}
+              role="status"
+              aria-label={pendingUpdate.label}
+            >
+              <p>{pendingUpdate.summary}</p>
+              {pendingUpdate.lastError && (
+                <p className="mt-1 break-words">{pendingUpdate.lastError}</p>
+              )}
+              {pendingUpdate.offerRetry && (
+                <button
+                  type="button"
+                  onClick={() => void checkForUpdates()}
+                  className="mt-2 underline underline-offset-2"
+                >
+                  {tShell('updates.retryCheck')}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Update Error */}
+          {updateError && (
+            <div className="flex items-center gap-3 rounded-md border border-destructive/25 bg-destructive/10 px-4 py-3">
+              <AlertCircle size={18} className="flex-shrink-0 text-destructive" />
+              <div className="flex-1 text-sm text-foreground">{updateError}</div>
+            </div>
+          )}
+
+          {/* Check & Install Actions */}
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void checkForUpdates()}
+                disabled={isChecking}
+                className="inline-flex h-8 items-center gap-2 rounded-md bg-primary px-3 text-sm text-primary-foreground transition-colors duration-150 hover:bg-primary/90 disabled:cursor-not-allowed disabled:bg-primary/50"
+              >
+                <Download size={16} />
+                {isChecking ? tSettings('updates.checking') : tSettings('updates.check')}
+              </button>
+              {updateAvailable && isManualUpdateMode && (
+                <button
+                  type="button"
+                  onClick={() => void installAndRestart()}
+                  className="inline-flex h-8 items-center gap-2 rounded-md bg-warning px-3 text-sm text-warning-foreground transition-colors duration-150 hover:bg-warning/90"
+                >
+                  <ExternalLink size={16} />
+                  {tSettings('updates.openDownloadPage')}
+                </button>
+              )}
+              {showInstallChoices && (
+                <button
+                  type="button"
+                  onClick={() => void handleSafeInstallAndRestart()}
+                  disabled={isInstallingUpdate || !downloaded}
+                  className="inline-flex h-8 items-center gap-2 rounded-md bg-primary px-3 text-sm text-primary-foreground transition-colors duration-150 hover:bg-primary/90 disabled:cursor-not-allowed disabled:bg-primary/50"
+                >
+                  <RotateCcw
+                    size={16}
+                    className={isInstallingUpdate ? 'animate-spin' : undefined}
+                  />
+                  {tShell('updates.safeInstallRestart')}
+                </button>
+              )}
+              {showInstallChoices && componentPolicy && (
+                <button
+                  type="button"
+                  onClick={() => void handleForceInstallAndRestart()}
+                  disabled={isInstallingUpdate || !downloaded}
+                  className="inline-flex h-8 items-center gap-2 rounded-md bg-destructive px-3 text-sm text-destructive-foreground transition-colors duration-150 hover:bg-destructive/90 disabled:cursor-not-allowed disabled:bg-destructive/50"
+                >
+                  <AlertCircle size={16} />
+                  {tShell('updates.forceInstall')}
+                </button>
+              )}
+            </div>
+            {showInstallChoices && !downloaded && (
+              <p className="text-xs text-muted-foreground">
+                {tShell('updates.installAfterDownload')}
+              </p>
+            )}
+            {showInstallChoices && (
+              <p className="text-xs text-muted-foreground">{tShell('updates.safeRestartHint')}</p>
+            )}
+            {showInstallChoices && componentPolicy && (
+              <p className="text-xs text-muted-foreground">{tShell('updates.forceInstallHint')}</p>
+            )}
+            {lastChecked && (
+              <p className="text-xs text-muted-foreground">
+                {tSettings('updates.lastChecked', {
+                  date: formatLastChecked(lastChecked)
+                })}
+              </p>
+            )}
+          </div>
+
+          {/* Skipped Version */}
+          {skippedVersion && (
+            <div className="rounded-md bg-secondary/25 px-3 py-2.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
+              <div className="text-sm text-foreground">
+                {tSettings('updates.skipping', { version: skippedVersion })}
+              </div>
+              <div className="mt-0.5 text-xs text-muted-foreground">
+                {tSettings('updates.skippingHint')}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </SettingsSection>
+  )
+}
+
+export default function AppPreferences(): React.JSX.Element {
+  const navigate = useNavigate()
+  const location = useLocation()
+  const query = new URLSearchParams(location.search)
+  const initialSectionId = query.get('section') ?? undefined
+  const remoteSection = normalizeRemoteAccessSection(query.get('remoteSection'))
+  const isRemoteTabSwitch =
+    typeof location.state === 'object' &&
+    location.state !== null &&
+    'remoteTabSwitch' in location.state &&
+    Boolean((location.state as { remoteTabSwitch?: unknown }).remoteTabSwitch)
+  const scrollSectionId = isRemoteTabSwitch ? undefined : initialSectionId
+  const sectionRequestKey = isRemoteTabSwitch ? undefined : location.key
+  const { t: tSettings } = useTranslation('settings')
+  const { t: tShell } = useTranslation('shell')
+  const { t: tCommon } = useTranslation('common')
+  // The privacy section reports macOS TCC grants and has no counterpart on
+  // Windows or Linux. Filtered out of the sidebar *and* the search index so it
+  // cannot be reached by a search that scrolls to a section that isn't rendered.
+  const categories = useMemo<SettingsCategory[]>(
+    () =>
+      APP_PREF_CATEGORY_DEFS.filter((category) =>
+        isSettingsCategoryAvailable(category.id, HOST)
+      ).map((category) => ({
+        id: category.id,
+        icon: category.icon,
+        label:
+          'defaultLabel' in category
+            ? tSettings(category.labelKey, { defaultValue: category.defaultLabel })
+            : tSettings(category.labelKey)
+      })),
+    [tSettings]
+  )
+  const searchIndex = useMemo<SettingsSearchEntry[]>(
+    () =>
+      APP_PREF_SEARCH_DEFS.filter((entry) =>
+        isSettingsCategoryAvailable(entry.categoryId, HOST)
+      ).map((entry) => ({
+        categoryId: entry.categoryId,
+        ...('anchorId' in entry ? { anchorId: entry.anchorId } : {}),
+        keywords: [...entry.keywords],
+        label:
+          'defaultLabel' in entry
+            ? tSettings(entry.labelKey, { defaultValue: entry.defaultLabel })
+            : tSettings(entry.labelKey),
+        description:
+          'defaultDescription' in entry
+            ? tSettings(entry.descriptionKey, { defaultValue: entry.defaultDescription })
+            : tSettings(entry.descriptionKey)
+      })),
+    [tSettings]
+  )
+
+  const formatDurationOption = (seconds: number): string => {
+    if (seconds >= 31536000 && seconds % 31536000 === 0) {
+      return tSettings('options.years', { count: seconds / 31536000 })
+    }
+    if (seconds >= 3600 && seconds % 3600 === 0) {
+      return tSettings('options.hours', { count: seconds / 3600 })
+    }
+    if (seconds >= 60 && seconds % 60 === 0) {
+      return tSettings('options.minutes', { count: seconds / 60 })
+    }
+    return tSettings('options.seconds', { count: seconds })
+  }
+
+  const formatEditorDelayOption = (milliseconds: number): string =>
+    milliseconds === 500
+      ? tSettings('options.halfSecond')
+      : tSettings('options.seconds', { count: milliseconds / 1000 })
+  const fontFamily = useTerminalFontFamily()
+  const symbolFontFamily = useTerminalSymbolFontFamily()
+  const fontSize = useTerminalFontSize()
+  const uiZoomLevel = useUiZoomLevel()
+  const sidebarFontSize = useSidebarFontSize()
+  const uiContrast = useUiContrast()
+  const languagePreference = useUiLanguage()
+  const bufferSize = useTerminalBufferSize()
+  const terminalRenderer = useTerminalRenderer()
+  const terminalScreenReaderMode = useTerminalScreenReaderMode()
+  const terminalImages = useTerminalImages()
+  const defaultShell = useDefaultShell()
+  const defaultProjectColor = useDefaultProjectColor() as ProjectColor
+  const maxTerminals = useMaxTerminalsPerProject()
+  const orphanDetectionEnabled = useOrphanDetectionEnabled()
+  const orphanDetectionTimeout = useOrphanDetectionTimeout()
+  const logRetentionDays = useLogRetentionDays()
+  const confirmTerminalClose = useConfirmTerminalClose()
+  const resumeAgentSessionsOnRestore = useResumeAgentSessionsOnRestore()
+  const confirmTerminalTerminate = useConfirmTerminalTerminate()
+  const acpTurnTimeoutSecs = useAcpTurnTimeout()
+  const editorAutoSave = useEditorAutoSave()
+  const editorAutoSaveDelayMs = useEditorAutoSaveDelayMs()
+  const acpTurnIdleTimeoutSecs = useAcpTurnIdleTimeout()
+  const acpSessionNewTimeoutSecs = useAcpSessionNewTimeout()
+  const acpSessionReopenTimeoutSecs = useAcpSessionReopenTimeout()
+  const acpFirstPromptWarmupSecs = useAcpFirstPromptWarmup()
+  const acpPreferLocalNpmInstall = useAcpPreferLocalNpmInstall()
+  const acpPrewarm = useAcpPrewarm()
+  const externalFileDefaultProjectId = useExternalFileDefaultProjectId()
+  const externalFileOpenTarget = useExternalFileOpenTarget()
+  const terminalFileOpenTarget = useTerminalFileOpenTarget()
+  const projects = useProjectStore((state) => state.projects)
+  const updateSetting = useUpdateAppSetting()
+  const resetSettings = useResetAppSettings()
+
+  const [availableShells, setAvailableShells] = useState<DetectedShells | null>(null)
+  const [isResetDialogOpen, setIsResetDialogOpen] = useState(false)
+  const [isResetShortcutsDialogOpen, setIsResetShortcutsDialogOpen] = useState(false)
+  const [shortcutQuery, setShortcutQuery] = useState('')
+
+  // Keyboard shortcuts
+  const shortcuts = useKeyboardShortcutsStore((state) => state.shortcuts)
+  const terminalShortcutPolicy = useKeyboardShortcutsStore((state) => state.terminalShortcutPolicy)
+  const setTerminalShortcutPolicy = useKeyboardShortcutsStore(
+    (state) => state.setTerminalShortcutPolicy
+  )
+  const pluginShortcuts =
+    useKeyboardShortcutsStore((state) => state.pluginShortcuts) ?? EMPTY_PLUGIN_SHORTCUTS
+  const pluginConflicts =
+    useKeyboardShortcutsStore((state) => state.pluginConflicts) ?? EMPTY_PLUGIN_CONFLICTS
+  const [systemHotkeyConflicts, setSystemHotkeyConflicts] = useState<SystemHotkeyConflict[]>([])
+
+  useEffect(() => {
+    let active = true
+    void worktreeOpsApi
+      .scanSystemHotkeys()
+      .then((result) => {
+        if (!active || !result.success || !Array.isArray(result.data)) return
+        setSystemHotkeyConflicts(result.data.filter((conflict) => conflict.enabled))
+      })
+      .catch(() => {
+        // Non-macOS or unavailable backend; leave conflict list empty.
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!location.hash) return
+    const targetId = location.hash.slice(1)
+    if (!targetId) return
+    const element = document.getElementById(targetId)
+    element?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }, [location.hash])
+  const shortcutConflicts = useMemo(
+    () => ({ ...detectShortcutConflicts(shortcuts), ...pluginConflicts }),
+    [shortcuts, pluginConflicts]
+  )
+  const shortcutGroups = useMemo(() => {
+    const query = shortcutQuery.trim().toLowerCase()
+    const groups = new Map<ShortcutCategoryId, KeyboardShortcut[]>()
+    for (const category of SHORTCUT_CATEGORIES) groups.set(category, [])
+    for (const stored of Object.values(shortcuts)) {
+      const plugin = pluginShortcuts[stored.id]
+      const shortcut: KeyboardShortcut = plugin
+        ? {
+            ...stored,
+            label: `${stored.label} — ${plugin.pluginName}`,
+            description: `${plugin.pluginId} · ${plugin.bindingId}`
+          }
+        : stored
+      if (query) {
+        const label = tShell(`shortcuts.items.${shortcut.id}.label`, {
+          defaultValue: shortcut.label
+        })
+        const description = tShell(`shortcuts.items.${shortcut.id}.description`, {
+          defaultValue: shortcut.description
+        })
+        const activeKey = shortcut.customKey ?? shortcut.defaultKey
+        const haystack = [
+          label,
+          description,
+          shortcut.id,
+          activeKey,
+          shortcut.defaultKey,
+          formatKeyForDisplay(activeKey)
+        ]
+          .join(' ')
+          .toLowerCase()
+        if (!haystack.includes(query)) continue
+      }
+      groups.get(shortcutCategory(shortcut))?.push(shortcut)
+    }
+    return SHORTCUT_CATEGORIES.map((category) => ({
+      category,
+      items: groups.get(category) ?? []
+    })).filter((group) => group.items.length > 0)
+  }, [pluginShortcuts, shortcutQuery, shortcuts, tShell])
+  const updateShortcut = useUpdateShortcut()
+  const resetShortcut = useResetShortcut()
+  const resetAllShortcuts = useResetAllShortcuts()
 
   // Load available shells
   useEffect(() => {
@@ -872,17 +1181,6 @@ export default function AppPreferences(): React.JSX.Element {
 
   const handleMaxTerminalsChange = (value: number) => {
     updateSetting('maxTerminalsPerProject', value)
-  }
-
-  const isTerminalUrlOpenMode = (value: string): value is TerminalUrlOpenMode =>
-    TERMINAL_URL_OPEN_MODE_OPTIONS.some((option) => option.value === value)
-
-  const handleTerminalUrlOpenModeChange = (value: string) => {
-    if (!isTerminalUrlOpenMode(value)) {
-      return
-    }
-
-    updateSetting('terminalUrlOpenMode', value)
   }
 
   const handleConfirmTerminalCloseToggle = async (enabled: boolean) => {
@@ -1027,26 +1325,14 @@ export default function AppPreferences(): React.JSX.Element {
     setIsResetShortcutsDialogOpen(false)
   }
 
-  const handleAutoUpdateToggle = async (enabled: boolean) => {
-    await setAutoUpdateEnabled(enabled)
-  }
-
-  const formatLastChecked = (date: Date | null): string => {
-    if (!date) return tCommon('status.never')
-    return formatDateTime(date)
-  }
-
   return (
     <>
       <main className="flex-1 flex flex-col min-w-0 h-full relative">
         {/* Header */}
         <div className="flex h-9 shrink-0 items-center justify-between border-b border-border/70 bg-sidebar px-3 shadow-[inset_0_1px_0_hsl(var(--foreground)/0.025)]">
-          <div className="flex min-w-0 items-baseline gap-2">
-            <h1 className="truncate text-sm font-medium text-foreground">
-              {tSettings('page.title')}
-            </h1>
-            <p className="truncate text-2xs text-muted-foreground">{tSettings('page.subtitle')}</p>
-          </div>
+          <h1 className="truncate text-sm font-medium text-foreground">
+            {tSettings('page.title')}
+          </h1>
           <button
             onClick={() => {
               navigate('/')
@@ -1068,54 +1354,30 @@ export default function AppPreferences(): React.JSX.Element {
         >
           {/* Terminal Appearance Section */}
           <SettingsSection id="appearance">
-            <div className="flex items-start gap-6 border-b border-border/70 pb-6">
-              <div className="w-1/3 pt-1">
-                <h2 className="text-lg font-medium text-foreground">
+            <div className="space-y-4 border-b border-border/70 pb-6">
+              <div className="flex items-center gap-2">
+                <Palette size={16} className="text-primary" />
+                <h2 className="text-base font-medium text-foreground">
                   {tSettings('categories.appearance')}
                 </h2>
-                <p className="text-sm text-muted-foreground mt-1">
-                  {tSettings('appearance.description')}
-                </p>
               </div>
-              <div className="w-2/3 space-y-4">
-                <div>
-                  <label
-                    htmlFor="ui-language"
-                    className="block text-sm font-medium text-secondary-foreground mb-2"
-                  >
-                    {tSettings('language.title')}
-                  </label>
+
+              <SettingsGroup>
+                <SettingsRow label={tSettings('language.title')} htmlFor="ui-language">
                   <select
                     id="ui-language"
                     value={languagePreference}
                     onChange={(event) => handleLanguageChange(event.target.value)}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
+                    className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
                   >
                     <option value="system">{tSettings('language.system')}</option>
                     <option value="en">{tSettings('language.english')}</option>
                     <option value="zh-CN">{tSettings('language.simplifiedChinese')}</option>
                   </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('language.systemHint')}
-                  </p>
-                </div>
+                </SettingsRow>
 
-                {/* UI Zoom Level (whole interface) */}
-                <div>
-                  <div className="flex items-center justify-between mb-2">
-                    <label className="block text-sm font-medium text-secondary-foreground">
-                      {tSettings('appearance.uiZoom')}
-                    </label>
-                    <button
-                      type="button"
-                      onClick={handleUiZoomReset}
-                      className="text-xs text-primary hover:underline disabled:opacity-50"
-                      disabled={uiZoomLevel === UI_ZOOM_DEFAULT}
-                    >
-                      {tSettings('appearance.resetZoom')}
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-4">
+                <SettingsRow label={tSettings('appearance.uiZoom')}>
+                  <div className="flex items-center gap-3">
                     <input
                       type="range"
                       min={UI_ZOOM_MIN}
@@ -1123,36 +1385,27 @@ export default function AppPreferences(): React.JSX.Element {
                       step={UI_ZOOM_STEP}
                       value={uiZoomLevel}
                       onChange={(e) => handleUiZoomChange(parseFloat(e.target.value))}
-                      className="flex-1 h-2 bg-secondary rounded-lg appearance-none cursor-pointer accent-primary"
+                      className="h-2 w-32 cursor-pointer appearance-none rounded-lg bg-secondary accent-primary"
                     />
-                    <span className="text-sm text-muted-foreground w-14 text-right">
+                    <span className="w-12 text-right font-mono tabular-nums text-xs text-muted-foreground">
                       {Math.round(uiZoomLevel * 100)}%
                     </span>
-                  </div>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('appearance.zoomHint')}
-                  </p>
-                </div>
-
-                {/* Project list / file tree text size */}
-                <div>
-                  <div className="flex items-center justify-between mb-2">
-                    <label
-                      htmlFor="sidebar-font-size"
-                      className="block text-sm font-medium text-secondary-foreground"
-                    >
-                      {tSettings('appearance.sidebarFontSize')}
-                    </label>
                     <button
                       type="button"
-                      onClick={() => handleSidebarFontSizeChange(SIDEBAR_FONT_SIZE_DEFAULT)}
-                      className="text-xs text-primary hover:underline disabled:opacity-50"
-                      disabled={sidebarFontSize === SIDEBAR_FONT_SIZE_DEFAULT}
+                      onClick={handleUiZoomReset}
+                      className="text-xs text-primary hover:underline disabled:opacity-45"
+                      disabled={uiZoomLevel === UI_ZOOM_DEFAULT}
                     >
-                      {tSettings('appearance.resetToDefault')}
+                      {tSettings('appearance.resetZoom')}
                     </button>
                   </div>
-                  <div className="flex items-center gap-4">
+                </SettingsRow>
+
+                <SettingsRow
+                  label={tSettings('appearance.sidebarFontSize')}
+                  htmlFor="sidebar-font-size"
+                >
+                  <div className="flex items-center gap-3">
                     <input
                       id="sidebar-font-size"
                       type="range"
@@ -1161,36 +1414,24 @@ export default function AppPreferences(): React.JSX.Element {
                       step={1}
                       value={sidebarFontSize}
                       onChange={(e) => handleSidebarFontSizeChange(Number(e.target.value))}
-                      className="flex-1 h-2 bg-secondary rounded-lg appearance-none cursor-pointer accent-primary"
+                      className="h-2 w-32 cursor-pointer appearance-none rounded-lg bg-secondary accent-primary"
                     />
-                    <span className="text-sm text-muted-foreground w-14 text-right">
+                    <span className="w-12 text-right font-mono tabular-nums text-xs text-muted-foreground">
                       {sidebarFontSize}px
                     </span>
-                  </div>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('appearance.sidebarFontSizeHint')}
-                  </p>
-                </div>
-
-                {/* UI text contrast */}
-                <div>
-                  <div className="flex items-center justify-between mb-2">
-                    <label
-                      htmlFor="ui-contrast"
-                      className="block text-sm font-medium text-secondary-foreground"
-                    >
-                      {tSettings('appearance.uiContrast')}
-                    </label>
                     <button
                       type="button"
-                      onClick={() => handleUiContrastChange(UI_CONTRAST_DEFAULT)}
-                      className="text-xs text-primary hover:underline disabled:opacity-50"
-                      disabled={uiContrast === UI_CONTRAST_DEFAULT}
+                      onClick={() => handleSidebarFontSizeChange(SIDEBAR_FONT_SIZE_DEFAULT)}
+                      className="text-xs text-primary hover:underline disabled:opacity-45"
+                      disabled={sidebarFontSize === SIDEBAR_FONT_SIZE_DEFAULT}
                     >
                       {tSettings('appearance.resetToDefault')}
                     </button>
                   </div>
-                  <div className="flex items-center gap-4">
+                </SettingsRow>
+
+                <SettingsRow label={tSettings('appearance.uiContrast')} htmlFor="ui-contrast">
+                  <div className="flex items-center gap-3">
                     <input
                       id="ui-contrast"
                       type="range"
@@ -1199,26 +1440,27 @@ export default function AppPreferences(): React.JSX.Element {
                       step={1}
                       value={uiContrast}
                       onChange={(e) => handleUiContrastChange(Number(e.target.value))}
-                      className="flex-1 h-2 bg-secondary rounded-lg appearance-none cursor-pointer accent-primary"
+                      className="h-2 w-32 cursor-pointer appearance-none rounded-lg bg-secondary accent-primary"
                     />
-                    <span className="text-sm text-muted-foreground w-14 text-right">
+                    <span className="w-12 text-right font-mono tabular-nums text-xs text-muted-foreground">
                       {uiContrast}%
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => handleUiContrastChange(UI_CONTRAST_DEFAULT)}
+                      className="text-xs text-primary hover:underline disabled:opacity-45"
+                      disabled={uiContrast === UI_CONTRAST_DEFAULT}
+                    >
+                      {tSettings('appearance.resetToDefault')}
+                    </button>
                   </div>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('appearance.uiContrastHint')}
-                  </p>
-                </div>
+                </SettingsRow>
 
-                {/* Font Family */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('appearance.fontFamily')}
-                  </label>
+                <SettingsRow label={tSettings('appearance.fontFamily')}>
                   <select
                     value={fontFamily}
                     onChange={(e) => handleFontFamilyChange(e.target.value)}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
+                    className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
                   >
                     {FONT_FAMILY_OPTIONS.map((option) => (
                       <option key={option.value} value={option.value}>
@@ -1226,20 +1468,16 @@ export default function AppPreferences(): React.JSX.Element {
                       </option>
                     ))}
                   </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('appearance.fontFamilyHint')}
-                  </p>
-                </div>
+                </SettingsRow>
 
-                {/* Symbol Font */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('appearance.symbolFont')}
-                  </label>
+                <SettingsRow
+                  label={tSettings('appearance.symbolFont')}
+                  hint={tSettings('appearance.symbolFontHint')}
+                >
                   <select
                     value={symbolFontFamily}
                     onChange={(e) => handleSymbolFontChange(e.target.value)}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
+                    className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
                   >
                     {SYMBOL_FONT_OPTIONS.map((option) => (
                       <option key={option.label} value={option.value}>
@@ -1247,43 +1485,32 @@ export default function AppPreferences(): React.JSX.Element {
                       </option>
                     ))}
                   </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('appearance.symbolFontHint')}
-                  </p>
-                </div>
+                </SettingsRow>
 
-                {/* Font Size */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('appearance.fontSize', { size: fontSize })}
-                  </label>
-                  <div className="flex items-center gap-4">
+                <SettingsRow label={tSettings('appearance.fontSize', { size: fontSize })}>
+                  <div className="flex items-center gap-3">
                     <input
                       type="range"
                       min={10}
                       max={24}
                       value={fontSize}
                       onChange={(e) => handleFontSizeChange(parseInt(e.target.value, 10))}
-                      className="flex-1 h-2 bg-secondary rounded-lg appearance-none cursor-pointer accent-primary"
+                      className="h-2 w-32 cursor-pointer appearance-none rounded-lg bg-secondary accent-primary"
                     />
-                    <span className="text-sm text-muted-foreground w-12 text-right">
+                    <span className="w-12 text-right font-mono tabular-nums text-xs text-muted-foreground">
                       {fontSize}px
                     </span>
                   </div>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('appearance.fontSizeHint')}
-                  </p>
-                </div>
+                </SettingsRow>
 
-                {/* Buffer Size */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('appearance.bufferSize')}
-                  </label>
+                <SettingsRow
+                  label={tSettings('appearance.bufferSize')}
+                  hint={tSettings('appearance.bufferHint')}
+                >
                   <select
                     value={bufferSize}
                     onChange={(e) => handleBufferSizeChange(parseInt(e.target.value, 10))}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
+                    className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 font-mono tabular-nums text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
                   >
                     {BUFFER_SIZE_OPTIONS.map((option) => (
                       <option key={option.value} value={option.value}>
@@ -1294,20 +1521,13 @@ export default function AppPreferences(): React.JSX.Element {
                       </option>
                     ))}
                   </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('appearance.bufferHint')}
-                  </p>
-                </div>
+                </SettingsRow>
 
-                {/* Max Terminals */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('appearance.maxTerminals')}
-                  </label>
+                <SettingsRow label={tSettings('appearance.maxTerminals')}>
                   <select
                     value={maxTerminals}
                     onChange={(e) => handleMaxTerminalsChange(parseInt(e.target.value, 10))}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
+                    className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 font-mono tabular-nums text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
                   >
                     {MAX_TERMINALS_OPTIONS.map((option) => (
                       <option key={option.value} value={option.value}>
@@ -1315,20 +1535,16 @@ export default function AppPreferences(): React.JSX.Element {
                       </option>
                     ))}
                   </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('appearance.maxTerminalsHint')}
-                  </p>
-                </div>
+                </SettingsRow>
 
-                {/* Terminal Renderer */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('appearance.renderer')}
-                  </label>
+                <SettingsRow
+                  label={tSettings('appearance.renderer')}
+                  hint={tSettings('appearance.rendererHint')}
+                >
                   <select
                     value={terminalRenderer}
                     onChange={(e) => handleRendererChange(e.target.value)}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
+                    className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
                   >
                     {TERMINAL_RENDERER_OPTIONS.map((option) => (
                       <option key={option.value} value={option.value}>
@@ -1336,89 +1552,49 @@ export default function AppPreferences(): React.JSX.Element {
                       </option>
                     ))}
                   </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('appearance.rendererHint')}
-                  </p>
-                </div>
+                </SettingsRow>
 
-                {/* Terminal screen reader accessibility */}
-                <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-sm font-medium text-secondary-foreground">
-                      {tSettings('appearance.screenReader')}
-                    </div>
-                    <div className="mt-0.5 text-xs text-muted-foreground">
-                      {tSettings('appearance.screenReaderHint')}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={terminalScreenReaderMode}
+                <SettingsRow
+                  label={tSettings('appearance.screenReader')}
+                  hint={tSettings('appearance.screenReaderHint')}
+                  htmlFor="terminal-screen-reader-switch"
+                >
+                  <Switch
+                    id="terminal-screen-reader-switch"
+                    checked={terminalScreenReaderMode}
                     aria-label={tSettings('appearance.screenReader')}
-                    onClick={() => handleScreenReaderModeToggle(!terminalScreenReaderMode)}
-                    className={cn(
-                      'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2',
-                      terminalScreenReaderMode ? 'bg-primary' : 'bg-input'
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        'inline-block h-4 w-4 transform rounded-full bg-white transition-transform',
-                        terminalScreenReaderMode ? 'translate-x-6' : 'translate-x-1'
-                      )}
-                    />
-                  </button>
-                </div>
+                    onCheckedChange={(checked) => handleScreenReaderModeToggle(checked)}
+                  />
+                </SettingsRow>
 
-                {/* Inline images (Sixel, iTerm2) */}
-                <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <div className="text-sm font-medium text-secondary-foreground">
-                      {tSettings('appearance.images')}
-                    </div>
-                    <div className="mt-0.5 text-xs text-muted-foreground">
-                      {tSettings('appearance.imagesHint')}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={terminalImages}
+                <SettingsRow
+                  label={tSettings('appearance.images')}
+                  hint={tSettings('appearance.imagesHint')}
+                  htmlFor="terminal-images-switch"
+                >
+                  <Switch
+                    id="terminal-images-switch"
+                    checked={terminalImages}
                     aria-label={tSettings('appearance.images')}
-                    onClick={() => handleTerminalImagesToggle(!terminalImages)}
-                    className={cn(
-                      'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2',
-                      terminalImages ? 'bg-primary' : 'bg-input'
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        'inline-block h-4 w-4 transform rounded-full bg-white transition-transform',
-                        terminalImages ? 'translate-x-6' : 'translate-x-1'
-                      )}
-                    />
-                  </button>
-                </div>
+                    onCheckedChange={(checked) => handleTerminalImagesToggle(checked)}
+                  />
+                </SettingsRow>
+              </SettingsGroup>
 
-                {/* Preview */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('appearance.preview')}
-                  </label>
-                  <div
-                    className="rounded-md bg-terminal-bg p-4 text-terminal-fg shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.04)]"
-                    style={{
-                      fontFamily: fontFamily,
-                      fontSize: `${fontSize}px`,
-                      lineHeight: 1
-                    }}
-                  >
-                    <div>$ echo "Hello, World!"</div>
-                    <div>Hello, World!</div>
-                    <div>$ ls -la</div>
-                    <div>drwxr-xr-x 5 user staff 160 Jan 11 10:00 .</div>
-                  </div>
+              {/* Terminal Preview */}
+              <div className="max-w-[720px]">
+                <div
+                  className="rounded-lg border border-border/70 bg-terminal-bg p-4 text-terminal-fg"
+                  style={{
+                    fontFamily: fontFamily,
+                    fontSize: `${fontSize}px`,
+                    lineHeight: 1.25
+                  }}
+                >
+                  <div>$ echo "Hello, World!"</div>
+                  <div>Hello, World!</div>
+                  <div>$ ls -la</div>
+                  <div>drwxr-xr-x 5 user staff 160 Jan 11 10:00 .</div>
                 </div>
               </div>
             </div>
@@ -1426,20 +1602,18 @@ export default function AppPreferences(): React.JSX.Element {
 
           {/* Default Shell Section */}
           <SettingsSection id="shell">
-            <div className="flex items-start gap-6 border-b border-border/70 pb-6">
-              <div className="w-1/3 pt-1">
-                <h2 className="text-lg font-medium text-foreground">
+            <div className="space-y-4 border-b border-border/70 pb-6">
+              <div className="flex items-center gap-2">
+                <Terminal size={16} className="text-primary" />
+                <h2 className="text-base font-medium text-foreground">
                   {tSettings('categories.shell')}
                 </h2>
-                <p className="text-sm text-muted-foreground mt-1">
-                  {tSettings('shell.description')}
-                </p>
               </div>
-              <div className="w-2/3 space-y-4">
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('shell.label')}
-                  </label>
+              <SettingsGroup>
+                <SettingsRow
+                  label={tSettings('shell.label')}
+                  hint={tSettings('shell.overrideHint')}
+                >
                   <select
                     value={(() => {
                       // Normalize the stored defaultShell for display
@@ -1457,7 +1631,7 @@ export default function AppPreferences(): React.JSX.Element {
                       return match?.path ?? defaultShell
                     })()}
                     onChange={(e) => handleDefaultShellChange(e.target.value)}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
+                    className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
                   >
                     <option value="">{tSettings('shell.systemDefault')}</option>
                     {availableShells?.available?.map((shell) => (
@@ -1466,194 +1640,86 @@ export default function AppPreferences(): React.JSX.Element {
                       </option>
                     ))}
                   </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('shell.overrideHint')}
-                  </p>
-                </div>
-              </div>
+                </SettingsRow>
+              </SettingsGroup>
             </div>
           </SettingsSection>
 
           {/* Terminal Behavior Section */}
           <SettingsSection id="behavior">
-            <div className="flex items-start gap-6 border-b border-border/70 pb-6">
-              <div className="w-1/3 pt-1">
-                <h2 className="text-lg font-medium text-foreground">
+            <div className="space-y-4 border-b border-border/70 pb-6">
+              <div className="flex items-center gap-2">
+                <Sliders size={16} className="text-primary" />
+                <h2 className="text-base font-medium text-foreground">
                   {tSettings('categories.behavior')}
                 </h2>
-                <p className="text-sm text-muted-foreground mt-1">
-                  {tSettings('behavior.description')}
-                </p>
               </div>
-              <div className="w-2/3 space-y-4">
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('behavior.openLinks')}
-                  </label>
-                  <select
-                    // Normalized, not raw: a mode persisted before the rename
-                    // matches no <option>, and the select would then display
-                    // "System Default Browser" while links still open in the
-                    // built-in one.
-                    value={normalizeTerminalUrlOpenMode(terminalUrlOpenMode)}
-                    onChange={(e) => handleTerminalUrlOpenModeChange(e.target.value)}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
-                  >
-                    {TERMINAL_URL_OPEN_MODE_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {tSettings(`options.urlMode.${option.value}`)}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('behavior.openLinksHint')}
-                  </p>
-                </div>
 
-                {/* Terminal close confirmations */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('behavior.terminalClose')}
-                  </label>
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between rounded-md bg-secondary/25 px-3 py-2.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
-                      <div className="flex-1">
-                        <div className="text-sm text-foreground">
-                          {tSettings('behavior.confirmTerminalTerminate')}
-                        </div>
-                        <div className="text-xs text-muted-foreground mt-0.5">
-                          {tSettings('behavior.confirmTerminalTerminateHint')}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={confirmTerminalTerminate}
-                        aria-label={tSettings('behavior.confirmTerminalTerminate')}
-                        onClick={() =>
-                          handleConfirmTerminalTerminateToggle(!confirmTerminalTerminate)
-                        }
-                        className={cn(
-                          'relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2',
-                          confirmTerminalTerminate ? 'bg-primary' : 'bg-input'
-                        )}
-                      >
-                        <span
-                          className={cn(
-                            'inline-block h-4 w-4 transform rounded-full bg-white transition-transform',
-                            confirmTerminalTerminate ? 'translate-x-6' : 'translate-x-1'
-                          )}
-                        />
-                      </button>
-                    </div>
+              <SettingsGroup title={tSettings('behavior.terminalClose')}>
+                <SettingsRow
+                  label={tSettings('behavior.confirmTerminalTerminate')}
+                  hint={tSettings('behavior.confirmTerminalTerminateHint')}
+                  htmlFor="confirm-terminal-terminate"
+                >
+                  <Switch
+                    id="confirm-terminal-terminate"
+                    checked={confirmTerminalTerminate}
+                    aria-label={tSettings('behavior.confirmTerminalTerminate')}
+                    onCheckedChange={(checked) =>
+                      void handleConfirmTerminalTerminateToggle(checked)
+                    }
+                  />
+                </SettingsRow>
 
-                    <div className="flex items-center justify-between rounded-md bg-secondary/25 px-3 py-2.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
-                      <div className="flex-1">
-                        <div className="text-sm text-foreground">
-                          {tSettings('behavior.confirmTerminalClose')}
-                        </div>
-                        <div className="text-xs text-muted-foreground mt-0.5">
-                          {tSettings('behavior.confirmTerminalCloseHint')}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={confirmTerminalClose}
-                        aria-label={tSettings('behavior.confirmTerminalClose')}
-                        onClick={() => handleConfirmTerminalCloseToggle(!confirmTerminalClose)}
-                        className={cn(
-                          'relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2',
-                          confirmTerminalClose ? 'bg-primary' : 'bg-input'
-                        )}
-                      >
-                        <span
-                          className={cn(
-                            'inline-block h-4 w-4 transform rounded-full bg-white transition-transform',
-                            confirmTerminalClose ? 'translate-x-6' : 'translate-x-1'
-                          )}
-                        />
-                      </button>
-                    </div>
+                <SettingsRow
+                  label={tSettings('behavior.confirmTerminalClose')}
+                  hint={tSettings('behavior.confirmTerminalCloseHint')}
+                  htmlFor="confirm-terminal-close"
+                >
+                  <Switch
+                    id="confirm-terminal-close"
+                    checked={confirmTerminalClose}
+                    aria-label={tSettings('behavior.confirmTerminalClose')}
+                    onCheckedChange={(checked) => void handleConfirmTerminalCloseToggle(checked)}
+                  />
+                </SettingsRow>
 
-                    <div className="flex items-center justify-between rounded-md bg-secondary/25 px-3 py-2.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
-                      <div className="flex-1">
-                        <div className="text-sm text-foreground">
-                          {tSettings('behavior.resumeAgentSessions')}
-                        </div>
-                        <div className="text-xs text-muted-foreground mt-0.5">
-                          {tSettings('behavior.resumeAgentSessionsHint')}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={resumeAgentSessionsOnRestore}
-                        aria-label={tSettings('behavior.resumeAgentSessions')}
-                        onClick={() =>
-                          handleResumeAgentSessionsToggle(!resumeAgentSessionsOnRestore)
-                        }
-                        className={cn(
-                          'relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2',
-                          resumeAgentSessionsOnRestore ? 'bg-primary' : 'bg-input'
-                        )}
-                      >
-                        <span
-                          className={cn(
-                            'inline-block h-4 w-4 transform rounded-full bg-white transition-transform',
-                            resumeAgentSessionsOnRestore ? 'translate-x-6' : 'translate-x-1'
-                          )}
-                        />
-                      </button>
-                    </div>
-                  </div>
-                </div>
+                <SettingsRow
+                  label={tSettings('behavior.resumeAgentSessions')}
+                  hint={tSettings('behavior.resumeAgentSessionsHint')}
+                  htmlFor="resume-agent-sessions"
+                >
+                  <Switch
+                    id="resume-agent-sessions"
+                    checked={resumeAgentSessionsOnRestore}
+                    aria-label={tSettings('behavior.resumeAgentSessions')}
+                    onCheckedChange={(checked) => void handleResumeAgentSessionsToggle(checked)}
+                  />
+                </SettingsRow>
 
-                {/* Orphan Detection Toggle */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('behavior.orphanDetection')}
-                  </label>
-                  <div className="flex items-center justify-between rounded-md bg-secondary/25 px-3 py-2.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
-                    <div className="flex-1">
-                      <div className="text-sm text-foreground">
-                        {tSettings('behavior.enableOrphanDetection')}
-                      </div>
-                      <div className="text-xs text-muted-foreground mt-0.5">
-                        {tSettings('behavior.orphanDetectionHint')}
-                      </div>
-                    </div>
-                    <button
-                      onClick={() => handleOrphanDetectionToggle(!orphanDetectionEnabled)}
-                      className={cn(
-                        'relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2',
-                        orphanDetectionEnabled ? 'bg-primary' : 'bg-input'
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          'inline-block h-4 w-4 transform rounded-full bg-white transition-transform',
-                          orphanDetectionEnabled ? 'translate-x-6' : 'translate-x-1'
-                        )}
-                      />
-                    </button>
-                  </div>
-                </div>
+                <SettingsRow
+                  label={tSettings('behavior.enableOrphanDetection')}
+                  hint={tSettings('behavior.orphanDetectionHint')}
+                  htmlFor="orphan-detection-toggle"
+                >
+                  <Switch
+                    id="orphan-detection-toggle"
+                    checked={orphanDetectionEnabled}
+                    aria-label={tSettings('behavior.enableOrphanDetection')}
+                    onCheckedChange={(checked) => void handleOrphanDetectionToggle(checked)}
+                  />
+                </SettingsRow>
 
-                {/* Timeout Dropdown */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('behavior.cleanupTimeout')}
-                  </label>
+                <SettingsRow label={tSettings('behavior.cleanupTimeout')}>
                   <select
                     value={orphanDetectionTimeout ?? 600000}
                     onChange={(e) =>
-                      handleOrphanTimeoutChange(
+                      void handleOrphanTimeoutChange(
                         e.target.value ? parseInt(e.target.value, 10) : null
                       )
                     }
                     disabled={!orphanDetectionEnabled}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 font-mono tabular-nums text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {ORPHAN_TIMEOUT_OPTIONS.map((option) => (
                       <option key={option.value} value={option.value}>
@@ -1661,51 +1727,24 @@ export default function AppPreferences(): React.JSX.Element {
                       </option>
                     ))}
                   </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('behavior.cleanupTimeoutHint')}
-                  </p>
-                </div>
+                </SettingsRow>
+              </SettingsGroup>
 
-                {/* Editor Auto Save Toggle (GH-539) */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('behavior.autoSave')}
-                  </label>
-                  <div className="flex items-center justify-between rounded-md bg-secondary/25 px-3 py-2.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
-                    <div className="flex-1">
-                      <div className="text-sm text-foreground">
-                        {tSettings('behavior.enableAutoSave')}
-                      </div>
-                      <div className="text-xs text-muted-foreground mt-0.5">
-                        {tSettings('behavior.autoSaveHint')}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={editorAutoSave}
-                      aria-label={tSettings('behavior.enableAutoSave')}
-                      onClick={() => handleEditorAutoSaveToggle(!editorAutoSave)}
-                      className={cn(
-                        'relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2',
-                        editorAutoSave ? 'bg-primary' : 'bg-input'
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          'inline-block h-4 w-4 transform rounded-full bg-white transition-transform',
-                          editorAutoSave ? 'translate-x-6' : 'translate-x-1'
-                        )}
-                      />
-                    </button>
-                  </div>
-                </div>
+              <SettingsGroup title={tSettings('behavior.autoSave')}>
+                <SettingsRow
+                  label={tSettings('behavior.enableAutoSave')}
+                  hint={tSettings('behavior.autoSaveHint')}
+                  htmlFor="editor-auto-save-switch"
+                >
+                  <Switch
+                    id="editor-auto-save-switch"
+                    checked={editorAutoSave}
+                    aria-label={tSettings('behavior.enableAutoSave')}
+                    onCheckedChange={(checked) => void handleEditorAutoSaveToggle(checked)}
+                  />
+                </SettingsRow>
 
-                {/* Auto Save Delay Dropdown (GH-539) */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('behavior.autoSaveDelay')}
-                  </label>
+                <SettingsRow label={tSettings('behavior.autoSaveDelay')}>
                   <select
                     value={
                       EDITOR_AUTO_SAVE_DELAY_OPTIONS.some(
@@ -1714,10 +1753,12 @@ export default function AppPreferences(): React.JSX.Element {
                         ? editorAutoSaveDelayMs
                         : DEFAULT_APP_SETTINGS.editorAutoSaveDelayMs
                     }
-                    onChange={(e) => handleEditorAutoSaveDelayChange(parseInt(e.target.value, 10))}
+                    onChange={(e) =>
+                      void handleEditorAutoSaveDelayChange(parseInt(e.target.value, 10))
+                    }
                     disabled={!editorAutoSave}
                     aria-label={tSettings('behavior.autoSaveDelayAria')}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 font-mono tabular-nums text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {EDITOR_AUTO_SAVE_DELAY_OPTIONS.map((option) => (
                       <option key={option.value} value={option.value}>
@@ -1725,129 +1766,92 @@ export default function AppPreferences(): React.JSX.Element {
                       </option>
                     ))}
                   </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('behavior.autoSaveDelayHint')}
-                  </p>
-                </div>
+                </SettingsRow>
+              </SettingsGroup>
 
-                {/* Documents & external files */}
-                <div>
-                  <div className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('behavior.documentOpen')}
-                  </div>
-                  <div className="space-y-4 rounded-md bg-secondary/25 px-3 py-3 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
-                    <div>
-                      <label
-                        htmlFor="external-file-default-project"
-                        className="block text-xs text-muted-foreground mb-1"
-                      >
-                        {tSettings('behavior.externalFileDefaultProject')}
-                      </label>
-                      <select
-                        id="external-file-default-project"
-                        value={externalFileDefaultProjectId ?? ''}
-                        onChange={(e) => handleExternalFileDefaultProjectChange(e.target.value)}
-                        className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
-                      >
-                        <option value="">
-                          {tSettings('behavior.externalFileDefaultProjectAuto')}
+              <SettingsGroup title={tSettings('behavior.documentOpen')}>
+                <SettingsRow
+                  label={tSettings('behavior.externalFileDefaultProject')}
+                  htmlFor="external-file-default-project"
+                >
+                  <select
+                    id="external-file-default-project"
+                    value={externalFileDefaultProjectId ?? ''}
+                    onChange={(e) => handleExternalFileDefaultProjectChange(e.target.value)}
+                    className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
+                  >
+                    <option value="">{tSettings('behavior.externalFileDefaultProjectAuto')}</option>
+                    {projects
+                      .filter((project) => !project.isArchived)
+                      .map((project) => (
+                        <option key={project.id} value={project.id}>
+                          {project.name}
                         </option>
-                        {projects
-                          .filter((project) => !project.isArchived)
-                          .map((project) => (
-                            <option key={project.id} value={project.id}>
-                              {project.name}
-                            </option>
-                          ))}
-                      </select>
-                      <p className="text-xs text-muted-foreground mt-1">
-                        {tSettings('behavior.externalFileDefaultProjectHint')}
-                      </p>
-                    </div>
+                      ))}
+                  </select>
+                </SettingsRow>
 
-                    <div>
-                      <label
-                        htmlFor="external-file-open-target"
-                        className="block text-xs text-muted-foreground mb-1"
-                      >
-                        {tSettings('behavior.externalFileOpenTarget')}
-                      </label>
-                      <select
-                        id="external-file-open-target"
-                        value={externalFileOpenTarget}
-                        onChange={(e) => handleExternalFileOpenTargetChange(e.target.value)}
-                        className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
-                      >
-                        <option value="floating">
-                          {tSettings('behavior.documentOpenFloating')}
-                        </option>
-                        <option value="editor-tab">
-                          {tSettings('behavior.documentOpenEditorTab')}
-                        </option>
-                      </select>
-                      <p className="text-xs text-muted-foreground mt-1">
-                        {tSettings('behavior.externalFileOpenTargetHint')}
-                      </p>
-                    </div>
+                <SettingsRow
+                  label={tSettings('behavior.externalFileOpenTarget')}
+                  htmlFor="external-file-open-target"
+                >
+                  <select
+                    id="external-file-open-target"
+                    value={externalFileOpenTarget}
+                    onChange={(e) => handleExternalFileOpenTargetChange(e.target.value)}
+                    className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
+                  >
+                    <option value="floating">{tSettings('behavior.documentOpenFloating')}</option>
+                    <option value="editor-tab">
+                      {tSettings('behavior.documentOpenEditorTab')}
+                    </option>
+                  </select>
+                </SettingsRow>
 
-                    <div>
-                      <label
-                        htmlFor="terminal-file-open-target"
-                        className="block text-xs text-muted-foreground mb-1"
-                      >
-                        {tSettings('behavior.terminalFileOpenTarget')}
-                      </label>
-                      <select
-                        id="terminal-file-open-target"
-                        value={terminalFileOpenTarget}
-                        onChange={(e) => handleTerminalFileOpenTargetChange(e.target.value)}
-                        className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
-                      >
-                        <option value="floating">
-                          {tSettings('behavior.documentOpenFloating')}
-                        </option>
-                        <option value="editor-tab">
-                          {tSettings('behavior.documentOpenEditorTab')}
-                        </option>
-                      </select>
-                      <p className="text-xs text-muted-foreground mt-1">
-                        {tSettings('behavior.terminalFileOpenTargetHint')}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              </div>
+                <SettingsRow
+                  label={tSettings('behavior.terminalFileOpenTarget')}
+                  htmlFor="terminal-file-open-target"
+                >
+                  <select
+                    id="terminal-file-open-target"
+                    value={terminalFileOpenTarget}
+                    onChange={(e) => handleTerminalFileOpenTargetChange(e.target.value)}
+                    className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
+                  >
+                    <option value="floating">{tSettings('behavior.documentOpenFloating')}</option>
+                    <option value="editor-tab">
+                      {tSettings('behavior.documentOpenEditorTab')}
+                    </option>
+                  </select>
+                </SettingsRow>
+              </SettingsGroup>
             </div>
           </SettingsSection>
 
           {/* New Project Defaults Section */}
           <SettingsSection id="project-defaults">
-            <div className="flex items-start gap-6 border-b border-border/70 pb-6">
-              <div className="w-1/3 pt-1">
-                <h2 className="text-lg font-medium text-foreground">
+            <div className="space-y-4 border-b border-border/70 pb-6">
+              <div className="flex items-center gap-2">
+                <Monitor size={16} className="text-primary" />
+                <h2 className="text-base font-medium text-foreground">
                   {tSettings('categories.projectDefaults')}
                 </h2>
-                <p className="text-sm text-muted-foreground mt-1">
-                  {tSettings('projectDefaults.description')}
-                </p>
               </div>
-              <div className="w-2/3 space-y-4">
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('projectDefaults.color')}
-                  </label>
-                  <div className="flex gap-2 flex-wrap">
+              <SettingsGroup>
+                <SettingsRow label={tSettings('projectDefaults.color')}>
+                  <div className="flex flex-wrap gap-2">
                     {availableColors.map((color) => {
                       const colors = getColorClasses(color)
                       return (
                         <button
                           key={color}
+                          type="button"
                           onClick={() => handleDefaultProjectColorChange(color)}
                           className={cn(
-                            'w-8 h-8 rounded-full transition-all',
+                            'size-6 rounded-full transition-[opacity,box-shadow]',
                             colors.bg,
                             defaultProjectColor === color
-                              ? 'ring-2 ring-offset-2 ring-offset-background ring-current'
+                              ? 'ring-2 ring-current ring-offset-2 ring-offset-background'
                               : 'hover:opacity-80'
                           )}
                           title={tSettings(`projectDefaults.colors.${color}`, {
@@ -1857,11 +1861,8 @@ export default function AppPreferences(): React.JSX.Element {
                       )
                     })}
                   </div>
-                  <p className="text-xs text-muted-foreground mt-2">
-                    {tSettings('projectDefaults.colorHint')}
-                  </p>
-                </div>
-              </div>
+                </SettingsRow>
+              </SettingsGroup>
             </div>
           </SettingsSection>
 
@@ -1869,277 +1870,206 @@ export default function AppPreferences(): React.JSX.Element {
 
           {/* AI Agents Section */}
           <SettingsSection id="ai-agents">
-            <div className="flex items-start gap-6 border-b border-border/70 pb-6">
-              <div className="w-1/3 pt-1">
-                <div className="flex items-center gap-2">
-                  <Bot size={16} className="text-primary" />
-                  <h2 className="text-lg font-medium text-foreground">
-                    {tSettings('categories.aiAgents')}
-                  </h2>
-                </div>
-                <p className="text-sm text-muted-foreground mt-1">
-                  {tSettings('aiAgents.description')}
-                </p>
+            <div className="space-y-4 border-b border-border/70 pb-6">
+              <div className="flex items-center gap-2">
+                <Bot size={16} className="text-primary" />
+                <h2 className="text-base font-medium text-foreground">
+                  {tSettings('categories.aiAgents')}
+                </h2>
               </div>
-              <div className="w-2/3 space-y-4">
+              <div className="max-w-[720px] space-y-4">
                 <AcpAgentsSettings />
                 <CliResumeDefaultsSettings />
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('aiAgents.preferLocalNpmInstall')}
-                  </label>
-                  <div className="flex items-center justify-between rounded-md bg-secondary/25 px-3 py-2.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
-                    <div className="flex-1">
-                      <div className="text-sm text-foreground">
-                        {tSettings('aiAgents.preferLocalNpmInstall')}
-                      </div>
-                      <div className="text-xs text-muted-foreground mt-0.5">
-                        {tSettings('aiAgents.preferLocalNpmInstallHint')}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={acpPreferLocalNpmInstall}
+                <SettingsGroup>
+                  <SettingsRow
+                    label={tSettings('aiAgents.preferLocalNpmInstall')}
+                    hint={tSettings('aiAgents.preferLocalNpmInstallHint')}
+                    htmlFor="acp-prefer-local-npm-switch"
+                  >
+                    <Switch
+                      id="acp-prefer-local-npm-switch"
+                      checked={acpPreferLocalNpmInstall}
                       aria-label={tSettings('aiAgents.preferLocalNpmInstall')}
                       disabled={!isTauriContext()}
-                      onClick={() =>
-                        handleAcpPreferLocalNpmInstallToggle(!acpPreferLocalNpmInstall)
+                      onCheckedChange={(checked) =>
+                        void handleAcpPreferLocalNpmInstallToggle(checked)
                       }
-                      className={cn(
-                        'relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed',
-                        acpPreferLocalNpmInstall ? 'bg-primary' : 'bg-input'
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          'inline-block h-4 w-4 transform rounded-full bg-white transition-transform',
-                          acpPreferLocalNpmInstall ? 'translate-x-6' : 'translate-x-1'
-                        )}
-                      />
-                    </button>
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('aiAgents.prewarm')}
-                  </label>
-                  <div className="flex items-center justify-between rounded-md bg-secondary/25 px-3 py-2.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
-                    <div className="flex-1">
-                      <div className="text-sm text-foreground">{tSettings('aiAgents.prewarm')}</div>
-                      <div className="text-xs text-muted-foreground mt-0.5">
-                        {tSettings('aiAgents.prewarmHint')}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={acpPrewarm}
+                    />
+                  </SettingsRow>
+                  <SettingsRow
+                    label={tSettings('aiAgents.prewarm')}
+                    hint={tSettings('aiAgents.prewarmHint')}
+                    htmlFor="acp-prewarm-switch"
+                  >
+                    <Switch
+                      id="acp-prewarm-switch"
+                      checked={acpPrewarm}
                       aria-label={tSettings('aiAgents.prewarm')}
-                      onClick={() => handleAcpPrewarmToggle(!acpPrewarm)}
-                      className={cn(
-                        'relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed',
-                        acpPrewarm ? 'bg-primary' : 'bg-input'
-                      )}
+                      onCheckedChange={(checked) => void handleAcpPrewarmToggle(checked)}
+                    />
+                  </SettingsRow>
+                  <SettingsRow label={tSettings('aiAgents.turnTimeout')}>
+                    <select
+                      value={acpTurnTimeoutSecs === null ? 'null' : String(acpTurnTimeoutSecs)}
+                      onChange={(e) =>
+                        void handleAcpTurnTimeoutChange(
+                          e.target.value === 'null' ? null : parseInt(e.target.value, 10)
+                        )
+                      }
+                      disabled={!isTauriContext()}
+                      className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 font-mono tabular-nums text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      <span
-                        className={cn(
-                          'inline-block h-4 w-4 transform rounded-full bg-white transition-transform',
-                          acpPrewarm ? 'translate-x-6' : 'translate-x-1'
-                        )}
-                      />
-                    </button>
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('aiAgents.turnTimeout')}
-                  </label>
-                  <select
-                    value={acpTurnTimeoutSecs === null ? 'null' : String(acpTurnTimeoutSecs)}
-                    onChange={(e) =>
-                      handleAcpTurnTimeoutChange(
-                        e.target.value === 'null' ? null : parseInt(e.target.value, 10)
-                      )
-                    }
-                    disabled={!isTauriContext()}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {ACP_TURN_TIMEOUT_OPTIONS.map((option) => (
-                      <option
-                        key={option.value === null ? 'null' : String(option.value)}
-                        value={option.value === null ? 'null' : String(option.value)}
-                      >
-                        {option.value === null
-                          ? tSettings('options.environmentUnlimited')
-                          : formatDurationOption(option.value)}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('aiAgents.turnTimeoutHint')}
-                  </p>
-                </div>
-                <div>
-                  <label
-                    htmlFor="acp-turn-idle-timeout"
-                    className="block text-sm font-medium text-secondary-foreground mb-2"
-                  >
-                    {tSettings('aiAgents.turnIdleTimeout')}
-                  </label>
-                  <select
-                    id="acp-turn-idle-timeout"
-                    value={
-                      acpTurnIdleTimeoutSecs === null ? 'null' : String(acpTurnIdleTimeoutSecs)
-                    }
-                    onChange={(e) =>
-                      handleAcpTurnIdleTimeoutChange(
-                        e.target.value === 'null' ? null : parseInt(e.target.value, 10)
-                      )
-                    }
-                    disabled={!isTauriContext()}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {ACP_TURN_IDLE_TIMEOUT_OPTIONS.map((option) => (
-                      <option
-                        key={option.value === null ? 'null' : String(option.value)}
-                        value={option.value === null ? 'null' : String(option.value)}
-                      >
-                        {option.value === null
-                          ? tSettings('options.environmentUnlimited')
-                          : formatDurationOption(option.value)}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('aiAgents.turnIdleTimeoutHint')}
-                  </p>
-                </div>
-                <div>
-                  <label
-                    htmlFor="acp-session-new-timeout"
-                    className="block text-sm font-medium text-secondary-foreground mb-2"
-                  >
-                    {tSettings('aiAgents.sessionNewTimeout')}
-                  </label>
-                  <select
-                    id="acp-session-new-timeout"
-                    value={
-                      acpSessionNewTimeoutSecs === null ? 'null' : String(acpSessionNewTimeoutSecs)
-                    }
-                    onChange={(e) =>
-                      handleAcpSessionNewTimeoutChange(
-                        e.target.value === 'null' ? null : parseInt(e.target.value, 10)
-                      )
-                    }
-                    disabled={!isTauriContext()}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {ACP_SESSION_NEW_TIMEOUT_OPTIONS.map((option) => (
-                      <option
-                        key={option.value === null ? 'null' : String(option.value)}
-                        value={option.value === null ? 'null' : String(option.value)}
-                      >
-                        {option.value === null
-                          ? tSettings('options.environment60Seconds')
-                          : formatDurationOption(option.value)}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('aiAgents.sessionNewTimeoutHint')}
-                  </p>
-                </div>
-                <div>
-                  <label
-                    htmlFor="acp-session-reopen-timeout"
-                    className="block text-sm font-medium text-secondary-foreground mb-2"
-                  >
-                    {tSettings('aiAgents.sessionReopenTimeout')}
-                  </label>
-                  <select
-                    id="acp-session-reopen-timeout"
-                    value={
-                      acpSessionReopenTimeoutSecs === null
-                        ? 'null'
-                        : String(acpSessionReopenTimeoutSecs)
-                    }
-                    onChange={(e) =>
-                      handleAcpSessionReopenTimeoutChange(
-                        e.target.value === 'null' ? null : parseInt(e.target.value, 10)
-                      )
-                    }
-                    disabled={!isTauriContext()}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {ACP_SESSION_REOPEN_TIMEOUT_OPTIONS.map((option) => (
-                      <option
-                        key={option.value === null ? 'null' : String(option.value)}
-                        value={option.value === null ? 'null' : String(option.value)}
-                      >
-                        {option.value === null
-                          ? tSettings('options.environment60Seconds')
-                          : formatDurationOption(option.value)}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('aiAgents.sessionReopenTimeoutHint')}
-                  </p>
-                </div>
-                <div>
-                  <label
-                    htmlFor="acp-first-prompt-warmup"
-                    className="block text-sm font-medium text-secondary-foreground mb-2"
-                  >
-                    {tSettings('aiAgents.firstPromptWarmup')}
-                  </label>
-                  <select
-                    id="acp-first-prompt-warmup"
-                    value={
-                      acpFirstPromptWarmupSecs === null ? 'null' : String(acpFirstPromptWarmupSecs)
-                    }
-                    onChange={(e) =>
-                      handleAcpFirstPromptWarmupChange(
-                        e.target.value === 'null' ? null : parseInt(e.target.value, 10)
-                      )
-                    }
-                    disabled={!isTauriContext()}
-                    className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {ACP_FIRST_PROMPT_WARMUP_OPTIONS.map((option) => (
-                      <option
-                        key={option.value === null ? 'null' : String(option.value)}
-                        value={option.value === null ? 'null' : String(option.value)}
-                      >
-                        {option.value === null
-                          ? tSettings('options.environment45Seconds')
-                          : option.value === 0
-                            ? tSettings('options.disabled')
+                      {ACP_TURN_TIMEOUT_OPTIONS.map((option) => (
+                        <option
+                          key={option.value === null ? 'null' : String(option.value)}
+                          value={option.value === null ? 'null' : String(option.value)}
+                        >
+                          {option.value === null
+                            ? tSettings('options.environmentUnlimited')
                             : formatDurationOption(option.value)}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {tSettings('aiAgents.firstPromptWarmupHint')}
-                  </p>
-                </div>
+                        </option>
+                      ))}
+                    </select>
+                  </SettingsRow>
+                  <SettingsRow
+                    label={tSettings('aiAgents.turnIdleTimeout')}
+                    htmlFor="acp-turn-idle-timeout"
+                  >
+                    <select
+                      id="acp-turn-idle-timeout"
+                      value={
+                        acpTurnIdleTimeoutSecs === null ? 'null' : String(acpTurnIdleTimeoutSecs)
+                      }
+                      onChange={(e) =>
+                        void handleAcpTurnIdleTimeoutChange(
+                          e.target.value === 'null' ? null : parseInt(e.target.value, 10)
+                        )
+                      }
+                      disabled={!isTauriContext()}
+                      className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 font-mono tabular-nums text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {ACP_TURN_IDLE_TIMEOUT_OPTIONS.map((option) => (
+                        <option
+                          key={option.value === null ? 'null' : String(option.value)}
+                          value={option.value === null ? 'null' : String(option.value)}
+                        >
+                          {option.value === null
+                            ? tSettings('options.environmentUnlimited')
+                            : formatDurationOption(option.value)}
+                        </option>
+                      ))}
+                    </select>
+                  </SettingsRow>
+                  <SettingsRow
+                    label={tSettings('aiAgents.sessionNewTimeout')}
+                    htmlFor="acp-session-new-timeout"
+                  >
+                    <select
+                      id="acp-session-new-timeout"
+                      value={
+                        acpSessionNewTimeoutSecs === null
+                          ? 'null'
+                          : String(acpSessionNewTimeoutSecs)
+                      }
+                      onChange={(e) =>
+                        void handleAcpSessionNewTimeoutChange(
+                          e.target.value === 'null' ? null : parseInt(e.target.value, 10)
+                        )
+                      }
+                      disabled={!isTauriContext()}
+                      className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 font-mono tabular-nums text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {ACP_SESSION_NEW_TIMEOUT_OPTIONS.map((option) => (
+                        <option
+                          key={option.value === null ? 'null' : String(option.value)}
+                          value={option.value === null ? 'null' : String(option.value)}
+                        >
+                          {option.value === null
+                            ? tSettings('options.environment60Seconds')
+                            : formatDurationOption(option.value)}
+                        </option>
+                      ))}
+                    </select>
+                  </SettingsRow>
+                  <SettingsRow
+                    label={tSettings('aiAgents.sessionReopenTimeout')}
+                    htmlFor="acp-session-reopen-timeout"
+                  >
+                    <select
+                      id="acp-session-reopen-timeout"
+                      value={
+                        acpSessionReopenTimeoutSecs === null
+                          ? 'null'
+                          : String(acpSessionReopenTimeoutSecs)
+                      }
+                      onChange={(e) =>
+                        void handleAcpSessionReopenTimeoutChange(
+                          e.target.value === 'null' ? null : parseInt(e.target.value, 10)
+                        )
+                      }
+                      disabled={!isTauriContext()}
+                      className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 font-mono tabular-nums text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {ACP_SESSION_REOPEN_TIMEOUT_OPTIONS.map((option) => (
+                        <option
+                          key={option.value === null ? 'null' : String(option.value)}
+                          value={option.value === null ? 'null' : String(option.value)}
+                        >
+                          {option.value === null
+                            ? tSettings('options.environment60Seconds')
+                            : formatDurationOption(option.value)}
+                        </option>
+                      ))}
+                    </select>
+                  </SettingsRow>
+                  <SettingsRow
+                    label={tSettings('aiAgents.firstPromptWarmup')}
+                    htmlFor="acp-first-prompt-warmup"
+                  >
+                    <select
+                      id="acp-first-prompt-warmup"
+                      value={
+                        acpFirstPromptWarmupSecs === null
+                          ? 'null'
+                          : String(acpFirstPromptWarmupSecs)
+                      }
+                      onChange={(e) =>
+                        void handleAcpFirstPromptWarmupChange(
+                          e.target.value === 'null' ? null : parseInt(e.target.value, 10)
+                        )
+                      }
+                      disabled={!isTauriContext()}
+                      className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 font-mono tabular-nums text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {ACP_FIRST_PROMPT_WARMUP_OPTIONS.map((option) => (
+                        <option
+                          key={option.value === null ? 'null' : String(option.value)}
+                          value={option.value === null ? 'null' : String(option.value)}
+                        >
+                          {option.value === null
+                            ? tSettings('options.environment45Seconds')
+                            : option.value === 0
+                              ? tSettings('options.disabled')
+                              : formatDurationOption(option.value)}
+                        </option>
+                      ))}
+                    </select>
+                  </SettingsRow>
+                </SettingsGroup>
               </div>
             </div>
           </SettingsSection>
 
           {/* Agent Hooks Section */}
           <SettingsSection id="agent-hooks">
-            <div className="flex flex-col gap-6 border-b border-border/70 pb-6 lg:flex-row lg:items-start">
-              <div className="w-full pt-1 lg:w-1/3">
-                <div className="flex items-center gap-2">
-                  <Webhook size={16} className="text-primary" />
-                  <h2 className="text-lg font-medium text-foreground">
-                    {tSettings('categories.hooks')}
-                  </h2>
-                </div>
+            <div className="space-y-4 border-b border-border/70 pb-6">
+              <div className="flex items-center gap-2">
+                <Webhook size={16} className="text-primary" />
+                <h2 className="text-base font-medium text-foreground">
+                  {tSettings('categories.hooks')}
+                </h2>
               </div>
-              <div className="w-full space-y-6 lg:w-2/3">
+              <div className="max-w-[720px] space-y-6">
                 <AgentHooksSettings />
                 <AgentHookSessionsPanel />
               </div>
@@ -2148,45 +2078,27 @@ export default function AppPreferences(): React.JSX.Element {
 
           {/* Open In & Links Section */}
           <SettingsSection id="open-in-links">
-            <div className="flex flex-col gap-6 border-b border-border/70 pb-6 lg:flex-row lg:items-start">
-              <div className="w-full pt-1 lg:w-1/3">
-                <div className="flex items-center gap-2">
-                  <ExternalLink size={16} className="text-primary" />
-                  <h2 className="text-lg font-medium text-foreground">
-                    {tSettings('categories.openInLinks', 'Open In & Links')}
-                  </h2>
-                </div>
-                <p className="text-sm text-muted-foreground mt-1">
-                  {tSettings(
-                    'openInLinks.description',
-                    'Manage external apps and terminal URL/file link click actions.'
-                  )}
-                </p>
+            <div className="space-y-4 border-b border-border/70 pb-6">
+              <div className="flex items-center gap-2">
+                <ExternalLink size={16} className="text-primary" />
+                <h2 className="text-base font-medium text-foreground">
+                  {tSettings('categories.openInLinks', 'Open In & Links')}
+                </h2>
               </div>
-              <div className="w-full lg:w-2/3">
-                <OpenInAndLinksSettings />
-              </div>
+              <OpenInAndLinksSettings />
             </div>
           </SettingsSection>
 
           {/* Workspace Operations Section (Usage, Multi-Account, Doctor, Cleanup, GitHub) */}
           <SettingsSection id="workspace-ops">
-            <div className="flex flex-col gap-6 border-b border-border/70 pb-6 lg:flex-row lg:items-start">
-              <div className="w-full pt-1 lg:w-1/3">
-                <div className="flex items-center gap-2">
-                  <Activity size={16} className="text-primary" />
-                  <h2 className="text-lg font-medium text-foreground">
-                    {tSettings('categories.workspaceOps', 'Usage & Ops')}
-                  </h2>
-                </div>
-                <p className="text-sm text-muted-foreground mt-1">
-                  {tSettings(
-                    'workspaceOps.description',
-                    'Usage metering, multi-account profiles, environment doctor, worktree cleanup, and GitHub CLI bridge.'
-                  )}
-                </p>
+            <div className="space-y-4 border-b border-border/70 pb-6">
+              <div className="flex items-center gap-2">
+                <Activity size={16} className="text-primary" />
+                <h2 className="text-base font-medium text-foreground">
+                  {tSettings('categories.workspaceOps', 'Usage & Ops')}
+                </h2>
               </div>
-              <div className="w-full lg:w-2/3">
+              <div className="max-w-[720px]">
                 <WorkspaceOpsSettings />
               </div>
             </div>
@@ -2195,16 +2107,14 @@ export default function AppPreferences(): React.JSX.Element {
           <SettingsDivider label="Remote & diagnostics" />
 
           <SettingsSection id="remote-access">
-            <div className="flex flex-col gap-6 border-b border-border/70 pb-6 lg:flex-row lg:items-start">
-              <div className="w-full pt-1 lg:w-1/3">
-                <div className="flex items-center gap-2">
-                  <Monitor size={16} className="text-primary" />
-                  <h2 className="text-lg font-medium text-foreground">
-                    {tSettings('categories.remoteAccess')}
-                  </h2>
-                </div>
+            <div className="space-y-4 border-b border-border/70 pb-6">
+              <div className="flex items-center gap-2">
+                <Monitor size={16} className="text-primary" />
+                <h2 className="text-base font-medium text-foreground">
+                  {tSettings('categories.remoteAccess')}
+                </h2>
               </div>
-              <div className="w-full lg:w-2/3">
+              <div className="max-w-[720px]">
                 <RemoteAccessCenter
                   section={remoteSection}
                   requestKey={
@@ -2218,26 +2128,24 @@ export default function AppPreferences(): React.JSX.Element {
           </SettingsSection>
 
           <SettingsSection id="shortcuts">
-            <div className="flex items-start gap-6 border-b border-border/70 pb-6">
-              <div className="w-1/3 pt-1">
+            <div className="space-y-4 border-b border-border/70 pb-6">
+              <div className="flex max-w-[720px] items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Keyboard size={16} className="text-primary" />
-                  <h2 className="text-lg font-medium text-foreground">
+                  <h2 className="text-base font-medium text-foreground">
                     {tSettings('categories.shortcuts')}
                   </h2>
                 </div>
-                <p className="text-sm text-muted-foreground mt-1">
-                  {tSettings('shortcuts.description')}
-                </p>
                 <button
+                  type="button"
                   onClick={() => setIsResetShortcutsDialogOpen(true)}
-                  className="mt-4 flex items-center gap-2 text-xs text-muted-foreground hover:text-foreground transition-colors"
+                  className="inline-flex items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
                 >
                   <RotateCcw size={12} />
                   {tSettings('shortcuts.resetAll')}
                 </button>
               </div>
-              <div className="w-2/3 space-y-4">
+              <div className="max-w-[720px] space-y-4">
                 {/* Terminal Shortcut Policy (P0-8) */}
                 <SettingsGroup title="Terminal Shortcut Policy" id="terminal-shortcut-policy">
                   <SettingsRow
@@ -2285,7 +2193,7 @@ export default function AppPreferences(): React.JSX.Element {
                   <div
                     role="status"
                     data-testid="system-hotkey-conflicts"
-                    className="rounded-lg border border-warning/40 bg-warning/10 px-3.5 py-3 space-y-2"
+                    className="space-y-2 rounded-lg border border-warning/40 bg-warning/10 px-3.5 py-3"
                   >
                     <div className="flex items-start gap-2">
                       <AlertCircle
@@ -2343,10 +2251,12 @@ export default function AppPreferences(): React.JSX.Element {
                     {shortcutGroups.map(({ category, items }) => (
                       <div key={category} className="space-y-3">
                         <div className="flex items-center justify-between">
-                          <h3 className="text-2xs font-semibold uppercase tracking-wide text-muted-foreground">
+                          <h3 className="text-2xs font-semibold text-muted-foreground">
                             {tShell(`shortcuts.categories.${category}`)}
                           </h3>
-                          <span className="text-2xs text-muted-foreground">{items.length}</span>
+                          <span className="font-mono tabular-nums text-2xs text-muted-foreground">
+                            {items.length}
+                          </span>
                         </div>
                         <div className="space-y-4">
                           {items.map((shortcut) => (
@@ -2370,378 +2280,19 @@ export default function AppPreferences(): React.JSX.Element {
 
           <SettingsDivider label={tSettings('groups.updatesAndRuntime')} />
 
-          {/* Updates Section */}
-          <SettingsSection id="updates">
-            <div className="flex items-start gap-6 border-b border-border/70 pb-6">
-              <div className="w-1/3 pt-1">
-                <div className="flex items-center gap-2">
-                  <Download size={16} className="text-primary" />
-                  <h2 className="text-lg font-medium text-foreground">
-                    {tSettings('categories.updates')}
-                  </h2>
-                </div>
-                <p className="text-sm text-muted-foreground mt-1">
-                  {tSettings('updates.description')}
-                </p>
-              </div>
-              <div className="w-2/3 space-y-4">
-                {/* Current Version */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('updates.currentVersion')}
-                  </label>
-                  <div className="rounded-md bg-secondary/25 px-3 py-2.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
-                    <span className="text-sm font-mono text-foreground">
-                      v{import.meta.env.PACKAGE_VERSION || '0.1.0'}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Release Channel */}
-                {!isAurUpdater && (
-                  <div>
-                    <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                      {tSettings('updates.releaseChannel')}
-                    </label>
-                    <div className="space-y-2">
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        {(['stable', 'insider', 'nightly'] as const).map((channel) => {
-                          const option = { id: channel }
-                          const active = updateChannel === option.id
-                          return (
-                            <button
-                              key={option.id}
-                              type="button"
-                              onClick={() => setUpdateChannel(option.id)}
-                              aria-pressed={active}
-                              disabled={isChecking}
-                              className={cn(
-                                'flex flex-col items-start gap-0.5 rounded-md px-3 py-2.5 text-left transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50',
-                                active
-                                  ? 'bg-secondary text-foreground shadow-[inset_0_1px_0_hsl(var(--foreground)/0.035)] ring-1 ring-inset ring-primary/35'
-                                  : 'bg-secondary/25 hover:bg-secondary/50'
-                              )}
-                            >
-                              <span
-                                className={cn(
-                                  'text-sm font-medium',
-                                  active ? 'text-primary' : 'text-foreground'
-                                )}
-                              >
-                                {tSettings(`updates.channels.${option.id}`)}
-                              </span>
-                              <span className="text-3xs text-muted-foreground font-normal">
-                                {tSettings(`updates.channels.${option.id}Description`)}
-                              </span>
-                            </button>
-                          )
-                        })}
-                      </div>
-                      {updateChannel !== 'stable' && (
-                        <div className="flex items-start gap-2 bg-amber-500/10 border border-amber-500/20 rounded-md px-3 py-2.5">
-                          <AlertCircle size={14} className="text-amber-500 flex-shrink-0 mt-0.5" />
-                          <div className="text-xs text-foreground">
-                            {updateChannel === 'nightly'
-                              ? tSettings('updates.nightlyWarning')
-                              : tSettings('updates.insiderWarning')}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {/* Update Status */}
-                {updateAvailable && version && (
-                  <div>
-                    <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                      {tSettings('updates.available')}
-                    </label>
-                    <div
-                      className={cn(
-                        'border rounded-md px-4 py-3 flex items-center gap-3',
-                        isManualUpdateMode
-                          ? 'bg-amber-500/10 border-amber-500/20'
-                          : 'bg-green-500/10 border-green-500/20'
-                      )}
-                    >
-                      <CheckCircle2
-                        size={18}
-                        className={cn(
-                          'flex-shrink-0',
-                          isManualUpdateMode ? 'text-amber-500' : 'text-green-500'
-                        )}
-                      />
-                      <div className="flex-1">
-                        <div className="text-sm font-medium text-foreground">
-                          {tSettings('updates.versionAvailable', { version })}
-                        </div>
-                        <div className="text-xs text-muted-foreground mt-0.5">
-                          {isAurUpdater
-                            ? tSettings('updates.aurHint')
-                            : isManualUpdateMode
-                              ? tSettings('updates.manualHint')
-                              : tSettings('updates.downloadHint')}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {updateAvailable &&
-                  version &&
-                  !downloaded &&
-                  !isManualUpdateMode &&
-                  !isAurUpdater && (
-                    <div className="space-y-2">
-                      <button
-                        type="button"
-                        onClick={() => void downloadUpdate()}
-                        disabled={isDownloading}
-                        className="inline-flex h-8 items-center gap-2 rounded-md bg-primary px-3 text-sm text-primary-foreground transition-colors duration-150 hover:bg-primary/90 disabled:cursor-not-allowed disabled:bg-primary/50"
-                      >
-                        <HardDriveDownload size={16} />
-                        {isPreparingDownload
-                          ? tShell('updates.preparingDownload')
-                          : isDownloading
-                            ? tShell('updates.complete', {
-                                progress: String(Math.round(downloadProgress))
-                              })
-                            : tShell('updates.downloadUpdate')}
-                      </button>
-                      {isDownloading && (
-                        <div
-                          className="h-1.5 w-full overflow-hidden rounded-full bg-secondary"
-                          role="progressbar"
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                          aria-valuenow={Math.round(downloadProgress)}
-                        >
-                          <div
-                            className="h-full bg-primary transition-[width] duration-150"
-                            style={{ width: `${downloadProgress}%` }}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                {(updateAvailable || downloaded) &&
-                  !isManualUpdateMode &&
-                  componentPolicy &&
-                  isTauriContext() && (
-                    <UpdateComponentDiff
-                      key={componentPolicy.targetVersion}
-                      policy={componentPolicy}
-                    />
-                  )}
-
-                {updateAvailable && version && (
-                  <div>
-                    <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                      {tShell('updates.impact')}
-                    </label>
-                    <div className="rounded-md bg-secondary/25 px-3 py-2.5 text-xs text-muted-foreground space-y-1">
-                      {getUpdateImpactLines(componentPolicy, translateUpdateCopy).map((line) => (
-                        <div key={line}>{line}</div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {pendingUpdate && (
-                  <div>
-                    <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                      {tShell('updates.pendingPlan')}
-                    </label>
-                    <div
-                      className={cn(
-                        'rounded-md border px-3 py-2.5 text-xs text-foreground',
-                        pendingUpdate.tone === 'danger'
-                          ? 'border-red-500/20 bg-red-500/10'
-                          : pendingUpdate.tone === 'success'
-                            ? 'border-green-500/20 bg-green-500/10'
-                            : pendingUpdate.tone === 'progress'
-                              ? 'border-primary/20 bg-primary/5'
-                              : 'border-amber-500/20 bg-amber-500/10'
-                      )}
-                      role="status"
-                      aria-label={pendingUpdate.label}
-                    >
-                      <p>{pendingUpdate.summary}</p>
-                      {pendingUpdate.lastError && (
-                        <p className="mt-1 break-words">{pendingUpdate.lastError}</p>
-                      )}
-                      {pendingUpdate.offerRetry && (
-                        <button
-                          type="button"
-                          onClick={checkForUpdates}
-                          className="mt-2 underline underline-offset-2"
-                        >
-                          {tShell('updates.retryCheck')}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {/* Update Error */}
-                {updateError && (
-                  <div>
-                    <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                      {tSettings('updates.error')}
-                    </label>
-                    <div className="bg-red-500/10 border border-red-500/20 rounded-md px-4 py-3 flex items-center gap-3">
-                      <AlertCircle size={18} className="text-red-500 flex-shrink-0" />
-                      <div className="flex-1">
-                        <div className="text-sm text-foreground">{updateError}</div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Check for Updates Button */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('updates.check')}
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={checkForUpdates}
-                      disabled={isChecking}
-                      className="inline-flex h-8 items-center gap-2 rounded-md bg-primary px-3 text-sm text-primary-foreground transition-colors duration-150 hover:bg-primary/90 disabled:cursor-not-allowed disabled:bg-primary/50"
-                    >
-                      <Download size={16} />
-                      {isChecking ? tSettings('updates.checking') : tSettings('updates.check')}
-                    </button>
-                    {updateAvailable && isManualUpdateMode && (
-                      <button
-                        type="button"
-                        onClick={installAndRestart}
-                        className="inline-flex h-8 items-center gap-2 rounded-md bg-amber-500 px-3 text-sm text-white transition-colors duration-150 hover:bg-amber-500/90"
-                      >
-                        <ExternalLink size={16} />
-                        {tSettings('updates.openDownloadPage')}
-                      </button>
-                    )}
-                    {showInstallChoices && (
-                      <button
-                        type="button"
-                        onClick={() => void handleSafeInstallAndRestart()}
-                        disabled={isInstallingUpdate || !downloaded}
-                        className="inline-flex h-8 items-center gap-2 rounded-md bg-primary px-3 text-sm text-primary-foreground transition-colors duration-150 hover:bg-primary/90 disabled:cursor-not-allowed disabled:bg-primary/50"
-                      >
-                        <RotateCcw
-                          size={16}
-                          className={isInstallingUpdate ? 'animate-spin' : undefined}
-                        />
-                        {tShell('updates.safeInstallRestart')}
-                      </button>
-                    )}
-                    {showInstallChoices && componentPolicy && (
-                      <button
-                        type="button"
-                        onClick={() => void handleForceInstallAndRestart()}
-                        disabled={isInstallingUpdate || !downloaded}
-                        className="inline-flex h-8 items-center gap-2 rounded-md bg-red-500 px-3 text-sm text-white transition-colors duration-150 hover:bg-red-500/90 disabled:cursor-not-allowed disabled:bg-red-500/50"
-                      >
-                        <AlertCircle size={16} />
-                        {tShell('updates.forceInstall')}
-                      </button>
-                    )}
-                  </div>
-                  {showInstallChoices && !downloaded && (
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {tShell('updates.installAfterDownload')}
-                    </p>
-                  )}
-                  {showInstallChoices && (
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {tShell('updates.safeRestartHint')}
-                    </p>
-                  )}
-                  {showInstallChoices && componentPolicy && (
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {tShell('updates.forceInstallHint')}
-                    </p>
-                  )}
-                  {lastChecked && (
-                    <p className="text-xs text-muted-foreground mt-1">
-                      {tSettings('updates.lastChecked', {
-                        date: formatLastChecked(lastChecked)
-                      })}
-                    </p>
-                  )}
-                </div>
-
-                {/* Auto-update Toggle */}
-                <div>
-                  <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                    {tSettings('updates.autoUpdate')}
-                  </label>
-                  <div className="flex items-center justify-between rounded-md bg-secondary/25 px-3 py-2.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
-                    <div className="flex-1">
-                      <div className="text-sm text-foreground">
-                        {tSettings('updates.autoUpdateLabel')}
-                      </div>
-                      <div className="text-xs text-muted-foreground mt-0.5">
-                        {tSettings('updates.autoUpdateHint')}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleAutoUpdateToggle(!autoUpdateEnabled)}
-                      className={cn(
-                        'relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2',
-                        autoUpdateEnabled ? 'bg-primary' : 'bg-input'
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          'inline-block h-4 w-4 transform rounded-full bg-white transition-transform',
-                          autoUpdateEnabled ? 'translate-x-6' : 'translate-x-1'
-                        )}
-                      />
-                    </button>
-                  </div>
-                </div>
-
-                {/* Skipped Version */}
-                {skippedVersion && (
-                  <div>
-                    <label className="block text-sm font-medium text-secondary-foreground mb-2">
-                      {tSettings('updates.skippedVersion')}
-                    </label>
-                    <div className="rounded-md bg-secondary/25 px-3 py-2.5 shadow-[inset_0_1px_0_0_hsl(var(--foreground)/0.035)]">
-                      <div className="text-sm text-foreground">
-                        {tSettings('updates.skipping', { version: skippedVersion })}
-                      </div>
-                      <div className="text-xs text-muted-foreground mt-0.5">
-                        {tSettings('updates.skippingHint')}
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          </SettingsSection>
+          {/* Updates Section (isolated selectors so progress ticks stay local) */}
+          <UpdatesSettingsSection />
 
           {/* The background Cores and what they hold. Desktop-only: a browser
               client has no local processes to inspect. */}
           {isSettingsCategoryAvailable('runtime', HOST) && (
             <SettingsSection id="runtime">
-              <div className="flex items-start gap-6 border-b border-border/70 pb-6">
-                <div className="w-1/3 pt-1">
-                  <div className="flex items-center gap-2">
-                    <Activity size={16} className="text-primary" />
-                    <h2 className="text-lg font-medium text-foreground">
-                      {tSettings('categories.runtime')}
-                    </h2>
-                  </div>
-                  <p className="text-sm text-muted-foreground mt-1">
-                    {tSettings('runtime.description')}
-                  </p>
+              <div className="space-y-4 border-b border-border/70 pb-6">
+                <div className="flex items-center gap-2">
+                  <Activity size={16} className="text-primary" />
+                  <h2 className="text-base font-medium text-foreground">
+                    {tSettings('categories.runtime')}
+                  </h2>
                 </div>
                 <CoreRuntimeSettings />
               </div>
@@ -2756,17 +2307,12 @@ export default function AppPreferences(): React.JSX.Element {
           {/* macOS privacy (TCC) grants */}
           {isSettingsCategoryAvailable('privacy', HOST) && (
             <SettingsSection id="privacy">
-              <div className="flex items-start gap-6 border-b border-border/70 pb-6">
-                <div className="w-1/3 pt-1">
-                  <div className="flex items-center gap-2">
-                    <ShieldCheck size={16} className="text-primary" />
-                    <h2 className="text-lg font-medium text-foreground">
-                      {tSettings('categories.privacy')}
-                    </h2>
-                  </div>
-                  <p className="text-sm text-muted-foreground mt-1">
-                    {tSettings('macosPrivacy.description')}
-                  </p>
+              <div className="space-y-4 border-b border-border/70 pb-6">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck size={16} className="text-primary" />
+                  <h2 className="text-base font-medium text-foreground">
+                    {tSettings('categories.privacy')}
+                  </h2>
                 </div>
                 <MacosPermissionsSettings />
               </div>
@@ -2777,17 +2323,12 @@ export default function AppPreferences(): React.JSX.Element {
               is no legacy install reachable from a browser client. */}
           {isSettingsCategoryAvailable('data-migration', HOST) && (
             <SettingsSection id="data-migration">
-              <div className="flex items-start gap-6 border-b border-border/70 pb-6">
-                <div className="w-1/3 pt-1">
-                  <div className="flex items-center gap-2">
-                    <HardDriveDownload size={16} className="text-primary" />
-                    <h2 className="text-lg font-medium text-foreground">
-                      {tSettings('categories.dataMigration')}
-                    </h2>
-                  </div>
-                  <p className="text-sm text-muted-foreground mt-1">
-                    {tSettings('dataMigration.description')}
-                  </p>
+              <div className="space-y-4 border-b border-border/70 pb-6">
+                <div className="flex items-center gap-2">
+                  <HardDriveDownload size={16} className="text-primary" />
+                  <h2 className="text-base font-medium text-foreground">
+                    {tSettings('categories.dataMigration')}
+                  </h2>
                 </div>
                 <DataMigrationSettings />
               </div>
@@ -2797,19 +2338,14 @@ export default function AppPreferences(): React.JSX.Element {
           <SettingsDivider label={tSettings('groups.diagnosticsAndReset')} />
 
           <SettingsSection id="diagnostics">
-            <div className="flex items-start gap-6 border-b border-border/70 pb-6">
-              <div className="w-1/3 pt-1">
-                <div className="flex items-center gap-2">
-                  <FileText size={16} className="text-primary" />
-                  <h2 className="text-lg font-medium text-foreground">
-                    {tSettings('categories.diagnostics')}
-                  </h2>
-                </div>
-                <p className="text-sm text-muted-foreground mt-1">
-                  {tSettings('diagnostics.description')}
-                </p>
+            <div className="space-y-4 border-b border-border/70 pb-6">
+              <div className="flex items-center gap-2">
+                <FileText size={16} className="text-primary" />
+                <h2 className="text-base font-medium text-foreground">
+                  {tSettings('categories.diagnostics')}
+                </h2>
               </div>
-              <div className="w-2/3 space-y-4">
+              <div className="max-w-[720px] space-y-4">
                 <div className="grid grid-cols-2 gap-3">
                   <button
                     type="button"
@@ -2819,7 +2355,7 @@ export default function AppPreferences(): React.JSX.Element {
                     <FolderOpen size={16} className="text-muted-foreground" />
                     <div className="text-left">
                       <div>{tSettings('diagnostics.revealFolder')}</div>
-                      <div className="text-3xs text-muted-foreground font-normal">
+                      <div className="text-3xs font-normal text-muted-foreground">
                         {tSettings('diagnostics.revealFolderHint')}
                       </div>
                     </div>
@@ -2833,7 +2369,7 @@ export default function AppPreferences(): React.JSX.Element {
                     <FileText size={16} className="text-muted-foreground" />
                     <div className="text-left">
                       <div>{tSettings('diagnostics.exportFile')}</div>
-                      <div className="text-3xs text-muted-foreground font-normal">
+                      <div className="text-3xs font-normal text-muted-foreground">
                         {tSettings('diagnostics.exportFileHint')}
                       </div>
                     </div>
@@ -2847,7 +2383,7 @@ export default function AppPreferences(): React.JSX.Element {
                     <Clipboard size={16} className="text-muted-foreground" />
                     <div className="text-left">
                       <div>{tSettings('diagnostics.copyContents')}</div>
-                      <div className="text-3xs text-muted-foreground font-normal">
+                      <div className="text-3xs font-normal text-muted-foreground">
                         {tSettings('diagnostics.copyContentsHint')}
                       </div>
                     </div>
@@ -2861,7 +2397,7 @@ export default function AppPreferences(): React.JSX.Element {
                     <Download size={16} className="text-muted-foreground" />
                     <div className="text-left">
                       <div>{tSettings('diagnostics.exportDefault')}</div>
-                      <div className="text-3xs text-muted-foreground font-normal">
+                      <div className="text-3xs font-normal text-muted-foreground">
                         {tSettings('diagnostics.exportDefaultHint')}
                       </div>
                     </div>
@@ -2869,29 +2405,28 @@ export default function AppPreferences(): React.JSX.Element {
                 </div>
 
                 {isTauriContext() && (
-                  <div>
-                    <label
+                  <SettingsGroup>
+                    <SettingsRow
+                      label={tSettings('diagnostics.retention')}
+                      hint={tSettings('diagnostics.retentionHint')}
                       htmlFor="log-retention-days"
-                      className="block text-sm font-medium text-secondary-foreground mb-2"
                     >
-                      {tSettings('diagnostics.retention')}
-                    </label>
-                    <select
-                      id="log-retention-days"
-                      value={logRetentionDays}
-                      onChange={(e) => void handleLogRetentionChange(parseInt(e.target.value, 10))}
-                      className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
-                    >
-                      {LOG_RETENTION_OPTIONS.map((days) => (
-                        <option key={days} value={days}>
-                          {tSettings('diagnostics.retentionDays', { count: days })}
-                        </option>
-                      ))}
-                    </select>
-                    <p className="text-xs text-muted-foreground mt-1">
-                      {tSettings('diagnostics.retentionHint')}
-                    </p>
-                  </div>
+                      <select
+                        id="log-retention-days"
+                        value={logRetentionDays}
+                        onChange={(e) =>
+                          void handleLogRetentionChange(parseInt(e.target.value, 10))
+                        }
+                        className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 font-mono tabular-nums text-xs text-foreground outline-none transition-[border-color,background-color] duration-150 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
+                      >
+                        {LOG_RETENTION_OPTIONS.map((days) => (
+                          <option key={days} value={days}>
+                            {tSettings('diagnostics.retentionDays', { count: days })}
+                          </option>
+                        ))}
+                      </select>
+                    </SettingsRow>
+                  </SettingsGroup>
                 )}
               </div>
             </div>
@@ -2899,24 +2434,28 @@ export default function AppPreferences(): React.JSX.Element {
 
           {/* Reset Section */}
           <SettingsSection id="reset">
-            <div className="flex items-start gap-6 pb-6">
-              <div className="w-1/3 pt-1">
-                <h2 className="text-lg font-medium text-foreground">
+            <div className="space-y-4 pb-6">
+              <div className="flex items-center gap-2">
+                <RotateCcw size={16} className="text-primary" />
+                <h2 className="text-base font-medium text-foreground">
                   {tSettings('categories.reset')}
                 </h2>
-                <p className="text-sm text-muted-foreground mt-1">
-                  {tSettings('reset.description')}
-                </p>
               </div>
-              <div className="w-2/3">
-                <button
-                  onClick={() => setIsResetDialogOpen(true)}
-                  className="inline-flex h-8 items-center gap-2 rounded-md bg-secondary/50 px-3 text-sm text-foreground transition-colors duration-150 hover:bg-secondary"
+              <SettingsGroup>
+                <SettingsRow
+                  label={tSettings('reset.button')}
+                  hint={tSettings('reset.description')}
                 >
-                  <RotateCcw size={16} />
-                  {tSettings('reset.button')}
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsResetDialogOpen(true)}
+                    className="inline-flex h-8 items-center gap-2 rounded-md bg-secondary/50 px-3 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-secondary"
+                  >
+                    <RotateCcw size={14} />
+                    {tSettings('reset.button')}
+                  </button>
+                </SettingsRow>
+              </SettingsGroup>
             </div>
           </SettingsSection>
         </SettingsLayout>

@@ -15,7 +15,8 @@ import {
   hexToHslComponents,
   lightenHex,
   mixHex,
-  mixHexWithContrastFloor
+  mixHexWithContrastFloor,
+  relativeLuminance
 } from './color-utils'
 import { deriveSurfaces } from './derive-surfaces'
 import { resolveSyntaxColors } from './resolve-syntax'
@@ -149,6 +150,21 @@ export function deriveUiTextTones(
   }
 }
 
+/**
+ * Pick a high-contrast (>= 4.5:1 WCAG AA) ink color for a given surface hex
+ * using WCAG relative luminance. The crossover where `#ffffff` and `#000000`
+ * yield equal contrast (4.58:1) is `L = sqrt(1.05 * 0.05) - 0.05 ≈ 0.1791`.
+ */
+export function deriveAccessibleForeground(backgroundHex: string): string {
+  const lum = relativeLuminance(backgroundHex)
+  if (lum > 0.1791) {
+    const tintedDark = darkenHex(backgroundHex, 0.88)
+    return contrastRatio(tintedDark, backgroundHex) >= 4.5 ? tintedDark : '#000000'
+  }
+  const tintedLight = lightenHex(backgroundHex, 0.96)
+  return contrastRatio(tintedLight, backgroundHex) >= 4.5 ? tintedLight : '#ffffff'
+}
+
 function applyCssVariables(palette: ThemePalette, appearance: ThemeAppearance): void {
   const root = document.documentElement
   const surfaces = deriveSurfaces(palette, appearance)
@@ -158,14 +174,11 @@ function applyCssVariables(palette: ThemePalette, appearance: ThemeAppearance): 
     appearance,
     useAppSettingsStore.getState().settings.uiContrast
   )
-  const primaryForeground =
-    appearance === 'light'
-      ? hexToHslComponents(lightenHex(palette.primary, 0.98))
-      : hexToHslComponents(lightenHex(palette.primary, 0.95))
-  const accentForeground =
-    appearance === 'light'
-      ? hexToHslComponents(lightenHex(palette.accent, 0.98))
-      : hexToHslComponents(lightenHex(palette.accent, 0.95))
+  const primaryForeground = hexToHslComponents(deriveAccessibleForeground(palette.primary))
+  const accentForeground = hexToHslComponents(deriveAccessibleForeground(palette.accent))
+  const destructiveForeground = hexToHslComponents(deriveAccessibleForeground(palette.error))
+  const successForeground = hexToHslComponents(deriveAccessibleForeground(palette.success))
+  const warningForeground = hexToHslComponents(deriveAccessibleForeground(palette.warning))
 
   const vars: Record<string, string> = {
     '--background': hexToHslComponents(palette.neutral),
@@ -183,14 +196,12 @@ function applyCssVariables(palette: ThemePalette, appearance: ThemeAppearance): 
     '--accent': hexToHslComponents(palette.accent),
     '--accent-foreground': accentForeground,
     '--destructive': hexToHslComponents(palette.error),
-    '--destructive-foreground': hexToHslComponents('#ffffff'),
+    '--destructive-foreground': destructiveForeground,
     '--success': hexToHslComponents(palette.success),
-    '--success-foreground': hexToHslComponents('#ffffff'),
+    '--success-foreground': successForeground,
     '--connection': hexToHslComponents(palette.info),
     '--warning': hexToHslComponents(palette.warning),
-    '--warning-foreground': hexToHslComponents(
-      appearance === 'light' ? darkenHex(palette.warning, 0.45) : darkenHex(palette.warning, 0.55)
-    ),
+    '--warning-foreground': warningForeground,
     '--border': hexToHslComponents(border),
     '--input': hexToHslComponents(border),
     '--ring': hexToHslComponents(palette.primary),
@@ -198,12 +209,12 @@ function applyCssVariables(palette: ThemePalette, appearance: ThemeAppearance): 
     '--terminal-fg': hexToHslComponents(palette.ink),
     '--surface-dark': hexToHslComponents(card),
     '--surface-darker': hexToHslComponents(palette.neutral),
-    '--status-bar': hexToHslComponents(secondary),
+    '--status-bar': hexToHslComponents(sidebar),
     '--status-bar-foreground': hexToHslComponents(text.statusBar),
     '--sidebar-background': hexToHslComponents(sidebar),
     '--sidebar-foreground': hexToHslComponents(text.secondary),
     '--sidebar-primary': hexToHslComponents(palette.primary),
-    '--sidebar-primary-foreground': hexToHslComponents('#ffffff'),
+    '--sidebar-primary-foreground': primaryForeground,
     '--sidebar-accent': hexToHslComponents(secondary),
     '--sidebar-accent-foreground': hexToHslComponents(text.ink),
     '--sidebar-border': hexToHslComponents(border),

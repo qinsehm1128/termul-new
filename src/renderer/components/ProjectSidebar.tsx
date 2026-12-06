@@ -5,9 +5,7 @@ import {
   type MemoryIndexProgress,
   parseMemoryIndexProgress
 } from '@shared/types/memory-index.types'
-import type { TerminalScreenEngine } from '@shared/types/terminal-screen.types'
-import { resolveTerminalScreenEngine } from '@shared/types/terminal-screen.types'
-import { LayoutGroup, motion, Reorder } from 'framer-motion'
+import { LayoutGroup, Reorder } from 'framer-motion'
 import {
   AlertTriangle,
   Archive,
@@ -23,7 +21,6 @@ import {
   FolderPlus,
   GitBranch,
   GripVertical,
-  LayoutGrid,
   Palette,
   Plus,
   RotateCcw,
@@ -31,23 +28,12 @@ import {
   Settings,
   Terminal,
   Trash2,
-  Webhook,
   X
 } from 'lucide-react'
-import {
-  type KeyboardEvent,
-  memo,
-  useCallback,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState
-} from 'react'
+import { type KeyboardEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router-dom'
 import { useShallow } from 'zustand/shallow'
-import { TerminalScreenEngineSetting } from '@/components/TerminalScreenEngineSetting'
 import { CollapseExpandMotion } from '@/components/ui/collapse-expand-motion'
 import {
   ContextMenu,
@@ -62,27 +48,31 @@ import {
   ContextMenuSubTrigger,
   ContextMenuTrigger
 } from '@/components/ui/context-menu'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger
+} from '@/components/ui/dropdown-menu'
 import { MonochromeSpinner } from '@/components/ui/monochrome-spinner'
-import { Skeleton } from '@/components/ui/skeleton'
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { TruncatedText } from '@/components/ui/truncated-text'
 import { useProjectsWithActiveAgentChat } from '@/features/agent-session/stores/acp-store'
 import { PluginMenuItems } from '@/features/plugins/PluginMenuItems'
 import { useUpdateAppSetting } from '@/hooks/use-app-settings'
-import { useAttentionBridge } from '@/hooks/use-attention-bridge'
 import { toast } from '@/hooks/use-toast'
 import { useWorktreeReconciler } from '@/hooks/use-worktree-reconciler'
+import { dispatchWorktreeEvent, WORKTREE_EVENTS } from '@/hooks/use-worktree-shortcuts'
 import { getAcpTransport } from '@/lib/acp-transport'
 import { clipboardApi, dialogApi, memoryIndexApi, shellApi } from '@/lib/api'
 import { brandedStorageKey, readBrandedStorage } from '@/lib/brand-storage-key'
-import { availableColors, getColorClasses } from '@/lib/colors'
+import { getColorClasses } from '@/lib/colors'
 import { filterProjects, shouldShowProjectSearch } from '@/lib/project-filter'
 import { isManualOrderingEnabled, sortProjects } from '@/lib/project-sort'
 import { getCurrentAppVersion } from '@/lib/tauri-release-notes'
 import { cn } from '@/lib/utils'
-import { countActiveHookSessions, useAgentHookStateStore } from '@/stores/agent-hook-state-store'
 import { useAppSettingsStore } from '@/stores/app-settings-store'
 import {
+  type AgentSignalState,
   computeAgentSignalState,
   isAttentionItemMuted,
   isUrgentAttentionKind,
@@ -96,12 +86,9 @@ import type { Project, ProjectColor } from '@/types/project'
 import { ColorPickerPopover } from './ColorPickerPopover'
 import { ConfirmDialog } from './ConfirmDialog'
 import { NewGroupModal } from './NewGroupModal'
-import { NewWorktreeModal } from './NewWorktreeModal'
 import { getLinkedWorktrees, ProjectWorktreeMenu, WorktreeSubRows } from './ProjectWorktreeMenu'
 import { SSHPanel } from './ssh/SSHPanel'
 import { AgentStateDot } from './workspace/AgentStateDot'
-import { AgentStatusDrawer } from './workspace/AgentStatusDrawer'
-import { AttentionInboxPopover } from './workspace/AttentionInboxPopover'
 
 interface ColorPickerState {
   isOpen: boolean
@@ -114,16 +101,6 @@ interface ColorPickerState {
 interface DeleteConfirmState {
   isOpen: boolean
   projectIds: string[]
-}
-
-interface SettingsDialogState {
-  isOpen: boolean
-  projectId: string
-}
-
-interface NewWorktreeModalState {
-  isOpen: boolean
-  projectId: string
 }
 
 interface ProjectSidebarProps {
@@ -165,14 +142,7 @@ export function ProjectSidebar({
   activeSSHProfileId
 }: ProjectSidebarProps): React.JSX.Element {
   const { t } = useTranslation('projects')
-  const { t: tSettings } = useTranslation('settings')
   const navigate = useNavigate()
-  useAttentionBridge()
-  const [statusDrawerOpen, setStatusDrawerOpen] = useState(false)
-  const activeHookSessions = useAgentHookStateStore((state) =>
-    countActiveHookSessions(state.states)
-  )
-  const hooksShortcutHintId = useId()
   const {
     selectProject,
     selectGroup,
@@ -295,26 +265,6 @@ export function ProjectSidebar({
   const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([])
   const selectionAnchorRef = useRef<string | null>(null)
 
-  // Settings dialog state
-  const [settingsDialog, setSettingsDialog] = useState<SettingsDialogState>({
-    isOpen: false,
-    projectId: ''
-  })
-
-  // New worktree modal state
-  const [newWorktreeModal, setNewWorktreeModal] = useState<NewWorktreeModalState>({
-    isOpen: false,
-    projectId: ''
-  })
-
-  // Settings form state
-  const [settingsName, setSettingsName] = useState('')
-  const [settingsPath, setSettingsPath] = useState('')
-  const [settingsShell, setSettingsShell] = useState('')
-  const [settingsScreenEngine, setSettingsScreenEngine] = useState<TerminalScreenEngine>('existing')
-  const [settingsColor, setSettingsColor] = useState<ProjectColor>('blue')
-  const [settingsPathLoading, setSettingsPathLoading] = useState(false)
-
   // Available shells state
   const [availableShells, setAvailableShells] = useState<DetectedShells | null>(null)
 
@@ -337,11 +287,50 @@ export function ProjectSidebar({
   // This prevents re-renders when terminal text output changes.
   const [projectActivityIds, projectErrorIds] = [useProjectsWithActivity(), useProjectsWithErrors()]
   const agentChatActivityIds = useProjectsWithActiveAgentChat()
+  const { attentionItems, mutedScopeIds } = useAttentionStore(
+    useShallow((state) => ({
+      attentionItems: state.items,
+      mutedScopeIds: state.mutedScopeIds
+    }))
+  )
   const projectHasActivity = useCallback(
     (projectId: string) =>
       projectActivityIds.includes(projectId) || agentChatActivityIds.includes(projectId),
     [projectActivityIds, agentChatActivityIds]
   )
+  const signalByProjectId = useMemo(() => {
+    const activitySet = new Set([...projectActivityIds, ...agentChatActivityIds])
+    const needsYouSet = new Set<string>(projectErrorIds)
+    const doneUnreadSet = new Set<string>()
+    for (const item of Object.values(attentionItems)) {
+      if (item.read) continue
+      if (isAttentionItemMuted(item, mutedScopeIds)) continue
+      if (isUrgentAttentionKind(item.kind) || item.kind === 'error') {
+        needsYouSet.add(item.projectId)
+      } else if (item.kind === 'done' || item.kind === 'exited') {
+        doneUnreadSet.add(item.projectId)
+      }
+    }
+    const map = new Map<string, AgentSignalState>()
+    for (const project of projects) {
+      map.set(
+        project.id,
+        computeAgentSignalState({
+          hasNeedsYou: needsYouSet.has(project.id),
+          isWorking: activitySet.has(project.id),
+          hasDoneUnread: doneUnreadSet.has(project.id)
+        })
+      )
+    }
+    return map
+  }, [
+    attentionItems,
+    mutedScopeIds,
+    projectActivityIds,
+    agentChatActivityIds,
+    projectErrorIds,
+    projects
+  ])
 
   const handleCreateGroup = useCallback((): void => {
     setNewGroupModal({ isOpen: true })
@@ -585,66 +574,20 @@ export function ProjectSidebar({
     .map((id) => projects.find((p) => p.id === id)?.name)
     .filter((name): name is string => name !== undefined)
 
-  const handleOpenSettings = useCallback((projectId: string): void => {
-    setSettingsDialog({ isOpen: true, projectId })
-  }, [])
+  const handleProjectSettingsClick = useCallback(
+    (projectId: string): void => {
+      selectProject(projectId)
+      navigate('/settings')
+    },
+    [selectProject, navigate]
+  )
 
-  const handleCloseSettings = useCallback((): void => {
-    setSettingsDialog({ isOpen: false, projectId: '' })
-  }, [])
-
-  // Populate form when dialog opens
-  useEffect(() => {
-    if (settingsDialog.isOpen && settingsDialog.projectId) {
-      const project = projects.find((p) => p.id === settingsDialog.projectId)
-      if (project) {
-        setSettingsName(project.name)
-        setSettingsPath(project.path || '')
-        setSettingsShell(project.defaultShell || '')
-        setSettingsScreenEngine(resolveTerminalScreenEngine(project))
-        setSettingsColor(project.color || 'blue')
-      }
-    }
-  }, [settingsDialog.isOpen, settingsDialog.projectId, projects])
-
-  const handleSaveSettings = useCallback(() => {
-    const name = settingsName.trim()
-    if (!name || !settingsDialog.projectId) {
-      return
-    }
-
-    onUpdateProject(settingsDialog.projectId, {
-      name,
-      path: settingsPath.trim() || undefined,
-      defaultShell: settingsShell || undefined,
-      terminalScreenEngine: settingsScreenEngine,
-      color: settingsColor
-    })
-    handleCloseSettings()
-  }, [
-    settingsDialog.projectId,
-    settingsName,
-    settingsPath,
-    settingsShell,
-    settingsScreenEngine,
-    settingsColor,
-    onUpdateProject,
-    handleCloseSettings
-  ])
-
-  const handleBrowsePath = useCallback(async (): Promise<void> => {
-    try {
-      setSettingsPathLoading(true)
-      const result = await dialogApi.selectDirectory()
-      if (result.success && result.data) {
-        setSettingsPath(result.data)
-      }
-    } catch (err) {
-      console.error('Failed to select directory:', err)
-    } finally {
-      setSettingsPathLoading(false)
-    }
-  }, [])
+  const handleProjectTerminalClick = useCallback(
+    (projectId: string): void => {
+      onOpenProjectTerminal(projectId)
+    },
+    [onOpenProjectTerminal]
+  )
 
   /**
    * Build this project's cross-agent conversation memory index.
@@ -778,9 +721,6 @@ export function ProjectSidebar({
           >
             <Copy className="mr-2 h-4 w-4" /> {t('copyPath')}
           </ContextMenuItem>
-          <ContextMenuItem onSelect={() => handleOpenSettings(project.id)}>
-            <Settings className="mr-2 h-4 w-4" /> {t('projectSettings')}
-          </ContextMenuItem>
           {/* Indexing is expensive and explicit: it only ever runs from here. */}
           <ContextMenuItem
             disabled={!project.path || organizingProjectId === project.id}
@@ -882,7 +822,9 @@ export function ProjectSidebar({
           <ContextMenuItem
             disabled={!isGitRepo}
             onSelect={() => {
-              if (isGitRepo) setNewWorktreeModal({ isOpen: true, projectId: project.id })
+              if (isGitRepo) {
+                dispatchWorktreeEvent(WORKTREE_EVENTS.OPEN_CREATE_MODAL, { projectId: project.id })
+              }
             }}
           >
             <GitBranch className="mr-2 h-4 w-4" />{' '}
@@ -901,7 +843,6 @@ export function ProjectSidebar({
     [
       availableShells,
       handleStartRename,
-      handleOpenSettings,
       handleOpenColorPicker,
       onUpdateProject,
       onArchiveProject,
@@ -1114,7 +1055,7 @@ export function ProjectSidebar({
   )
 
   const handleCreateWorktree = useCallback((projectId: string): void => {
-    setNewWorktreeModal({ isOpen: true, projectId })
+    dispatchWorktreeEvent(WORKTREE_EVENTS.OPEN_CREATE_MODAL, { projectId })
   }, [])
 
   // Reset a lingering query if the search box is no longer shown.
@@ -1142,21 +1083,10 @@ export function ProjectSidebar({
 
   return (
     <aside className="flex h-full w-full min-w-0 flex-col bg-sidebar">
-      {/* Header with inline + button */}
-      <div className="flex h-8 items-center justify-between border-b border-sidebar-border/70 px-2.5">
+      {/* Header — unified 36px baseline with 2 clean controls (Sort + unified Add menu) */}
+      <div className="flex h-9 shrink-0 items-center justify-between border-b border-sidebar-border/70 px-2.5">
         <span className="label-section text-sidebar-foreground">{t('title')}</span>
         <div className="flex items-center gap-0.5">
-          <AttentionInboxPopover onOpenStatusDrawer={() => setStatusDrawerOpen(true)} />
-          <button
-            type="button"
-            onClick={() => setStatusDrawerOpen(true)}
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            title="Agent Status"
-            aria-label="Agent Status"
-            data-testid="header-agent-status-drawer"
-          >
-            <LayoutGrid size={14} />
-          </button>
           <button
             type="button"
             onClick={() =>
@@ -1174,43 +1104,45 @@ export function ProjectSidebar({
           >
             {projectSortMode === 'name' ? <ArrowDownAZ size={14} /> : <GripVertical size={14} />}
           </button>
-          <button
-            onClick={handleCreateGroup}
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            title={t('newGroupFolder')}
-            aria-label={t('newGroupFolder')}
-          >
-            <FolderPlus size={14} />
-          </button>
-          {onImportFromEditor ? (
-            <button
-              onClick={() => onImportFromEditor()}
-              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              title={t('editorImport.title')}
-              aria-label={t('editorImport.title')}
-              data-testid="header-import-editors"
-            >
-              <FolderInput size={14} />
-            </button>
-          ) : null}
-          <button
-            onClick={() => void handleImportExistingProject()}
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            title={t('importExistingProject')}
-            aria-label={t('importExistingProject')}
-            data-testid="header-import-existing-project"
-          >
-            <FolderOpen size={14} />
-          </button>
-          <button
-            onClick={onNewProject}
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            title={t('newProject')}
-            aria-label={t('newProject')}
-            data-testid="header-new-project"
-          >
-            <Plus size={14} />
-          </button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                title={t('newProject')}
+                aria-label={t('newProject')}
+                data-testid="header-new-project"
+              >
+                <Plus size={14} />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-48">
+              <DropdownMenuItem onSelect={onNewProject}>
+                <Plus className="mr-2 h-4 w-4" />
+                {t('newProject')}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={() => void handleImportExistingProject()}
+                data-testid="header-import-existing-project"
+              >
+                <FolderOpen className="mr-2 h-4 w-4" />
+                {t('importExistingProject')}
+              </DropdownMenuItem>
+              {onImportFromEditor ? (
+                <DropdownMenuItem
+                  onSelect={() => onImportFromEditor()}
+                  data-testid="header-import-editors"
+                >
+                  <FolderInput className="mr-2 h-4 w-4" />
+                  {t('editorImport.title')}
+                </DropdownMenuItem>
+              ) : null}
+              <DropdownMenuItem onSelect={handleCreateGroup}>
+                <FolderPlus className="mr-2 h-4 w-4" />
+                {t('newGroupFolder')}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </div>
 
@@ -1318,11 +1250,10 @@ export function ProjectSidebar({
                               role="group"
                               aria-label={group.name}
                               className={cn(
-                                'mx-1 flex h-7 w-[calc(100%-0.5rem)] cursor-pointer select-none items-center rounded-sm px-1.5 text-left transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent/50',
+                                'relative mx-1 flex h-8 w-[calc(100%-0.5rem)] cursor-pointer select-none items-center rounded-sm px-1.5 text-left transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent/50',
                                 isActiveGroup &&
-                                  'bg-sidebar-accent ring-1 ring-inset ring-primary/35',
-                                activeDragOverGroupId === group.id &&
-                                  'bg-sidebar-accent/80 ring-1 ring-inset ring-ring/40'
+                                  'bg-sidebar-accent before:absolute before:inset-y-1 before:left-0 before:w-0.5 before:rounded-full before:bg-primary',
+                                activeDragOverGroupId === group.id && 'bg-sidebar-accent/80'
                               )}
                               data-group-id={group.id}
                               data-testid={`project-group-${group.id}`}
@@ -1386,7 +1317,7 @@ export function ProjectSidebar({
                                     className="mr-2 min-w-0 flex-1 bg-transparent px-1 text-sidebar-row text-foreground outline-none ring-1 ring-inset ring-ring/50"
                                     onClick={(e) => e.stopPropagation()}
                                   />
-                                  <span className="px-1.5 text-2xs font-normal text-muted-foreground/70">
+                                  <span className="px-1.5 font-mono text-2xs font-normal tabular-nums text-muted-foreground/70">
                                     {gpProjects.length}
                                   </span>
                                 </div>
@@ -1419,7 +1350,7 @@ export function ProjectSidebar({
                                   >
                                     {group.name}
                                   </span>
-                                  <span className="px-1.5 text-2xs font-normal text-muted-foreground/70">
+                                  <span className="px-1.5 font-mono text-2xs font-normal tabular-nums text-muted-foreground/70">
                                     {gpProjects.length}
                                   </span>
                                 </button>
@@ -1447,7 +1378,6 @@ export function ProjectSidebar({
                             data-group-container-id={group.id}
                           >
                             {gpProjects.map((project) => {
-                              const hasActivity = projectHasActivity(project.id)
                               const shortcutIndex = activeIndexById.get(project.id) ?? -1
                               return (
                                 <Reorder.Item
@@ -1508,19 +1438,15 @@ export function ProjectSidebar({
                                         ? `Ctrl+${shortcutIndex + 1}`
                                         : undefined
                                     }
-                                    hasActivity={hasActivity}
-                                    hasError={projectErrorIds.has(project.id)}
-                                    onClick={(e) => handleProjectClick(project.id, e)}
-                                    onTerminalClick={() => onOpenProjectTerminal(project.id)}
+                                    signalState={signalByProjectId.get(project.id) ?? 'idle'}
+                                    onClick={handleProjectClick}
+                                    onTerminalClick={handleProjectTerminalClick}
                                     onContextMenu={handleContextMenu}
                                     renderContextMenu={renderProjectMenu}
                                     onEditNameChange={setEditName}
-                                    onSaveRename={() => handleSaveRename(project.id)}
+                                    onSaveRename={handleSaveRename}
                                     onCancelRename={handleCancelRename}
-                                    onSettingsClick={() => {
-                                      selectProject(project.id)
-                                      navigate('/settings')
-                                    }}
+                                    onSettingsClick={handleProjectSettingsClick}
                                   />
                                 </Reorder.Item>
                               )
@@ -1547,7 +1473,6 @@ export function ProjectSidebar({
                   data-can-reorder={canReorderProjects}
                 >
                   {ungroupedActiveProjects.map((project) => {
-                    const hasActivity = projectHasActivity(project.id)
                     const shortcutIndex = activeIndexById.get(project.id) ?? -1
                     return (
                       <Reorder.Item
@@ -1602,19 +1527,15 @@ export function ProjectSidebar({
                               ? `Ctrl+${shortcutIndex + 1}`
                               : undefined
                           }
-                          hasActivity={hasActivity}
-                          hasError={projectErrorIds.has(project.id)}
-                          onClick={(e) => handleProjectClick(project.id, e)}
-                          onTerminalClick={() => onOpenProjectTerminal(project.id)}
+                          signalState={signalByProjectId.get(project.id) ?? 'idle'}
+                          onClick={handleProjectClick}
+                          onTerminalClick={handleProjectTerminalClick}
                           onContextMenu={handleContextMenu}
                           renderContextMenu={renderProjectMenu}
                           onEditNameChange={setEditName}
-                          onSaveRename={() => handleSaveRename(project.id)}
+                          onSaveRename={handleSaveRename}
                           onCancelRename={handleCancelRename}
-                          onSettingsClick={() => {
-                            selectProject(project.id)
-                            navigate('/settings')
-                          }}
+                          onSettingsClick={handleProjectSettingsClick}
                         />
                       </Reorder.Item>
                     )
@@ -1668,40 +1589,8 @@ export function ProjectSidebar({
         activeProfileId={activeSSHProfileId}
       />
 
-      {/* Hooks shortcut + version - pinned bottom */}
-      <div className="space-y-1 border-t border-sidebar-border/60 px-2 py-1">
-        <TooltipProvider>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                onClick={() => navigate('/preferences?section=agent-hooks')}
-                aria-label={tSettings('agentHooks.shortcutLabel')}
-                aria-describedby={hooksShortcutHintId}
-                className="inline-flex h-7 w-full items-center gap-2 rounded px-1.5 text-xs text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                <Webhook size={14} aria-hidden="true" />
-                <span id={hooksShortcutHintId} className="sr-only">
-                  {activeHookSessions > 0
-                    ? `${tSettings('agentHooks.shortcutHint')} (${tSettings('agentHooks.activeSessions', { count: activeHookSessions })})`
-                    : tSettings('agentHooks.shortcutHint')}
-                </span>
-                <span className="truncate">{tSettings('agentHooks.shortcutLabel')}</span>
-                {activeHookSessions > 0 && (
-                  <span
-                    className="ml-auto rounded-full bg-primary/15 px-1.5 text-3xs font-medium text-primary"
-                    aria-hidden="true"
-                  >
-                    {activeHookSessions}
-                  </span>
-                )}
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="top" sideOffset={6}>
-              {tSettings('agentHooks.shortcutHint')}
-            </TooltipContent>
-          </Tooltip>
-        </TooltipProvider>
+      {/* Version - pinned bottom */}
+      <div className="border-t border-sidebar-border/60 px-2 py-1">
         <div className="inline-flex h-6 w-full items-center justify-center">
           <span className="text-3xs text-muted-foreground/60">
             {appVersion
@@ -1710,9 +1599,6 @@ export function ProjectSidebar({
           </span>
         </div>
       </div>
-
-      {/* Global 3-column Agent Status Drawer */}
-      <AgentStatusDrawer open={statusDrawerOpen} onOpenChange={setStatusDrawerOpen} />
 
       {/* Group Delete Confirmation Dialog */}
       <ConfirmDialog
@@ -1748,157 +1634,6 @@ export function ProjectSidebar({
         />
       )}
 
-      {/* Project Settings Dialog */}
-      {settingsDialog.isOpen && (
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-[2px]"
-          onClick={handleCloseSettings}
-        >
-          <motion.div
-            initial={{ opacity: 0, y: -6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.15 }}
-            className="w-[500px] overflow-hidden rounded-md border border-border/80 bg-card shadow-[0_18px_60px_hsl(var(--background)/0.7),inset_0_1px_0_0_hsl(var(--foreground)/0.05)]"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Header */}
-            <div className="flex h-9 items-center justify-between border-b border-border/70 px-3">
-              <h3 className="text-xs font-semibold tracking-[-0.01em] text-foreground">
-                {t('projectSettings')}
-              </h3>
-              <button
-                type="button"
-                onClick={handleCloseSettings}
-                className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                <X size={14} />
-              </button>
-            </div>
-
-            {/* Form */}
-            <div className="space-y-3 p-4">
-              {/* Name Field */}
-              <div className="space-y-2">
-                <label className="text-xs font-medium text-muted-foreground">
-                  {t('projectName')}
-                </label>
-                <input
-                  type="text"
-                  value={settingsName}
-                  onChange={(e) => setSettingsName(e.target.value)}
-                  className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:border-ring/70 focus-visible:ring-1 focus-visible:ring-ring/35"
-                  placeholder={t('projectName')}
-                />
-              </div>
-
-              {/* Path Field */}
-              <div className="space-y-2">
-                <label className="text-xs font-medium text-muted-foreground">
-                  {t('projectPath')}
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={settingsPath}
-                    onChange={(e) => setSettingsPath(e.target.value)}
-                    className="h-8 flex-1 rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:border-ring/70 focus-visible:ring-1 focus-visible:ring-ring/35"
-                    placeholder={t('noDirectorySelected')}
-                  />
-                  <button
-                    type="button"
-                    onClick={handleBrowsePath}
-                    disabled={settingsPathLoading}
-                    className="inline-flex h-8 items-center rounded-md border border-border/80 bg-secondary/50 px-3 text-xs text-foreground transition-colors hover:bg-secondary focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-45"
-                  >
-                    {t('browse')}
-                  </button>
-                </div>
-                <p className="text-xs text-muted-foreground">{t('optionalDefaultDirectory')}</p>
-              </div>
-
-              {/* Color Picker */}
-              <div className="space-y-2 mt-4">
-                <label className="block text-xs font-medium text-muted-foreground mb-1">
-                  {t('color')}
-                </label>
-                <div className="flex gap-2">
-                  {availableColors.map((color) => {
-                    const colors = getColorClasses(color)
-                    return (
-                      <button
-                        key={color}
-                        type="button"
-                        onClick={() => setSettingsColor(color)}
-                        className={cn(
-                          'size-6 rounded-sm transition-[opacity,box-shadow]',
-                          colors.bg,
-                          settingsColor === color
-                            ? 'ring-1 ring-foreground/70 ring-offset-2 ring-offset-card'
-                            : 'hover:opacity-80'
-                        )}
-                      />
-                    )
-                  })}
-                </div>
-              </div>
-
-              {/* Shell Field */}
-              <div className="space-y-2">
-                <label className="block text-xs font-medium text-muted-foreground mb-1">
-                  {t('defaultTerminal')}
-                </label>
-                {availableShells ? (
-                  <div className="relative">
-                    <select
-                      value={settingsShell}
-                      onChange={(e) => setSettingsShell(e.target.value)}
-                      className="h-8 w-full cursor-pointer appearance-none rounded-md border border-input/80 bg-secondary/35 px-2.5 pr-8 text-sm text-foreground outline-none focus-visible:border-ring/70 focus-visible:ring-1 focus-visible:ring-ring/35"
-                    >
-                      {availableShells.available.map((shell) => (
-                        <option key={shell.path} value={shell.path}>
-                          {shell.displayName}
-                        </option>
-                      ))}
-                    </select>
-                    <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center px-2 text-muted-foreground">
-                      <ChevronDown size={14} />
-                    </div>
-                  </div>
-                ) : (
-                  <Skeleton className="w-full h-9 rounded" />
-                )}
-              </div>
-              <TerminalScreenEngineSetting
-                value={settingsScreenEngine}
-                onChange={setSettingsScreenEngine}
-              />
-            </div>
-
-            {/* Footer */}
-            <div className="flex h-10 items-center justify-end gap-2 border-t border-border/70 bg-secondary/20 px-4">
-              <button
-                type="button"
-                onClick={handleCloseSettings}
-                className="inline-flex h-8 items-center rounded-md px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                {t('cancel')}
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveSettings}
-                className="inline-flex h-8 items-center rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                {t('saveChanges')}
-              </button>
-            </div>
-          </motion.div>
-        </motion.div>
-      )}
-
       {/* Delete Confirmation Dialog */}
       <ConfirmDialog
         isOpen={deleteConfirm.isOpen}
@@ -1922,13 +1657,6 @@ export function ProjectSidebar({
         onCancel={handleCancelDelete}
       />
 
-      {/* New Worktree Modal */}
-      <NewWorktreeModal
-        isOpen={newWorktreeModal.isOpen}
-        onClose={() => setNewWorktreeModal({ isOpen: false, projectId: '' })}
-        projectId={newWorktreeModal.projectId}
-      />
-
       {/* New Group Modal */}
       <NewGroupModal
         isOpen={newGroupModal.isOpen}
@@ -1947,15 +1675,14 @@ interface ProjectItemProps {
   isEditing: boolean
   editName: string
   shortcut?: string
-  hasActivity: boolean
-  hasError?: boolean
-  onClick: (e: React.MouseEvent | React.KeyboardEvent) => void
+  signalState: AgentSignalState
+  onClick: (projectId: string, e: React.MouseEvent | React.KeyboardEvent) => void
   onContextMenu: (e: React.MouseEvent) => void
   onEditNameChange: (name: string) => void
-  onSaveRename: () => void
+  onSaveRename: (projectId: string) => void
   onCancelRename: () => void
-  onSettingsClick: () => void
-  onTerminalClick: () => void
+  onSettingsClick: (projectId: string) => void
+  onTerminalClick: (projectId: string) => void
   onOpenWorktreeTerminal?: (projectId: string, worktreeId: string | null) => void
   onCreateWorktree: (projectId: string) => void
   renderContextMenu?: (project: Project) => React.ReactNode
@@ -1973,8 +1700,7 @@ const ProjectItem = memo(function ProjectItem({
   isEditing,
   editName,
   shortcut,
-  hasActivity,
-  hasError,
+  signalState,
   onClick,
   onContextMenu,
   onEditNameChange,
@@ -1997,33 +1723,14 @@ const ProjectItem = memo(function ProjectItem({
   const [worktreesExpanded, setWorktreesExpanded] = useState<boolean>(() =>
     Boolean(project.activeWorktreeId)
   )
-  const isWorktreesExpanded = worktreesExpanded || Boolean(project.activeWorktreeId)
-
-  const { attentionItems, mutedScopeIds } = useAttentionStore(
-    useShallow((state) => ({
-      attentionItems: state.items,
-      mutedScopeIds: state.mutedScopeIds
-    }))
-  )
-
-  const projectSignalState = useMemo(() => {
-    let hasNeedsYou = Boolean(hasError)
-    let hasDoneUnread = false
-    for (const item of Object.values(attentionItems)) {
-      if (item.projectId !== project.id || item.read) continue
-      if (isAttentionItemMuted(item, mutedScopeIds)) continue
-      if (isUrgentAttentionKind(item.kind) || item.kind === 'error') {
-        hasNeedsYou = true
-      } else if (item.kind === 'done' || item.kind === 'exited') {
-        hasDoneUnread = true
-      }
+  const prevActiveWorktreeIdRef = useRef<string | null | undefined>(project.activeWorktreeId)
+  useEffect(() => {
+    if (project.activeWorktreeId && project.activeWorktreeId !== prevActiveWorktreeIdRef.current) {
+      setWorktreesExpanded(true)
     }
-    return computeAgentSignalState({
-      hasNeedsYou,
-      isWorking: hasActivity,
-      hasDoneUnread
-    })
-  }, [attentionItems, hasActivity, hasError, mutedScopeIds, project.id])
+    prevActiveWorktreeIdRef.current = project.activeWorktreeId
+  }, [project.activeWorktreeId])
+  const isWorktreesExpanded = worktreesExpanded
 
   // Focus input when editing starts
   useEffect(() => {
@@ -2036,7 +1743,7 @@ const ProjectItem = memo(function ProjectItem({
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>): void => {
     if (e.key === 'Enter') {
       e.preventDefault()
-      onSaveRename()
+      onSaveRename(project.id)
     } else if (e.key === 'Escape') {
       e.preventDefault()
       onCancelRename()
@@ -2073,7 +1780,7 @@ const ProjectItem = memo(function ProjectItem({
       <ContextMenu>
         <ContextMenuTrigger asChild>
           <div
-            onClick={isEditing ? undefined : onClick}
+            onClick={isEditing ? undefined : (e) => onClick(project.id, e)}
             onContextMenu={onContextMenu}
             data-project-row=""
             data-selected={isSelected || undefined}
@@ -2086,17 +1793,17 @@ const ProjectItem = memo(function ProjectItem({
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault()
-                if (!isEditing) onClick(e)
+                if (!isEditing) onClick(project.id, e)
               }
             }}
             className={cn(
-              'group mx-1 flex h-7 w-[calc(100%-0.5rem)] cursor-pointer select-none items-center rounded-sm px-1.5 text-left transition-colors duration-150 ease-[var(--ease-out)]',
+              'group relative mx-1 flex h-8 w-[calc(100%-0.5rem)] cursor-pointer select-none items-center rounded-sm px-1.5 text-left transition-colors duration-150 ease-[var(--ease-out)]',
               isEntryDropTarget
-                ? 'bg-primary/15 ring-1 ring-inset ring-primary'
+                ? 'bg-primary/15 before:absolute before:inset-y-1 before:left-0 before:w-0.5 before:rounded-full before:bg-primary'
                 : isSelected
-                  ? 'bg-primary/10 text-foreground ring-1 ring-inset ring-primary/60'
+                  ? 'bg-primary/10 text-foreground before:absolute before:inset-y-1 before:left-0 before:w-0.5 before:rounded-full before:bg-primary/70'
                   : isActive
-                    ? 'bg-sidebar-accent text-foreground ring-1 ring-inset ring-primary/35'
+                    ? 'bg-sidebar-accent text-foreground before:absolute before:inset-y-1 before:left-0 before:w-0.5 before:rounded-full before:bg-primary'
                     : 'text-sidebar-foreground hover:bg-sidebar-accent/50 hover:text-foreground'
             )}
             aria-current={isActive ? 'page' : undefined}
@@ -2121,13 +1828,6 @@ const ProjectItem = memo(function ProjectItem({
                 {isWorktreesExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
               </button>
             )}
-            {!isEditing && project.isGitRepo && onOpenWorktreeTerminal && (
-              <ProjectWorktreeMenu
-                project={project}
-                onOpenWorktreeTerminal={onOpenWorktreeTerminal}
-                onCreateWorktree={onCreateWorktree}
-              />
-            )}
             {!isEditing && (
               <span
                 aria-hidden="true"
@@ -2146,7 +1846,7 @@ const ProjectItem = memo(function ProjectItem({
                 value={editName}
                 onChange={(e) => onEditNameChange(e.target.value)}
                 onKeyDown={handleKeyDown}
-                onBlur={onSaveRename}
+                onBlur={() => onSaveRename(project.id)}
                 className="mx-1 min-w-0 flex-1 bg-transparent px-1 text-sidebar-row text-foreground outline-none ring-1 ring-inset ring-ring/50"
                 onClick={(e) => e.stopPropagation()}
               />
@@ -2165,11 +1865,20 @@ const ProjectItem = memo(function ProjectItem({
             {!isEditing && shortcut && (
               <span
                 className={cn(
-                  'mr-1 font-mono text-2xs text-muted-foreground/70 transition-opacity',
+                  'mr-1 font-mono text-2xs tabular-nums text-muted-foreground/70 transition-opacity',
                   isActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
                 )}
               >
                 {shortcut}
+              </span>
+            )}
+            {!isEditing && project.isGitRepo && onOpenWorktreeTerminal && (
+              <span className="opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                <ProjectWorktreeMenu
+                  project={project}
+                  onOpenWorktreeTerminal={onOpenWorktreeTerminal}
+                  onCreateWorktree={onCreateWorktree}
+                />
               </span>
             )}
             {/* Launching a terminal is explicit now: selecting a project shows
@@ -2178,7 +1887,7 @@ const ProjectItem = memo(function ProjectItem({
               <button
                 onClick={(e) => {
                   e.stopPropagation()
-                  onTerminalClick()
+                  onTerminalClick(project.id)
                 }}
                 className="mr-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground group-hover:opacity-100 focus:outline-none focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-ring"
                 title={t('openTerminal')}
@@ -2191,7 +1900,7 @@ const ProjectItem = memo(function ProjectItem({
               <button
                 onClick={(e) => {
                   e.stopPropagation()
-                  onSettingsClick()
+                  onSettingsClick(project.id)
                 }}
                 className="mr-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground group-hover:opacity-100 focus:outline-none focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-ring"
                 title={t('projectSettings')}
@@ -2202,10 +1911,10 @@ const ProjectItem = memo(function ProjectItem({
             )}
             {!isEditing && (
               <AgentStateDot
-                state={projectSignalState}
+                state={signalState}
                 workingVariant="matrix"
-                title={projectSignalState === 'working' ? t('activity') : undefined}
-                label={projectSignalState === 'working' ? t('projectActivity') : undefined}
+                title={signalState === 'working' ? t('activity') : undefined}
+                label={signalState === 'working' ? t('projectActivity') : undefined}
                 className="mr-1"
               />
             )}
@@ -2282,10 +1991,7 @@ function ArchivedProjectItem({
             </span>
           )}
           {hasError && (
-            <span
-              className="mr-1 flex animate-pulse items-center text-warning"
-              title={t('terminalCrashed')}
-            >
+            <span className="mr-1 flex items-center text-warning" title={t('terminalCrashed')}>
               <AlertTriangle size={10} />
             </span>
           )}

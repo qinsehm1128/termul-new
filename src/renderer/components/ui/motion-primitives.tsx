@@ -64,9 +64,9 @@ interface SpringCollapsibleWidthProps {
 }
 
 /**
- * Animates a horizontal side panel smoothly in and out by width + opacity so
- * adjacent workspace panes yield and reclaim space continuously instead of
- * snapping on unmount.
+ * Animates a horizontal side panel smoothly in and out using GPU-composited
+ * `transform: translate3d` + `opacity` only, eliminating per-frame width
+ * animation and layout thrashing over live WebGL terminals.
  */
 export function SpringCollapsibleWidth({
   open,
@@ -82,11 +82,17 @@ export function SpringCollapsibleWidth({
         <motion.div
           key="collapsible-panel"
           data-testid={testId}
-          initial={reduced ? { opacity: 1 } : { width: 0, opacity: 0 }}
-          animate={{ width: 'auto', opacity: 1 }}
-          exit={reduced ? { opacity: 0 } : { width: 0, opacity: 0 }}
+          initial={reduced ? { opacity: 1 } : { opacity: 0, x: 12 }}
+          animate={{ opacity: 1, x: 0 }}
+          exit={reduced ? { opacity: 0 } : { opacity: 0, x: 12 }}
+          transformTemplate={({ x }) =>
+            `translate3d(${typeof x === 'number' ? `${x}px` : (x ?? '0px')}, 0, 0)`
+          }
           transition={reduced ? { duration: 0 } : SE_SPRING_PANEL}
-          className={cn('h-full min-h-0 shrink-0 overflow-hidden', className)}
+          className={cn(
+            'h-full min-h-0 shrink-0 overflow-hidden will-change-[transform,opacity]',
+            className
+          )}
         >
           {children}
         </motion.div>

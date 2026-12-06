@@ -169,7 +169,12 @@ export function RightInspectorRail({
             <PanelFade
               open={hasCli}
               data-testid="cli-session-panel-fade"
-              className={cn('h-full min-h-0 flex-1', resolvedSegment !== 'cli' && 'hidden')}
+              className={cn(
+                'h-full min-h-0 flex-1',
+                showSwitcher &&
+                  '[&_[data-testid=cli-session-panel]>div:first-child>div:first-child]:hidden [&_[data-testid=cli-session-panel]>div:first-child>div:nth-child(2)]:pt-1.5',
+                resolvedSegment !== 'cli' && 'hidden'
+              )}
             >
               {cliContent}
             </PanelFade>

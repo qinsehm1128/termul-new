@@ -186,6 +186,116 @@ fn ipc_from_resume_attach<T>(grant: T, attach: Result<(), crate::core::CoreError
     }
 }
 
+/// Adaptive micro-coalescing window for PTY output bursts.
+/// The first chunk after an idle period forwards with 0ms latency (preserving
+/// interactive typing echo), while follow-up chunks within this window are
+/// merged into a single IPC frame up to `PTY_OUTPUT_COALESCE_MAX_BYTES`.
+const PTY_OUTPUT_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(4);
+const PTY_OUTPUT_COALESCE_MAX_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum CoalescePush {
+    /// Bytes were buffered; wait for more data or `flush_deadline()`.
+    Buffered,
+    /// Forward one batch immediately.
+    FlushOne(Vec<u8>),
+    /// Flush the previously buffered batch, then forward the oversized incoming chunk.
+    FlushTwo(Vec<u8>, Vec<u8>),
+}
+
+struct PtyOutputCoalescer {
+    window: std::time::Duration,
+    max_bytes: usize,
+    buf: Vec<u8>,
+    last_send_at: Option<tokio::time::Instant>,
+    flush_deadline: Option<tokio::time::Instant>,
+}
+
+impl PtyOutputCoalescer {
+    fn new(window: std::time::Duration, max_bytes: usize) -> Self {
+        Self {
+            window,
+            max_bytes,
+            buf: Vec::new(),
+            last_send_at: None,
+            flush_deadline: None,
+        }
+    }
+
+    fn flush_deadline(&self) -> Option<tokio::time::Instant> {
+        self.flush_deadline
+    }
+
+    fn push(&mut self, data: Vec<u8>, now: tokio::time::Instant) -> CoalescePush {
+        if data.is_empty() {
+            return CoalescePush::Buffered;
+        }
+
+        let is_idle = self.buf.is_empty()
+            && self
+                .last_send_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= self.window);
+
+        if is_idle {
+            self.last_send_at = Some(now);
+            self.flush_deadline = None;
+            return CoalescePush::FlushOne(data);
+        }
+
+        if data.len() >= self.max_bytes {
+            self.last_send_at = Some(now);
+            self.flush_deadline = None;
+            if self.buf.is_empty() {
+                return CoalescePush::FlushOne(data);
+            }
+            return CoalescePush::FlushTwo(std::mem::take(&mut self.buf), data);
+        }
+
+        if !self.buf.is_empty() && self.buf.len() + data.len() > self.max_bytes {
+            let flushed = std::mem::take(&mut self.buf);
+            self.buf = data;
+            self.last_send_at = Some(now);
+            self.flush_deadline = Some(now + self.window);
+            return CoalescePush::FlushOne(flushed);
+        }
+
+        if self.buf.is_empty() {
+            self.buf = data;
+            self.flush_deadline = Some(now + self.window);
+        } else {
+            self.buf.extend_from_slice(&data);
+        }
+
+        if self.buf.len() >= self.max_bytes {
+            self.last_send_at = Some(now);
+            self.flush_deadline = None;
+            return CoalescePush::FlushOne(std::mem::take(&mut self.buf));
+        }
+
+        CoalescePush::Buffered
+    }
+
+    fn flush(&mut self, now: tokio::time::Instant) -> Option<Vec<u8>> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        self.last_send_at = Some(now);
+        self.flush_deadline = None;
+        Some(std::mem::take(&mut self.buf))
+    }
+}
+
+fn send_coalesced_push(on_data: &Channel<Response>, action: CoalescePush) -> bool {
+    match action {
+        CoalescePush::Buffered => true,
+        CoalescePush::FlushOne(batch) => on_data.send(Response::new(batch)).is_ok(),
+        CoalescePush::FlushTwo(first, second) => {
+            on_data.send(Response::new(first)).is_ok()
+                && on_data.send(Response::new(second)).is_ok()
+        }
+    }
+}
+
 async fn install_core_output_forwarder(
     terminal_id: String,
     mut output: tokio::sync::mpsc::Receiver<crate::core::OutputFrame>,
@@ -202,12 +312,37 @@ async fn install_core_output_forwarder(
     }
     let forwarder_id = terminal_id.clone();
     let handle = tokio::spawn(async move {
-        while let Some(frame) = output.recv().await {
+        let mut coalescer =
+            PtyOutputCoalescer::new(PTY_OUTPUT_COALESCE_WINDOW, PTY_OUTPUT_COALESCE_MAX_BYTES);
+        loop {
+            let next_frame = if let Some(deadline) = coalescer.flush_deadline() {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => {
+                        if let Some(batch) = coalescer.flush(tokio::time::Instant::now()) {
+                            if on_data.send(Response::new(batch)).is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    maybe_frame = output.recv() => maybe_frame,
+                }
+            } else {
+                output.recv().await
+            };
+            let Some(frame) = next_frame else {
+                if let Some(batch) = coalescer.flush(tokio::time::Instant::now()) {
+                    let _ = on_data.send(Response::new(batch));
+                }
+                break;
+            };
             // Nothing to paint; an empty write reaches xterm as a no-op IPC.
             if frame.data.is_empty() {
                 continue;
             }
-            if on_data.send(Response::new(frame.data)).is_err() {
+            let action = coalescer.push(frame.data, tokio::time::Instant::now());
+            if !send_coalesced_push(&on_data, action) {
                 break;
             }
         }
@@ -228,6 +363,96 @@ async fn install_core_output_forwarder(
                 prev_abort.abort();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pty_output_coalescer_tests {
+    use super::{
+        CoalescePush, PtyOutputCoalescer, PTY_OUTPUT_COALESCE_MAX_BYTES,
+        PTY_OUTPUT_COALESCE_WINDOW,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn first_chunk_while_idle_flushes_immediately() {
+        let mut coalescer =
+            PtyOutputCoalescer::new(PTY_OUTPUT_COALESCE_WINDOW, PTY_OUTPUT_COALESCE_MAX_BYTES);
+        let t0 = tokio::time::Instant::now();
+
+        assert_eq!(
+            coalescer.push(b"a".to_vec(), t0),
+            CoalescePush::FlushOne(b"a".to_vec())
+        );
+        assert!(coalescer.flush_deadline().is_none());
+
+        // Interactive keystroke arriving after the 4ms window also forwards immediately.
+        let t1 = t0 + PTY_OUTPUT_COALESCE_WINDOW + Duration::from_millis(1);
+        assert_eq!(
+            coalescer.push(b"b".to_vec(), t1),
+            CoalescePush::FlushOne(b"b".to_vec())
+        );
+        assert!(coalescer.flush_deadline().is_none());
+    }
+
+    #[test]
+    fn burst_chunks_within_window_coalesce_into_single_batch() {
+        let mut coalescer =
+            PtyOutputCoalescer::new(PTY_OUTPUT_COALESCE_WINDOW, PTY_OUTPUT_COALESCE_MAX_BYTES);
+        let t0 = tokio::time::Instant::now();
+
+        // First chunk goes out with 0ms latency.
+        assert_eq!(
+            coalescer.push(b"first-".to_vec(), t0),
+            CoalescePush::FlushOne(b"first-".to_vec())
+        );
+
+        // Follow-up chunks arriving inside the 4ms burst window are coalesced.
+        let t1 = t0 + Duration::from_millis(1);
+        assert_eq!(coalescer.push(b"second-".to_vec(), t1), CoalescePush::Buffered);
+        assert_eq!(coalescer.flush_deadline(), Some(t1 + PTY_OUTPUT_COALESCE_WINDOW));
+
+        let t2 = t0 + Duration::from_millis(2);
+        assert_eq!(coalescer.push(b"third".to_vec(), t2), CoalescePush::Buffered);
+
+        let flushed = coalescer.flush(t1 + PTY_OUTPUT_COALESCE_WINDOW);
+        assert_eq!(flushed, Some(b"second-third".to_vec()));
+        assert!(coalescer.flush_deadline().is_none());
+    }
+
+    #[test]
+    fn burst_respects_32kb_cap_and_flushes_without_waiting() {
+        let mut coalescer =
+            PtyOutputCoalescer::new(PTY_OUTPUT_COALESCE_WINDOW, PTY_OUTPUT_COALESCE_MAX_BYTES);
+        let t0 = tokio::time::Instant::now();
+
+        // Kick off burst with immediate first chunk.
+        assert_eq!(
+            coalescer.push(vec![b'0'; 16], t0),
+            CoalescePush::FlushOne(vec![b'0'; 16])
+        );
+
+        // Buffer 20KB, then add 20KB (> 32KB cap): existing 20KB flushes immediately,
+        // and the new 20KB remains buffered under a fresh 4ms deadline.
+        let chunk_a = vec![b'a'; 20 * 1024];
+        let chunk_b = vec![b'b'; 20 * 1024];
+        let t1 = t0 + Duration::from_millis(1);
+        assert_eq!(coalescer.push(chunk_a.clone(), t1), CoalescePush::Buffered);
+
+        let t2 = t0 + Duration::from_millis(2);
+        assert_eq!(
+            coalescer.push(chunk_b.clone(), t2),
+            CoalescePush::FlushOne(chunk_a)
+        );
+        assert!(coalescer.flush_deadline().is_some());
+
+        // Adding 12KB reaches exactly 32KB and flushes immediately.
+        let chunk_c = vec![b'c'; 12 * 1024];
+        let t3 = t0 + Duration::from_millis(3);
+        let mut expected = chunk_b;
+        expected.extend_from_slice(&chunk_c);
+        assert_eq!(coalescer.push(chunk_c, t3), CoalescePush::FlushOne(expected));
+        assert!(coalescer.flush_deadline().is_none());
     }
 }
 
@@ -1535,6 +1760,8 @@ async fn register_desktop_live_forwarder(
             ATTACH_FORWARDER_GENERATION_CHECK_MS,
         ));
         let mut current_seq = 0;
+        let mut coalescer =
+            PtyOutputCoalescer::new(PTY_OUTPUT_COALESCE_WINDOW, PTY_OUTPUT_COALESCE_MAX_BYTES);
         loop {
             if forwarder_should_terminate(generation, pty.claim_generation(&forwarder_id)) {
                 log::info!(
@@ -1542,16 +1769,35 @@ async fn register_desktop_live_forwarder(
                 );
                 break;
             }
+            let maybe_deadline = coalescer.flush_deadline();
             tokio::select! {
+                biased;
+                _ = async {
+                    if let Some(deadline) = maybe_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if maybe_deadline.is_some() => {
+                    if let Some(batch) = coalescer.flush(tokio::time::Instant::now()) {
+                        if on_data.send(Response::new(batch)).is_err() {
+                            break;
+                        }
+                    }
+                }
                 received = receiver.recv() => {
                     match crate::core::terminal::decide_live_output(received, current_seq) {
                         crate::core::terminal::LiveOutputDecision::Forward { seq, data } => {
                             current_seq = seq;
-                            if on_data.send(Response::new(data)).is_err() {
+                            let action = coalescer.push(data, tokio::time::Instant::now());
+                            if !send_coalesced_push(&on_data, action) {
                                 break;
                             }
                         }
                         crate::core::terminal::LiveOutputDecision::FailGap { last_seq } => {
+                            if let Some(batch) = coalescer.flush(tokio::time::Instant::now()) {
+                                if on_data.send(Response::new(batch)).is_err() {
+                                    break;
+                                }
+                            }
                             log::warn!(
                                 "[{log_label}] output receiver lagged terminal_id={forwarder_id} last_seq={last_seq}; rewatching"
                             );
@@ -1567,7 +1813,12 @@ async fn register_desktop_live_forwarder(
                             receiver = replay.receiver;
                             current_seq = replay.latest_seq;
                         }
-                        crate::core::terminal::LiveOutputDecision::Stop => break,
+                        crate::core::terminal::LiveOutputDecision::Stop => {
+                            if let Some(batch) = coalescer.flush(tokio::time::Instant::now()) {
+                                let _ = on_data.send(Response::new(batch));
+                            }
+                            break;
+                        }
                     }
                 }
                 _ = tick.tick() => {}

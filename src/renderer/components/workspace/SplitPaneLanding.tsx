@@ -1,4 +1,4 @@
-import { CornerDownLeft, FileSearch, Globe, Search, Sparkles, Terminal } from 'lucide-react'
+import { Bot, CornerDownLeft, FileSearch, Globe, Search, Terminal } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
 
@@ -26,7 +26,7 @@ export interface SplitPaneLandingProps {
 function ActionIcon({ id }: { id: SplitPaneActionId }): React.JSX.Element {
   switch (id) {
     case 'agent':
-      return <Sparkles className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+      return <Bot className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
     case 'terminal':
       return <Terminal className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
     case 'browser':
@@ -145,7 +145,7 @@ export function SplitPaneLanding({
         className
       )}
     >
-      <div className="w-full max-w-xs overflow-hidden rounded-md border border-border/70 bg-card/60 shadow-sm">
+      <div className="w-full max-w-xs overflow-hidden rounded-lg border border-border/70 bg-card/60 shadow-sm">
         <div className="relative flex items-center border-b border-border/60 px-2.5">
           <Search className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <input

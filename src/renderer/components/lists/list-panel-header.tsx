@@ -33,7 +33,7 @@ export function ListPanelHeader({
 }: ListPanelHeaderProps): React.JSX.Element {
   return (
     <div className={cn('shrink-0 border-b border-sidebar-border/70', className)}>
-      <div className="flex h-8 items-center justify-between gap-2 px-2.5">
+      <div className="flex h-9 items-center justify-between gap-2 px-2.5">
         <div className="min-w-0">
           <span className="label-section text-sidebar-foreground">{title}</span>
           {countLabel ? (

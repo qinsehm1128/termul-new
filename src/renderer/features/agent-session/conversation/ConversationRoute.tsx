@@ -102,7 +102,7 @@ export function ConversationRoute({
         <div className="min-w-0 flex-1">
           <p className="font-medium">{t('conversationRoute.errors.title')}</p>
           <p className="mt-1 text-xs">{t(conversationRouteErrorKey(errorCode))}</p>
-          <code className="mt-1 block break-all font-mono text-[10px] opacity-80">{errorCode}</code>
+          <code className="mt-1 block break-all font-mono text-3xs opacity-80">{errorCode}</code>
         </div>
       </div>
       {canRetry && (

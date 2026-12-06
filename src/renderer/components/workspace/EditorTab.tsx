@@ -50,6 +50,7 @@ export function EditorTab({
   return (
     <TabContextMenu
       kind="editor"
+      path={filePath}
       onClose={onClose}
       onCloseLeft={onCloseLeft}
       onCloseRight={onCloseRight}
@@ -59,6 +60,14 @@ export function EditorTab({
     >
       <div
         onClick={onSelect}
+        onAuxClick={(e) => {
+          if (e.button !== 1) return
+          e.preventDefault()
+          e.stopPropagation()
+          if (!showStatusIndicator) {
+            onClose()
+          }
+        }}
         className={cn(
           'group flex h-full min-w-[100px] cursor-pointer items-center border-r border-border border-b-2 border-b-transparent px-3 transition-colors duration-150 ease-[var(--ease-out)]',
           isActive
@@ -102,13 +111,13 @@ export function EditorTab({
               ? 'opacity-100'
               : 'hover:bg-secondary opacity-0 group-hover:opacity-100',
             isBusy && 'disabled:cursor-wait',
-            showSuccess && 'text-emerald-500'
+            showSuccess && 'text-success'
           )}
         >
           {isBusy ? (
             <Loader2 size={12} className="animate-spin" />
           ) : showSuccess ? (
-            <Check size={12} className="text-emerald-500" />
+            <Check size={12} className="text-success" />
           ) : (
             <X size={12} />
           )}

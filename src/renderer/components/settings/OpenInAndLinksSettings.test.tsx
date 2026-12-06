@@ -1,16 +1,26 @@
+import { brandCanonical, LEGACY } from '@shared/brand'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useAppSettingsStore } from '@/stores/app-settings-store'
 import {
   MAX_CUSTOM_OPEN_IN_APPS,
   OPEN_IN_APPS_STORAGE_KEY,
   useOpenInAppsStore
 } from '@/stores/open-in-apps-store'
+import { DEFAULT_APP_SETTINGS, type TerminalUrlOpenMode } from '@/types/settings'
 import { OpenInAndLinksSettings } from './OpenInAndLinksSettings'
+
+vi.mock('@/lib/api', () => ({
+  persistenceApi: {
+    writeDebounced: vi.fn().mockResolvedValue(undefined)
+  }
+}))
 
 describe('OpenInAndLinksSettings', () => {
   beforeEach(() => {
     localStorage.removeItem(OPEN_IN_APPS_STORAGE_KEY)
     useOpenInAppsStore.getState().reset()
+    useAppSettingsStore.setState({ settings: { ...DEFAULT_APP_SETTINGS }, isLoaded: true })
   })
 
   afterEach(() => {
@@ -84,5 +94,24 @@ describe('OpenInAndLinksSettings', () => {
     const middleGroup = screen.getByRole('group', { name: 'Middle-click URL behavior' })
     fireEvent.click(within(middleGroup).getByRole('button', { name: 'Copy' }))
     expect(useOpenInAppsStore.getState().terminalLinkPrefs.middleClickUrl).toBe('copy')
+  })
+
+  it('normalizes legacy terminalUrlOpenMode and updates Cmd+Click URL target', () => {
+    useAppSettingsStore.setState({
+      settings: {
+        ...DEFAULT_APP_SETTINGS,
+        terminalUrlOpenMode: LEGACY.urlOpenMode as TerminalUrlOpenMode
+      },
+      isLoaded: true
+    })
+    render(<OpenInAndLinksSettings />)
+
+    const select = screen.getByLabelText('Open Terminal Links In') as HTMLSelectElement
+    expect(select.value).toBe(brandCanonical().urlOpenMode)
+    // Display normalization must not mutate persisted state until changed.
+    expect(useAppSettingsStore.getState().settings.terminalUrlOpenMode).toBe(LEGACY.urlOpenMode)
+
+    fireEvent.change(select, { target: { value: 'system' } })
+    expect(useAppSettingsStore.getState().settings.terminalUrlOpenMode).toBe('system')
   })
 })

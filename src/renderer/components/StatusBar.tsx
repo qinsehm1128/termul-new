@@ -1,27 +1,31 @@
 import {
   AlertTriangle,
-  Bell,
   Check,
   Download,
   FileQuestion,
   Folder,
   LifeBuoy,
+  Network,
   Pencil,
   Plus,
   RefreshCw,
   Server
 } from 'lucide-react'
+import { useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
+import { useShallow } from 'zustand/shallow'
 import { ContextBarSettingsPopover } from '@/components/ContextBarSettingsPopover'
 import { GitBranchPicker } from '@/components/GitBranchPicker'
 import { RemoteAccessPopover } from '@/components/RemoteAccessPopover'
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { OPEN_PORTS_PANEL_EVENT } from '@/components/workspace/WorktreePortsPanel'
 import { PluginStatusItems } from '@/features/plugins/PluginStatusItems'
 import { formatPath, useHomeDirectory } from '@/hooks/use-cwd'
 import { useTerminalRecovery } from '@/hooks/use-terminal-recovery'
+import { clipboardApi } from '@/lib/api'
 import { getColorClasses } from '@/lib/colors'
-import { terminalBoardStatus } from '@/lib/terminal-board'
+import { navigateToPath } from '@/lib/router-navigate'
 import { presentPendingUpdate, translateUpdateCopy } from '@/lib/updater-status'
 import { cn } from '@/lib/utils'
 import {
@@ -30,18 +34,33 @@ import {
   useShowGitStatus,
   useShowWorkingDirectory
 } from '@/stores/context-bar-settings-store'
-import { useActiveTerminal, useTerminalStore } from '@/stores/terminal-store'
+import { useTerminalStore } from '@/stores/terminal-store'
 import { usePendingUpdatePlan, useUpdateDownloaded, useUpdateVersion } from '@/stores/updater-store'
 import type { Project } from '@/types/project'
+
+export const OPEN_GIT_CHANGES_EVENT = 'se:open-git-changes'
 
 interface StatusBarProps {
   project: Project | undefined
 }
 
+const interactivePillClass =
+  'flex h-5 cursor-pointer items-center gap-1 rounded-sm px-1.5 text-status-bar-foreground transition-[color,background-color] duration-150 ease-[var(--ease-out)] hover:bg-foreground/[0.045] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
+
 export function StatusBar({ project }: StatusBarProps): React.JSX.Element {
   const { t } = useTranslation('shell')
   const projectColor = project ? getColorClasses(project.color) : null
-  const activeTerminal = useActiveTerminal()
+  const activeTerminal = useTerminalStore(
+    useShallow((state) => {
+      const candidate = state.terminals?.find((terminal) => terminal.id === state.activeTerminalId)
+      return {
+        cwd: candidate?.cwd,
+        gitBranch: candidate?.gitBranch,
+        gitStatus: candidate?.gitStatus,
+        lastExitCode: candidate?.lastExitCode
+      }
+    })
+  )
   const homeDir = useHomeDirectory()
   const { recover, recovering } = useTerminalRecovery()
 
@@ -58,17 +77,36 @@ export function StatusBar({ project }: StatusBarProps): React.JSX.Element {
   const pendingUpdate = presentPendingUpdate(pendingUpdatePlan, translateUpdateCopy)
 
   // Display terminal CWD if available, otherwise fall back to project path
-  const displayPath = activeTerminal?.cwd || project?.path
+  const displayPath = activeTerminal.cwd || project?.path
   const formattedPath = displayPath ? formatPath(displayPath, homeDir) : undefined
 
   // Display terminal git branch if available, otherwise fall back to project gitBranch
-  const gitBranch = activeTerminal?.gitBranch ?? project?.gitBranch
+  const gitBranch = activeTerminal.gitBranch ?? project?.gitBranch
 
   // Git status from active terminal
-  const gitStatus = activeTerminal?.gitStatus
+  const gitStatus = activeTerminal.gitStatus
 
   // Last command exit code from active terminal
-  const lastExitCode = activeTerminal?.lastExitCode
+  const lastExitCode = activeTerminal.lastExitCode
+
+  const handleCopyCwd = useCallback(() => {
+    if (!displayPath) return
+    void clipboardApi.writeText(displayPath).then(() => {
+      toast.success(t('statusBar.pathCopied', { defaultValue: 'Path copied' }))
+    })
+  }, [displayPath, t])
+
+  const handleOpenGitChanges = useCallback(() => {
+    window.dispatchEvent(new CustomEvent(OPEN_GIT_CHANGES_EVENT))
+  }, [])
+
+  const handleOpenPortsPanel = useCallback(() => {
+    window.dispatchEvent(new CustomEvent(OPEN_PORTS_PANEL_EVENT, { detail: { open: true } }))
+  }, [])
+
+  const handleOpenUpdates = useCallback(() => {
+    navigateToPath('/preferences?section=updates')
+  }, [])
 
   return (
     <div className="relative z-50 flex h-6 flex-shrink-0 select-none items-center border-t border-border bg-status-bar px-1.5 font-sans text-2xs text-status-bar-foreground shadow-[inset_0_1px_0_hsl(var(--foreground)/0.018)]">
@@ -106,17 +144,24 @@ export function StatusBar({ project }: StatusBarProps): React.JSX.Element {
                 modified={gitStatus.modified}
                 staged={gitStatus.staged}
                 untracked={gitStatus.untracked}
+                onClick={handleOpenGitChanges}
               />
             )}
 
             {showWorkingDirectory && formattedPath && (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <div>
-                    <StatusItem icon={<Folder size={14} />} className="opacity-80">
-                      {formattedPath}
-                    </StatusItem>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCopyCwd}
+                    className={cn(interactivePillClass, 'opacity-85')}
+                    aria-label={t('statusBar.copyWorkingDirectory', {
+                      defaultValue: 'Copy working directory'
+                    })}
+                  >
+                    <Folder size={14} className="mr-0.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{formattedPath}</span>
+                  </button>
                 </TooltipTrigger>
                 <TooltipContent side="top" className="max-w-md break-all">
                   {displayPath}
@@ -139,10 +184,28 @@ export function StatusBar({ project }: StatusBarProps): React.JSX.Element {
           <TooltipTrigger asChild>
             <button
               type="button"
+              onClick={handleOpenPortsPanel}
+              aria-label={t('statusBar.ports', { defaultValue: 'Worktree Ports' })}
+              data-testid="status-bar-ports-button"
+              className={interactivePillClass}
+            >
+              <Network size={13} aria-hidden="true" />
+              <span>{t('statusBar.portsShort', { defaultValue: 'Ports' })}</span>
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="top">
+            {t('statusBar.portsTooltip', { defaultValue: 'Inspect listening worktree ports' })}
+          </TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
               aria-label={t('recovery.button')}
               disabled={recovering}
               onClick={recover}
-              className="flex h-5 items-center rounded-sm px-1.5 text-muted-foreground transition-[color,background-color] duration-150 ease-[var(--ease-out)] hover:bg-foreground/[0.045] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60"
+              className="flex h-5 cursor-pointer items-center rounded-sm px-1.5 text-muted-foreground transition-[color,background-color] duration-150 ease-[var(--ease-out)] hover:bg-foreground/[0.045] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60"
             >
               <LifeBuoy size={14} className={recovering ? 'animate-spin' : undefined} />
             </button>
@@ -164,7 +227,9 @@ export function StatusBar({ project }: StatusBarProps): React.JSX.Element {
                       lastExitCode === 0 ? 'bg-success' : 'bg-destructive'
                     )}
                   />
-                  {t('statusBar.exit', { code: lastExitCode })}
+                  <span className="tabular-nums">
+                    {t('statusBar.exit', { code: lastExitCode })}
+                  </span>
                 </StatusItem>
               </div>
             </TooltipTrigger>
@@ -176,7 +241,7 @@ export function StatusBar({ project }: StatusBarProps): React.JSX.Element {
           </Tooltip>
         )}
 
-        {pendingUpdate && (
+        {pendingUpdate ? (
           <Tooltip>
             <TooltipTrigger asChild>
               <div
@@ -185,17 +250,12 @@ export function StatusBar({ project }: StatusBarProps): React.JSX.Element {
                 aria-label={pendingUpdate.label}
                 data-update-plan-status={pendingUpdate.status}
               >
-                <StatusItem
-                  icon={
-                    pendingUpdate.status === 'completed' ? (
-                      <Check size={14} />
-                    ) : pendingUpdate.status === 'reconciling' ? (
-                      <RefreshCw size={14} className="animate-spin" />
-                    ) : (
-                      <AlertTriangle size={14} />
-                    )
-                  }
-                  className={
+                <button
+                  type="button"
+                  onClick={handleOpenUpdates}
+                  aria-label={pendingUpdate.label}
+                  className={cn(
+                    interactivePillClass,
                     pendingUpdate.tone === 'danger'
                       ? 'text-destructive'
                       : pendingUpdate.tone === 'warning'
@@ -203,149 +263,50 @@ export function StatusBar({ project }: StatusBarProps): React.JSX.Element {
                         : pendingUpdate.tone === 'success'
                           ? 'text-success'
                           : 'text-muted-foreground'
-                  }
-                />
+                  )}
+                >
+                  {pendingUpdate.status === 'completed' ? (
+                    <Check size={14} aria-hidden="true" />
+                  ) : pendingUpdate.status === 'reconciling' ? (
+                    <RefreshCw size={14} className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <AlertTriangle size={14} aria-hidden="true" />
+                  )}
+                  <span>{t('statusBar.update', { defaultValue: 'Update' })}</span>
+                </button>
               </div>
             </TooltipTrigger>
             <TooltipContent side="top" className="max-w-sm">
               {pendingUpdate.label}
             </TooltipContent>
           </Tooltip>
-        )}
-
-        {updateDownloaded && (
+        ) : updateDownloaded ? (
           <Tooltip>
             <TooltipTrigger asChild>
-              <div className="flex items-center">
-                <StatusItem icon={<Download size={14} />} className="text-success" />
-              </div>
+              <button
+                type="button"
+                onClick={handleOpenUpdates}
+                data-testid="status-bar-update-ready"
+                aria-label={t('statusBar.updateReady', { version: updateVersion })}
+                className={cn(interactivePillClass, 'text-success')}
+              >
+                <Download size={14} aria-hidden="true" />
+                <span className="tabular-nums">
+                  {updateVersion
+                    ? `v${updateVersion}`
+                    : t('statusBar.update', { defaultValue: 'Update' })}
+                </span>
+              </button>
             </TooltipTrigger>
             <TooltipContent side="top">
               {t('statusBar.updateReady', { version: updateVersion })}
             </TooltipContent>
           </Tooltip>
-        )}
+        ) : null}
 
-        <StatusNotificationsPopover
-          updateDownloaded={updateDownloaded}
-          updateVersion={updateVersion}
-          pendingUpdateLabel={pendingUpdate?.label ?? null}
-        />
         <ContextBarSettingsPopover />
       </div>
     </div>
-  )
-}
-
-interface StatusNotificationsPopoverProps {
-  updateDownloaded: boolean
-  updateVersion: string | null
-  pendingUpdateLabel: string | null
-}
-
-function StatusNotificationsPopover({
-  updateDownloaded,
-  updateVersion,
-  pendingUpdateLabel
-}: StatusNotificationsPopoverProps): React.JSX.Element {
-  const { t } = useTranslation('shell')
-  const terminals = useTerminalStore((state) => state.terminals ?? [])
-  const selectTerminal = useTerminalStore((state) => state.selectTerminal)
-
-  const attentionTerminals = terminals.filter((terminal) => {
-    const status = terminalBoardStatus(terminal)
-    return status === 'attention' || status === 'disconnected'
-  })
-
-  const totalCount =
-    attentionTerminals.length + (updateDownloaded ? 1 : 0) + (pendingUpdateLabel ? 1 : 0)
-
-  return (
-    <Popover>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <PopoverTrigger asChild>
-            <button
-              type="button"
-              aria-label={t('statusBar.notifications', { defaultValue: 'Notifications' })}
-              className="relative flex h-5 items-center gap-1 rounded-sm px-1.5 text-muted-foreground transition-[color,background-color] duration-150 ease-[var(--ease-out)] hover:bg-foreground/[0.045] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              <Bell size={14} />
-              {totalCount > 0 && (
-                <>
-                  <span
-                    className="size-1.5 rounded-full bg-warning"
-                    aria-hidden="true"
-                    data-testid="status-bar-notification-dot"
-                  />
-                  <span className="font-mono text-3xs tabular-nums text-foreground">
-                    {totalCount}
-                  </span>
-                </>
-              )}
-            </button>
-          </PopoverTrigger>
-        </TooltipTrigger>
-        <TooltipContent side="top">
-          {t('statusBar.notifications', { defaultValue: 'Notifications' })}
-        </TooltipContent>
-      </Tooltip>
-      <PopoverContent align="end" side="top" sideOffset={6} className="w-64 p-2">
-        <div className="mb-1.5 flex items-center justify-between px-1">
-          <span className="font-mono text-3xs font-medium uppercase tracking-wider text-muted-foreground">
-            {t('statusBar.notifications', { defaultValue: 'Notifications' })}
-          </span>
-          {totalCount > 0 && (
-            <span className="font-mono text-3xs tabular-nums text-muted-foreground">
-              {totalCount}
-            </span>
-          )}
-        </div>
-        {totalCount === 0 ? (
-          <p className="px-1 py-2 text-2xs text-muted-foreground">
-            {t('statusBar.noNotifications', { defaultValue: 'No pending alerts' })}
-          </p>
-        ) : (
-          <div className="space-y-1">
-            {attentionTerminals.map((terminal) => {
-              const status = terminalBoardStatus(terminal)
-              return (
-                <button
-                  key={terminal.id}
-                  type="button"
-                  onClick={() => selectTerminal?.(terminal.id)}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-2xs text-foreground transition-colors hover:bg-secondary"
-                >
-                  <span
-                    className={cn(
-                      'size-1.5 shrink-0 rounded-full',
-                      status === 'disconnected' ? 'bg-destructive' : 'bg-warning'
-                    )}
-                    aria-hidden="true"
-                  />
-                  <span className="truncate font-medium">{terminal.name}</span>
-                  <span className="ml-auto font-mono text-3xs text-muted-foreground">{status}</span>
-                </button>
-              )
-            })}
-            {pendingUpdateLabel && (
-              <div className="flex items-center gap-2 rounded-md bg-secondary/40 px-2 py-1.5 text-2xs text-foreground">
-                <AlertTriangle size={12} className="shrink-0 text-warning" />
-                <span className="truncate">{pendingUpdateLabel}</span>
-              </div>
-            )}
-            {updateDownloaded && (
-              <div className="flex items-center gap-2 rounded-md bg-secondary/40 px-2 py-1.5 text-2xs text-foreground">
-                <Download size={12} className="shrink-0 text-success" />
-                <span className="truncate">
-                  {t('statusBar.updateReady', { version: updateVersion })}
-                </span>
-              </div>
-            )}
-          </div>
-        )}
-      </PopoverContent>
-    </Popover>
   )
 }
 
@@ -357,12 +318,7 @@ interface StatusItemProps {
 
 function StatusItem({ icon, children, className }: StatusItemProps): React.JSX.Element {
   return (
-    <div
-      className={cn(
-        'flex h-5 cursor-pointer items-center rounded-sm px-1.5 transition-[color,background-color] duration-150 ease-[var(--ease-out)] hover:bg-foreground/[0.045] hover:text-foreground',
-        className
-      )}
-    >
+    <div className={cn('flex h-5 items-center rounded-sm px-1.5', className)}>
       {icon && <span className="mr-1.5">{icon}</span>}
       {children}
     </div>
@@ -373,12 +329,14 @@ interface GitStatusIndicatorProps {
   modified: number
   staged: number
   untracked: number
+  onClick: () => void
 }
 
 function GitStatusIndicator({
   modified,
   staged,
-  untracked
+  untracked,
+  onClick
 }: GitStatusIndicatorProps): React.JSX.Element | null {
   const { t } = useTranslation('shell')
   const items: React.ReactNode[] = []
@@ -387,7 +345,7 @@ function GitStatusIndicator({
     items.push(
       <Tooltip key="modified">
         <TooltipTrigger asChild>
-          <span className="flex items-center text-warning">
+          <span className="flex items-center tabular-nums text-warning">
             <Pencil size={12} className="mr-0.5" />
             {modified}
           </span>
@@ -401,7 +359,7 @@ function GitStatusIndicator({
     items.push(
       <Tooltip key="staged">
         <TooltipTrigger asChild>
-          <span className="flex items-center text-success">
+          <span className="flex items-center tabular-nums text-success">
             <Plus size={12} className="mr-0.5" />
             {staged}
           </span>
@@ -415,7 +373,7 @@ function GitStatusIndicator({
     items.push(
       <Tooltip key="untracked">
         <TooltipTrigger asChild>
-          <span className="flex items-center text-muted-foreground">
+          <span className="flex items-center tabular-nums text-muted-foreground">
             <FileQuestion size={12} className="mr-0.5" />
             {untracked}
           </span>
@@ -428,8 +386,13 @@ function GitStatusIndicator({
   if (items.length === 0) return null
 
   return (
-    <div className="flex h-5 items-center gap-2 rounded-sm px-1.5 transition-colors hover:bg-secondary">
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={t('statusBar.openGitChanges', { defaultValue: 'Open Git Changes' })}
+      className="flex h-5 cursor-pointer items-center gap-2 rounded-sm px-1.5 transition-[color,background-color] duration-150 ease-[var(--ease-out)] hover:bg-foreground/[0.045] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    >
       {items}
-    </div>
+    </button>
   )
 }

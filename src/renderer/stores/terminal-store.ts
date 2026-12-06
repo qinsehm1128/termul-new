@@ -31,6 +31,21 @@ import {
   type TerminalHealthStatus
 } from '@/types/project'
 import { useProjectStore } from './project-store'
+import { useTerminalActivityStore } from './terminal-activity-store'
+
+function gitStatusEquals(a: GitStatus | null | undefined, b: GitStatus | null): boolean {
+  const normalizedA = a ?? null
+  if (normalizedA === b) return true
+  if (!normalizedA || !b) return false
+  return (
+    normalizedA.modified === b.modified &&
+    normalizedA.staged === b.staged &&
+    normalizedA.untracked === b.untracked &&
+    normalizedA.ahead === b.ahead &&
+    normalizedA.behind === b.behind &&
+    normalizedA.hasChanges === b.hasChanges
+  )
+}
 
 const GLOBAL_TERMINAL_LIMIT = 30
 export const HIDDEN_BUFFER_TRUNCATION_DELAY = 15 * 60 * 1000 // 15 minutes
@@ -437,10 +452,17 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       ) {
         return state
       }
+      let terminalsChanged = false
+      const terminals = state.terminals.map((t) => {
+        const nextActive = t.id === id
+        if (t.isActive === nextActive) return t
+        terminalsChanged = true
+        return { ...t, isActive: nextActive }
+      })
       return {
         activeTerminalId: id,
         recentTerminalIds: promoteRecentTerminal(state.recentTerminalIds, id),
-        terminals: state.terminals.map((t) => ({ ...t, isActive: t.id === id }))
+        terminals: terminalsChanged ? terminals : state.terminals
       }
     })
   },
@@ -1159,27 +1181,43 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   },
 
   updateTerminalCwd: (id: string, cwd: string): void => {
-    set((state) => ({
-      terminals: state.terminals.map((t) => (t.id === id ? { ...t, cwd } : t))
-    }))
+    set((state) => {
+      const target = state.terminals.find((t) => t.id === id)
+      if (!target || target.cwd === cwd) return state
+      return {
+        terminals: state.terminals.map((t) => (t.id === id ? { ...t, cwd } : t))
+      }
+    })
   },
 
   updateTerminalGitBranch: (id: string, gitBranch: string | null): void => {
-    set((state) => ({
-      terminals: state.terminals.map((t) => (t.id === id ? { ...t, gitBranch } : t))
-    }))
+    set((state) => {
+      const target = state.terminals.find((t) => t.id === id)
+      if (!target || (target.gitBranch ?? null) === gitBranch) return state
+      return {
+        terminals: state.terminals.map((t) => (t.id === id ? { ...t, gitBranch } : t))
+      }
+    })
   },
 
   updateTerminalGitStatus: (id: string, gitStatus: GitStatus | null): void => {
-    set((state) => ({
-      terminals: state.terminals.map((t) => (t.id === id ? { ...t, gitStatus } : t))
-    }))
+    set((state) => {
+      const target = state.terminals.find((t) => t.id === id)
+      if (!target || gitStatusEquals(target.gitStatus, gitStatus)) return state
+      return {
+        terminals: state.terminals.map((t) => (t.id === id ? { ...t, gitStatus } : t))
+      }
+    })
   },
 
   updateTerminalExitCode: (id: string, exitCode: number | null): void => {
-    set((state) => ({
-      terminals: state.terminals.map((t) => (t.id === id ? { ...t, lastExitCode: exitCode } : t))
-    }))
+    set((state) => {
+      const target = state.terminals.find((t) => t.id === id)
+      if (!target || (target.lastExitCode ?? null) === exitCode) return state
+      return {
+        terminals: state.terminals.map((t) => (t.id === id ? { ...t, lastExitCode: exitCode } : t))
+      }
+    })
   },
 
   setTerminalOscTitle: (id: string, oscTitle: string | null): void => {
@@ -1565,9 +1603,14 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 
   /** @deprecated Use updateTerminalActivityBatch instead */
   updateTerminalActivity: (id: string, hasActivity: boolean): void => {
-    set((state) => ({
-      terminals: state.terminals.map((t) => (t.id === id ? { ...t, hasActivity } : t))
-    }))
+    useTerminalActivityStore.getState().setTerminalActive(id, hasActivity)
+    set((state) => {
+      const target = state.terminals.find((t) => t.id === id)
+      if (!target || target.hasActivity === hasActivity) return state
+      return {
+        terminals: state.terminals.map((t) => (t.id === id ? { ...t, hasActivity } : t))
+      }
+    })
   },
 
   /** @deprecated Use updateTerminalActivityBatch instead */
@@ -1708,11 +1751,20 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   },
 
   updateTerminalActivityBatch: (id: string, hasActivity: boolean, timestamp: number): void => {
-    set((state) => ({
-      terminals: state.terminals.map((t) =>
-        t.id === id ? { ...t, hasActivity, lastActivityTimestamp: timestamp } : t
-      )
-    }))
+    useTerminalActivityStore.getState().setTerminalActive(id, hasActivity)
+    set((state) => {
+      const target = state.terminals.find((t) => t.id === id)
+      // Edge-triggered: only clone `terminals` on actual `hasActivity` transitions
+      // instead of on every 1s heartbeat while a terminal is continuously outputting.
+      if (!target || target.hasActivity === hasActivity) {
+        return state
+      }
+      return {
+        terminals: state.terminals.map((t) =>
+          t.id === id ? { ...t, hasActivity, lastActivityTimestamp: timestamp } : t
+        )
+      }
+    })
   },
 
   clearTerminalPtyId: (ptyId: string): void => {

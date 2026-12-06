@@ -218,12 +218,12 @@ export function ConversationRecoveryPanel({
         embedded
           ? 'relative w-full'
           : 'fixed inset-x-2 top-2 z-40 sm:inset-x-auto sm:right-3 sm:w-[34rem]'
-      } max-h-[45vh] overflow-y-auto rounded-xl border border-amber-500/50 bg-background/95 p-3 shadow-lg backdrop-blur ${className ?? ''}`}
+      } max-h-[45vh] overflow-y-auto rounded-xl border border-warning/50 bg-background/95 p-3 shadow-lg backdrop-blur ${className ?? ''}`}
       aria-label={t('recovery.title')}
       data-conversation-recovery-panel=""
     >
       <div className="mb-3 flex items-start gap-2">
-        <AlertTriangle className="mt-0.5 size-5 shrink-0 text-amber-600" aria-hidden="true" />
+        <AlertTriangle className="mt-0.5 size-5 shrink-0 text-warning" aria-hidden="true" />
         <div>
           <h2 className="text-sm font-semibold">{t('recovery.title')}</h2>
           <p className="text-xs text-muted-foreground">{t('recovery.description')}</p>
@@ -259,14 +259,14 @@ export function ConversationRecoveryPanel({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <p className="text-sm font-medium">{t(`recovery.kinds.${item.kind}`)}</p>
-                  <p className="font-mono text-[10px] text-muted-foreground">
+                  <p className="font-mono text-3xs text-muted-foreground">
                     {item.recoveryId} ·{' '}
                     {t('recovery.revision', {
                       revision: result?.recoveryRevision ?? item.revision
                     })}
                   </p>
                 </div>
-                <span className="rounded-full bg-muted px-2 py-1 text-[10px] font-medium">
+                <span className="rounded-full bg-muted px-2 py-1 text-3xs font-medium">
                   {t(`recovery.statuses.${status}` as const)}
                 </span>
               </div>
@@ -344,7 +344,7 @@ export function ConversationRecoveryPanel({
                 <div
                   role="status"
                   aria-live="polite"
-                  className="mt-3 flex items-center gap-2 rounded-md bg-emerald-500/10 px-2 py-1.5 text-xs text-emerald-700 dark:text-emerald-300"
+                  className="mt-3 flex items-center gap-2 rounded-md bg-success/10 px-2 py-1.5 text-xs text-success"
                 >
                   {result.workspaceChanged ? (
                     <CheckCircle2 className="size-4" aria-hidden="true" />

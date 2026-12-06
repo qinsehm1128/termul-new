@@ -1,20 +1,22 @@
 import { brandCanonical } from '@shared/brand'
 import type { ShellInfo } from '@shared/types/ipc.types'
 import type { SFTPEntry } from '@shared/types/ssh.types'
-import { motion } from 'framer-motion'
 import { FolderGit2, SquareTerminal, X } from 'lucide-react'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { matchPath, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
+import { useShallow } from 'zustand/shallow'
 import { ActivityRail } from '@/components/ActivityRail'
 import { ConfirmDialog } from '@/components/ConfirmDialog'
 import { CreateSnapshotModal } from '@/components/CreateSnapshotModal'
 import { ImportEditorWorkspacesDialog } from '@/components/ImportEditorWorkspacesDialog'
+import { MergePreviewDialog } from '@/components/MergePreviewDialog'
 import { NewProjectModal } from '@/components/NewProjectModal'
+import { NewWorktreeModal } from '@/components/NewWorktreeModal'
 import { ProjectSidebar } from '@/components/ProjectSidebar'
 import { ResizeEdges } from '@/components/ResizeEdges'
-import { StatusBar } from '@/components/StatusBar'
+import { OPEN_GIT_CHANGES_EVENT, StatusBar } from '@/components/StatusBar'
 import { TitleBar } from '@/components/TitleBar'
 import {
   CliSessionPanelToggleButton,
@@ -37,12 +39,14 @@ import {
   AgentStatusDrawer,
   OPEN_AGENT_STATUS_DRAWER_EVENT
 } from '@/components/workspace/AgentStatusDrawer'
+import { AttentionInboxPopover } from '@/components/workspace/AttentionInboxPopover'
 import {
   FloatingTerminalDrawer,
   useFloatingTerminalDrawerStore
 } from '@/components/workspace/FloatingTerminalDrawer'
 import { HiddenTerminalPopover } from '@/components/workspace/HiddenTerminalPopover'
 import { LastSessionNotice } from '@/components/workspace/LastSessionNotice'
+import { OPEN_COMMAND_PALETTE_EVENT } from '@/components/workspace/PaneContent'
 import {
   EQUALIZE_PANE_SIZES_EVENT,
   PaneRenderer,
@@ -91,14 +95,17 @@ import { handlePluginShortcut, usePluginKeyboardShortcuts } from '@/hooks/use-ke
 import { useMobileWebShell } from '@/hooks/use-mobile-web-shell'
 import { PaneDndProvider } from '@/hooks/use-pane-dnd'
 import { usePinnedCommandsLoader } from '@/hooks/use-pinned-commands'
-import { flushPendingProjectsSnapshot } from '@/hooks/use-projects-persistence'
+import {
+  flushPendingProjectsSnapshot,
+  reconcileProjectWorktreesNow
+} from '@/hooks/use-projects-persistence'
 import { useRecentCommandsLoader } from '@/hooks/use-recent-commands'
 import { useSessionWorkspaceSync } from '@/hooks/use-session-workspace-sync'
 import { useCreateSnapshot, useSnapshotLoader } from '@/hooks/use-snapshots'
 import { useSSHConnection } from '@/hooks/use-ssh-connection'
 import { recoverTerminals, reloadAndRecover } from '@/hooks/use-terminal-recovery'
 import { useWorkspaceActiveTabSync } from '@/hooks/use-workspace-active-tab-sync'
-import { useWorktreeShortcuts } from '@/hooks/use-worktree-shortcuts'
+import { useWorktreeShortcuts, WORKTREE_EVENTS } from '@/hooks/use-worktree-shortcuts'
 import { isProjectTerminalRestoreInProgress, saveTerminalLayout } from '@/hooks/useTerminalAutoSave'
 import { runtimeT } from '@/i18n/runtime'
 import { flushSessionHistory, waitForPendingSessionIndexWrite } from '@/lib/acp-history-persistence'
@@ -111,7 +118,8 @@ import {
   persistenceApi,
   sshApi,
   terminalApi,
-  windowApi
+  windowApi,
+  worktreeApi
 } from '@/lib/api'
 import { browserTabHide, browserTabShow } from '@/lib/browser-api'
 import { runCloseFlush } from '@/lib/close-flush'
@@ -139,7 +147,9 @@ import {
 import { getEffectiveThemeId } from '@/lib/themes'
 import { cn } from '@/lib/utils'
 import { randomUUID } from '@/lib/uuid'
-import { getDefaultCwdForProject } from '@/lib/worktree-context'
+import type { MergePreviewInfo } from '@/lib/worktree-api'
+import { getActiveWorktreeForProject, getDefaultCwdForProject } from '@/lib/worktree-context'
+import type { GlobalMemorySearchHit } from '@/lib/worktree-ops-api'
 import {
   useAppearanceMode,
   useColorTheme,
@@ -150,7 +160,10 @@ import {
   useUiZoomLevel
 } from '@/stores/app-settings-store'
 import { useBrowserSessionStore } from '@/stores/browser-session-store'
-import { useCliSessionPanelVisible } from '@/stores/cli-session-panel-store'
+import {
+  useCliSessionPanelStore,
+  useCliSessionPanelVisible
+} from '@/stores/cli-session-panel-store'
 import { useCommandHistoryStore } from '@/stores/command-history-store'
 import { useEditorStore } from '@/stores/editor-store'
 import { useFileExplorerStore, useFileExplorerVisible } from '@/stores/file-explorer-store'
@@ -179,13 +192,7 @@ import {
   useSSHStore
 } from '@/stores/ssh-store'
 import { useTerminalListPanelVisible } from '@/stores/terminal-list-panel-store'
-import {
-  useActiveTerminal,
-  useActiveTerminalId,
-  useTerminalActions,
-  useTerminalStore,
-  useTerminals
-} from '@/stores/terminal-store'
+import { useActiveTerminalId, useTerminalActions, useTerminalStore } from '@/stores/terminal-store'
 import { useThemePickerOpen, useThemePickerStore } from '@/stores/theme-picker-store'
 import { useWorkspaceManifestSyncStore } from '@/stores/workspace-manifest-sync-store'
 import {
@@ -199,6 +206,7 @@ import {
   usePaneRoot,
   useWorkspaceStore
 } from '@/stores/workspace-store'
+import type { Worktree } from '@/types/project'
 import { isHiddenRunningTerminal, isOpenTerminalView } from '@/types/project'
 import { UI_ZOOM_DEFAULT, UI_ZOOM_MAX, UI_ZOOM_MIN, UI_ZOOM_STEP } from '@/types/settings'
 
@@ -308,14 +316,55 @@ function MacOsTitlebarStrip(): React.JSX.Element | null {
 
       <div className="flex-1 h-full" data-tauri-drag-region />
 
-      {/* Right-sidebar (file explorer) toggle — top-right. */}
+      {/* Right-sidebar toggles + canonical attention inbox bell — top-right. */}
       <div className="flex items-center h-full" style={titlebarNoDragStyle}>
+        <AttentionInboxPopover
+          onOpenStatusDrawer={() =>
+            window.dispatchEvent(
+              new CustomEvent(OPEN_AGENT_STATUS_DRAWER_EVENT, { detail: { open: true } })
+            )
+          }
+        />
         <CliSessionPanelToggleButton />
         <FileExplorerToggleButton />
       </div>
     </div>
   )
 }
+
+/**
+ * Isolated self-subscribing bar for hidden running terminals so terminal store
+ * mutations never fan out to re-render the entire WorkspaceLayout shell.
+ */
+const HiddenTerminalsBar = memo(function HiddenTerminalsBar({
+  projectId,
+  conversationId,
+  onStop
+}: {
+  projectId: string
+  conversationId: string | null
+  onStop: (terminalId: string) => void
+}): React.JSX.Element | null {
+  const hiddenRunningTerminals = useTerminalStore(
+    useShallow((state) =>
+      state.terminals.filter((terminal) =>
+        isHiddenRunningTerminal(terminal, { conversationId, projectId })
+      )
+    )
+  )
+
+  if (hiddenRunningTerminals.length === 0) return null
+
+  return (
+    <div className="flex h-8 shrink-0 items-center justify-end border-b border-border/70 bg-sidebar px-2">
+      <HiddenTerminalPopover
+        terminals={hiddenRunningTerminals}
+        onReopen={(terminalId) => useWorkspaceStore.getState().reopenTerminalView(terminalId)}
+        onStop={onStop}
+      />
+    </div>
+  )
+})
 
 export default function WorkspaceLayout(): React.JSX.Element {
   usePluginKeyboardShortcuts()
@@ -340,6 +389,32 @@ export default function WorkspaceLayout(): React.JSX.Element {
   const [isShortcutMenuOpen, setIsShortcutMenuOpen] = useState(false)
   const [isPortsPanelOpen, setIsPortsPanelOpen] = useState(false)
   const [isAgentStatusDrawerOpen, setIsAgentStatusDrawerOpen] = useState(false)
+  const [newWorktreeModal, setNewWorktreeModal] = useState<{
+    isOpen: boolean
+    projectId: string
+    initialName?: string
+  }>({ isOpen: false, projectId: '' })
+  const [mergeDialog, setMergeDialog] = useState<{
+    isOpen: boolean
+    worktreePath: string
+    projectPath: string
+    sourceBranch: string
+    targetBranch: string
+    projectName: string
+    preview: MergePreviewInfo | null
+    loading: boolean
+    error: string | null
+  }>({
+    isOpen: false,
+    worktreePath: '',
+    projectPath: '',
+    sourceBranch: '',
+    targetBranch: 'main',
+    projectName: '',
+    preview: null,
+    loading: false,
+    error: null
+  })
   const [isCreateSnapshotModalOpen, setIsCreateSnapshotModalOpen] = useState(false)
   const [closeConfirmTerminal, setCloseConfirmTerminal] = useState<{
     terminalId: string
@@ -400,14 +475,19 @@ export default function WorkspaceLayout(): React.JSX.Element {
       if (!targetTerminalId) return
       dispatchTerminalAgentViewAction({ terminalId: targetTerminalId, action: 'toggle' })
     }
+    const handleOpenCommandPalette = (): void => {
+      setIsCommandPaletteOpen(true)
+    }
 
     window.addEventListener(OPEN_PORTS_PANEL_EVENT, handleOpenPortsPanel)
     window.addEventListener(OPEN_AGENT_STATUS_DRAWER_EVENT, handleOpenAgentStatusDrawer)
+    window.addEventListener(OPEN_COMMAND_PALETTE_EVENT, handleOpenCommandPalette)
     window.addEventListener('se:toggle-floating-terminal', handleToggleFloatingTerminal)
     window.addEventListener('se:toggle-terminal-chat-view', handleToggleTerminalChatView)
     return () => {
       window.removeEventListener(OPEN_PORTS_PANEL_EVENT, handleOpenPortsPanel)
       window.removeEventListener(OPEN_AGENT_STATUS_DRAWER_EVENT, handleOpenAgentStatusDrawer)
+      window.removeEventListener(OPEN_COMMAND_PALETTE_EVENT, handleOpenCommandPalette)
       window.removeEventListener('se:toggle-floating-terminal', handleToggleFloatingTerminal)
       window.removeEventListener('se:toggle-terminal-chat-view', handleToggleTerminalChatView)
     }
@@ -489,8 +569,6 @@ export default function WorkspaceLayout(): React.JSX.Element {
     updateGroup
   } = useProjectActions()
 
-  const terminals = useTerminals()
-  const activeTerminal = useActiveTerminal()
   const activeTerminalId = useActiveTerminalId()
   const {
     addTerminal,
@@ -707,6 +785,15 @@ export default function WorkspaceLayout(): React.JSX.Element {
     },
     [location.pathname, navigate, selectProject, selectSSHProfile]
   )
+  const ensureWorkspaceVisible = useCallback(() => {
+    if (useSSHStore.getState().activeProfileId) {
+      useSSHStore.getState().selectProfile(null)
+    }
+    if (location.pathname !== '/') {
+      navigate('/')
+    }
+  }, [location.pathname, navigate])
+
   // Explicit terminal launch from the project row. Selects the project first so
   // the terminal lands in the right one, and passes `explicit` so a user who
   // just closed the last terminal can still ask for another.
@@ -1072,8 +1159,15 @@ export default function WorkspaceLayout(): React.JSX.Element {
   const lastEnsuredProjectIdRef = useRef<string>('')
   const syncDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
+  const openTerminalIdsKey = useTerminalStore((state) =>
+    state.terminals
+      .filter((terminal) => terminal.projectId === activeProjectId && isOpenTerminalView(terminal))
+      .map((terminal) => terminal.id)
+      .join('\0')
+  )
+
   useEffect(() => {
-    const terminalIds = terminals.filter(isOpenTerminalView).map((terminal) => terminal.id)
+    const terminalIds = openTerminalIdsKey ? openTerminalIdsKey.split('\0') : []
 
     // Clear any pending debounce — only the latest mutation triggers a sync.
     if (syncDebounceTimerRef.current) {
@@ -1137,7 +1231,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
         syncDebounceTimerRef.current = null
       }
     }
-  }, [terminals, activeProjectId, activeConversationId])
+  }, [openTerminalIdsKey, activeProjectId, activeConversationId])
 
   // Quick workspaces own their terminal/editor tabs, not the hidden project panes.
   useWorkspaceActiveTabSync(!isQuickTerminalPath(location.pathname))
@@ -1557,6 +1651,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
   // TUI in the active pane with no seed prompt so the user composes inside the
   // agent UI; the empty-pane launcher offers the full prompt+picker flow.
   const handleLaunchAgent = useCallback(async () => {
+    ensureWorkspaceVisible()
     const paneId = useWorkspaceStore.getState().activePaneId
     if (!paneId || !activeProjectId) return
     const cwd = getDefaultCwdForProject(activeProjectId)
@@ -1576,10 +1671,11 @@ export default function WorkspaceLayout(): React.JSX.Element {
         result.error || runtimeT('workspace', 'errors.launchAgent', 'Failed to launch agent')
       )
     }
-  }, [activeProjectId, activeProject?.envVars, maxTerminals])
+  }, [activeProjectId, activeProject?.envVars, maxTerminals, ensureWorkspaceVisible])
 
   const handleAddTerminal = useCallback(
     (paneId: string | undefined, shell?: ShellInfo) => {
+      ensureWorkspaceVisible()
       const targetPaneId = paneId ?? useWorkspaceStore.getState().activePaneId
       if (!targetPaneId) return
       if (shell) {
@@ -1588,7 +1684,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
         handleCreateTerminalInPane(targetPaneId)
       }
     },
-    [handleCreateTerminalInPane]
+    [handleCreateTerminalInPane, ensureWorkspaceVisible]
   )
 
   const handleSplitTerminal = useCallback(
@@ -1819,14 +1915,18 @@ export default function WorkspaceLayout(): React.JSX.Element {
     })
   }, [ensureVisibleProjectTerminal])
 
-  const handleNewBrowserTab = useCallback((paneId?: string) => {
-    const resolvedPaneId = paneId ?? useWorkspaceStore.getState().activePaneId
-    if (resolvedPaneId) {
-      const browserTabId = randomUUID()
-      useBrowserSessionStore.getState().createTab(browserTabId)
-      useWorkspaceStore.getState().addBrowserTab(browserTabId, resolvedPaneId)
-    }
-  }, [])
+  const handleNewBrowserTab = useCallback(
+    (paneId?: string) => {
+      ensureWorkspaceVisible()
+      const resolvedPaneId = paneId ?? useWorkspaceStore.getState().activePaneId
+      if (resolvedPaneId) {
+        const browserTabId = randomUUID()
+        useBrowserSessionStore.getState().createTab(browserTabId)
+        useWorkspaceStore.getState().addBrowserTab(browserTabId, resolvedPaneId)
+      }
+    },
+    [ensureWorkspaceVisible]
+  )
 
   const handleOpenAgentChat = useCallback(() => {
     const open = (): void => {
@@ -1850,16 +1950,18 @@ export default function WorkspaceLayout(): React.JSX.Element {
 
   const handleAddGitTab = useCallback(
     (paneId?: string) => {
+      ensureWorkspaceVisible()
       const resolvedPaneId = paneId ?? useWorkspaceStore.getState().activePaneId
-      if (resolvedPaneId && activeProject?.path) {
-        useWorkspaceStore.getState().addTabToPane(resolvedPaneId, {
-          type: 'git',
-          id: `git-${randomUUID()}`,
-          cwd: activeProject.path
-        })
-      }
+      if (!resolvedPaneId) return
+      const resolvedCwd = getDefaultCwdForProject(activeProjectId) ?? activeProject?.path
+      if (!resolvedCwd) return
+      useWorkspaceStore.getState().addTabToPane(resolvedPaneId, {
+        type: 'git',
+        id: `git-${randomUUID()}`,
+        cwd: resolvedCwd
+      })
     },
-    [activeProject?.path]
+    [activeProjectId, activeProject?.path, ensureWorkspaceVisible]
   )
 
   // If the active project loses its path (switched/deleted) while the mobile
@@ -1872,6 +1974,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
 
   const handleAddGitHistoryTab = useCallback(
     (paneId?: string) => {
+      ensureWorkspaceVisible()
       const resolvedPaneId = paneId ?? useWorkspaceStore.getState().activePaneId
       if (!resolvedPaneId) return
       // Resolve the worktree-aware cwd (same helper terminal creation uses) so
@@ -1884,7 +1987,160 @@ export default function WorkspaceLayout(): React.JSX.Element {
         cwd: resolvedCwd
       })
     },
-    [activeProjectId]
+    [activeProjectId, ensureWorkspaceVisible]
+  )
+
+  // Wire StatusBar Git Changes click + WORKTREE_EVENTS (create / merge / archive / terminal)
+  useEffect(() => {
+    const handleOpenGitChanges = (): void => {
+      handleAddGitTab()
+    }
+    const handleOpenCreateModal = (event: Event): void => {
+      const detail = (event as CustomEvent<{ projectId?: string; initialName?: string }>).detail
+      const targetProjectId = detail?.projectId ?? useProjectStore.getState().activeProjectId
+      if (!targetProjectId) return
+      setNewWorktreeModal({
+        isOpen: true,
+        projectId: targetProjectId,
+        initialName: detail?.initialName
+      })
+    }
+    const handleOpenMergeDialog = (event: Event): void => {
+      const detail = (
+        event as CustomEvent<{
+          worktreePath?: string
+          projectPath?: string
+          sourceBranch?: string
+          projectName?: string
+          targetBranch?: string
+        }>
+      ).detail
+      if (!detail?.worktreePath || !detail.targetBranch) return
+      setMergeDialog({
+        isOpen: true,
+        worktreePath: detail.worktreePath,
+        projectPath: detail.projectPath ?? '',
+        sourceBranch: detail.sourceBranch ?? '',
+        targetBranch: detail.targetBranch,
+        projectName: detail.projectName ?? '',
+        preview: null,
+        loading: true,
+        error: null
+      })
+      void worktreeApi
+        .mergePreview(detail.worktreePath, detail.targetBranch)
+        .then((result) => {
+          setMergeDialog((prev) =>
+            prev.isOpen && prev.worktreePath === detail.worktreePath
+              ? {
+                  ...prev,
+                  loading: false,
+                  preview: result.success ? (result.data ?? null) : null,
+                  error: result.success ? null : (result.error ?? 'Failed to preview merge')
+                }
+              : prev
+          )
+        })
+        .catch((err) => {
+          setMergeDialog((prev) =>
+            prev.isOpen && prev.worktreePath === detail.worktreePath
+              ? {
+                  ...prev,
+                  loading: false,
+                  error: err instanceof Error ? err.message : 'Failed to preview merge'
+                }
+              : prev
+          )
+        })
+    }
+    const handleOpenArchiveDialog = (event: Event): void => {
+      const detail = (event as CustomEvent<{ worktree?: Worktree; projectId?: string }>).detail
+      const worktree = detail?.worktree
+      const targetProjectId = detail?.projectId ?? useProjectStore.getState().activeProjectId
+      const project = useProjectStore.getState().projects.find((p) => p.id === targetProjectId)
+      if (!worktree || !project?.path) return
+      void (async () => {
+        const dirty = await worktreeApi.checkDirty(worktree.path)
+        const hasChanges = Boolean(dirty.success && dirty.data?.hasChanges)
+        const displayName = worktree.branch || worktree.name
+        const confirmed = await requestConfirm({
+          title: `Archive worktree "${displayName}"?`,
+          message: hasChanges
+            ? `This worktree has uncommitted changes at ${worktree.path}. Archiving will move it out of your active workspace.`
+            : `Archive the worktree at ${worktree.path}?`,
+          confirmLabel: 'Archive worktree',
+          cancelLabel: 'Cancel',
+          variant: 'danger'
+        })
+        if (!confirmed) return
+        const res = await worktreeApi.archive(project.path!, worktree.path)
+        if (!res.success) {
+          toast.error(res.error ?? 'Failed to archive worktree')
+          return
+        }
+        toast.success(`Archived worktree "${displayName}"`)
+        await reconcileProjectWorktreesNow(project.id)
+      })()
+    }
+    const handleOpenWorktreeTerminalEvent = (event: Event): void => {
+      const detail = (event as CustomEvent<{ projectId?: string; worktreeId?: string | null }>)
+        .detail
+      const targetProjectId = detail?.projectId ?? useProjectStore.getState().activeProjectId
+      if (!targetProjectId) return
+      ensureWorkspaceVisible()
+      const activeWt =
+        detail?.worktreeId !== undefined
+          ? detail.worktreeId
+          : (getActiveWorktreeForProject(targetProjectId)?.id ?? null)
+      handleOpenWorktreeTerminal(targetProjectId, activeWt)
+    }
+
+    window.addEventListener(OPEN_GIT_CHANGES_EVENT, handleOpenGitChanges)
+    window.addEventListener(WORKTREE_EVENTS.OPEN_CREATE_MODAL, handleOpenCreateModal)
+    window.addEventListener(WORKTREE_EVENTS.OPEN_MERGE_DIALOG, handleOpenMergeDialog)
+    window.addEventListener(WORKTREE_EVENTS.OPEN_ARCHIVE_DIALOG, handleOpenArchiveDialog)
+    window.addEventListener(WORKTREE_EVENTS.OPEN_TERMINAL, handleOpenWorktreeTerminalEvent)
+    return () => {
+      window.removeEventListener(OPEN_GIT_CHANGES_EVENT, handleOpenGitChanges)
+      window.removeEventListener(WORKTREE_EVENTS.OPEN_CREATE_MODAL, handleOpenCreateModal)
+      window.removeEventListener(WORKTREE_EVENTS.OPEN_MERGE_DIALOG, handleOpenMergeDialog)
+      window.removeEventListener(WORKTREE_EVENTS.OPEN_ARCHIVE_DIALOG, handleOpenArchiveDialog)
+      window.removeEventListener(WORKTREE_EVENTS.OPEN_TERMINAL, handleOpenWorktreeTerminalEvent)
+    }
+  }, [ensureWorkspaceVisible, handleAddGitTab, handleOpenWorktreeTerminal])
+
+  const handleExecuteWorktreeMerge = useCallback(() => {
+    if (!mergeDialog.worktreePath || !mergeDialog.targetBranch) return
+    const { worktreePath, targetBranch, sourceBranch } = mergeDialog
+    void worktreeApi.mergeExecute(worktreePath, targetBranch).then((result) => {
+      if (!result.success) {
+        toast.error(result.error ?? 'Failed to merge worktree')
+        return
+      }
+      toast.success(`Merged ${sourceBranch || 'worktree'} into ${targetBranch}`)
+      setMergeDialog((prev) => ({ ...prev, isOpen: false }))
+    })
+  }, [mergeDialog])
+
+  const handleSelectMemoryHit = useCallback(
+    (hit: GlobalMemorySearchHit) => {
+      const matchedProject = useProjectStore
+        .getState()
+        .projects.find(
+          (project) =>
+            project.path &&
+            hit.projectRoot &&
+            (hit.projectRoot === project.path || hit.projectRoot.startsWith(`${project.path}/`))
+        )
+      if (matchedProject) {
+        selectProject(matchedProject.id)
+      }
+      if (!useCliSessionPanelStore.getState().isVisible) {
+        useCliSessionPanelStore.getState().setVisible(true)
+        void updatePanelVisibility('cliSessionPanelVisible', true).catch(() => {})
+      }
+    },
+    [selectProject, updatePanelVisibility]
   )
 
   // Capture-phase save so WebView/editors cannot block Ctrl+S before it reaches us.
@@ -2276,7 +2532,11 @@ export default function WorkspaceLayout(): React.JSX.Element {
         if (!matchesShortcut(e, getActiveKey(id))) continue
         e.preventDefault()
         e.stopPropagation()
-        navigate(path)
+        if (path === '/') {
+          ensureWorkspaceVisible()
+        } else {
+          navigate(path)
+        }
         return
       }
 
@@ -2384,12 +2644,11 @@ export default function WorkspaceLayout(): React.JSX.Element {
     projects,
     selectProject,
     addTerminal,
-    terminals,
     activeProjectId,
     activeProject,
     activeTerminalId,
-    activeTerminal,
     getActiveKey,
+    ensureWorkspaceVisible,
     applyZoomAction,
     appDefaultShell,
     maxTerminals,
@@ -2715,15 +2974,13 @@ export default function WorkspaceLayout(): React.JSX.Element {
   }, [])
 
   // Command history handlers
-  const handleInsertCommand = useCallback(
-    (command: string) => {
-      // TODO: Route to active terminal pane via context
-      if (activeTerminal?.ptyId) {
-        terminalApi.write(activeTerminal.ptyId, command)
-      }
-    },
-    [activeTerminal]
-  )
+  const handleInsertCommand = useCallback((command: string) => {
+    const state = useTerminalStore.getState()
+    const current = state.terminals.find((t) => t.id === state.activeTerminalId)
+    if (current?.ptyId) {
+      terminalApi.write(current.ptyId, command)
+    }
+  }, [])
 
   const handleClearCommandHistory = useCallback(async () => {
     if (!activeProjectId) return
@@ -2748,12 +3005,6 @@ export default function WorkspaceLayout(): React.JSX.Element {
       (terminal) =>
         terminal.id === (terminateConfirmTerminal?.terminalId ?? closeConfirmTerminal?.terminalId)
     )
-  const hiddenRunningTerminals = terminals.filter((terminal) =>
-    isHiddenRunningTerminal(terminal, {
-      conversationId: activeConversationId,
-      projectId: activeProjectId
-    })
-  )
 
   // Show loading state while projects are being loaded
   if (!isLoaded) {
@@ -2805,24 +3056,12 @@ export default function WorkspaceLayout(): React.JSX.Element {
                 isListOpen={isTerminalListVisible}
                 onToggleList={handleToggleTerminalList}
               />
-              {hiddenRunningTerminals.length > 0 && (
-                <div className="flex h-8 shrink-0 items-center justify-end border-b border-border/70 bg-sidebar px-2">
-                  <HiddenTerminalPopover
-                    terminals={hiddenRunningTerminals}
-                    onReopen={(terminalId) =>
-                      useWorkspaceStore.getState().reopenTerminalView(terminalId)
-                    }
-                    onStop={requestTerminateTerminal}
-                  />
-                </div>
-              )}
-              <motion.div
-                key={fullscreenPaneId ? 'fullscreen' : 'normal'}
-                initial={{ opacity: 0.88 }}
-                animate={{ opacity: 1 }}
-                transition={{ duration: 0.14, ease: 'easeOut' }}
-                className="flex h-full min-h-0 flex-1 overflow-hidden"
-              >
+              <HiddenTerminalsBar
+                projectId={activeProjectId}
+                conversationId={activeConversationId}
+                onStop={requestTerminateTerminal}
+              />
+              <div className="flex h-full min-h-0 flex-1 overflow-hidden">
                 {/* min-w-0 so the pane group yields width to the list instead of
                     overflowing it off-screen. */}
                 <div className="min-w-0 flex-1">
@@ -2857,7 +3096,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
                 >
                   <TerminalListPanel />
                 </SpringCollapsibleWidth>
-              </motion.div>
+              </div>
             </>
           ) : (
             <NonWorkspaceOutlet isQuickTerminalRoute={isQuickTerminalRoute} />
@@ -2985,6 +3224,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
             onSwitchProject={selectProject}
             onAddTerminal={() => handleAddTerminal(undefined)}
             onShowAgentLauncher={() => {
+              ensureWorkspaceVisible()
               const paneId = useWorkspaceStore.getState().activePaneId
               if (paneId) {
                 useWorkspaceStore.getState().showAgentLauncher(paneId)
@@ -3013,6 +3253,10 @@ export default function WorkspaceLayout(): React.JSX.Element {
                 }
               )
             }}
+            onCreateWorktree={(name, projectId) =>
+              setNewWorktreeModal({ isOpen: true, projectId, initialName: name })
+            }
+            onSelectMemoryHit={handleSelectMemoryHit}
             onSSHConnect={handleSSHConnect}
             sshProfiles={sshProfiles.map((p) => ({
               id: p.id,
@@ -3169,6 +3413,25 @@ export default function WorkspaceLayout(): React.JSX.Element {
         }}
         onConfirm={handleSaveAllAndClose}
         onCancel={handleCancelAppClose}
+      />
+
+      {/* Worktree Modals (lifted single owner for sidebar, shortcuts, and CommandPalette) */}
+      <NewWorktreeModal
+        isOpen={newWorktreeModal.isOpen}
+        onClose={() => setNewWorktreeModal({ isOpen: false, projectId: '' })}
+        projectId={newWorktreeModal.projectId}
+        initialName={newWorktreeModal.initialName}
+      />
+      <MergePreviewDialog
+        isOpen={mergeDialog.isOpen}
+        onClose={() => setMergeDialog((prev) => ({ ...prev, isOpen: false }))}
+        preview={mergeDialog.preview}
+        loading={mergeDialog.loading}
+        error={mergeDialog.error}
+        onExecuteMerge={handleExecuteWorktreeMerge}
+        worktreePath={mergeDialog.worktreePath}
+        projectName={mergeDialog.projectName}
+        sourceBranch={mergeDialog.sourceBranch}
       />
 
       {/* Worktree Ports Drawer (P1-1), Agent Status Drawer (P1-8), Floating Quick Terminal (P0-6) */}
@@ -3367,7 +3630,16 @@ export default function WorkspaceLayout(): React.JSX.Element {
                     }
                     filesContent={
                       <Suspense fallback={<ShellSkeleton />}>
-                        <FileExplorer side="right" fillContainer />
+                        <FileExplorer
+                          side="right"
+                          fillContainer
+                          hideHeader={
+                            Number(Boolean(isExplorerVisible && explorerRootVisible)) +
+                              Number(isCliSessionPanelVisible) +
+                              Number(Boolean(activeSSHProfile)) >
+                            1
+                          }
+                        />
                       </Suspense>
                     }
                     sshContent={

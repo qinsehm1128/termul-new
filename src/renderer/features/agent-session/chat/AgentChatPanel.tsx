@@ -372,17 +372,20 @@ export function AgentChatPanel({
     t
   ])
 
+  const sessionCwd = session?.cwd
+  const sessionProjectId = session?.projectId
   const filePathContext = useMemo(
     () =>
       isTauriContext()
         ? {
-            cwd: session?.cwd,
-            projectRoot: session
-              ? getDefaultCwdForProject(session.projectId) || session.cwd
-              : undefined
+            cwd: sessionCwd,
+            projectRoot:
+              sessionProjectId !== undefined
+                ? getDefaultCwdForProject(sessionProjectId) || sessionCwd
+                : sessionCwd
           }
         : undefined,
-    [session]
+    [sessionCwd, sessionProjectId]
   )
   const timeline = useMemo(
     () => consolidateThoughtGroups(buildTimeline(messages, toolCalls)),

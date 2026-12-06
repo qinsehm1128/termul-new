@@ -162,7 +162,7 @@ function ChannelCard({
       <div className="grid gap-1 text-xs text-muted-foreground">
         <span>
           {t('page.apiKey')} ·{' '}
-          <span className={hasKey ? 'text-emerald-600 dark:text-emerald-400' : ''}>
+          <span className={hasKey ? 'text-success' : ''}>
             {hasKey ? t('page.keyStored') : t('page.keyMissing')}
           </span>
         </span>

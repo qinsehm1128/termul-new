@@ -42,11 +42,7 @@ export function SettingsDivider({ label }: { label?: string }): React.JSX.Elemen
   return (
     <div className="flex items-center gap-3 py-2" data-settings-divider="true">
       <span className="h-px flex-1 bg-border/70" aria-hidden="true" />
-      {label ? (
-        <span className="text-2xs font-medium uppercase tracking-wide text-muted-foreground">
-          {label}
-        </span>
-      ) : null}
+      {label ? <span className="text-2xs font-medium text-muted-foreground">{label}</span> : null}
       <span className="h-px flex-1 bg-border/70" aria-hidden="true" />
     </div>
   )
@@ -206,8 +202,8 @@ export function SettingsLayout({
     <div className="flex-1 flex min-h-0 overflow-hidden">
       {/* Sidebar */}
       <aside className="flex w-56 flex-shrink-0 flex-col border-r border-border/70 bg-sidebar shadow-[inset_-1px_0_0_hsl(var(--background)/0.35)]">
-        <div className="border-b border-border/70 p-2">
-          <div className="relative">
+        <div className="flex h-9 shrink-0 items-center border-b border-border/70 px-2">
+          <div className="relative w-full">
             <Search
               size={14}
               className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
@@ -218,7 +214,7 @@ export function SettingsLayout({
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t('layout.searchPlaceholder')}
               aria-label={t('layout.searchAria')}
-              className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 pl-8 pr-8 text-xs text-foreground outline-none transition-[border-color,background-color] placeholder:text-muted-foreground/70 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
+              className="h-7 w-full rounded-md border border-input/80 bg-secondary/35 pl-8 pr-8 text-xs text-foreground outline-none transition-[border-color,background-color] placeholder:text-muted-foreground/70 focus-visible:border-ring/70 focus-visible:bg-secondary/50 focus-visible:ring-1 focus-visible:ring-ring/35"
             />
             {query && (
               <button
@@ -274,7 +270,7 @@ export function SettingsLayout({
                   onClick={() => scrollToSection(category.id)}
                   onKeyDown={(e) => handleCategoryKeyDown(e, index)}
                   className={cn(
-                    'relative flex h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-xs transition-colors before:absolute before:left-0 before:h-3.5 before:w-px before:rounded-full before:bg-primary before:opacity-0 before:transition-opacity focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                    'relative flex h-8 w-full items-center gap-2 rounded-sm px-2 text-left text-xs transition-colors before:absolute before:left-0 before:h-3.5 before:w-px before:rounded-full before:bg-primary before:opacity-0 before:transition-opacity focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                     isActive
                       ? 'bg-secondary font-medium text-foreground shadow-[inset_0_1px_0_hsl(var(--foreground)/0.035)] before:opacity-100'
                       : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
@@ -296,9 +292,9 @@ export function SettingsLayout({
       {/* Content */}
       <div
         ref={contentRef}
-        className="min-w-0 flex-1 overflow-y-auto bg-background px-8 pb-32 pt-7"
+        className="min-w-0 flex-1 overflow-y-auto bg-background px-8 py-6 pb-24"
       >
-        <div className="mx-auto max-w-6xl space-y-8">{children}</div>
+        <div className="mx-auto max-w-[760px] space-y-8">{children}</div>
       </div>
     </div>
   )

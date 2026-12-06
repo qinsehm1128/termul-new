@@ -4,13 +4,13 @@ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } fro
 import { toast } from 'sonner'
 import { ChatMessageList } from '../../features/agent-session/chat/ChatMessageList'
 import { buildTimeline } from '../../features/agent-session/chat/chat-timeline'
+import { useAcpStore } from '../../features/agent-session/stores/acp-store'
 import { useTerminalAgentChat } from '../../hooks/use-terminal-agent-chat'
 import { agentChatApi } from '../../lib/agent-chat-api'
 import { terminalApi } from '../../lib/api'
 import { logFrontendError } from '../../lib/log-api'
 import { worktreeOpsApi } from '../../lib/worktree-ops-api'
 import { agentHookStateKey, useAgentHookStateStore } from '../../stores/agent-hook-state-store'
-import { matchesShortcut, useKeyboardShortcutsStore } from '../../stores/keyboard-shortcuts-store'
 import { useTerminalStore } from '../../stores/terminal-store'
 import { useWorkspaceStore } from '../../stores/workspace-store'
 import { useWorktreePromptQueueStore } from '../../stores/worktree-prompt-queue-store'
@@ -18,6 +18,7 @@ import { ErrorBoundary } from '../ErrorBoundary'
 
 export type TerminalAgentViewMode = 'terminal' | 'chat' | 'split'
 export const TERMINAL_AGENT_VIEW_EVENT = 'se:terminal-agent-view-action'
+export const TERMINAL_AGENT_VIEW_ACTION_EVENT = TERMINAL_AGENT_VIEW_EVENT
 
 export interface TerminalAgentViewEventDetail {
   terminalId?: string
@@ -271,18 +272,32 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
     }
   }
 
-  const adoptableSessionId = snapshot?.session_id ?? tracked?.agentId ?? null
+  const nativeAcpSessionId = useAcpStore((state) => {
+    const candidate = snapshot?.session_id
+    if (!candidate || !state?.sessions) return null
+    const direct = state.sessions[candidate]
+    if (direct && direct.status !== 'closed') return direct.id
+    const matched = Object.values(state.sessions).find(
+      (s) => s && s.status !== 'closed' && (s.id === candidate || s.conversationId === candidate)
+    )
+    return matched?.id ?? null
+  })
+
+  const adoptTargetSessionId =
+    nativeAcpSessionId ?? (onAdoptIntoNativeChat ? (snapshot?.session_id ?? null) : null)
+  const canAdoptIntoNativeChat = Boolean(adoptTargetSessionId)
 
   const handleAdoptNativeChat = () => {
-    if (!adoptableSessionId) return
+    if (!adoptTargetSessionId) return
     if (onAdoptIntoNativeChat) {
-      onAdoptIntoNativeChat(adoptableSessionId)
+      onAdoptIntoNativeChat(adoptTargetSessionId)
       return
     }
+    if (!nativeAcpSessionId) return
     const workspace = useWorkspaceStore.getState?.()
     if (typeof workspace?.addAgentChatTab === 'function') {
-      workspace.addAgentChatTab(adoptableSessionId)
-      toast.success?.('已将 CLI 会话接入原生对话标签页')
+      workspace.addAgentChatTab(nativeAcpSessionId)
+      toast.success?.('已切换到对应的原生对话标签页')
     }
   }
 
@@ -304,10 +319,16 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
         {tracked?.source === 'hook' && (
           <span className="rounded border border-border px-1.5 py-0.5 text-2xs">Hook</span>
         )}
-        {adoptableSessionId && (
+        {(canAdoptIntoNativeChat || Boolean(snapshot?.session_id)) && (
           <button
             type="button"
-            className="ml-auto inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-2xs text-foreground transition-colors hover:bg-muted"
+            disabled={!canAdoptIntoNativeChat}
+            title={
+              canAdoptIntoNativeChat
+                ? '在原生对话标签页中打开此会话'
+                : '当前 CLI 会话尚未关联原生 ACP 对话，无法直接接入'
+            }
+            className="ml-auto inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-2xs text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
             onClick={handleAdoptNativeChat}
           >
             <ArrowUpRight className="h-3 w-3" />
@@ -607,6 +628,23 @@ export function TerminalAgentSurface({
   children: (terminalVisible: boolean) => ReactNode
 }) {
   const [view, setView] = useState<TerminalAgentViewMode>(() => rememberedView(terminalId))
+  const isStoreAgentTerminal = useTerminalStore((state) => {
+    const term = state.terminals.find(
+      (terminal) => terminal.id === terminalId || (ptyId ? terminal.ptyId === ptyId : false)
+    )
+    return Boolean(term && (term.kind === 'agent' || term.agentId || term.agentSession))
+  })
+  const hasHookRuntime = useAgentHookStateStore((state) => {
+    if (!state.instanceId) return false
+    const byTerminal = state.states[agentHookStateKey(state.instanceId, terminalId)]
+    if (byTerminal && byTerminal.state !== 'ended') return true
+    if (ptyId) {
+      const byPty = state.states[agentHookStateKey(state.instanceId, ptyId)]
+      if (byPty && byPty.state !== 'ended') return true
+    }
+    return false
+  })
+  const isAgentTerminal = isStoreAgentTerminal || hasHookRuntime
 
   const selectView = useCallback(
     (next: TerminalAgentViewMode) => {
@@ -625,31 +663,8 @@ export function TerminalAgentSurface({
     selectView(view === 'chat' ? 'terminal' : 'chat')
   }, [selectView, view])
 
-  // Mod+Shift+J (or configured `toggleTerminalChatView` shortcut) instant view toggle.
-  useEffect(() => {
-    if (!isVisible) return
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      const shortcuts = useKeyboardShortcutsStore.getState?.()?.shortcuts
-      const binding = shortcuts?.toggleTerminalChatView
-      const configuredKey = binding?.customKey ?? binding?.defaultKey ?? 'ctrl+shift+j'
-      const matched =
-        typeof matchesShortcut === 'function'
-          ? matchesShortcut(event, configuredKey)
-          : (event.metaKey || event.ctrlKey) &&
-            event.shiftKey &&
-            !event.altKey &&
-            event.key.toLowerCase() === 'j'
-      if (!matched) return
-      event.preventDefault()
-      toggleView()
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isVisible, toggleView])
-
-  // Context menu / tab menu imperative view switch events.
+  // Targeted custom event dispatched by WorkspaceLayout (active terminal shortcut)
+  // or context/tab menus so split panes never flip simultaneously.
   useEffect(() => {
     const handleViewAction = (event: Event) => {
       const detail = (event as CustomEvent<TerminalAgentViewEventDetail>).detail
@@ -672,39 +687,42 @@ export function TerminalAgentSurface({
 
   const isSplit = view === 'split'
   const terminalVisible = isVisible && view !== 'chat'
+  const showViewSwitcher = isAgentTerminal || view !== 'terminal'
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <fieldset className="flex shrink-0 items-center gap-1 border-b border-border px-2 py-1">
-        <legend className="sr-only">终端视图</legend>
-        <button
-          type="button"
-          aria-pressed={view === 'terminal'}
-          className="rounded px-2 py-0.5 text-xs aria-pressed:bg-muted"
-          onClick={() => selectView('terminal')}
-        >
-          终端
-        </button>
-        <button
-          type="button"
-          aria-pressed={view === 'chat'}
-          className="rounded px-2 py-0.5 text-xs aria-pressed:bg-muted"
-          onClick={() => selectView('chat')}
-        >
-          对话
-        </button>
-        <button
-          type="button"
-          aria-pressed={isSplit}
-          aria-label="分屏"
-          title="Terminal + Chat Side-by-Side"
-          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs aria-pressed:bg-muted"
-          onClick={() => selectView(isSplit ? 'terminal' : 'split')}
-        >
-          <Columns2 className="h-3 w-3" />
-          分屏
-        </button>
-      </fieldset>
+      {showViewSwitcher && (
+        <fieldset className="flex shrink-0 items-center gap-1 border-b border-border px-2 py-1">
+          <legend className="sr-only">终端视图</legend>
+          <button
+            type="button"
+            aria-pressed={view === 'terminal'}
+            className="rounded px-2 py-0.5 text-xs aria-pressed:bg-muted"
+            onClick={() => selectView('terminal')}
+          >
+            终端
+          </button>
+          <button
+            type="button"
+            aria-pressed={view === 'chat'}
+            className="rounded px-2 py-0.5 text-xs aria-pressed:bg-muted"
+            onClick={() => selectView('chat')}
+          >
+            对话
+          </button>
+          <button
+            type="button"
+            aria-pressed={isSplit}
+            aria-label="分屏"
+            title="Terminal + Chat Side-by-Side"
+            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs aria-pressed:bg-muted"
+            onClick={() => selectView(isSplit ? 'terminal' : 'split')}
+          >
+            <Columns2 className="h-3 w-3" />
+            分屏
+          </button>
+        </fieldset>
+      )}
       {/* The terminal keeps its layout box while the conversation is shown:
           display:none collapses xterm to 0x0, and on return its cell metrics
           stay wrong until the next width change. visibility:hidden keeps the

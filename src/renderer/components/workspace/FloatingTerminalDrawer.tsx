@@ -144,10 +144,21 @@ export function FloatingTerminalDrawer({
   const [exited, setExited] = useState(false)
   const [isDragging, setIsDragging] = useState(false)
 
+  const sectionRef = useRef<HTMLElement | null>(null)
   const dragStartYRef = useRef(0)
   const dragStartHeightRef = useRef(prefs.heightPx)
   const latestHeightRef = useRef(prefs.heightPx)
-  latestHeightRef.current = prefs.heightPx
+  const dragCleanupRef = useRef<(() => void) | null>(null)
+  if (!isDragging) {
+    latestHeightRef.current = prefs.heightPx
+  }
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.()
+      dragCleanupRef.current = null
+    }
+  }, [])
 
   useEffect(() => {
     if (isOpen) {
@@ -225,6 +236,7 @@ export function FloatingTerminalDrawer({
     (event: ReactPointerEvent<HTMLButtonElement>) => {
       if (prefs.maximized) return
       event.preventDefault()
+      dragCleanupRef.current?.()
       setIsDragging(true)
       dragStartYRef.current = event.clientY
       dragStartHeightRef.current = latestHeightRef.current
@@ -232,20 +244,32 @@ export function FloatingTerminalDrawer({
       const handlePointerMove = (moveEvent: PointerEvent): void => {
         const delta = dragStartYRef.current - moveEvent.clientY
         const nextHeight = clampHeight(dragStartHeightRef.current + delta)
-        setPrefs((current) => ({ ...current, heightPx: nextHeight }))
+        latestHeightRef.current = nextHeight
+        if (sectionRef.current) {
+          sectionRef.current.style.height = `${nextHeight}px`
+        }
+      }
+
+      const cleanupListeners = (): void => {
+        window.removeEventListener('pointermove', handlePointerMove)
+        window.removeEventListener('pointerup', handlePointerUp)
+        window.removeEventListener('pointercancel', handlePointerUp)
       }
 
       const handlePointerUp = (): void => {
+        cleanupListeners()
+        dragCleanupRef.current = null
         setIsDragging(false)
-        saveDrawerPrefs({ heightPx: latestHeightRef.current, maximized: false })
-        window.removeEventListener('pointermove', handlePointerMove)
-        window.removeEventListener('pointerup', handlePointerUp)
+        const committedHeight = latestHeightRef.current
+        updatePrefs((current) => ({ ...current, heightPx: committedHeight, maximized: false }))
       }
 
+      dragCleanupRef.current = cleanupListeners
       window.addEventListener('pointermove', handlePointerMove)
       window.addEventListener('pointerup', handlePointerUp)
+      window.addEventListener('pointercancel', handlePointerUp)
     },
-    [prefs.maximized]
+    [prefs.maximized, updatePrefs]
   )
 
   if (!hasMountedTerminal && !isOpen) {
@@ -258,6 +282,7 @@ export function FloatingTerminalDrawer({
 
   return (
     <section
+      ref={sectionRef}
       aria-label="Quick Terminal"
       aria-hidden={!isOpen}
       data-testid="floating-terminal-drawer"
@@ -265,10 +290,10 @@ export function FloatingTerminalDrawer({
       data-maximized={prefs.maximized ? 'true' : 'false'}
       style={drawerStyle}
       className={cn(
-        'fixed inset-x-0 bottom-0 z-50 flex flex-col border-t border-border bg-background text-foreground shadow-[0_-12px_40px_hsl(var(--background)/0.65)] transition-transform duration-150',
+        'fixed inset-x-0 bottom-0 z-50 flex flex-col border-t border-border bg-background text-foreground shadow-[0_-12px_40px_hsl(var(--background)/0.65)] will-change-transform transition-[transform,opacity] duration-150 ease-out',
         isOpen
-          ? 'translate-y-0 opacity-100'
-          : 'pointer-events-none invisible translate-y-full opacity-0',
+          ? '[transform:translate3d(0,0,0)] opacity-100'
+          : 'pointer-events-none invisible [transform:translate3d(0,100%,0)] opacity-0',
         isDragging && 'select-none transition-none'
       )}
     >
@@ -293,16 +318,16 @@ export function FloatingTerminalDrawer({
               }))
             }
           }}
-          className="flex h-1.5 w-full cursor-row-resize items-center justify-center border-0 bg-transparent hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="flex h-2 w-full cursor-row-resize items-center justify-center border-0 bg-transparent hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
           <span className="h-0.5 w-10 rounded-full bg-border" aria-hidden="true" />
         </button>
       )}
 
       {/* Compact drawer header */}
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-card/80 px-3">
+      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-sidebar px-3">
         <div className="flex min-w-0 items-center gap-2">
-          <Terminal size={13} className="shrink-0 text-primary" aria-hidden="true" />
+          <Terminal size={13} className="shrink-0 text-muted-foreground" aria-hidden="true" />
           <span className="shrink-0 text-xs font-semibold text-foreground">Quick Terminal</span>
           {resolvedCwd && (
             <span
@@ -384,6 +409,8 @@ export function FloatingTerminalDrawer({
               }}
               isVisible={isOpen}
               autoFocus={isOpen}
+              supportsAgentView={false}
+              onRestart={handleRestart}
               onSpawned={(ptyId) => {
                 setDrawerPtyId(ptyId)
                 setExited(false)

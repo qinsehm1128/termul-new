@@ -1,5 +1,6 @@
 import { brandCanonical } from '@shared/brand'
 import type { DirectoryEntry } from '@shared/types/filesystem.types'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   ChevronDown,
   ChevronRight,
@@ -8,16 +9,14 @@ import {
   FolderGit2,
   FolderPlus,
   LoaderCircle,
-  PanelRightClose,
   RefreshCw,
   Search,
   SquareTerminal,
   X
 } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { useUpdatePanelVisibility } from '@/hooks/use-app-settings'
 import { readPersistedPanelSize } from '@/hooks/use-persisted-panel-size'
 import { resolveLongPressDropTarget } from '@/hooks/use-tree-long-press-drag'
 import { clipboardApi, filesystemApi, openerApi } from '@/lib/api'
@@ -32,8 +31,10 @@ import { getPreviewKind, isTextPreview } from '@/lib/file-preview'
 import { logFrontendError } from '@/lib/log-api'
 import { openTerminalAtCwd } from '@/lib/terminal-spawn'
 import { cn } from '@/lib/utils'
+import { useAppSettingsStore } from '@/stores/app-settings-store'
 import { useActiveFilePath, useEditorStore } from '@/stores/editor-store'
 import {
+  type FileExplorerRoot,
   isRejectedMove,
   useFileExplorer,
   useFileExplorerActions,
@@ -85,18 +86,29 @@ type ExpandChainResult =
   | { status: 'load-failed' }
   | { status: 'root-changed' }
 
+type FlattenedTreeRow =
+  | { kind: 'entry'; key: string; entry: DirectoryEntry; depth: number }
+  | { kind: 'inline-create'; key: string; depth: number }
+  | { kind: 'root-header'; key: string; root: FileExplorerRoot }
+  | { kind: 'root-error'; key: string; root: FileExplorerRoot; message: string }
+  | { kind: 'root-loading'; key: string; root: FileExplorerRoot }
+
 interface FileExplorerProps {
   side?: 'left' | 'right'
   /** Fill the parent rail. The parent owns width and the drag handle. */
   fillContainer?: boolean
+  /** Omit the panel header when hosted inside a multi-panel rail that supplies its own chrome. */
+  hideHeader?: boolean
 }
 
 export function FileExplorer({
   side = 'right',
-  fillContainer = false
+  fillContainer = false,
+  hideHeader = false
 }: FileExplorerProps): React.JSX.Element {
   const { t } = useTranslation('workspace')
   const { t: tProjects } = useTranslation('projects')
+  const appearanceMode = useAppSettingsStore((state) => state.settings.appearanceMode)
   const activeFilePath = useActiveFilePath()
   const {
     roots: rawRoots,
@@ -161,6 +173,9 @@ export function FileExplorer({
   )
   const inputRef = useRef<HTMLInputElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
+  const treeScrollRef = useRef<HTMLElement>(null)
+  const flattenedRowsRef = useRef<FlattenedTreeRow[]>([])
+  const scrollToTreeIndexRef = useRef<((index: number) => void) | null>(null)
   const searchDebounceRef = useRef<number | null>(null)
   const searchRequestIdRef = useRef(0)
   const resizeStateRef = useRef<{ startX: number; startWidth: number } | null>(null)
@@ -758,6 +773,12 @@ export function FileExplorer({
 
   /** Best-effort scroll of a tree row (by entry path) into view. */
   const revealTreePath = useCallback((path: string) => {
+    const rowIndex = flattenedRowsRef.current.findIndex(
+      (row) => row.kind === 'entry' && isSameTreePath(row.entry.path, path)
+    )
+    if (rowIndex >= 0) {
+      scrollToTreeIndexRef.current?.(rowIndex)
+    }
     return window.requestAnimationFrame(() => {
       const container = containerRef.current
       const row =
@@ -878,21 +899,6 @@ export function FileExplorer({
     },
     [selectedPaths, findEntryByPath]
   )
-
-  /**
-   * The panel toggle also lives in the title bar, but that is far from where the
-   * user is looking when they want this tree out of the way — the same
-   * discoverability gap that made VS Code move its terminal list out of a hidden
-   * dropdown. Both drive the one shared visibility flag.
-   */
-  const updatePanelVisibility = useUpdatePanelVisibility()
-  const handleHidePanel = useCallback(async () => {
-    try {
-      await updatePanelVisibility('fileExplorerVisible', false)
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : t('fileExplorer.hidePanelFailed'))
-    }
-  }, [updatePanelVisibility, t])
 
   const handleCopyPath = useCallback((path: string) => {
     void clipboardApi.writeText(path)
@@ -1352,6 +1358,172 @@ export function FileExplorer({
       ? isShowingChildren(inlineInputPlacement.createIn)
       : !!inlineInputPlacement?.renaming && isRowInTree(inlineInputPlacement.renaming))
 
+  const inlineInputCreateIn = inlineInput?.mode === 'create' ? inlineInput.parentPath : undefined
+
+  // Flatten visible expanded tree nodes into a single ordered array for
+  // `@tanstack/react-virtual` so large repositories only mount ~30 DOM rows.
+  const flattenedRows = useMemo<FlattenedTreeRow[]>(() => {
+    const rows: FlattenedTreeRow[] = []
+
+    const appendEntries = (entries: DirectoryEntry[], depth: number): void => {
+      for (const entry of entries) {
+        rows.push({ kind: 'entry', key: entry.path, entry, depth })
+        if (entry.type === 'directory' && expandedDirs.has(entry.path)) {
+          if (inlineInputCreateIn && isSameTreePath(inlineInputCreateIn, entry.path)) {
+            rows.push({
+              kind: 'inline-create',
+              key: `inline-create:${entry.path}`,
+              depth: depth + 1
+            })
+          }
+          const childEntries = directoryContents.get(entry.path)
+          if (childEntries && childEntries.length > 0) {
+            appendEntries(childEntries, depth + 1)
+          }
+        }
+      }
+    }
+
+    if (!isMultiRoot) {
+      if (rootPath && rootEntries && !rootLoadError && isTreeVisible) {
+        if (inlineInputCreateIn && isSameTreePath(inlineInputCreateIn, rootPath)) {
+          rows.push({ kind: 'inline-create', key: `inline-create:${rootPath}`, depth: 0 })
+        }
+        appendEntries(rootEntries, 0)
+      }
+      return rows
+    }
+
+    if (!isSearchActive) {
+      for (const root of roots) {
+        rows.push({
+          kind: 'root-header',
+          key: `root:${root.projectId}:${root.path}`,
+          root
+        })
+        const error = rootLoadErrors.get(root.path)
+        if (error) {
+          rows.push({
+            kind: 'root-error',
+            key: `root-error:${root.projectId}:${root.path}`,
+            root,
+            message: error.message
+          })
+          continue
+        }
+        const expanded = expandedDirs.has(root.path)
+        const entries = directoryContents.get(root.path)
+        const loading = loadingDirs.has(root.path)
+        if (expanded && entries) {
+          if (inlineInputCreateIn && isSameTreePath(inlineInputCreateIn, root.path)) {
+            rows.push({ kind: 'inline-create', key: `inline-create:${root.path}`, depth: 1 })
+          }
+          appendEntries(entries, 1)
+        } else if (!entries && loading) {
+          rows.push({
+            kind: 'root-loading',
+            key: `root-loading:${root.projectId}:${root.path}`,
+            root
+          })
+        }
+      }
+    }
+
+    return rows
+  }, [
+    isMultiRoot,
+    rootPath,
+    rootEntries,
+    rootLoadError,
+    isTreeVisible,
+    isSearchActive,
+    roots,
+    rootLoadErrors,
+    expandedDirs,
+    directoryContents,
+    loadingDirs,
+    inlineInputCreateIn
+  ])
+
+  const treeVirtualizer = useVirtualizer({
+    count: flattenedRows.length,
+    getScrollElement: () => treeScrollRef.current,
+    estimateSize: (index) => {
+      const row = flattenedRows[index]
+      if (!row) return 28
+      if (row.kind === 'root-error') return 72
+      if (row.kind === 'inline-create' || row.kind === 'root-loading') return 32
+      return 28
+    },
+    overscan: 12,
+    getItemKey: (index) => flattenedRows[index]?.key ?? index
+  })
+
+  useLayoutEffect(() => {
+    flattenedRowsRef.current = flattenedRows
+    scrollToTreeIndexRef.current = (index: number) => {
+      treeVirtualizer.scrollToIndex(index, { align: 'auto' })
+    }
+  }, [flattenedRows, treeVirtualizer])
+
+  const virtualTreeItems = treeVirtualizer.getVirtualItems()
+  const useVirtualizedTree = flattenedRows.length > 0 && virtualTreeItems.length > 0
+
+  const renderRootHeader = (root: FileExplorerRoot): React.JSX.Element => {
+    const error = rootLoadErrors.get(root.path)
+    const expanded = expandedDirs.has(root.path)
+    const loading = loadingDirs.has(root.path)
+    const focused = rootPath === root.path
+    return (
+      <section
+        aria-label={root.name}
+        data-tree-root-path={error ? undefined : root.path}
+        onDragOver={handleTreeDragOver}
+        onDrop={handleTreeDrop}
+        onDragLeave={() => setRootDropPath(null)}
+        className={cn(
+          'group mx-1 flex h-7 min-w-0 items-center gap-1 rounded-sm px-1.5 text-sidebar-row transition-colors duration-150 ease-[var(--ease-out)]',
+          !error && rootDropPath === root.path
+            ? 'bg-primary/15 text-foreground ring-1 ring-inset ring-primary'
+            : focused
+              ? 'bg-sidebar-accent text-foreground ring-1 ring-inset ring-primary/35'
+              : 'text-sidebar-foreground hover:bg-sidebar-accent/50'
+        )}
+      >
+        <button
+          type="button"
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+          aria-expanded={expanded}
+          onClick={() => {
+            setFocusedRoot(root.path)
+            void toggleDirectory(root.path)
+          }}
+        >
+          <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
+            {loading ? (
+              <LoaderCircle size={12} className="animate-spin" />
+            ) : expanded ? (
+              <ChevronDown size={12} />
+            ) : (
+              <ChevronRight size={12} />
+            )}
+          </span>
+          <FolderGit2 size={13} className="shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate leading-4">{root.name}</span>
+        </button>
+        <button
+          type="button"
+          className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground group-hover:opacity-100 focus:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          title={t('tabs.terminal')}
+          aria-label={`${t('tabs.terminal')}: ${root.name}`}
+          onClick={() => void handleOpenRootTerminal(root.projectId, root.path)}
+        >
+          <SquareTerminal size={13} />
+        </button>
+      </section>
+    )
+  }
+
   return (
     <div
       id="file-explorer-panel"
@@ -1363,62 +1535,53 @@ export function FileExplorer({
       style={fillContainer ? undefined : { width: explorerWidth }}
     >
       {/* Header */}
-      <div className="flex h-8 shrink-0 items-center justify-between border-b border-sidebar-border/70 px-2.5">
-        <span className="label-section text-sidebar-foreground">{t('fileExplorer.title')}</span>
-        <div className="flex items-center gap-0.5">
-          <button
-            type="button"
-            onClick={() => void startHeaderCreate('file')}
-            disabled={!rootPath || !!rootLoadError}
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
-            title={t('fileExplorer.newFile')}
-            aria-label={t('fileExplorer.newFile')}
-          >
-            <FilePlus size={14} />
-          </button>
-          <button
-            type="button"
-            onClick={() => void startHeaderCreate('folder')}
-            disabled={!rootPath || !!rootLoadError}
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
-            title={t('fileExplorer.newFolder')}
-            aria-label={t('fileExplorer.newFolder')}
-          >
-            <FolderPlus size={14} />
-          </button>
-          <button
-            type="button"
-            onClick={handleHeaderRefresh}
-            disabled={!rootPath || !!rootLoadError}
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
-            title={t('fileExplorer.refresh')}
-            aria-label={t('fileExplorer.refresh')}
-          >
-            <RefreshCw size={14} />
-          </button>
-          <button
-            type="button"
-            onClick={collapseAll}
-            disabled={!rootPath || !!rootLoadError}
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
-            title={t('fileExplorer.collapseAll')}
-            aria-label={t('fileExplorer.collapseAll')}
-          >
-            <ChevronsDownUp size={14} />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              void handleHidePanel()
-            }}
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            title={t('fileExplorer.hidePanel')}
-            aria-label={t('fileExplorer.hidePanel')}
-          >
-            <PanelRightClose size={14} />
-          </button>
+      {!hideHeader && (
+        <div className="flex h-9 shrink-0 items-center justify-between border-b border-sidebar-border/70 px-2.5">
+          <span className="label-section text-sidebar-foreground">{t('fileExplorer.title')}</span>
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => void startHeaderCreate('file')}
+              disabled={!rootPath || !!rootLoadError}
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
+              title={t('fileExplorer.newFile')}
+              aria-label={t('fileExplorer.newFile')}
+            >
+              <FilePlus size={14} />
+            </button>
+            <button
+              type="button"
+              onClick={() => void startHeaderCreate('folder')}
+              disabled={!rootPath || !!rootLoadError}
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
+              title={t('fileExplorer.newFolder')}
+              aria-label={t('fileExplorer.newFolder')}
+            >
+              <FolderPlus size={14} />
+            </button>
+            <button
+              type="button"
+              onClick={handleHeaderRefresh}
+              disabled={!rootPath || !!rootLoadError}
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
+              title={t('fileExplorer.refresh')}
+              aria-label={t('fileExplorer.refresh')}
+            >
+              <RefreshCw size={14} />
+            </button>
+            <button
+              type="button"
+              onClick={collapseAll}
+              disabled={!rootPath || !!rootLoadError}
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
+              title={t('fileExplorer.collapseAll')}
+              aria-label={t('fileExplorer.collapseAll')}
+            >
+              <ChevronsDownUp size={14} />
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="border-b border-sidebar-border/70 px-2.5 py-1.5">
         <div className="relative">
@@ -1473,11 +1636,12 @@ export function FileExplorer({
 
       {/* Tree / Search Results */}
       <section
+        ref={treeScrollRef}
         data-testid="file-tree-drop-area"
         aria-label={t('fileExplorer.title')}
         data-tree-root-path={singleRootDropPath}
         className={cn(
-          'min-h-0 flex-1 overflow-y-auto overflow-x-hidden py-1',
+          'min-h-0 flex-1 overflow-y-auto overflow-x-hidden py-1 [contain:layout_style]',
           singleRootDropPath &&
             rootDropPath === singleRootDropPath &&
             'ring-1 ring-inset ring-primary'
@@ -1516,85 +1680,114 @@ export function FileExplorer({
           </div>
         )}
 
-        {!isMultiRoot && rootPath && rootEntries && !rootLoadError && isTreeVisible && (
+        {useVirtualizedTree && (
           <InlineInputContext.Provider value={inlineInputPlacement}>
-            {inlineInputPlacement?.createIn &&
-              isSameTreePath(inlineInputPlacement.createIn, rootPath) &&
-              renderInlineInput(0)}
-            {rootEntries.map((entry) => (
-              <FileTreeNodeWrapper
-                key={entry.path}
-                entry={entry}
-                depth={0}
-                onToggle={toggleDirectory}
-                onSelect={handleSelect}
-                onContextMenu={handleContextMenu}
-                onClick={handleNodeClick}
-                renderContextMenu={renderFileTreeContextMenu}
-              />
-            ))}
+            <div
+              style={{
+                height: `${treeVirtualizer.getTotalSize()}px`,
+                position: 'relative',
+                width: '100%'
+              }}
+            >
+              {virtualTreeItems.map((virtualItem) => {
+                const row = flattenedRows[virtualItem.index]
+                if (!row) return null
+                return (
+                  <div
+                    key={virtualItem.key}
+                    data-index={virtualItem.index}
+                    ref={treeVirtualizer.measureElement}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      transform: `translateY(${virtualItem.start}px)`
+                    }}
+                  >
+                    {row.kind === 'entry' ? (
+                      <FileTreeNodeWrapper
+                        entry={row.entry}
+                        depth={row.depth}
+                        flat
+                        appearanceMode={appearanceMode}
+                        onToggle={toggleDirectory}
+                        onSelect={handleSelect}
+                        onContextMenu={handleContextMenu}
+                        onClick={handleNodeClick}
+                        renderContextMenu={renderFileTreeContextMenu}
+                      />
+                    ) : row.kind === 'inline-create' ? (
+                      renderInlineInput(row.depth)
+                    ) : row.kind === 'root-header' ? (
+                      <div data-testid={`file-root-${row.root.projectId}`}>
+                        {renderRootHeader(row.root)}
+                      </div>
+                    ) : row.kind === 'root-error' ? (
+                      <div className="px-3 py-3" role="alert">
+                        <p className="text-xs leading-relaxed text-muted-foreground">
+                          {row.message}
+                        </p>
+                        <button
+                          type="button"
+                          className="mt-1.5 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                          onClick={() => void toggleDirectory(row.root.path)}
+                        >
+                          {t('fileExplorer.retry')}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="px-3 py-2 text-xs text-muted-foreground">
+                        {t('fileExplorer.loading')}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
           </InlineInputContext.Provider>
         )}
 
-        {isMultiRoot &&
+        {!useVirtualizedTree &&
+          !isMultiRoot &&
+          rootPath &&
+          rootEntries &&
+          !rootLoadError &&
+          isTreeVisible && (
+            <InlineInputContext.Provider value={inlineInputPlacement}>
+              {inlineInputPlacement?.createIn &&
+                isSameTreePath(inlineInputPlacement.createIn, rootPath) &&
+                renderInlineInput(0)}
+              {rootEntries.map((entry) => (
+                <FileTreeNodeWrapper
+                  key={entry.path}
+                  entry={entry}
+                  depth={0}
+                  appearanceMode={appearanceMode}
+                  onToggle={toggleDirectory}
+                  onSelect={handleSelect}
+                  onContextMenu={handleContextMenu}
+                  onClick={handleNodeClick}
+                  renderContextMenu={renderFileTreeContextMenu}
+                />
+              ))}
+            </InlineInputContext.Provider>
+          )}
+
+        {!useVirtualizedTree &&
+          isMultiRoot &&
           !isSearchActive &&
           roots.map((root) => {
             const entries = directoryContents.get(root.path)
             const error = rootLoadErrors.get(root.path)
             const expanded = expandedDirs.has(root.path)
             const loading = loadingDirs.has(root.path)
-            const focused = rootPath === root.path
             return (
               <section
                 key={`${root.projectId}:${root.path}`}
                 data-testid={`file-root-${root.projectId}`}
               >
-                <section
-                  aria-label={root.name}
-                  data-tree-root-path={error ? undefined : root.path}
-                  onDragOver={handleTreeDragOver}
-                  onDrop={handleTreeDrop}
-                  onDragLeave={() => setRootDropPath(null)}
-                  className={cn(
-                    'group mx-1 flex h-7 min-w-0 items-center gap-1 rounded-sm px-1.5 text-sidebar-row transition-colors duration-150 ease-[var(--ease-out)]',
-                    !error && rootDropPath === root.path
-                      ? 'bg-primary/15 text-foreground ring-1 ring-inset ring-primary'
-                      : focused
-                        ? 'bg-sidebar-accent text-foreground ring-1 ring-inset ring-primary/35'
-                        : 'text-sidebar-foreground hover:bg-sidebar-accent/50'
-                  )}
-                >
-                  <button
-                    type="button"
-                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                    aria-expanded={expanded}
-                    onClick={() => {
-                      setFocusedRoot(root.path)
-                      void toggleDirectory(root.path)
-                    }}
-                  >
-                    <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
-                      {loading ? (
-                        <LoaderCircle size={12} className="animate-spin" />
-                      ) : expanded ? (
-                        <ChevronDown size={12} />
-                      ) : (
-                        <ChevronRight size={12} />
-                      )}
-                    </span>
-                    <FolderGit2 size={13} className="shrink-0 text-muted-foreground" />
-                    <span className="min-w-0 flex-1 truncate leading-4">{root.name}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground group-hover:opacity-100 focus:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    title={t('tabs.terminal')}
-                    aria-label={`${t('tabs.terminal')}: ${root.name}`}
-                    onClick={() => void handleOpenRootTerminal(root.projectId, root.path)}
-                  >
-                    <SquareTerminal size={13} />
-                  </button>
-                </section>
+                {renderRootHeader(root)}
 
                 {error ? (
                   <div className="px-3 py-3" role="alert">
@@ -1617,6 +1810,7 @@ export function FileExplorer({
                         key={entry.path}
                         entry={entry}
                         depth={1}
+                        appearanceMode={appearanceMode}
                         onToggle={toggleDirectory}
                         onSelect={handleSelect}
                         onContextMenu={handleContextMenu}

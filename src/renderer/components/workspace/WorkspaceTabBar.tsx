@@ -1,18 +1,22 @@
 import type { DetectedShells, ShellInfo } from '@shared/types/ipc.types'
 import {
+  Bot,
+  ChevronDown,
   GitBranch,
   Globe,
   History,
   Loader2,
   Maximize2,
   Minimize2,
+  Plus,
   Terminal as TerminalIcon,
   X as XIcon
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/shallow'
 import { pathBasename } from '@/components/lists'
+import { dispatchTerminalAgentViewAction } from '@/components/terminal/TerminalAgentSurface'
 import { SpringSlidingPill } from '@/components/ui/motion-primitives'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -33,10 +37,10 @@ import { useAnnotationStore } from '@/stores/annotation-store'
 import { useBrowserSessionStore } from '@/stores/browser-session-store'
 import { useEditorStore } from '@/stores/editor-store'
 import { type GitStatusState, useGitStatusStore } from '@/stores/git-status-store'
+import { useTerminalHasActivity } from '@/stores/terminal-activity-store'
 import { useTerminalStore } from '@/stores/terminal-store'
 import type { AgentChatTab, WorkspaceTab } from '@/stores/workspace-store'
 import { editorTabId, useLeafCount, useWorkspaceStore } from '@/stores/workspace-store'
-import type { Terminal } from '@/types/project'
 import type { TabReorderPosition } from '@/types/workspace.types'
 import { EditorTab } from './EditorTab'
 import { type TabBulkCloseHandlers, TabContextMenu } from './tab-context-menu'
@@ -46,6 +50,26 @@ import {
   tabCloseButtonClass,
   tabToneClass as tabTone
 } from './tab-tone'
+
+/** Module-level singleton promise cache so split panes don't re-query OS shells on every mount. */
+let cachedShellsPromise: Promise<DetectedShells | null> | null = null
+
+function getCachedAvailableShells(): Promise<DetectedShells | null> {
+  if (!cachedShellsPromise) {
+    cachedShellsPromise = shellApi
+      .getAvailableShells()
+      .then((result) => {
+        if (result.success) return result.data
+        cachedShellsPromise = null
+        return null
+      })
+      .catch(() => {
+        cachedShellsPromise = null
+        return null
+      })
+  }
+  return cachedShellsPromise
+}
 
 // Helper to compute drop position from mouse coordinates
 function computeTabPosition(target: HTMLElement, clientX: number): TabReorderPosition {
@@ -112,7 +136,9 @@ function TabCloseButton({
 // Inline TerminalTab matching the style from TerminalTabBar
 
 interface TerminalTabInlineProps extends TabBulkCloseHandlers {
-  terminal: Terminal
+  terminalId: string
+  tabId: string
+  paneId: string
   isActive: boolean
   isFocusedPane?: boolean
   isDragging: boolean
@@ -120,8 +146,8 @@ interface TerminalTabInlineProps extends TabBulkCloseHandlers {
   dropPosition: TabReorderPosition | null
   isClosing?: boolean
   onSelect: () => void
-  onClose: () => void
-  onKill?: () => void
+  onClose?: () => void
+  onTerminate?: (id: string, tabId: string) => void
   onRename: (name: string) => void
   onDragStart: (e: React.DragEvent) => void
   onDragOver: (e: React.DragEvent) => void
@@ -129,8 +155,10 @@ interface TerminalTabInlineProps extends TabBulkCloseHandlers {
   onDrop: (e: React.DragEvent) => void
 }
 
-function TerminalTabInline({
-  terminal,
+const TerminalTabInline = memo(function TerminalTabInline({
+  terminalId,
+  tabId,
+  paneId,
   isActive,
   isFocusedPane = true,
   isDragging,
@@ -139,7 +167,7 @@ function TerminalTabInline({
   isClosing = false,
   onSelect,
   onClose,
-  onKill,
+  onTerminate,
   onRename,
   onCloseLeft,
   onCloseRight,
@@ -151,9 +179,34 @@ function TerminalTabInline({
   onDrop
 }: TerminalTabInlineProps): React.JSX.Element {
   const { t } = useTranslation('workspace')
-  const folder = pathBasename(terminal.cwd)
+  const terminal = useTerminalStore(
+    useShallow((state) => {
+      const found = state.terminals.find((candidate) => candidate.id === terminalId)
+      if (!found) return null
+      return {
+        id: found.id,
+        ptyId: found.ptyId,
+        name: found.name,
+        cwd: found.cwd,
+        projectId: found.projectId,
+        kind: found.kind,
+        agentId: found.agentId,
+        agentName: found.agentName,
+        agentState: found.agentState,
+        healthStatus: found.healthStatus,
+        needsAttention: found.needsAttention,
+        hasActivity: found.hasActivity,
+        conversationId: found.conversationId
+      }
+    })
+  )
+  const storeHasActivity = useTerminalHasActivity(terminalId)
+  const hasActivity = storeHasActivity || Boolean(terminal?.hasActivity)
+
+  const terminalName = terminal?.name ?? ''
+  const folder = pathBasename(terminal?.cwd)
   const [isEditing, setIsEditing] = useState(false)
-  const [editName, setEditName] = useState(terminal.name)
+  const [editName, setEditName] = useState(terminalName)
   const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -164,31 +217,104 @@ function TerminalTabInline({
   }, [isEditing])
 
   const handleDoubleClick = useCallback(() => {
-    setEditName(terminal.name)
+    setEditName(terminalName)
     setIsEditing(true)
-  }, [terminal.name])
+  }, [terminalName])
 
   const handleSave = useCallback(() => {
     const trimmedName = editName.trim()
-    if (trimmedName && trimmedName !== terminal.name) {
+    if (trimmedName && trimmedName !== terminalName) {
       onRename(trimmedName)
     }
     setIsEditing(false)
-  }, [editName, terminal.name, onRename])
+  }, [editName, terminalName, onRename])
 
   const handleCancel = useCallback(() => {
-    setEditName(terminal.name)
+    setEditName(terminalName)
     setIsEditing(false)
-  }, [terminal.name])
+  }, [terminalName])
 
   const handleRenameFromMenu = useCallback(() => {
-    setEditName(terminal.name)
+    setEditName(terminalName)
     setIsEditing(true)
-  }, [terminal.name])
+  }, [terminalName])
+
+  const handleClose = useCallback(() => {
+    if (onClose) {
+      onClose()
+    } else {
+      useWorkspaceStore.getState().closeTab(paneId, tabId)
+    }
+  }, [onClose, paneId, tabId])
+
+  if (!terminal) {
+    return (
+      <div
+        onClick={onSelect}
+        onAuxClick={(e) => {
+          if (e.button !== 1) return
+          e.preventDefault()
+          e.stopPropagation()
+          if (!isClosing) handleClose()
+        }}
+        data-terminal-tab="missing"
+        className={cn(
+          tabToneClass(isActive, isDragging, isFocusedPane),
+          'border-r border-border/50'
+        )}
+      >
+        <TerminalIcon size={14} className="mr-2 text-muted-foreground" aria-hidden="true" />
+        <span className="max-w-[120px] truncate text-2xs font-medium text-muted-foreground">
+          {t('resume.disconnectedTitle', {
+            ns: 'terminal',
+            defaultValue: 'Disconnected terminal'
+          })}
+        </span>
+        <TabCloseButton
+          onClose={handleClose}
+          disabled={isClosing}
+          isActive={isActive}
+          spinning={isClosing}
+          ariaLabel={t('resume.closeTerminal', {
+            ns: 'terminal',
+            defaultValue: 'Close terminal'
+          })}
+        />
+      </div>
+    )
+  }
+
+  const isAgentTerminal = terminal.kind === 'agent' || Boolean(terminal.agentId)
+  const onKill =
+    onTerminate && closingKeepsProcessAlive(terminal)
+      ? () => onTerminate(terminal.id, tabId)
+      : undefined
 
   return (
     <TabContextMenu
       kind="terminal"
+      path={terminal.cwd}
+      isAgentTerminal={isAgentTerminal}
+      onToggleTerminalChat={
+        isAgentTerminal
+          ? () =>
+              dispatchTerminalAgentViewAction({
+                terminalId: terminal.id,
+                ptyId: terminal.ptyId,
+                action: 'toggle'
+              })
+          : undefined
+      }
+      onSplitSideBySide={
+        isAgentTerminal
+          ? () =>
+              dispatchTerminalAgentViewAction({
+                terminalId: terminal.id,
+                ptyId: terminal.ptyId,
+                action: 'split'
+              })
+          : undefined
+      }
       extraItems={
         <PluginMenuItems
           location="terminal.tab"
@@ -198,7 +324,7 @@ function TerminalTabInline({
           }}
         />
       }
-      onClose={onClose}
+      onClose={handleClose}
       onKill={onKill}
       onRename={handleRenameFromMenu}
       isClosing={isClosing}
@@ -219,7 +345,7 @@ function TerminalTabInline({
           e.preventDefault()
           e.stopPropagation()
           if (!isClosing) {
-            onClose()
+            handleClose()
           }
         }}
         className={cn(
@@ -230,7 +356,7 @@ function TerminalTabInline({
         <TabDropMark isDropTarget={isDropTarget} dropPosition={dropPosition} />
         <TabRunMark
           attention={terminal.needsAttention}
-          activity={terminal.hasActivity}
+          activity={hasActivity}
           running={terminal.healthStatus === 'running'}
         />
         <TabAgentMark state={terminal.agentState} />
@@ -286,7 +412,7 @@ function TerminalTabInline({
           </span>
         ) : null}
         <TabCloseButton
-          onClose={onClose}
+          onClose={handleClose}
           disabled={isClosing}
           isActive={isActive}
           spinning={isClosing}
@@ -299,7 +425,7 @@ function TerminalTabInline({
       </div>
     </TabContextMenu>
   )
-}
+})
 
 interface EditorTabWrapperProps extends TabBulkCloseHandlers {
   tab: { type: 'editor'; id: string; filePath: string }
@@ -509,6 +635,12 @@ function GitTabInline({
         onDragLeave={onDragLeave}
         onDrop={onDrop}
         onClick={onSelect}
+        onAuxClick={(e) => {
+          if (e.button !== 1) return
+          e.preventDefault()
+          e.stopPropagation()
+          onClose()
+        }}
         className={cn(
           tabToneClass(isActive, isDragging, isFocusedPane),
           'max-w-[200px] min-w-[120px] gap-2 border-r border-border/50'
@@ -573,6 +705,12 @@ function GitHistoryTabInline({
         onDragLeave={onDragLeave}
         onDrop={onDrop}
         onClick={onSelect}
+        onAuxClick={(e) => {
+          if (e.button !== 1) return
+          e.preventDefault()
+          e.stopPropagation()
+          onClose()
+        }}
         className={cn(
           tabToneClass(isActive, isDragging, isFocusedPane),
           'max-w-[200px] min-w-[120px] gap-2 border-r border-border/50'
@@ -671,6 +809,12 @@ function AgentChatTabInline({
         onDragLeave={onDragLeave}
         onDrop={onDrop}
         onClick={onSelect}
+        onAuxClick={(e) => {
+          if (e.button !== 1) return
+          e.preventDefault()
+          e.stopPropagation()
+          onClose()
+        }}
         aria-label={`${tabLabel}, ${connected ? t('tabs.connected') : t('tabs.disconnected')}`}
         className={cn(
           tabToneClass(isActive, isDragging, isFocusedPane),
@@ -728,7 +872,7 @@ interface WorkspaceTabBarProps {
   defaultShell?: string
 }
 
-export function WorkspaceTabBar({
+export const WorkspaceTabBar = memo(function WorkspaceTabBar({
   paneId,
   tabs,
   activeTabId,
@@ -770,19 +914,15 @@ export function WorkspaceTabBar({
   const tabsContainerRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    const fetchShells = async (): Promise<void> => {
-      try {
-        const result = await shellApi.getAvailableShells()
-        if (result.success) {
-          setShells(result.data)
-        }
-      } catch {
-        setShells(null)
-      } finally {
-        setLoading(false)
-      }
+    let active = true
+    void getCachedAvailableShells().then((data) => {
+      if (!active) return
+      setShells(data)
+      setLoading(false)
+    })
+    return () => {
+      active = false
     }
-    void fetchShells()
   }, [])
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: tabs.length intentionally retriggers overflow checks
@@ -1020,18 +1160,6 @@ export function WorkspaceTabBar({
     return a.displayName.localeCompare(b.displayName)
   })
 
-  const terminalStoreTerminals = useTerminalStore(useShallow((state) => state.terminals))
-  /**
-   * Index once per render instead of scanning per tab.
-   *
-   * The render below runs for every tab, and terminal output is a high-frequency
-   * state source, so the previous `.find()` per terminal tab made each wake-up
-   * O(tabs x terminals).
-   */
-  const terminalsById = useMemo(
-    () => new Map(terminalStoreTerminals.map((terminal) => [terminal.id, terminal])),
-    [terminalStoreTerminals]
-  )
   const isFullscreenPane = fullscreenPaneId === paneId
 
   // Check if this tab is being dragged
@@ -1082,91 +1210,33 @@ export function WorkspaceTabBar({
                     />
                   )}
                   {tab.type === 'terminal' ? (
-                    (() => {
-                      const terminal = terminalsById.get(tab.terminalId)
-                      if (!terminal) {
-                        const isClosingOrphan = closingTerminalIds.includes(tab.terminalId)
-                        const closeOrphan = () => {
-                          if (onCloseTerminal) {
-                            onCloseTerminal(tab.terminalId, tab.id)
-                          } else {
-                            useWorkspaceStore.getState().closeTab(paneId, tab.id)
-                          }
-                        }
-                        return (
-                          <div
-                            onClick={() => {
-                              setActiveTab(paneId, tab.id)
-                              setActivePane(paneId)
-                            }}
-                            onAuxClick={(e) => {
-                              if (e.button !== 1) return
-                              e.preventDefault()
-                              e.stopPropagation()
-                              if (!isClosingOrphan) closeOrphan()
-                            }}
-                            data-terminal-tab="missing"
-                            className={cn(
-                              tabToneClass(tab.id === activeTabId, dragging, isFocusedPane),
-                              'border-r border-border/50'
-                            )}
-                          >
-                            <TerminalIcon
-                              size={14}
-                              className="mr-2 text-muted-foreground"
-                              aria-hidden="true"
-                            />
-                            <span className="max-w-[120px] truncate text-2xs font-medium text-muted-foreground">
-                              {t('resume.disconnectedTitle', {
-                                ns: 'terminal',
-                                defaultValue: 'Disconnected terminal'
-                              })}
-                            </span>
-                            <TabCloseButton
-                              onClose={closeOrphan}
-                              disabled={isClosingOrphan}
-                              isActive={tab.id === activeTabId}
-                              spinning={isClosingOrphan}
-                              ariaLabel={t('resume.closeTerminal', {
-                                ns: 'terminal',
-                                defaultValue: 'Close terminal'
-                              })}
-                            />
-                          </div>
-                        )
+                    <TerminalTabInline
+                      terminalId={tab.terminalId}
+                      tabId={tab.id}
+                      paneId={paneId}
+                      isActive={tab.id === activeTabId}
+                      isFocusedPane={isFocusedPane}
+                      isDragging={dragging}
+                      isDropTarget={isTarget}
+                      dropPosition={position}
+                      isClosing={closingTerminalIds.includes(tab.terminalId)}
+                      onSelect={() => {
+                        setActiveTab(paneId, tab.id)
+                        setActivePane(paneId)
+                      }}
+                      onClose={
+                        onCloseTerminal ? () => onCloseTerminal(tab.terminalId, tab.id) : undefined
                       }
-                      return (
-                        <TerminalTabInline
-                          terminal={terminal}
-                          isActive={tab.id === activeTabId}
-                          isFocusedPane={isFocusedPane}
-                          isDragging={dragging}
-                          isDropTarget={isTarget}
-                          dropPosition={position}
-                          isClosing={closingTerminalIds.includes(tab.terminalId)}
-                          onSelect={() => {
-                            setActiveTab(paneId, tab.id)
-                            setActivePane(paneId)
-                          }}
-                          onClose={() => {
-                            if (onCloseTerminal) onCloseTerminal(tab.terminalId, tab.id)
-                          }}
-                          onKill={
-                            onTerminateTerminal && closingKeepsProcessAlive(terminal)
-                              ? () => onTerminateTerminal(tab.terminalId, tab.id)
-                              : undefined
-                          }
-                          onRename={(name) => {
-                            if (onRenameTerminal) onRenameTerminal(tab.terminalId, name)
-                          }}
-                          {...bulkCloseHandlers(tab)}
-                          onDragStart={(e) => handleTabDragStart(tab.id, e)}
-                          onDragOver={(e) => handleTabDragOver(tab.id, e)}
-                          onDragLeave={handleTabDragLeave}
-                          onDrop={(e) => handleTabDrop(tab.id, e)}
-                        />
-                      )
-                    })()
+                      onTerminate={onTerminateTerminal}
+                      onRename={(name) => {
+                        if (onRenameTerminal) onRenameTerminal(tab.terminalId, name)
+                      }}
+                      {...bulkCloseHandlers(tab)}
+                      onDragStart={(e) => handleTabDragStart(tab.id, e)}
+                      onDragOver={(e) => handleTabDragOver(tab.id, e)}
+                      onDragLeave={handleTabDragLeave}
+                      onDrop={(e) => handleTabDrop(tab.id, e)}
+                    />
                   ) : tab.type === 'editor' ? (
                     <EditorTabWrapper
                       tab={tab as { type: 'editor'; id: string; filePath: string }}
@@ -1286,7 +1356,7 @@ export function WorkspaceTabBar({
           <button
             type="button"
             onClick={() => togglePaneFullscreen(paneId)}
-            className="flex h-full w-7 items-center justify-center text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-secondary hover:text-foreground"
+            className="flex h-full w-8 items-center justify-center text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-secondary hover:text-foreground"
             title={isFullscreenPane ? t('tabs.restorePane') : t('tabs.focusPane')}
             aria-label={isFullscreenPane ? t('tabs.restorePane') : t('tabs.focusPane')}
           >
@@ -1294,76 +1364,121 @@ export function WorkspaceTabBar({
           </button>
         )}
         {onAddTerminal && (
-          <Popover open={isTerminalMenuOpen} onOpenChange={setIsTerminalMenuOpen}>
-            <PopoverTrigger asChild>
-              <button
-                type="button"
-                className={cn(
-                  'flex h-full w-7 items-center justify-center text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-secondary hover:text-foreground',
-                  isTerminalMenuOpen && 'bg-secondary text-foreground'
-                )}
-                title={t('tabs.terminalMenu')}
-                aria-label={t('tabs.terminalMenu')}
-                aria-haspopup="menu"
-              >
-                <TerminalIcon size={14} />
-              </button>
-            </PopoverTrigger>
-
-            <PopoverContent
-              align="end"
-              sideOffset={4}
-              role="menu"
-              aria-label={t('tabs.terminal')}
-              className="w-48 overflow-hidden p-1 shadow-lg"
+          <div className="flex h-full items-center">
+            <button
+              type="button"
+              onClick={() => onAddTerminal()}
+              className="flex h-full w-8 items-center justify-center text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-secondary hover:text-foreground"
+              title={t('tabs.newTerminal', { defaultValue: 'New Terminal' })}
+              aria-label={t('tabs.newTerminal', { defaultValue: 'New Terminal' })}
+              data-testid={`pane-add-terminal-${paneId}`}
             >
-              <div className="px-2 py-1 font-mono text-3xs font-medium uppercase tracking-wider text-muted-foreground">
-                {t('tabs.terminal')}
-              </div>
-              {loading ? (
-                <div className="space-y-1.5 px-2 py-1">
-                  <Skeleton className="h-6 w-full" />
-                  <Skeleton className="h-6 w-full" />
+              <Plus size={14} />
+            </button>
+            <Popover open={isTerminalMenuOpen} onOpenChange={setIsTerminalMenuOpen}>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  className={cn(
+                    'flex h-full w-5 items-center justify-center text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-secondary hover:text-foreground',
+                    isTerminalMenuOpen && 'bg-secondary text-foreground'
+                  )}
+                  title={t('tabs.terminalMenu')}
+                  aria-label={t('tabs.terminalMenu')}
+                  aria-haspopup="menu"
+                >
+                  <ChevronDown size={12} />
+                </button>
+              </PopoverTrigger>
+
+              <PopoverContent
+                align="end"
+                sideOffset={4}
+                role="menu"
+                aria-label={t('tabs.terminal')}
+                className="w-48 overflow-hidden p-1 shadow-lg"
+              >
+                <div className="px-2 py-1 font-mono text-2xs font-medium text-muted-foreground">
+                  {t('tabs.terminal')}
                 </div>
-              ) : sortedShells && sortedShells.length > 0 ? (
-                <div className="space-y-0.5 py-0.5">
-                  {sortedShells.map((shell) => (
+                {loading ? (
+                  <div className="space-y-1.5 px-2 py-1">
+                    <Skeleton className="h-6 w-full" />
+                    <Skeleton className="h-6 w-full" />
+                  </div>
+                ) : sortedShells && sortedShells.length > 0 ? (
+                  <div className="space-y-0.5 py-0.5">
+                    {sortedShells.map((shell) => (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        key={shell.name}
+                        onClick={() => handleSelectShell(shell)}
+                        className={cn(
+                          'flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-2xs leading-none transition-colors hover:bg-secondary focus-visible:bg-secondary focus-visible:outline-none',
+                          isPreferredShell(shell, defaultShell)
+                            ? 'font-medium text-accent'
+                            : 'text-foreground'
+                        )}
+                      >
+                        <TerminalIcon size={11} className="shrink-0 opacity-80" />
+                        <span className="truncate">{shell.displayName}</span>
+                        {isPreferredShell(shell, defaultShell) && (
+                          <span className="ml-auto font-mono text-3xs text-muted-foreground">
+                            {t('tabs.default')}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="px-2 py-1.5 text-2xs text-muted-foreground">
+                    {t('tabs.noShells')}
+                  </div>
+                )}
+                <div className="my-1 border-t border-border/60" />
+                <div className="space-y-0.5">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setIsTerminalMenuOpen(false)
+                      const ws = useWorkspaceStore.getState()
+                      ws.setActivePane(paneId)
+                      ws.showAgentLauncher(paneId)
+                    }}
+                    className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-2xs leading-none text-foreground transition-colors hover:bg-secondary focus-visible:bg-secondary focus-visible:outline-none"
+                  >
+                    <Bot size={11} className="shrink-0 opacity-80" />
+                    <span className="truncate">
+                      {t('tabs.launchAgent', { defaultValue: 'Agent' })}
+                    </span>
+                  </button>
+                  {onAddBrowserTab && (
                     <button
                       type="button"
                       role="menuitem"
-                      key={shell.name}
-                      onClick={() => handleSelectShell(shell)}
-                      className={cn(
-                        'flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-2xs leading-none transition-colors hover:bg-secondary focus-visible:bg-secondary focus-visible:outline-none',
-                        isPreferredShell(shell, defaultShell)
-                          ? 'font-medium text-accent'
-                          : 'text-foreground'
-                      )}
+                      onClick={() => {
+                        setIsTerminalMenuOpen(false)
+                        onAddBrowserTab()
+                      }}
+                      className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-2xs leading-none text-foreground transition-colors hover:bg-secondary focus-visible:bg-secondary focus-visible:outline-none"
                     >
-                      <TerminalIcon size={11} className="shrink-0 opacity-80" />
-                      <span className="truncate">{shell.displayName}</span>
-                      {isPreferredShell(shell, defaultShell) && (
-                        <span className="ml-auto font-mono text-3xs text-muted-foreground">
-                          {t('tabs.default')}
-                        </span>
-                      )}
+                      <Globe size={11} className="shrink-0 opacity-80" />
+                      <span className="truncate">{t('tabs.newBrowser')}</span>
                     </button>
-                  ))}
+                  )}
                 </div>
-              ) : (
-                <div className="px-2 py-1.5 text-2xs text-muted-foreground">
-                  {t('tabs.noShells')}
-                </div>
-              )}
-            </PopoverContent>
-          </Popover>
+              </PopoverContent>
+            </Popover>
+          </div>
         )}
 
         {onAddBrowserTab && (
           <button
             type="button"
             onClick={onAddBrowserTab}
-            className="flex h-full w-7 items-center justify-center text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-secondary hover:text-foreground"
+            className="flex h-full w-8 items-center justify-center text-muted-foreground transition-colors duration-150 ease-[var(--ease-out)] hover:bg-secondary hover:text-foreground"
             title={t('tabs.newBrowser')}
           >
             <Globe size={14} />
@@ -1372,4 +1487,4 @@ export function WorkspaceTabBar({
       </div>
     </div>
   )
-}
+})

@@ -101,8 +101,15 @@ const EMPTY_PROJECTS: Project[] = []
 
 export const AGENT_DRAFT_APPEND_EVENT = 'termul:agent-draft-append'
 
+export interface AgentDraftAppendEventDetail {
+  sessionId: string
+  projectId?: string
+  text: string
+  fullDraft?: string
+}
+
 export const AGENT_STATUS_DOT_CLASS: Record<AgentTargetStatus, string> = {
-  working: 'bg-primary motion-safe:animate-pulse',
+  working: 'bg-primary',
   waiting: 'bg-warning',
   idle: 'bg-success',
   error: 'bg-destructive'

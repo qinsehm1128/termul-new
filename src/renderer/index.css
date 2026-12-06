@@ -62,26 +62,20 @@
     font-feature-settings: "calt", "liga", "zero";
   }
 
-  /* Quiet physical feedback: IDE chrome should acknowledge a press without
-     the toy-like shrink used by consumer cards. */
+  /* Base-layer defaults for plain buttons without an explicit transition-* utility.
+     Tactile press scale lives on ui/button.tsx (active:scale-[0.97]) rather than
+     a global translateY(1px) jump that conflicts with scale transforms. */
   @media (hover: hover) and (pointer: fine) {
     button:not(:disabled):not([data-press-feedback="off"]),
     [role="button"]:not([aria-disabled="true"]):not([data-press-feedback="off"]),
     summary:not([data-press-feedback="off"]) {
-      /* Base-layer defaults for buttons without an explicit transition-* utility. */
       transition-property: transform, color, background-color, border-color, opacity;
-      transition-duration: 120ms;
-      transition-timing-function: var(--ease-out);
-    }
-
-    button:not(:disabled):not([data-press-feedback="off"]):active,
-    [role="button"]:not([aria-disabled="true"]):not([data-press-feedback="off"]):active,
-    summary:not([data-press-feedback="off"]):active {
-      transform: translateY(1px);
+      transition-duration: var(--duration-fast);
+      transition-timing-function: var(--ease-out-expo);
     }
   }
 
-  /* Honour user motion preference: drop the press transform but keep
+  /* Honour user motion preference: drop press transforms while keeping
      functional state changes (colour, focus ring) intact. */
   @media (prefers-reduced-motion: reduce) {
     button:active,
@@ -182,116 +176,6 @@
      is recomposited. Pixel-smooth scroll owns transform on `.xterm-screen`. */
 
   /* ------------------------------------------------------------
-   * Radix popovers, tooltips, dropdowns, selects, menubars,
-   * context menus, hover cards: origin-aware scale + custom
-   * ease-out for entering. The default Radix CSS uses
-   * transform-origin: center which feels disconnected from the
-   * trigger. Radix exposes the correct origin via
-   * --radix-*-content-transform-origin per primitive.
-   *
-   * tailwindcss-animate defaults to 150ms ease-in-out. We
-   * override to a snappier 180ms with our --ease-out token so
-   * the entrance feels intentional. Modals (dialog) keep
-   * transform-origin: center on purpose — they are not
-   * anchored to a trigger.
-   * ------------------------------------------------------------ */
-  [data-radix-popper-content-wrapper] > * {
-    transform-origin: var(
-      --radix-popover-content-transform-origin,
-      var(
-        --radix-tooltip-content-transform-origin,
-        var(
-          --radix-dropdown-menu-content-transform-origin,
-          var(
-            --radix-context-menu-content-transform-origin,
-            var(
-              --radix-select-content-transform-origin,
-              var(
-                --radix-menubar-content-transform-origin,
-                var(
-                  --radix-hover-card-content-transform-origin,
-                  var(--radix-navigation-menu-viewport-transform-origin)
-                )
-              )
-            )
-          )
-        )
-      )
-    );
-    animation-duration: 180ms;
-    animation-timing-function: var(--ease-out);
-  }
-
-  /* Closing animation should be a touch faster than opening so
-     dismiss feels instant (asymmetric enter/exit timing). */
-  [data-radix-popper-content-wrapper] > [data-state="closed"] {
-    animation-duration: 130ms;
-  }
-
-  /* ------------------------------------------------------------
-   * Modal / Dialog motion: timing only.
-   *
-   * Slide distance is set on the component className (8px instead
-   * of 48%), but timing & easing are tweaked here so we don't
-   * have to repeat them across dialog.tsx + alert-dialog.tsx +
-   * any future modal primitive.
-   *
-   * Asymmetric timing: 200ms in / 140ms out so dismiss feels
-   * instant. ease-out on both because closing modals don't need
-   * ease-in (user already committed to dismissing).
-   * Modals keep transform-origin: center (Emil's exception —
-   * not anchored to a trigger).
-   *
-   * IMPORTANT: Radix Popover / Tooltip / Dropdown / Select content
-   * also expose role="dialog" but live inside
-   * [data-radix-popper-content-wrapper]. We exclude those here
-   * via :where(...) so the popper rule above keeps owning their
-   * timing (180/130ms) and only true Dialog / AlertDialog get
-   * the 200/140ms treatment.
-   * ------------------------------------------------------------ */
-  :where([role="dialog"], [role="alertdialog"])[data-state]:not(
-    [data-radix-popper-content-wrapper] *
-  ):not([data-sheet]) {
-    animation-timing-function: var(--ease-out);
-  }
-
-  :where([role="dialog"], [role="alertdialog"])[data-state="open"]:not(
-    [data-radix-popper-content-wrapper] *
-  ):not([data-sheet]) {
-    animation-duration: 200ms;
-  }
-
-  :where([role="dialog"], [role="alertdialog"])[data-state="closed"]:not(
-    [data-radix-popper-content-wrapper] *
-  ):not([data-sheet]) {
-    animation-duration: 140ms;
-  }
-
-  /* ------------------------------------------------------------
-   * Sheet (side drawer) motion. Sheet is built on Radix Dialog so
-   * it matches role="dialog", but it should NOT feel like a modal
-   * — drawers slide along an axis from outside the viewport, so
-   * they want a longer travel time and a drawer-shaped curve
-   * (--ease-drawer is iOS-like: starts fast, settles slowly).
-   *
-   * data-sheet is set on SheetContent in sheet.tsx and used to
-   * exclude Sheet from the modal rule above, then opt into this
-   * rule. Asymmetric 300/200ms in/out matches what Sheet already
-   * declares via className (animate-in/animate-out duration), but
-   * is restated here with !important so the modal rule's
-   * !important duration would not silently win on rule order.
-   * ------------------------------------------------------------ */
-  [data-sheet][data-state="open"] {
-    animation-timing-function: var(--ease-drawer);
-    animation-duration: 300ms;
-  }
-
-  [data-sheet][data-state="closed"] {
-    animation-timing-function: var(--ease-drawer);
-    animation-duration: 200ms;
-  }
-
-  /* ------------------------------------------------------------
    * Tooltip open/close (transitions.dev recipe, Radix-adapted).
    * Appear-only delay lives on TooltipProvider (--tt-delay / 80ms).
    * Default rule = LEAVE (50ms, no delay). Open = 150ms fade+scale.
@@ -346,15 +230,9 @@
     @apply inline-block w-2.5 h-5 bg-muted-foreground animate-pulse;
   }
 
-  /* Glass effect for modals - Codex style */
+  /* Semantic translucent panel surface */
   .glass-panel {
-    background: hsla(0, 0%, 11%, 0.95);
-    backdrop-filter: blur(12px);
-  }
-
-  /* Project color dot glow */
-  .project-dot-glow {
-    box-shadow: 0 0 8px currentColor;
+    background: hsl(var(--popover) / 0.92);
   }
 
   /* Snapshot thumbnail lines */
@@ -363,38 +241,95 @@
     border-radius: 1px;
     margin-bottom: 2px;
   }
+
+  /* ------------------------------------------------------------
+   * Radix Popper, Dialog, and Sheet asymmetric 120fps motion rules.
+   * Placed in @layer utilities (after @import "tailwindcss") so they
+   * override tailwindcss-animate's 150ms defaults instead of losing
+   * the cascade from @layer base.
+   * ------------------------------------------------------------ */
+  [data-radix-popper-content-wrapper] > * {
+    transform-origin: var(
+      --radix-popover-content-transform-origin,
+      var(
+        --radix-tooltip-content-transform-origin,
+        var(
+          --radix-dropdown-menu-content-transform-origin,
+          var(
+            --radix-context-menu-content-transform-origin,
+            var(
+              --radix-select-content-transform-origin,
+              var(
+                --radix-menubar-content-transform-origin,
+                var(
+                  --radix-hover-card-content-transform-origin,
+                  var(--radix-navigation-menu-viewport-transform-origin)
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+    animation-duration: var(--duration-popper-in);
+    animation-timing-function: var(--ease-out-expo);
+  }
+
+  [data-radix-popper-content-wrapper] > [data-state="open"] {
+    animation-duration: var(--duration-popper-in);
+    animation-timing-function: var(--ease-out-expo);
+  }
+
+  [data-radix-popper-content-wrapper] > [data-state="closed"] {
+    animation-duration: var(--duration-popper-out);
+    animation-timing-function: var(--ease-out-quart);
+  }
+
+  /* Modal / Dialog asymmetric motion: 200ms enter / 140ms exit.
+     Excludes Radix popper content and side sheets. */
+  :where([role="dialog"], [role="alertdialog"])[data-state="open"]:not(
+    [data-radix-popper-content-wrapper] *
+  ):not([data-sheet]) {
+    animation-duration: var(--duration-normal);
+    animation-timing-function: var(--ease-out-expo);
+  }
+
+  :where([role="dialog"], [role="alertdialog"])[data-state="closed"]:not(
+    [data-radix-popper-content-wrapper] *
+  ):not([data-sheet]) {
+    animation-duration: var(--duration-fast);
+    animation-timing-function: var(--ease-out-quart);
+  }
+
+  /* Sheet (side drawer) asymmetric motion: 240ms enter / 160ms exit. */
+  [data-sheet][data-state="open"] {
+    animation-duration: var(--duration-sheet-in);
+    animation-timing-function: var(--ease-out-expo);
+  }
+
+  [data-sheet][data-state="closed"] {
+    animation-duration: var(--duration-sheet-out);
+    animation-timing-function: var(--ease-out-quart);
+  }
 }
 
 /* ------------------------------------------------------------
- * Uppercase label scale.
+ * Sentence-case label scale.
  *
- * Two canonical typography-only roles for the uppercase tracked
- * label element that previously drifted across ~25 call sites
- * (sizes 10/12px, weights normal/medium/semibold/bold, tracking
- * wide/wider). The two classes intentionally NORMALIZE weight and
- * tracking to a single value per role — this is a deliberate
- * unification, so some migrated labels render slightly lighter or
- * heavier than before by design.
+ * Two canonical typography-only roles for panel and group headers:
+ *   .label-section -> 12px medium Sentence-case panel / section headers
+ *   .label-group   -> 11px medium Sentence-case menu / group / field labels
  *
- *   .label-section -> 12px panel / section headers
- *                     (Projects, Explorer, SSH, Terminal, settings)
- *   .label-group   -> 10px menu / group / field micro-labels
- *                     (command palette groups, dialog field labels)
- *
- * These set size / weight / tracking / transform / line-height
- * ONLY. Color and opacity stay at the call site because sidebar
- * chrome (text-sidebar-foreground) and content surfaces
- * (text-muted-foreground) legitimately differ. Behavioral classes
- * (padding, hover, focus, truncate, cmdk selectors) also stay at
- * the call site.
+ * Color and layout stay at the call site so sidebar chrome and
+ * content surfaces can pick their own semantic foreground token.
  * ------------------------------------------------------------ */
 @layer components {
   .label-section {
-    @apply text-xs font-normal uppercase tracking-wider;
+    @apply text-xs font-medium;
     line-height: 1.4;
   }
   .label-group {
-    @apply text-3xs font-semibold uppercase tracking-wider;
+    @apply text-2xs font-medium;
     line-height: 1.4;
   }
 }

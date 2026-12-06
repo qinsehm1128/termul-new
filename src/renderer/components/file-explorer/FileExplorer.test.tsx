@@ -1066,14 +1066,16 @@ describe('FileExplorer header toolbar (GH-540)', () => {
     setExpandedDirs(new Set(['/project']))
   })
 
-  it('offers hiding the panel from the panel itself, not only the title bar', () => {
-    // The title-bar toggle is far from where the user is looking when they want
-    // this tree out of the way; the affordance has to exist here too.
+  it('omits the duplicate hide-panel button and supports hideHeader for multi-panel rails', () => {
     openProjectWithRootEntries([])
 
-    render(<FileExplorer />)
+    const { rerender } = render(<FileExplorer />)
 
-    expect(screen.getByRole('button', { name: 'Hide panel' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Hide panel' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'New File' })).toBeEnabled()
+
+    rerender(<FileExplorer hideHeader />)
+    expect(screen.queryByRole('button', { name: 'New File' })).not.toBeInTheDocument()
   })
 
   it('renders all four actions with tooltips and accessible labels', () => {

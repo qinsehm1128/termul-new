@@ -841,10 +841,10 @@ describe('terminalShortcutPolicy and new Wave 1C shortcut metadata', () => {
     const shortcuts = useKeyboardShortcutsStore.getState().shortcuts
 
     expect(shortcuts.jumpToNextAttention.customKey).toBe('ctrl+alt+u')
-    expect(shortcuts.toggleTerminalChatView.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+j$/)
+    expect(shortcuts.toggleTerminalChatView.defaultKey).toMatch(/^(cmd|ctrl)\+alt\+j$/)
     expect(shortcuts.toggleFloatingTerminal.defaultKey).toMatch(/^(cmd|ctrl)\+alt\+a$/)
     expect(shortcuts.equalizePaneSizes.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+0$/)
-    expect(shortcuts.openPortsPanel.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+i$/)
+    expect(shortcuts.openPortsPanel.defaultKey).toMatch(/^(cmd|ctrl)\+alt\+p$/)
     expect(shortcuts.openAgentStatusDrawer.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+a$/)
     expect(shortcuts.resizePaneLeft.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+alt\+arrowleft$/)
     expect(shortcuts.resizePaneRight.defaultKey).toMatch(/^(cmd|ctrl)\+shift\+alt\+arrowright$/)

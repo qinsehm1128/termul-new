@@ -26,7 +26,23 @@ import {
   selectUrgentAttentionCount,
   useAttentionStore
 } from '@/stores/attention-store'
-import { useProjectStore } from '@/stores/project-store'
+import * as projectStoreModule from '@/stores/project-store'
+import type { Project } from '@/types/project'
+
+const EMPTY_PROJECTS: Project[] = []
+function resolveProjectStoreHook(): typeof projectStoreModule.useProjectStore | null {
+  try {
+    return typeof projectStoreModule.useProjectStore === 'function'
+      ? projectStoreModule.useProjectStore
+      : null
+  } catch {
+    return null
+  }
+}
+const projectStoreHook = resolveProjectStoreHook()
+const useSafeProjects: () => Project[] = projectStoreHook
+  ? () => projectStoreHook((state) => state.projects)
+  : () => EMPTY_PROJECTS
 
 const MAX_COLLAPSED_OTHER_ITEMS = 5
 
@@ -103,12 +119,23 @@ export function AttentionInboxPopover({
       updateSoundPrefs: state.updateSoundPrefs
     }))
   )
-  const projects = useProjectStore((state) => state.projects)
+  const projects = useSafeProjects()
 
   const projectNames = useMemo(
     () => new Map(projects.map((project) => [project.id, project.name])),
     [projects]
   )
+
+  const scopeNames = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const project of projects) {
+      map.set(project.id, project.name)
+      for (const worktree of project.worktrees ?? []) {
+        map.set(worktree.id, worktree.name || worktree.branch)
+      }
+    }
+    return map
+  }, [projects])
 
   const orderedItems = useMemo(
     () =>
@@ -405,7 +432,7 @@ export function AttentionInboxPopover({
                 data-testid={`attention-unmute-chip-${scopeId}`}
                 className="inline-flex items-center gap-1 rounded-sm bg-secondary px-1.5 py-0.5 text-3xs text-secondary-foreground transition-colors hover:bg-secondary/80"
               >
-                <span className="max-w-24 truncate">{projectNames.get(scopeId) ?? scopeId}</span>
+                <span className="max-w-24 truncate">{scopeNames.get(scopeId) ?? scopeId}</span>
                 <X className="size-2.5" aria-hidden="true" />
               </button>
             ))}

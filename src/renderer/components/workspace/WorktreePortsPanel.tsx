@@ -182,7 +182,7 @@ export function WorktreePortsPanel({
           <div className="flex items-center gap-2 min-w-0">
             <Network className="size-4 shrink-0 text-primary" aria-hidden="true" />
             <SheetTitle className="truncate text-sm font-semibold">Worktree Ports</SheetTitle>
-            <span className="rounded-full bg-secondary px-2 py-0.5 font-mono text-3xs text-secondary-foreground">
+            <span className="font-mono text-2xs tabular-nums text-muted-foreground">
               {ports.length}
             </span>
           </div>
@@ -208,7 +208,7 @@ export function WorktreePortsPanel({
               ? `${activeProject.name} (${worktreePaths.length} ${worktreePaths.length === 1 ? 'path' : 'paths'})`
               : `All projects (${worktreePaths.length} ${worktreePaths.length === 1 ? 'path' : 'paths'})`}
           </span>
-          <span className="font-mono text-3xs uppercase tracking-wide">localhost</span>
+          <span className="font-mono text-2xs tabular-nums text-muted-foreground">localhost</span>
         </div>
 
         {error ? (
@@ -222,12 +222,9 @@ export function WorktreePortsPanel({
 
         <div className="min-h-0 flex-1 overflow-y-auto">
           {ports.length === 0 ? (
-            <div className="flex h-40 flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed border-border/70 px-4 text-center">
+            <div className="flex h-36 flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed border-border/70 px-4 text-center">
               <SquareTerminal className="size-5 text-muted-foreground/60" aria-hidden="true" />
-              <p className="text-xs font-medium text-foreground">No listening ports detected</p>
-              <p className="text-2xs text-muted-foreground">
-                Start a dev server inside a project or worktree terminal, then refresh.
-              </p>
+              <p className="text-xs font-medium text-muted-foreground">No listening ports</p>
             </div>
           ) : (
             <ul className="divide-y divide-border/60 rounded-lg border border-border/70 bg-card">
@@ -245,17 +242,17 @@ export function WorktreePortsPanel({
                   <li
                     key={rowKey}
                     data-testid={`worktree-port-row-${entry.port}`}
-                    className="flex flex-col gap-2 px-3.5 py-2.5"
+                    className="flex flex-col gap-2 px-4 py-3"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2">
-                        <span className="font-mono text-sm font-semibold text-foreground">
+                        <span className="font-mono text-sm font-semibold tabular-nums text-foreground">
                           :{entry.port}
                         </span>
                         <span className="truncate text-xs font-medium text-foreground">
                           {entry.processName}
                         </span>
-                        <span className="font-mono text-3xs text-muted-foreground">
+                        <span className="font-mono text-2xs tabular-nums text-muted-foreground">
                           PID {entry.pid}
                         </span>
                       </div>
@@ -264,10 +261,8 @@ export function WorktreePortsPanel({
                         <span
                           data-testid={`port-probe-pill-${entry.port}`}
                           className={cn(
-                            'inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-3xs font-medium',
-                            probe.reachable
-                              ? 'border-connection/40 bg-connection/10 text-connection'
-                              : 'border-warning/40 bg-warning/10 text-warning'
+                            'inline-flex shrink-0 items-center gap-1 font-mono text-2xs tabular-nums font-medium',
+                            probe.reachable ? 'text-connection' : 'text-warning'
                           )}
                         >
                           <span
@@ -284,7 +279,7 @@ export function WorktreePortsPanel({
                             : 'Unreachable'}
                         </span>
                       ) : (
-                        <span className="inline-flex shrink-0 items-center rounded-full border border-border/70 bg-secondary/40 px-2 py-0.5 font-mono text-3xs uppercase text-muted-foreground">
+                        <span className="shrink-0 font-mono text-2xs tabular-nums text-muted-foreground">
                           {entry.protocol}
                         </span>
                       )}
@@ -292,58 +287,57 @@ export function WorktreePortsPanel({
 
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-1.5 text-2xs text-muted-foreground">
-                        <span className="truncate rounded bg-secondary/60 px-1.5 py-0.5 text-secondary-foreground">
+                        <span className="truncate font-medium text-foreground/80">
                           {worktreeLabel}
                         </span>
-                        <span className="truncate font-mono">{entry.url}</span>
+                        <span className="truncate font-mono text-muted-foreground">
+                          {entry.url}
+                        </span>
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1">
                         <Button
                           type="button"
-                          variant="ghost"
+                          variant="default"
                           size="sm"
-                          className="h-7 px-2 text-xs"
-                          disabled={isProbing}
-                          onClick={() => void handleProbe(entry.port)}
-                          aria-label={`Probe port ${entry.port}`}
-                        >
-                          <Activity className="size-3.5" aria-hidden="true" />
-                          Probe
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="h-7 px-2 text-xs"
                           onClick={() => void handleOpenBuiltIn(entry.url)}
                           aria-label={`Open port ${entry.port} in built-in browser`}
                         >
                           <Globe className="size-3.5" aria-hidden="true" />
-                          Built-in
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="h-7 px-2 text-xs"
-                          onClick={() => void handleOpenSystem(entry.url)}
-                          aria-label={`Open port ${entry.port} in system browser`}
-                        >
-                          <ExternalLink className="size-3.5" aria-hidden="true" />
-                          Browser
+                          Open
                         </Button>
                         <Button
                           type="button"
                           variant="ghost"
-                          size="sm"
-                          className="h-7 px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                          size="icon-sm"
+                          disabled={isProbing}
+                          onClick={() => void handleProbe(entry.port)}
+                          title={`Probe port ${entry.port}`}
+                          aria-label={`Probe port ${entry.port}`}
+                        >
+                          <Activity className="size-3.5" aria-hidden="true" />
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          onClick={() => void handleOpenSystem(entry.url)}
+                          title={`Open port ${entry.port} in system browser`}
+                          aria-label={`Open port ${entry.port} in system browser`}
+                        >
+                          <ExternalLink className="size-3.5" aria-hidden="true" />
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                           disabled={isKilling}
                           onClick={() => void handleKill(entry)}
+                          title={`Kill port ${entry.port}`}
                           aria-label={`Kill port ${entry.port}`}
                         >
                           <Trash2 className="size-3.5" aria-hidden="true" />
-                          Kill
                         </Button>
                       </div>
                     </div>

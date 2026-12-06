@@ -15,7 +15,13 @@ const PluginViewPage = lazy(() =>
 
 /** The plugin entry list, same component the full app's embedded branch uses. */
 export function LitePluginList(): React.JSX.Element {
-  const { plugins, connected, loading, busy, error, setEnabled, load } = usePluginsStore()
+  const plugins = usePluginsStore((state) => state.plugins)
+  const connected = usePluginsStore((state) => state.connected)
+  const loading = usePluginsStore((state) => state.loading)
+  const busy = usePluginsStore((state) => state.busy)
+  const error = usePluginsStore((state) => state.error)
+  const setEnabled = usePluginsStore((state) => state.setEnabled)
+  const load = usePluginsStore((state) => state.load)
   const [query, setQuery] = useState('')
   return (
     <EmbeddedPlugins

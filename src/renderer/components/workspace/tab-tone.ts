@@ -31,7 +31,7 @@ export function tabActiveIndicatorClass(isFocusedPane = true): string {
 }
 
 /** Strip that hosts `tabToneClass` tabs. */
-export const TAB_STRIP_CLASS = 'flex h-8 items-center border-b border-border/70 bg-sidebar'
+export const TAB_STRIP_CLASS = 'flex h-9 items-center border-b border-border/70 bg-sidebar'
 
 /** Close button inside a tab: visible on the active tab, on hover otherwise. */
 export function tabCloseButtonClass(isActive: boolean): string {

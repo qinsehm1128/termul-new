@@ -23,19 +23,26 @@ import { logFrontendError } from '@/lib/log-api'
 
 /** True when the keydown event is a devtools/view-source shortcut to block. */
 function isDevToolsShortcut(e: KeyboardEvent): boolean {
-  // F12 — its e.code is also 'F12', so e.key check is fine.
-  if (e.key === 'F12') return true
+  // Bare F12 only — modified F12 chords (Ctrl/Cmd/Alt/Shift+F12) belong to apps.
+  if (e.key === 'F12' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+    return true
+  }
+
+  // Only match standard single-primary-modifier devtools chords (never Alt or
+  // dual Ctrl+Cmd chords used by app shortcuts such as Ctrl/Cmd+Alt+P / +J).
+  const hasSinglePrimaryMod = (e.ctrlKey || e.metaKey) && !(e.ctrlKey && e.metaKey)
+  if (!hasSinglePrimaryMod || e.altKey) {
+    return false
+  }
 
   // Ctrl/Cmd+Shift+I / J / C — devtools / console / inspect.
-  // P6: use e.code for locale-independent matching; accept metaKey (macOS Cmd);
-  // exclude altKey (avoid swallowing potential app shortcuts).
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey) {
+  // P6: use e.code for locale-independent matching.
+  if (e.shiftKey) {
     if (e.code === 'KeyI' || e.code === 'KeyJ' || e.code === 'KeyC') return true
   }
 
   // Ctrl/Cmd+U — view source (same family of inspector shortcuts).
-  // P6: accept metaKey (macOS Cmd+U); exclude altKey; use e.code.
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.code === 'KeyU') {
+  if (!e.shiftKey && e.code === 'KeyU') {
     return true
   }
 

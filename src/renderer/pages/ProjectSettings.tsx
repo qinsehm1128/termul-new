@@ -531,7 +531,7 @@ export default function ProjectSettings() {
                             setHasChanges(true)
                           }}
                           className={cn(
-                            'w-8 h-8 rounded-full transition-all',
+                            'w-8 h-8 rounded-full transition-[opacity,box-shadow]',
                             colors.bg,
                             selectedColor === color
                               ? 'ring-2 ring-offset-2 ring-offset-background ring-current shadow-sm'
@@ -570,9 +570,7 @@ export default function ProjectSettings() {
                 </button>
                 {importError && <p className="mt-2 text-xs text-destructive">{importError}</p>}
                 {importWarnings && (
-                  <p className="mt-2 text-xs text-yellow-600 dark:text-yellow-400 whitespace-pre-line">
-                    {importWarnings}
-                  </p>
+                  <p className="mt-2 text-xs text-warning whitespace-pre-line">{importWarnings}</p>
                 )}
               </div>
               <div className="w-2/3">
@@ -615,7 +613,7 @@ export default function ProjectSettings() {
                             placeholder={t('value')}
                             className={cn(
                               'w-full bg-transparent border-none px-2 py-1 font-mono text-sm focus:ring-0',
-                              envVar.isSecret ? 'text-muted-foreground' : 'text-green-400'
+                              envVar.isSecret ? 'text-muted-foreground' : 'text-success'
                             )}
                           />
                         </div>
@@ -775,7 +773,7 @@ export default function ProjectSettings() {
                           setSkipConfirmations(e.target.checked)
                         }}
                       />
-                      <div className="w-9 h-5 bg-secondary rounded-full peer peer-checked:bg-primary after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-popover after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-full"></div>
+                      <div className="w-9 h-5 bg-secondary rounded-full peer peer-checked:bg-primary after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-popover after:rounded-full after:h-4 after:w-4 after:transition-transform peer-checked:after:translate-x-full"></div>
                     </label>
                   </div>
                   <div className="flex items-center justify-between">
@@ -794,7 +792,7 @@ export default function ProjectSettings() {
                           setSkipGitignoreSelection(e.target.checked)
                         }}
                       />
-                      <div className="w-9 h-5 bg-secondary rounded-full peer peer-checked:bg-primary after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-popover after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-full"></div>
+                      <div className="w-9 h-5 bg-secondary rounded-full peer peer-checked:bg-primary after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-popover after:rounded-full after:h-4 after:w-4 after:transition-transform peer-checked:after:translate-x-full"></div>
                     </label>
                   </div>
                   <div>
@@ -824,7 +822,7 @@ export default function ProjectSettings() {
         {hasChanges && (
           <div className="absolute bottom-0 left-0 right-0 z-10 flex items-center justify-end gap-3 border-t border-border/70 bg-sidebar px-3 py-2 shadow-[inset_0_1px_0_hsl(var(--foreground)/0.025)]">
             <span className="mr-auto flex items-center text-sm text-muted-foreground">
-              <Info size={14} className="mr-2 text-yellow-500" />
+              <Info size={14} className="mr-2 text-warning" />
               <span className="opacity-80">{t('unsavedChanges')}</span>
             </span>
             <button

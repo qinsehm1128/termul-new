@@ -38,29 +38,27 @@ function scheduleLabel(task: ScheduledTaskRecordV1, intervalLabel: string): stri
 }
 
 function statusTone(status: ScheduledTaskRecordV1['status']): string {
-  if (status === 'active') return 'bg-emerald-500/10 text-emerald-500'
-  if (status === 'paused') return 'bg-amber-500/10 text-amber-500'
-  return 'bg-sky-500/10 text-sky-500'
+  if (status === 'active') return 'bg-success/10 text-success'
+  if (status === 'paused') return 'bg-warning/10 text-warning'
+  return 'bg-connection/10 text-connection'
 }
 
 export default function ScheduledTasks(): React.JSX.Element {
   const { t } = useTranslation('common')
   const navigate = useNavigate()
   const task = useSelectedScheduledTask()
-  const {
-    tasks,
-    runs,
-    audit,
-    loading,
-    mutating,
-    error,
-    load,
-    select,
-    activate,
-    pause,
-    resume,
-    runNow
-  } = useScheduledTaskStore()
+  const tasks = useScheduledTaskStore((state) => state.tasks)
+  const runs = useScheduledTaskStore((state) => state.runs)
+  const audit = useScheduledTaskStore((state) => state.audit)
+  const loading = useScheduledTaskStore((state) => state.loading)
+  const mutating = useScheduledTaskStore((state) => state.mutating)
+  const error = useScheduledTaskStore((state) => state.error)
+  const load = useScheduledTaskStore((state) => state.load)
+  const select = useScheduledTaskStore((state) => state.select)
+  const activate = useScheduledTaskStore((state) => state.activate)
+  const pause = useScheduledTaskStore((state) => state.pause)
+  const resume = useScheduledTaskStore((state) => state.resume)
+  const runNow = useScheduledTaskStore((state) => state.runNow)
   const [activationCandidate, setActivationCandidate] = useState<ScheduledTaskRecordV1 | null>(null)
   const taskScheduleLabel = (entry: ScheduledTaskRecordV1): string =>
     scheduleLabel(
@@ -111,11 +109,11 @@ export default function ScheduledTasks(): React.JSX.Element {
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="truncate text-sm font-medium">{entry.name}</span>
-                <span className={cn('rounded px-1.5 py-0.5 text-[10px]', statusTone(entry.status))}>
+                <span className={cn('rounded px-1.5 py-0.5 text-3xs', statusTone(entry.status))}>
                   {t(`scheduledTasks.status.${entry.status}`)}
                 </span>
               </div>
-              <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
+              <div className="mt-1 truncate font-mono text-2xs text-muted-foreground">
                 {taskScheduleLabel(entry)}
               </div>
             </button>

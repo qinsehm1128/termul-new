@@ -27,7 +27,7 @@ export function EditorToolbar({
   const toggleTocVisibility = useTocSettingsStore((state) => state.toggleVisibility)
 
   return (
-    <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-sidebar px-2.5 shadow-[inset_0_1px_0_hsl(var(--foreground)/0.025)]">
+    <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-background/95 px-2.5 shadow-[inset_0_1px_0_hsl(var(--foreground)/0.025)]">
       <span className="truncate text-xs text-muted-foreground">{fileName}</span>
       <div className="flex shrink-0 items-center gap-1">
         <FileLocationButton filePath={filePath} />

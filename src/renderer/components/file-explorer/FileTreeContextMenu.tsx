@@ -3,7 +3,6 @@ import {
   ClipboardPaste,
   Copy,
   Edit2,
-  ExternalLink,
   FilePlus,
   Files,
   FolderOpen,
@@ -39,7 +38,8 @@ interface FileTreeContextMenuContentProps {
   onPaste: (destinationPath: string) => void
   onDuplicate: () => void
   onOpenInTerminal: (dirPath: string) => void
-  onOpenWithExternal: (filePath: string) => void
+  /** @deprecated Merged into the unified Open in… submenu; kept optional for caller compatibility. */
+  onOpenWithExternal?: (filePath: string) => void
   onShowInFileManager: (path: string) => void
   /** Optional handler to inject `@filepath` into the active agent or terminal. */
   onSendToAgent?: (filePath: string) => void
@@ -98,7 +98,6 @@ export function FileTreeContextMenuContent({
   onPaste,
   onDuplicate,
   onOpenInTerminal,
-  onOpenWithExternal,
   onShowInFileManager,
   onSendToAgent,
   sshHost,
@@ -183,13 +182,6 @@ export function FileTreeContextMenuContent({
         </ContextMenuItem>
       )}
 
-      {/* Open with External App (files only, desktop-only — no browser equivalent) */}
-      {isTauriContext() && !isDir && (
-        <ContextMenuItem onSelect={() => onOpenWithExternal(entry.path)}>
-          <ExternalLink className="mr-2 h-4 w-4" /> {t('fileContext.openWithExternal')}
-        </ContextMenuItem>
-      )}
-
       {/* Show in File Manager / Reveal in Finder (desktop-only — no browser equivalent) */}
       {isTauriContext() && (
         <ContextMenuItem onSelect={() => onShowInFileManager(entry.path)}>
@@ -197,7 +189,7 @@ export function FileTreeContextMenuContent({
         </ContextMenuItem>
       )}
 
-      {/* Unified Open In external apps submenu (Finder excluded here since shown above) */}
+      {/* Unified Open In external apps submenu (Finder excluded here since pinned above) */}
       <OpenInContextSubmenu
         path={entry.path}
         isDirectory={isDir}

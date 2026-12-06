@@ -4,7 +4,7 @@ import { useEffect } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAgentHookStateStore } from '../../stores/agent-hook-state-store'
 import { useWorktreePromptQueueStore } from '../../stores/worktree-prompt-queue-store'
-import { TerminalAgentSurface } from './TerminalAgentSurface'
+import { dispatchTerminalAgentViewAction, TerminalAgentSurface } from './TerminalAgentSurface'
 
 const mocks = vi.hoisted(() => ({
   snapshot: null as AgentChatSnapshot | null,
@@ -21,7 +21,9 @@ const mocks = vi.hoisted(() => ({
   addAgentChatTab: vi.fn(),
   mount: vi.fn(),
   unmount: vi.fn(),
-  chatThrows: false
+  chatThrows: false,
+  terminals: [] as Array<Record<string, unknown>>,
+  acpSessions: {} as Record<string, Record<string, unknown>>
 }))
 vi.mock('../../hooks/use-terminal-agent-chat', () => ({
   useTerminalAgentChat: () => ({
@@ -50,7 +52,10 @@ vi.mock('../../stores/workspace-store', () => ({
   }
 }))
 vi.mock('../../stores/terminal-store', () => ({
-  useTerminalStore: (select: (state: unknown) => unknown) => select({ terminals: [] })
+  useTerminalStore: (select: (state: unknown) => unknown) => select({ terminals: mocks.terminals })
+}))
+vi.mock('../../features/agent-session/stores/acp-store', () => ({
+  useAcpStore: (select: (state: unknown) => unknown) => select({ sessions: mocks.acpSessions })
 }))
 vi.mock('../../features/agent-session/chat/ChatMessageList', () => ({
   ChatMessageList: ({ items }: { items: unknown[] }) => {
@@ -119,6 +124,8 @@ beforeEach(() => {
     data: { transitioned: true, state: null }
   })
   mocks.chatThrows = false
+  mocks.terminals = [{ id: 'agent-tab', ptyId: 'host-pty', kind: 'agent', agentId: 'qin-code' }]
+  mocks.acpSessions = {}
   useAgentHookStateStore.getState().reset()
   useWorktreePromptQueueStore.getState().reset()
   localStorage.clear()
@@ -347,28 +354,55 @@ describe('terminal agent surface', () => {
     })
   })
 
-  it('toggles between terminal and chat view on Mod+Shift+J and supports side-by-side split without remounting PTY', () => {
-    render(surface())
-    const pty = screen.getByTestId('pty')
-    expect(pty).toHaveAttribute('data-visible', 'true')
-
-    // Mod+Shift+J toggles to chat
-    fireEvent.keyDown(window, { key: 'J', shiftKey: true, ctrlKey: true, metaKey: true })
-    expect(screen.getByRole('button', { name: '对话', exact: true })).toHaveAttribute(
-      'aria-pressed',
-      'true'
+  it('hides the view switcher bar on plain non-agent shell terminals for full vertical canvas', () => {
+    mocks.terminals = [{ id: 'plain-shell', ptyId: 'shell-pty', kind: 'shell' }]
+    render(
+      <TerminalAgentSurface terminalId="plain-shell" ptyId="shell-pty" isVisible>
+        {(visible) => <Pty visible={visible} />}
+      </TerminalAgentSurface>
     )
-    expect(pty).toHaveAttribute('data-visible', 'false')
-
-    // Split mode keeps both terminal and chat mounted side-by-side with zero PTY remounts
-    fireEvent.click(screen.getByRole('button', { name: '分屏' }))
-    expect(screen.getByTestId('terminal-agent-split-chat')).toBeInTheDocument()
-    expect(pty).toHaveAttribute('data-visible', 'true')
-    expect(mocks.mount).toHaveBeenCalledTimes(1)
-    expect(mocks.unmount).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: '终端', exact: true })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '对话', exact: true })).not.toBeInTheDocument()
+    expect(screen.getByTestId('pty')).toHaveAttribute('data-visible', 'true')
   })
 
-  it('supports editable local queued prompts and Adopt into Native Chat action', () => {
+  it('toggles only the targeted terminal on TERMINAL_AGENT_VIEW_EVENT and supports split without remounting PTY', () => {
+    mocks.terminals = [
+      { id: 'pane-a', ptyId: 'pty-a', kind: 'agent', agentId: 'claude-code' },
+      { id: 'pane-b', ptyId: 'pty-b', kind: 'agent', agentId: 'codex' }
+    ]
+    render(
+      <>
+        <TerminalAgentSurface terminalId="pane-a" ptyId="pty-a" isVisible>
+          {(visible) => <div data-testid="pty-a" data-visible={String(visible)} />}
+        </TerminalAgentSurface>
+        <TerminalAgentSurface terminalId="pane-b" ptyId="pty-b" isVisible>
+          {(visible) => <div data-testid="pty-b" data-visible={String(visible)} />}
+        </TerminalAgentSurface>
+      </>
+    )
+
+    // Raw keydown must NOT flip all visible split panes simultaneously.
+    fireEvent.keyDown(window, { key: 'j', ctrlKey: true, altKey: true })
+    expect(screen.getByTestId('pty-a')).toHaveAttribute('data-visible', 'true')
+    expect(screen.getByTestId('pty-b')).toHaveAttribute('data-visible', 'true')
+
+    // Targeted event flips ONLY pane-a.
+    act(() => {
+      dispatchTerminalAgentViewAction({ terminalId: 'pane-a', action: 'toggle' })
+    })
+    expect(screen.getByTestId('pty-a')).toHaveAttribute('data-visible', 'false')
+    expect(screen.getByTestId('pty-b')).toHaveAttribute('data-visible', 'true')
+
+    // Split mode keeps both terminal and chat mounted side-by-side.
+    act(() => {
+      dispatchTerminalAgentViewAction({ terminalId: 'pane-a', action: 'split' })
+    })
+    expect(screen.getByTestId('terminal-agent-split-chat')).toBeInTheDocument()
+    expect(screen.getByTestId('pty-a')).toHaveAttribute('data-visible', 'true')
+  })
+
+  it('supports editable local queued prompts and disables Adopt when CLI session has no live ACP session', () => {
     render(surface())
     openChat()
 
@@ -385,8 +419,24 @@ describe('terminal agent surface', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
     expect(screen.getByText('updated queued task')).toBeInTheDocument()
 
-    // Adopt CLI session into native chat tab
-    fireEvent.click(screen.getByRole('button', { name: '接入原生对话' }))
+    // Raw CLI session without a matching ACP session disables Adopt instead of opening a broken tab
+    const adoptBtn = screen.getByRole('button', { name: '接入原生对话' })
+    expect(adoptBtn).toBeDisabled()
+    expect(adoptBtn).toHaveAttribute('title', expect.stringContaining('原生 ACP'))
+    fireEvent.click(adoptBtn)
+    expect(mocks.addAgentChatTab).not.toHaveBeenCalled()
+  })
+
+  it('adopts into native chat tab when a verified live ACP session exists', () => {
+    mocks.acpSessions = {
+      s1: { id: 's1', status: 'active' }
+    }
+    render(surface())
+    openChat()
+
+    const adoptBtn = screen.getByRole('button', { name: '接入原生对话' })
+    expect(adoptBtn).toBeEnabled()
+    fireEvent.click(adoptBtn)
     expect(mocks.addAgentChatTab).toHaveBeenCalledWith('s1')
   })
 })

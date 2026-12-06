@@ -13,6 +13,7 @@ import {
   Loader2,
   MessageSquare,
   Monitor,
+  Network,
   Palette,
   PanelBottom,
   Pin,
@@ -39,6 +40,7 @@ import {
   CommandShortcut
 } from '@/components/ui/command'
 import { useFloatingTerminalDrawerStore } from '@/components/workspace/FloatingTerminalDrawer'
+import { OPEN_PORTS_PANEL_EVENT } from '@/components/workspace/WorktreePortsPanel'
 import { useConversationStore } from '@/features/agent-session/stores/conversation-store'
 import { pluginApi } from '@/features/plugins/plugin-api'
 import { getPluginViewIcon } from '@/features/plugins/view-icons'
@@ -358,7 +360,7 @@ const SETTINGS_DEEP_LINKS: ReadonlyArray<{
 }> = [
   {
     id: 'settings-terminal',
-    section: 'terminal',
+    section: 'shell',
     label: 'Settings: Terminal',
     description: 'Shell, font, renderer, and scrollback',
     keywords: ['settings', 'terminal', 'shell', 'font', 'scrollback', 'renderer']
@@ -938,6 +940,19 @@ export function CommandPalette({
           }))
         : []),
       {
+        id: 'open-worktree-ports',
+        category: 'tools' as const,
+        icon: <Network aria-hidden="true" size={16} />,
+        label: t('commandPalette.openWorktreePorts', 'Open Worktree Ports'),
+        description: t(
+          'commandPalette.openWorktreePortsDescription',
+          'Inspect and manage listening localhost ports across worktrees'
+        ),
+        keywords: ['ports', 'localhost', 'worktree', 'server', 'dev', 'http', 'kill'],
+        execute: () =>
+          window.dispatchEvent(new CustomEvent(OPEN_PORTS_PANEL_EVENT, { detail: { open: true } }))
+      },
+      {
         id: 'recover-terminals',
         category: 'tools' as const,
         icon: <LifeBuoy aria-hidden="true" size={16} />,
@@ -1455,7 +1470,7 @@ export function CommandPalette({
       transition={{ duration: reducedMotion ? 0 : 0.15 }}
       data-lingering={!isOpen ? 'true' : undefined}
       className={cn(
-        'fixed inset-0 z-[60] flex flex-col items-center bg-black/70 pt-[7vh] backdrop-blur-[2px]',
+        'fixed inset-0 z-[60] flex flex-col items-center bg-black/60 pt-[7vh]',
         !isOpen && 'pointer-events-none'
       )}
       onClick={() => {
@@ -1466,7 +1481,7 @@ export function CommandPalette({
         initial={{ opacity: 0, y: reducedMotion ? 0 : -6 }}
         animate={{ opacity: isOpen ? 1 : 0, y: isOpen ? 0 : reducedMotion ? 0 : -6 }}
         transition={{ duration: reducedMotion ? 0 : 0.15 }}
-        className="w-full max-w-[100vw] overflow-hidden rounded-md border border-border/80 bg-popover shadow-[0_18px_60px_hsl(var(--background)/0.7),inset_0_1px_0_0_hsl(var(--foreground)/0.05)] md:max-w-xl"
+        className="w-full max-w-[100vw] overflow-hidden rounded-lg border border-border/70 bg-popover ring-1 ring-border/70 shadow-2xl md:max-w-xl"
         onClick={(e) => e.stopPropagation()}
       >
         <Command
@@ -1532,25 +1547,25 @@ export function CommandPalette({
           <div className="label-group flex items-center justify-end gap-3 border-t border-border/70 bg-secondary/20 px-3 py-1.5 text-muted-foreground">
             <span className="flex items-center gap-3">
               <span className="flex items-center">
-                <kbd className="mr-1 rounded-sm border border-border/80 bg-secondary/50 px-1 py-px font-mono text-3xs text-foreground/80">
+                <kbd className="mr-1 rounded-sm border border-border/80 bg-secondary/50 px-1 py-px font-mono text-3xs tabular-nums text-foreground/80">
                   ↑↓
                 </kbd>
                 {t('commandPalette.navigate')}
               </span>
               <span className="flex items-center">
-                <kbd className="mr-1 rounded-sm border border-border/80 bg-secondary/50 px-1 py-px font-mono text-3xs text-foreground/80">
+                <kbd className="mr-1 rounded-sm border border-border/80 bg-secondary/50 px-1 py-px font-mono text-3xs tabular-nums text-foreground/80">
                   ↵
                 </kbd>
                 {t('commandPalette.select')}
               </span>
               <span className="flex items-center">
-                <kbd className="mr-1 rounded-sm border border-border/80 bg-secondary/50 px-1 py-px font-mono text-3xs text-foreground/80">
+                <kbd className="mr-1 rounded-sm border border-border/80 bg-secondary/50 px-1 py-px font-mono text-3xs tabular-nums text-foreground/80">
                   {isMac ? '⌘1–9' : '^1–9'}
                 </kbd>
-                Quick
+                {t('commandPalette.quick', 'Quick')}
               </span>
               <span className="flex items-center">
-                <kbd className="mr-1 rounded-sm border border-border/80 bg-secondary/50 px-1 py-px font-mono text-3xs text-foreground/80">
+                <kbd className="mr-1 rounded-sm border border-border/80 bg-secondary/50 px-1 py-px font-mono text-3xs tabular-nums text-foreground/80">
                   Esc
                 </kbd>
                 {t('commandPalette.close')}

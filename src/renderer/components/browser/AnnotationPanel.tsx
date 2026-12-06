@@ -59,6 +59,8 @@ interface AnnotationPanelProps {
   url: string
   annotationSubMode: AnnotationSubMode
   annotationOverlayAvailable: boolean
+  /** True only when the element-grab guest bridge is actively connected for this tab. */
+  elementGrabConnected?: boolean
   onExitAnnotationMode: () => void
   onChangeAnnotationSubMode: (mode: AnnotationSubMode) => void
   onAddNote: () => void
@@ -365,6 +367,7 @@ export function AnnotationPanel({
   url,
   annotationSubMode,
   annotationOverlayAvailable,
+  elementGrabConnected = false,
   onExitAnnotationMode,
   onChangeAnnotationSubMode,
   onAddNote,
@@ -612,7 +615,7 @@ export function AnnotationPanel({
           className="w-full justify-between"
         />
 
-        {annotationSubMode === 'select' && (
+        {annotationSubMode === 'select' && elementGrabConnected && (
           <p className="text-3xs text-muted-foreground font-mono">
             Shift/Cmd multi · ↑↓←→ walk · c/s copy
           </p>

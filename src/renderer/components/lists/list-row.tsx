@@ -63,7 +63,7 @@ export function ListRow({
           <span
             className={cn(
               'block min-w-0 truncate font-medium leading-5 text-foreground',
-              comfortable ? 'text-[13px]' : 'text-xs'
+              comfortable ? 'text-sm' : 'text-xs'
             )}
           >
             {title}
@@ -72,7 +72,7 @@ export function ListRow({
             <span
               className={cn(
                 'mt-0.5 block min-w-0 text-muted-foreground',
-                comfortable ? 'line-clamp-2 text-[12px] leading-4' : 'truncate text-2xs leading-3.5'
+                comfortable ? 'line-clamp-2 text-xs leading-4' : 'truncate text-2xs leading-3.5'
               )}
             >
               {preview}

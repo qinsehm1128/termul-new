@@ -185,8 +185,8 @@ export function CoreRuntimeSettings(): React.JSX.Element {
                 className={cn(
                   'rounded-full px-1.5 py-0.5 text-3xs ring-1 ring-inset',
                   state === 'stopped'
-                    ? 'bg-red-500/10 text-red-500 ring-red-500/20'
-                    : 'bg-green-500/10 text-green-500 ring-green-500/20'
+                    ? 'bg-destructive/10 text-destructive ring-destructive/20'
+                    : 'bg-success/10 text-success ring-success/20'
                 )}
               >
                 {t(`runtime.state.${state}`)}
@@ -202,14 +202,14 @@ export function CoreRuntimeSettings(): React.JSX.Element {
   }
 
   return (
-    <div className="w-2/3 space-y-3" data-testid="core-runtime-settings">
+    <div className="w-full max-w-[720px] space-y-3" data-testid="core-runtime-settings">
       {error && (
         <div
           role="alert"
           data-testid="runtime-error"
-          className="flex items-start gap-2 rounded-md border border-red-500/20 bg-red-500/10 px-3 py-2.5"
+          className="flex items-start gap-2 rounded-md border border-destructive/25 bg-destructive/10 px-3 py-2.5"
         >
-          <AlertTriangle size={14} className="mt-0.5 flex-shrink-0 text-red-500" />
+          <AlertTriangle size={14} className="mt-0.5 flex-shrink-0 text-destructive" />
           <p className="text-xs text-foreground">{error}</p>
         </div>
       )}
@@ -270,7 +270,7 @@ export function CoreRuntimeSettings(): React.JSX.Element {
                             </span>
                           ) : (
                             name === null && (
-                              <span className="rounded-full bg-amber-500/10 px-1.5 text-3xs text-amber-500">
+                              <span className="rounded-full bg-warning/10 px-1.5 text-3xs text-warning">
                                 {t('runtime.noTab')}
                               </span>
                             )

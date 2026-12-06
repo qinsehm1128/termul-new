@@ -1,9 +1,12 @@
 import { Plus, Trash2 } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { SettingsGroup, SettingsRow } from '@/components/settings/SettingsGroup'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
+import { useUpdateAppSetting } from '@/hooks/use-app-settings'
 import { cn } from '@/lib/utils'
+import { useTerminalUrlOpenMode } from '@/stores/app-settings-store'
 import {
   BUILTIN_OPEN_IN_APPS,
   type BuiltinOpenInAppId,
@@ -15,6 +18,11 @@ import {
   type TerminalLinkMiddleClickAction,
   useOpenInAppsStore
 } from '@/stores/open-in-apps-store'
+import {
+  normalizeTerminalUrlOpenMode,
+  TERMINAL_URL_OPEN_MODE_OPTIONS,
+  type TerminalUrlOpenMode
+} from '@/types/settings'
 
 const KIND_LABELS: Readonly<Record<OpenInAppKind, string>> = {
   'file-manager': 'File Manager',
@@ -97,6 +105,9 @@ function SegmentedControl<T extends string>({
  * Built on `<SettingsGroup>` / `<SettingsRow>` and `useOpenInAppsStore`.
  */
 export function OpenInAndLinksSettings(): React.JSX.Element {
+  const { t: tSettings } = useTranslation('settings')
+  const terminalUrlOpenMode = useTerminalUrlOpenMode()
+  const updateSetting = useUpdateAppSetting()
   const disabledBuiltinIds = useOpenInAppsStore((state) => state.disabledBuiltinIds)
   const customApps = useOpenInAppsStore((state) => state.customApps)
   const defaultAppId = useOpenInAppsStore((state) => state.defaultAppId)
@@ -123,6 +134,11 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
   const atCustomLimit = customApps.length >= MAX_CUSTOM_OPEN_IN_APPS
 
   const plainUrlSegment = toPlainUrlSegment(terminalLinkPrefs.leftClickUrl)
+
+  const handleTerminalUrlOpenModeChange = (value: string): void => {
+    if (!TERMINAL_URL_OPEN_MODE_OPTIONS.some((option) => option.value === value)) return
+    void updateSetting('terminalUrlOpenMode', value as TerminalUrlOpenMode)
+  }
 
   const handlePlainUrlSegmentChange = (segment: PlainUrlSegment): void => {
     if (segment === 'actions') {
@@ -167,6 +183,28 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
     <div className="space-y-6">
       {/* Terminal URL & File Link Click Behavior */}
       <SettingsGroup title="Terminal Link Click Behavior" id="terminal-link-behavior">
+        <SettingsRow
+          label={tSettings('behavior.openLinks')}
+          hint={tSettings('behavior.openLinksHint')}
+          htmlFor="terminal-url-open-mode"
+        >
+          <select
+            id="terminal-url-open-mode"
+            // Normalized, not raw: a mode persisted before the rename matches no
+            // <option>, so display normalization keeps the dropdown aligned with
+            // `openTerminalUrl` without scheduling a write of its own.
+            value={normalizeTerminalUrlOpenMode(terminalUrlOpenMode)}
+            onChange={(event) => handleTerminalUrlOpenModeChange(event.target.value)}
+            className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2.5 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            {TERMINAL_URL_OPEN_MODE_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {tSettings(`options.urlMode.${option.value}`)}
+              </option>
+            ))}
+          </select>
+        </SettingsRow>
+
         <SettingsRow label="Plain-click URL" hint="Cmd/Ctrl+Click always opens directly">
           <SegmentedControl
             ariaLabel="Plain-click URL behavior"
@@ -281,7 +319,7 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
         id="open-in-custom-apps"
         action={
           <div className="flex items-center gap-2">
-            <span className="font-mono text-2xs text-muted-foreground">
+            <span className="font-mono tabular-nums text-2xs text-muted-foreground">
               {customApps.length} / {MAX_CUSTOM_OPEN_IN_APPS}
             </span>
             <Button
@@ -298,7 +336,7 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
         }
       >
         {customApps.length === 0 && !showAddForm ? (
-          <div className="px-3.5 py-3 text-xs text-muted-foreground">
+          <div className="px-4 py-3 text-xs text-muted-foreground">
             No custom external apps configured. Add up to {MAX_CUSTOM_OPEN_IN_APPS} apps.
           </div>
         ) : null}
@@ -328,7 +366,7 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
         ))}
 
         {showAddForm ? (
-          <form onSubmit={handleAddCustomApp} className="space-y-2.5 px-3.5 py-3">
+          <form onSubmit={handleAddCustomApp} className="space-y-2.5 px-4 py-3">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
               <input
                 type="text"

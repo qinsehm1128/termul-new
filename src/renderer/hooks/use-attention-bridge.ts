@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect } from 'react'
 import { toast } from '@/hooks/use-toast'
 import { focusPaneSurface } from '@/lib/pane-navigation'
 import { sendDesktopNotification } from '@/lib/tauri-notification-api'
@@ -264,28 +264,21 @@ function buildHookAttentionLabel(
   return { title: baseTitle, detail: 'Completed' }
 }
 
-/**
- * Central Attention Bridge hook (P0-5):
- * 1. Mirrors `useAgentHookStateStore` state transitions into `useAttentionStore`
- * 2. Auto-clears read-on-screen items when the target terminal is active & window focused
- * 3. Plays subtle synthesized WebAudio tones for approval / done events
- * 4. Syncs macOS Dock badge via Tauri window API
- * 5. Listens for `jumpToNextAttention` shortcut (`Mod+Shift+U`) & custom event
- */
-export function useAttentionBridge(): {
-  jumpToNextAttention: () => AttentionItem | null
-} {
-  const hookStates = useAgentHookStateStore((state) => state.states)
-  const activeTerminalId = useTerminalStore((state) => state.activeTerminalId)
-  const items = useAttentionStore((state) => state.items)
-  const mutedScopeIds = useAttentionStore((state) => state.mutedScopeIds)
-  const dockBadgeEnabled = useAttentionStore((state) => state.soundPrefs.dockBadgeEnabled)
+// ---------------------------------------------------------------------------
+// Ref-counted module-level singleton subscription engine
+// ---------------------------------------------------------------------------
 
-  const prevHookStatesRef = useRef<Record<string, AgentHookRuntimeState>>({})
+let bridgeRefCount = 0
+let bridgeTeardown: (() => void) | null = null
+
+function startAttentionBridgeSingleton(): () => void {
+  let prevHookStates: Record<string, AgentHookRuntimeState> = {}
+  let lastBadgeCount: number | null = null
+  let lastBadgeEnabled: boolean | null = null
 
   // 1. Bridge agent-hook runtime state transitions into attention-store
-  useEffect(() => {
-    const prev = prevHookStatesRef.current
+  const processHookStates = (hookStates: Record<string, AgentHookRuntimeState>): void => {
+    const prev = prevHookStates
     const attention = useAttentionStore.getState()
     const terminals = useTerminalStore.getState().terminals
     const terminalsById = new Map(terminals.map((t) => [t.id, t]))
@@ -406,80 +399,147 @@ export function useAttentionBridge(): {
       }
     }
 
-    prevHookStatesRef.current = hookStates
-  }, [hookStates])
+    prevHookStates = hookStates
+  }
 
   // 2. Read-on-screen auto-clear when active terminal is visible & window focused
-  useEffect(() => {
-    const clearActiveIfOnScreen = (terminalId: string): void => {
-      if (!terminalId) return
-      if (!isWindowFocusedAndVisible()) return
-      useAttentionStore.getState().markTerminalRead(terminalId)
-      const terminal = useTerminalStore.getState().terminals.find((t) => t.id === terminalId)
-      if (terminal?.needsAttention) {
-        useTerminalStore.getState().setTerminalNeedsAttention(terminalId, false)
-      }
+  const clearActiveIfOnScreen = (terminalId: string): void => {
+    if (!terminalId) return
+    if (!isWindowFocusedAndVisible()) return
+    useAttentionStore.getState().markTerminalRead(terminalId)
+    const terminal = useTerminalStore.getState().terminals.find((t) => t.id === terminalId)
+    if (terminal?.needsAttention) {
+      useTerminalStore.getState().setTerminalNeedsAttention(terminalId, false)
     }
+  }
 
-    clearActiveIfOnScreen(activeTerminalId)
-
-    const handleVisibilityOrFocus = (): void => {
-      clearActiveIfOnScreen(useTerminalStore.getState().activeTerminalId)
-    }
-
-    window.addEventListener('focus', handleVisibilityOrFocus)
-    document.addEventListener('visibilitychange', handleVisibilityOrFocus)
-    return () => {
-      window.removeEventListener('focus', handleVisibilityOrFocus)
-      document.removeEventListener('visibilitychange', handleVisibilityOrFocus)
-    }
-  }, [activeTerminalId])
+  const handleVisibilityOrFocus = (): void => {
+    clearActiveIfOnScreen(useTerminalStore.getState().activeTerminalId)
+  }
 
   // 3. Sync macOS Dock badge count with unread unmuted attention items
-  useEffect(() => {
+  const syncDockBadgeFromStore = (): void => {
+    const { items, mutedScopeIds, soundPrefs } = useAttentionStore.getState()
     const unreadCount = selectUnreadAttentionCount(items, mutedScopeIds)
-    void syncDockBadge(unreadCount, dockBadgeEnabled)
-  }, [items, mutedScopeIds, dockBadgeEnabled])
+    const enabled = soundPrefs.dockBadgeEnabled
+    if (unreadCount === lastBadgeCount && enabled === lastBadgeEnabled) {
+      return
+    }
+    lastBadgeCount = unreadCount
+    lastBadgeEnabled = enabled
+    void syncDockBadge(unreadCount, enabled)
+  }
 
   // 4. Listen for Mod+Shift+U (`jumpToNextAttention`) shortcut & custom event
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented) return
-      const shortcutStore = useKeyboardShortcutsStore.getState()
-      const shortcut = shortcutStore.shortcuts.jumpToNextAttention
-      const activeKey = shortcut?.customKey ?? shortcut?.defaultKey
-      if (!activeKey || !matchesShortcut(event, activeKey)) return
+  const handleKeyDown = (event: KeyboardEvent): void => {
+    if (event.defaultPrevented) return
+    const shortcutStore = useKeyboardShortcutsStore.getState()
+    const shortcut = shortcutStore.shortcuts.jumpToNextAttention
+    const activeKey = shortcut?.customKey ?? shortcut?.defaultKey
+    if (!activeKey || !matchesShortcut(event, activeKey)) return
 
-      const inTextField = isEditableEventTarget(event.target)
-      if (!canShortcutRunInContext(shortcut, { inTextField })) return
-      if (
-        !shouldAppHandleTerminalShortcut(
-          'jumpToNextAttention',
-          shortcutStore.terminalShortcutPolicy
-        )
-      ) {
-        return
-      }
-
-      const target = jumpToNextAttention()
-      if (target) {
-        event.preventDefault()
-      }
+    const inTextField = isEditableEventTarget(event.target)
+    if (!canShortcutRunInContext(shortcut, { inTextField })) return
+    if (
+      !shouldAppHandleTerminalShortcut('jumpToNextAttention', shortcutStore.terminalShortcutPolicy)
+    ) {
+      return
     }
 
-    const handleCustomJump = (): void => {
-      jumpToNextAttention()
+    const target = jumpToNextAttention()
+    if (target) {
+      event.preventDefault()
     }
+  }
 
-    window.addEventListener('keydown', handleKeyDown)
-    window.addEventListener(JUMP_TO_NEXT_ATTENTION_EVENT, handleCustomJump)
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown)
-      window.removeEventListener(JUMP_TO_NEXT_ATTENTION_EVENT, handleCustomJump)
+  const handleCustomJump = (): void => {
+    jumpToNextAttention()
+  }
+
+  // Initial sync on first mount
+  processHookStates(useAgentHookStateStore.getState().states)
+  clearActiveIfOnScreen(useTerminalStore.getState().activeTerminalId)
+  syncDockBadgeFromStore()
+
+  // Store subscriptions (imperative — zero React re-renders in callers!)
+  const unsubHookStates = useAgentHookStateStore.subscribe((state, prev) => {
+    if (state.states !== prev.states) {
+      processHookStates(state.states)
     }
-  }, [])
+  })
 
-  return { jumpToNextAttention }
+  const unsubTerminal = useTerminalStore.subscribe((state, prev) => {
+    if (state.activeTerminalId !== prev.activeTerminalId) {
+      clearActiveIfOnScreen(state.activeTerminalId)
+    }
+  })
+
+  const unsubAttention = useAttentionStore.subscribe((state, prev) => {
+    if (
+      state.items !== prev.items ||
+      state.mutedScopeIds !== prev.mutedScopeIds ||
+      state.soundPrefs.dockBadgeEnabled !== prev.soundPrefs.dockBadgeEnabled
+    ) {
+      syncDockBadgeFromStore()
+    }
+  })
+
+  window.addEventListener('focus', handleVisibilityOrFocus)
+  document.addEventListener('visibilitychange', handleVisibilityOrFocus)
+  window.addEventListener('keydown', handleKeyDown)
+  window.addEventListener(JUMP_TO_NEXT_ATTENTION_EVENT, handleCustomJump)
+
+  return () => {
+    unsubHookStates()
+    unsubTerminal()
+    unsubAttention()
+    window.removeEventListener('focus', handleVisibilityOrFocus)
+    document.removeEventListener('visibilitychange', handleVisibilityOrFocus)
+    window.removeEventListener('keydown', handleKeyDown)
+    window.removeEventListener(JUMP_TO_NEXT_ATTENTION_EVENT, handleCustomJump)
+  }
+}
+
+function acquireAttentionBridge(): () => void {
+  bridgeRefCount += 1
+  if (bridgeRefCount === 1) {
+    bridgeTeardown = startAttentionBridgeSingleton()
+  }
+
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    bridgeRefCount = Math.max(0, bridgeRefCount - 1)
+    if (bridgeRefCount === 0 && bridgeTeardown) {
+      const teardown = bridgeTeardown
+      bridgeTeardown = null
+      teardown()
+    }
+  }
+}
+
+const STABLE_ATTENTION_BRIDGE_HANDLE = {
+  jumpToNextAttention
+} as const
+
+/**
+ * Central Attention Bridge hook (P0-5):
+ * 1. Mirrors `useAgentHookStateStore` state transitions into `useAttentionStore`
+ * 2. Auto-clears read-on-screen items when the target terminal is active & window focused
+ * 3. Plays subtle synthesized WebAudio tones for approval / done events
+ * 4. Syncs macOS Dock badge via Tauri window API
+ * 5. Listens for `jumpToNextAttention` shortcut (`Mod+Shift+U`) & custom event
+ *
+ * Powered by a ref-counted module-level singleton using imperative Zustand
+ * subscriptions so mounting this hook NEVER causes React re-renders in the
+ * host layout and duplicate mounts never duplicate side effects.
+ */
+export function useAttentionBridge(): {
+  jumpToNextAttention: () => AttentionItem | null
+} {
+  useEffect(() => acquireAttentionBridge(), [])
+  return STABLE_ATTENTION_BRIDGE_HANDLE
 }
 
 /**

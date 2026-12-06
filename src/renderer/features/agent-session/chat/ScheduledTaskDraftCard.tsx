@@ -26,16 +26,16 @@ export function ScheduledTaskDraftCard({ task }: ScheduledTaskDraftCardProps): R
     })
   )
   return (
-    <section className="mx-3 mb-2 rounded-lg border border-sky-500/30 bg-sky-500/5 p-3">
+    <section className="mx-3 mb-2 rounded-lg border border-connection/30 bg-connection/5 p-3">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex items-center gap-2 text-sm font-semibold">
-            <CalendarClock size={15} className="text-sky-500" />
+            <CalendarClock size={15} className="text-connection" />
             {t('scheduledTaskDraft.title')}
           </div>
           <div className="mt-1 truncate text-sm">{task.name}</div>
-          <div className="mt-1 font-mono text-[11px] text-muted-foreground">{label}</div>
-          <div className="mt-2 text-[11px] text-muted-foreground">
+          <div className="mt-1 font-mono text-2xs text-muted-foreground">{label}</div>
+          <div className="mt-2 text-2xs text-muted-foreground">
             {t('scheduledTaskDraft.revisionHash', {
               revision: task.revision,
               hash: task.draftHash.slice(0, 12)

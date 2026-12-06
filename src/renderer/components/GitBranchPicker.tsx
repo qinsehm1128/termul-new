@@ -310,17 +310,17 @@ export function GitBranchPicker({
                 <GitBranch size={10} className="flex-shrink-0" />
                 <span className="truncate flex-1">{branch.name}</span>
                 {branch.isCurrent && (
-                  <span className="text-[10px] text-muted-foreground">
+                  <span className="text-3xs text-muted-foreground">
                     {t('branchPicker.badges.current')}
                   </span>
                 )}
                 {branch.isRemote && (
-                  <span className="text-[10px] text-muted-foreground">
+                  <span className="text-3xs text-muted-foreground">
                     {t('branchPicker.badges.remote')}
                   </span>
                 )}
                 {branch.hasOtherWorktree && (
-                  <span className="text-[10px] text-muted-foreground">
+                  <span className="text-3xs text-muted-foreground">
                     {t('branchPicker.badges.worktree')}
                   </span>
                 )}

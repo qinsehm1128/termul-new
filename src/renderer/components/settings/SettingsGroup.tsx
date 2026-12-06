@@ -75,7 +75,7 @@ export function SettingsRow({
   return (
     <div
       className={cn(
-        'flex min-h-11 items-center justify-between gap-4 px-3.5 py-2 text-sm',
+        'flex min-h-11 items-center justify-between gap-4 px-4 py-2.5 text-sm',
         className
       )}
     >

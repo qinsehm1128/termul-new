@@ -1224,4 +1224,31 @@ describe('plugin menu target wiring', () => {
       mockWorkspaceStoreState.activePaneId = null
     }
   })
+
+  it('opens the default shell in one click when pressing the + button', async () => {
+    const onAddTerminal = vi.fn()
+    render(
+      <WorkspaceTabBar paneId="pane-a" tabs={[]} activeTabId={null} onAddTerminal={onAddTerminal} />
+    )
+    await flushShellEffect()
+
+    fireEvent.click(screen.getByTestId('pane-add-terminal-pane-a'))
+    expect(onAddTerminal).toHaveBeenCalledTimes(1)
+    expect(onAddTerminal).toHaveBeenCalledWith()
+  })
+
+  it('closes agent-chat tabs on middle-click (button === 1)', async () => {
+    render(
+      <WorkspaceTabBar
+        paneId="pane-a"
+        tabs={[{ id: 'chat-1', type: 'agent-chat', sessionId: 's-1' }]}
+        activeTabId="chat-1"
+      />
+    )
+    await flushShellEffect()
+
+    const chatTab = screen.getByText('Agent Chat').closest('div')!
+    fireEvent(chatTab, new MouseEvent('auxclick', { button: 1, bubbles: true }))
+    expect(mockCloseTab).toHaveBeenCalledWith('pane-a', 'chat-1')
+  })
 })

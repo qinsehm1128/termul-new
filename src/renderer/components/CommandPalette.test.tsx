@@ -859,4 +859,35 @@ describe('CommandPalette', () => {
       vi.useRealTimers()
     }
   })
+
+  it('deep-links Settings: Terminal to section=shell and dispatches Open Worktree Ports event', async () => {
+    const navigateSpy = vi.fn()
+    setRouterNavigate(navigateSpy)
+    const portsListener = vi.fn()
+    window.addEventListener('se:open-ports-panel', portsListener)
+    try {
+      const { unmount } = renderPalette()
+      const input = screen.getByPlaceholderText('Search commands, projects, settings...')
+
+      fireEvent.change(input, { target: { value: 'Settings: Terminal' } })
+      const terminalSettings = await screen.findByText('Settings: Terminal')
+      fireEvent.click(terminalSettings)
+      await waitFor(() => {
+        expect(navigateSpy).toHaveBeenCalledWith('/preferences?section=shell')
+      })
+      unmount()
+
+      renderPalette()
+      const input2 = screen.getByPlaceholderText('Search commands, projects, settings...')
+      fireEvent.change(input2, { target: { value: 'Open Worktree Ports' } })
+      const portsItem = await screen.findByText('Open Worktree Ports')
+      fireEvent.click(portsItem)
+      await waitFor(() => {
+        expect(portsListener).toHaveBeenCalledTimes(1)
+      })
+    } finally {
+      setRouterNavigate(null)
+      window.removeEventListener('se:open-ports-panel', portsListener)
+    }
+  })
 })

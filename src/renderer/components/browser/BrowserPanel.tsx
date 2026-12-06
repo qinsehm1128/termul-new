@@ -122,6 +122,7 @@ export function BrowserPanel({ browserTabId, isVisible }: BrowserPanelProps): Re
   const desiredModeRef = useRef<AnnotationSubMode | null>(null)
   const reconcileChainRef = useRef<Promise<void>>(Promise.resolve())
   const [annotationOverlayAvailable, setAnnotationOverlayAvailable] = useState(true)
+  const [elementGrabConnected, setElementGrabConnected] = useState(false)
 
   // Subscribe to annotation capture events
   useAnnotationCapture(browserTabId)
@@ -230,6 +231,7 @@ export function BrowserPanel({ browserTabId, isVisible }: BrowserPanelProps): Re
     const subscription = onBrowserTabLoaded((payload) => {
       if (payload.browserTabId !== browserTabId) return
       injectedModeRef.current = null
+      setElementGrabConnected(false)
       desiredModeRef.current = annotationMode && isVisible ? annotationSubMode : null
       void reconcileOverlay()
     })
@@ -246,11 +248,15 @@ export function BrowserPanel({ browserTabId, isVisible }: BrowserPanelProps): Re
   // Listen for Design Mode element-grab bridge events (select, multi-select,
   // hover 'c' copy structure, hover 's' copy cropped element screenshot).
   useEffect(() => {
-    if (!annotationMode || !isVisible) return
+    if (!annotationMode || !isVisible) {
+      setElementGrabConnected(false)
+      return
+    }
 
     const handleBridgeMessage = async (msg: ElementGrabBridgeMessage) => {
       if (!msg || !Array.isArray(msg.elements) || msg.elements.length === 0) return
       if (msg.browserTabId && msg.browserTabId !== browserTabId) return
+      setElementGrabConnected(true)
 
       const sanitizedElements = msg.elements.map((item) => sanitizeGrabbedElementPayload(item))
 
@@ -385,6 +391,7 @@ export function BrowserPanel({ browserTabId, isVisible }: BrowserPanelProps): Re
             url={url}
             annotationSubMode={annotationSubMode}
             annotationOverlayAvailable={annotationOverlayAvailable}
+            elementGrabConnected={elementGrabConnected}
             onExitAnnotationMode={handleExitAnnotationMode}
             onChangeAnnotationSubMode={handleChangeAnnotationSubMode}
             onAddNote={handleAddNote}

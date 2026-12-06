@@ -878,7 +878,7 @@ export const DEFAULT_KEYBOARD_SHORTCUTS: KeyboardShortcutsConfig = {
     category: 'terminal',
     label: 'Toggle Terminal / Chat View',
     description: 'Switch the active terminal tab between terminal and chat view',
-    defaultKey: 'ctrl+shift+j',
+    defaultKey: 'ctrl+alt+j',
     allowInTextField: true,
     runsInChatPrompt: true
   },
@@ -941,7 +941,7 @@ export const DEFAULT_KEYBOARD_SHORTCUTS: KeyboardShortcutsConfig = {
     category: 'workspace',
     label: 'Open Ports Panel',
     description: 'Show listening local and forwarded ports for the active worktree',
-    defaultKey: 'ctrl+shift+i',
+    defaultKey: 'ctrl+alt+p',
     allowInTextField: true,
     runsInChatPrompt: true,
     tuiConflict: true
