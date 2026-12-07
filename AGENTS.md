@@ -41,3 +41,5 @@ Everything Se Manager can do is open to plugins, except credentials and secret v
 - renderer-owned project, settings, theme, shortcut or layout state.
 
 Before committing, run `python3 .agents/skills/plugin-capability-sync/scripts/check_catalog.py`; it must report `unclassified: 0`.
+
+Whenever you change plugin manifest/packaging contracts, `window.se` SDK APIs, floating-window primitives, `se.host` capability gateway behavior, or add/change user-facing plugin capabilities, evaluate whether `docs/plugin-development-guide.md` needs updating in the same commit. When updating `docs/plugin-development-guide.md`, always bump its header `文档版本` (SemVer) and append a changelog entry noting the matching Se Manager host version.

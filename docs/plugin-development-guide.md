@@ -1,7 +1,25 @@
 # Se Manager 插件开发指南（AI Agent 权威手册）
 
+| 元信息 | 当前值 |
+|---|---|
+| **文档版本** | **`v1.1.0`** |
+| **适用宿主版本** | `Se Manager v0.19.2+`（插件 ABI `v1`） |
+| **能力目录修订** | `CAPABILITY_CATALOG_REVISION = "2026-12-07.phase2.v1"` |
+| **最后更新** | `2026-12-07` |
+
 > **适用读者**：从零设计、编写、打包、测试并上线 Se Manager 插件的 AI Agent 与开发者。  
+> **维护约定**：凡对插件平台、Manifest/打包契约、`window.se` SDK、悬浮窗原语或 `se.host` 能力目录做出变更，均需同步评估更新本文档，并在提交时递增上方 **文档版本**（主版本=破坏性契约变更，次版本=新增能力/原语，修订号=纠错与避坑补充）及下方变更记录。  
 > **源码基准**：本文档所有字段名、枚举值、限制常量、错误码与协议签名均直接核对自仓库一手源码（`src/shared/types/plugin*.ts`、`src/renderer/features/plugins/`、`src-tauri/src/plugin_*.rs`、`src-tauri/crates/se-plugin-*`、`src-tauri/crates/qin-board-plugin/`）。如发现文档与源码冲突，以源码与 `se.host.capabilities()` 运行时返回为准。
+
+<details>
+<summary>文档版本变更记录</summary>
+
+| 文档版本 | 日期 | 对应宿主版本 | 变更摘要 |
+|---|---|---|---|
+| `v1.1.0` | 2026-12-07 | `v0.19.2` | 新增规范文档版本号与持续维护契约；同步能力目录最新计数（546 项注册 / 509 项可调用），补充 `se.fs.previewFile`（`GET /fs/preview/{*path}`）与 `se.system.openFileInBrowser`（`open_file_in_browser`）。 |
+| `v1.0.0` | 2026-12-07 | `v0.19.1` | 首次发布面向 AI Agent 的完整插件开发权威手册，覆盖选型决策树、`.seplugin` 打包与 `manifest.json` 契约、四端兼容、`window.se` 全量 SDK、4 项桌面悬浮窗原语、`se.host` 全量能力网关与安全红线、生产避坑清单及验收流程。 |
+
+</details>
 
 ---
 
@@ -889,7 +907,7 @@ async function openContextMenu(e: React.MouseEvent, openDomFallback: () => void)
 
 ## 6. 全量非密钥宿主能力网关（`se.host`）与安全红线
 
-Se Manager 对插件奉行 **“除凭据与密钥外全部开放”** 的政策。单一权威注册表位于 `src-tauri/src/plugin_capability_registry.rs`（当前目录修订号 `CAPABILITY_CATALOG_REVISION = "2026-12-07.phase2.v1"`，共登记 **544** 条能力描述符，其中 **507** 条插件可调用：`488 OPEN` + `19 OPEN-REDACTED`；另有 `17 SECRET-EXCLUDED` 与 `20 INTERNAL` 永久拒绝）。
+Se Manager 对插件奉行 **“除凭据与密钥外全部开放”** 的政策。单一权威注册表位于 `src-tauri/src/plugin_capability_registry.rs`（当前目录修订号 `CAPABILITY_CATALOG_REVISION = "2026-12-07.phase2.v1"`，共登记 **546** 条能力描述符，其中 **509** 条插件可调用：`490 OPEN` + `19 OPEN-REDACTED`；另有 `17 SECRET-EXCLUDED` 与 `20 INTERNAL` 永久拒绝）。
 
 ### 6.1 三大核心 API：动态发现、调用与事件订阅
 
@@ -938,8 +956,8 @@ await sub.unsubscribe()
 ### 6.2 三组划分与按域代表性 `op` 速查表
 
 在 `plugin_capability_registry.rs` 中，能力按职责划分为三组：
-- **Group A（259 项）**：Agent / ACP / 对话 / 会话 / 记忆 / Skills / 定时任务 / AI 渠道 / MCP / 远控 / 插件自身（后端 Rust 主进程与插件平台服务）。
-- **Group B（149 项）**：终端 / 快捷终端 / Git / Worktree / 端口 / 文件系统 / 搜索 / 剪贴板 / SSH / SFTP / Tunnel（工作区与终端运行时）。
+- **Group A（260 项）**：Agent / ACP / 对话 / 会话 / 记忆 / Skills / 定时任务 / AI 渠道 / MCP / 远控 / 插件自身 / 系统浏览器打开（如 `se.system.openFileInBrowser`）。
+- **Group B（150 项）**：终端 / 快捷终端 / Git / Worktree / 端口 / 文件系统与静态预览（含 `se.fs.previewFile`）/ 搜索 / 剪贴板 / SSH / SFTP / Tunnel。
 - **Group C（136 项）**：项目列表与分组 / 应用设置 / 主题 / 快捷键 / 布局与侧栏 / 浏览器标签 / Attention 通知中心 / 日志与系统（包含 62 条 `renderer` 后端的 Zustand 状态能力）。
 
 | 能力域 | 所属组 | 代表性 `op`（均已从注册表逐条核验） | 确认级别提示 |
