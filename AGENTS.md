@@ -43,3 +43,11 @@ Everything Se Manager can do is open to plugins, except credentials and secret v
 Before committing, run `python3 .agents/skills/plugin-capability-sync/scripts/check_catalog.py`; it must report `unclassified: 0`.
 
 Whenever you change plugin manifest/packaging contracts, `window.se` SDK APIs, floating-window primitives, `se.host` capability gateway behavior, or add/change user-facing plugin capabilities, evaluate whether `docs/plugin-development-guide.md` needs updating in the same commit. When updating `docs/plugin-development-guide.md`, always bump its header `文档版本` (SemVer) and append a changelog entry noting the matching Se Manager host version.
+
+## Rust guardrails
+
+- Never call blocking `std::fs` or `std::thread::sleep`, or hold a `std::sync::MutexGuard` across `.await`, inside `async fn` (`await_holding_lock = "deny"`).
+- Never silence fallible I/O or channel errors with `let _ = ...` or use bare `.unwrap()`/`.expect()` on production paths.
+- Every `unsafe` block must carry a `// SAFETY:` comment, and every `#[allow(...)]` attribute must specify `reason = "..."`.
+- Library crates must not enable `tokio = { features = ["full"] }`; opt in only to required features.
+- Never stack multiple `RUSTC_WRAPPER` tools (e.g. `sccache` together with `kache`/`cargo-steward`); use `cargo gc` to trim `./target` during long development loops.

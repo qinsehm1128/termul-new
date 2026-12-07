@@ -150,20 +150,29 @@ mod macos {
     // fields by offset only after checking the kernel-provided length.
     unsafe fn link_mac(addr: *const libc::sockaddr) -> Option<[u8; 6]> {
         let bytes = addr.cast::<u8>();
-        let len = usize::from(*bytes);
+        // SAFETY: Caller passes a valid non-null Darwin `sockaddr_dl` pointer from `getifaddrs`;
+        // the leading byte (`sa_len`) is always present and bounds subsequent offset reads.
+        let len = usize::from(unsafe { *bytes });
         let data = offset_of!(libc::sockaddr_dl, sdl_data);
         if len < data {
             return None;
         }
-        let link_type = *bytes.add(offset_of!(libc::sockaddr_dl, sdl_type));
-        let name_len = usize::from(*bytes.add(offset_of!(libc::sockaddr_dl, sdl_nlen)));
-        let mac_len = usize::from(*bytes.add(offset_of!(libc::sockaddr_dl, sdl_alen)));
+        // SAFETY: `len >= offset_of!(sockaddr_dl, sdl_data)` guarantees header fields
+        // `sdl_type`, `sdl_nlen`, and `sdl_alen` lie within the kernel-provided buffer.
+        let (link_type, name_len, mac_len) = unsafe {
+            (
+                *bytes.add(offset_of!(libc::sockaddr_dl, sdl_type)),
+                usize::from(*bytes.add(offset_of!(libc::sockaddr_dl, sdl_nlen))),
+                usize::from(*bytes.add(offset_of!(libc::sockaddr_dl, sdl_alen))),
+            )
+        };
         // Darwin IFT_ETHER and IFT_IEEE80211 from <net/if_types.h>.
         let start = data + name_len;
         if !matches!(link_type, 0x06 | 0x47) || mac_len != 6 || start + mac_len > len {
             return None;
         }
-        Some(bytes.add(start).cast::<[u8; 6]>().read())
+        // SAFETY: `start + mac_len <= len` and `mac_len == 6` guarantee 6 readable bytes.
+        Some(unsafe { bytes.add(start).cast::<[u8; 6]>().read() })
     }
 
     unsafe fn ipv4(addr: *const libc::sockaddr, is_mask: bool) -> Option<Ipv4Addr> {
@@ -171,14 +180,19 @@ mod macos {
             return None;
         }
         let bytes = addr.cast::<u8>();
-        let len = usize::from(*bytes);
+        // SAFETY: Non-null Darwin `sockaddr_in` pointer from `getifaddrs`; byte 0 is `sin_len`.
+        let len = usize::from(unsafe { *bytes });
         let start = offset_of!(libc::sockaddr_in, sin_addr);
         if len <= start || (!is_mask && len < start + 4) {
             return None;
         }
         // Netmasks may omit trailing zero octets on Darwin.
         let mut octets = [0u8; 4];
-        ptr::copy_nonoverlapping(bytes.add(start), octets.as_mut_ptr(), (len - start).min(4));
+        let copy_len = (len - start).min(4);
+        // SAFETY: `start + copy_len <= len` and `octets` is a distinct 4-byte stack buffer.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.add(start), octets.as_mut_ptr(), copy_len);
+        }
         Some(Ipv4Addr::from(octets))
     }
 }

@@ -607,7 +607,7 @@ async fn stream_start_negotiates_the_frozen_meta() {
     // 3. h264 start round trip: meta says h264 and a decodable IDR arrives.
     if screen::available_codecs().contains(&"h264") {
         // Parallel VideoToolbox sessions would slow the encoder benchmark test.
-        let _encoder_guard = screen::lock_test_encoder();
+        let _encoder_guard = screen::lock_test_encoder_async().await;
         set_test_capture(fake_capture());
         socket
             .send(WsMessage::Text(

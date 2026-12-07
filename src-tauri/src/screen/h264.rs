@@ -182,13 +182,16 @@ pub fn available_codecs() -> Vec<&'static str> {
 /// Serializes VideoToolbox sessions across the lib test binary: parallel
 /// encoders share the hardware and would make the throughput assertion flaky.
 #[cfg(test)]
-static TEST_ENCODER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static TEST_ENCODER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
-pub(crate) fn lock_test_encoder() -> std::sync::MutexGuard<'static, ()> {
-    TEST_ENCODER_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+pub(crate) fn lock_test_encoder() -> tokio::sync::MutexGuard<'static, ()> {
+    TEST_ENCODER_LOCK.blocking_lock()
+}
+
+#[cfg(test)]
+pub(crate) async fn lock_test_encoder_async() -> tokio::sync::MutexGuard<'static, ()> {
+    TEST_ENCODER_LOCK.lock().await
 }
 
 /// H.264 requires even dimensions; odd capture sizes lose the last column/row.

@@ -4914,7 +4914,8 @@ impl WindowsConPtyChild {
         if self.process_handle.is_null() {
             return true;
         }
-        let wait = winapi::um::synchapi::WaitForSingleObject(self.process_handle, 0);
+        // SAFETY: Caller guarantees `self.process_handle` is a live Windows process handle.
+        let wait = unsafe { winapi::um::synchapi::WaitForSingleObject(self.process_handle, 0) };
         wait == winapi::um::winbase::WAIT_OBJECT_0
     }
 }

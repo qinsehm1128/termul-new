@@ -20,3 +20,6 @@ log = "0.4"
 se-pty = { path = "../se-pty", features = ["test-support"] }
 tokio = { version = "1", features = ["full"] }
 tempfile = "3"
+
+[lints]
+workspace = true

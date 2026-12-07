@@ -218,7 +218,8 @@ unsafe fn create_kill_on_close_job(process: *mut c_void) -> *mut c_void {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
-    let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+    // SAFETY: Null security attributes and name request an unnamed job object.
+    let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
     if job.is_null() {
         log::warn!(
             "[ConPTY] CreateJobObject failed, orphan protection disabled: {}",
@@ -227,31 +228,38 @@ unsafe fn create_kill_on_close_job(process: *mut c_void) -> *mut c_void {
         return std::ptr::null_mut();
     }
 
-    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+    // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a plain C POD struct where all-zero is valid.
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if SetInformationJobObject(
-        job,
-        JobObjectExtendedLimitInformation,
-        &mut info as *mut _ as *mut c_void,
-        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-    ) == 0
+    // SAFETY: `job` is a valid non-null handle and `info` matches `JobObjectExtendedLimitInformation`.
+    if unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &mut info as *mut _ as *mut c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    } == 0
     {
         log::warn!(
             "[ConPTY] SetInformationJobObject failed, orphan protection disabled: {}",
             std::io::Error::last_os_error()
         );
-        winapi::um::handleapi::CloseHandle(job);
+        // SAFETY: `job` is owned and non-null on this failure branch.
+        unsafe { winapi::um::handleapi::CloseHandle(job) };
         return std::ptr::null_mut();
     }
 
     // Nested jobs are supported on Win8+/Win10+ (ConPTY requires Win10+), so
     // assignment is safe even if the child is already in a job.
-    if AssignProcessToJobObject(job, process) == 0 {
+    // SAFETY: `job` is a valid job handle and `process` is a valid process handle passed by the caller.
+    if unsafe { AssignProcessToJobObject(job, process) } == 0 {
         log::warn!(
             "[ConPTY] AssignProcessToJobObject failed, orphan protection disabled: {}",
             std::io::Error::last_os_error()
         );
-        winapi::um::handleapi::CloseHandle(job);
+        // SAFETY: `job` is owned and non-null on this failure branch.
+        unsafe { winapi::um::handleapi::CloseHandle(job) };
         return std::ptr::null_mut();
     }
 

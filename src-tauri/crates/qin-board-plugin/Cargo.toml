@@ -27,3 +27,6 @@ libc = "0.2"
 
 [dev-dependencies]
 se-plugin-protocol = { path = "../se-plugin-protocol" }
+
+[lints]
+workspace = true

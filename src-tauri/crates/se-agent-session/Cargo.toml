@@ -34,3 +34,6 @@ se-foundation = { path = "../se-foundation", features = ["test-support"] }
 se-pty = { path = "../se-pty", features = ["test-support"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
+
+[lints]
+workspace = true

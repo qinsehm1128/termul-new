@@ -26,3 +26,6 @@ signal-hook = { version = "0.3", features = ["extended-siginfo"] }
 se-pty = { path = "../se-pty", features = ["test-support"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
+
+[lints]
+workspace = true

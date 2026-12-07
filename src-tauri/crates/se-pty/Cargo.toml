@@ -59,3 +59,6 @@ winapi = { version = "0.3", features = [
 se-foundation = { path = "../se-foundation", features = ["test-support"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
+
+[lints]
+workspace = true
