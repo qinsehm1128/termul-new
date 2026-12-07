@@ -557,6 +557,8 @@
     "save": "Save",
     "saveFailed": "Could not save {{path}}",
     "openInWorkspace": "Open in workspace",
+    "openInBrowser": "Open in browser",
+    "openInBrowserFailed": "Could not open {{path}} in browser",
     "fullscreen": "Fullscreen",
     "exitFullscreen": "Exit fullscreen",
     "collapse": "Collapse to floating ball",

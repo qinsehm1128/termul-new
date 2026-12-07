@@ -180,6 +180,7 @@ fn api_routes(provenance: IngressProvenance) -> Router<AppState> {
             .route("/fs/read", get(fs_api::read))
             .route("/fs/image", get(fs_api::image))
             .route("/fs/asset", get(fs_api::asset))
+            .route("/fs/preview/{*path}", get(fs_api::preview_asset))
             .route("/fs/info", get(fs_api::info))
             .route("/fs/delete", post(fs_api::delete))
             .route("/fs/rename", post(fs_api::rename))

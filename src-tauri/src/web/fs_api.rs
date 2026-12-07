@@ -769,7 +769,35 @@ pub async fn asset(
     axum::Extension(provenance): axum::Extension<IngressProvenance>,
     Query(q): Query<PathQuery>,
 ) -> axum::response::Response {
-    let path = match resolve_request_path(Path::new(&q.path)) {
+    serve_asset_path(&state, provenance, &q.path).await
+}
+
+/// `GET /fs/preview/{*path}` — path-based static asset preview so HTML pages
+/// rendered in an iframe or browser tab resolve relative `<img src="./a.png">`,
+/// `<link href="style.css">` and `<script src="app.js">` natively.
+pub async fn preview_asset(
+    State(state): State<AppState>,
+    axum::Extension(provenance): axum::Extension<IngressProvenance>,
+    axum::extract::Path(raw_path): axum::extract::Path<String>,
+) -> axum::response::Response {
+    let trimmed = raw_path.trim_start_matches('/');
+    let is_windows_drive = trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':';
+    let normalized = if is_windows_drive {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    serve_asset_path(&state, provenance, &normalized).await
+}
+
+async fn serve_asset_path(
+    state: &AppState,
+    provenance: IngressProvenance,
+    raw_path: &str,
+) -> axum::response::Response {
+    let path = match resolve_request_path(Path::new(raw_path)) {
         Ok(path) => path,
         Err((error, code)) => {
             return (
@@ -779,11 +807,11 @@ pub async fn asset(
                 .into_response()
         }
     };
-    if let Some(forbidden) = check_project_boundary::<()>(&state, provenance, &path) {
+    if let Some(forbidden) = check_project_boundary::<()>(state, provenance, &path) {
         log::warn!(
             target: "se_manager::web_fs",
             "operation=asset stable_code=OUTSIDE_PROJECT_ROOT path={}",
-            q.path
+            raw_path
         );
         return (StatusCode::FORBIDDEN, Json(forbidden)).into_response();
     }

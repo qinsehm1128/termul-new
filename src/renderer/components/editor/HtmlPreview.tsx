@@ -1,12 +1,11 @@
 import { useTranslation } from 'react-i18next'
 
 interface HtmlPreviewProps {
-  /** Asset URL of the saved file, so relative stylesheets, images and scripts resolve. */
+  /** Slash-preserving preview URL (`se-preview://` or `/fs/preview/...`), so relative images, CSS and scripts resolve natively. */
   src?: string
   /**
-   * Inline document source. Used while the buffer has unsaved edits (the asset
-   * URL still points at the saved file) and in the browser edition, where the
-   * asset protocol does not exist.
+   * Inline document source. Used while the buffer has unsaved edits (with an
+   * injected `<base href>` so relative assets still resolve).
    */
   srcDoc?: string
   name: string
@@ -14,14 +13,29 @@ interface HtmlPreviewProps {
   unsaved: boolean
 }
 
+const INTERACTIVE_SANDBOX_BASE =
+  'allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads'
+
+function isCrossOriginPreviewUrl(url: string | undefined): boolean {
+  if (!url) return false
+  return /^(se-preview:\/\/|http:\/\/se-preview\.localhost\/)/i.test(url)
+}
+
 /**
- * Renders an HTML file as a page. The sandbox runs its scripts (charts and
- * the like) but withholds `allow-same-origin`: the frame gets an opaque origin,
- * so it cannot reach the app, its storage or IPC, and the asset protocol's
- * CORS answer keeps it from reading other local files.
+ * Renders an HTML file interactively.
+ * - Cross-origin `se-preview://` frames receive `allow-same-origin` so relative
+ *   `fetch()`, ES modules, canvas, and local assets work natively while staying
+ *   strictly isolated from the main app's origin and Tauri IPC.
+ * - Inline `srcDoc` or same-origin `/fs/preview/...` frames keep an opaque origin
+ *   (no `allow-same-origin`) while still allowing scripts, forms, popups, modals,
+ *   and downloads.
  */
 export function HtmlPreview({ src, srcDoc, name, unsaved }: HtmlPreviewProps): React.JSX.Element {
   const { t } = useTranslation('settings')
+  const sandbox =
+    srcDoc === undefined && isCrossOriginPreviewUrl(src)
+      ? `${INTERACTIVE_SANDBOX_BASE} allow-same-origin`
+      : INTERACTIVE_SANDBOX_BASE
 
   return (
     <div className="flex h-full w-full flex-col">
@@ -33,7 +47,7 @@ export function HtmlPreview({ src, srcDoc, name, unsaved }: HtmlPreviewProps): R
       <iframe
         title={t('editor.htmlPreviewTitle', { name })}
         {...(srcDoc === undefined ? { src } : { srcDoc })}
-        sandbox="allow-scripts"
+        sandbox={sandbox}
         className="min-h-0 w-full flex-1 border-0 bg-white"
       />
     </div>

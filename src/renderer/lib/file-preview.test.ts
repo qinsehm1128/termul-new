@@ -10,6 +10,8 @@ import { getDefaultViewMode } from '@/stores/editor-store'
 import {
   getPreviewKind,
   getRasterImageMimeType,
+  htmlPreviewUrl,
+  injectHtmlBaseHref,
   isDiskPreview,
   isTextPreview
 } from './file-preview'
@@ -93,6 +95,36 @@ describe('html preview kind', () => {
       .split(';')
       .map((directive) => directive.trim().split(/\s+/))
       .find(([name]) => name === 'frame-src')
-    expect(frameSrc).toEqual(expect.arrayContaining(['asset:', 'http://asset.localhost']))
+    expect(frameSrc).toEqual(
+      expect.arrayContaining([
+        'asset:',
+        'http://asset.localhost',
+        'se-preview:',
+        'http://se-preview.localhost'
+      ])
+    )
+  })
+
+  it('builds slash-preserving HTML preview URLs on desktop and web so relative images resolve', () => {
+    runtime.desktop = true
+    expect(htmlPreviewUrl('/Users/qs/demo/报告 #1.html', 42)).toBe(
+      'se-preview://localhost/Users/qs/demo/%E6%8A%A5%E5%91%8A%20%231.html?v=42'
+    )
+
+    runtime.desktop = false
+    const webUrl = htmlPreviewUrl('/Users/qs/demo/index.html', 7)
+    expect(webUrl).toMatch(/\/fs\/preview\/Users\/qs\/demo\/index\.html\?v=7$/)
+  })
+
+  it('injects a directory <base href> into inline unsaved HTML without duplicating existing base tags', () => {
+    runtime.desktop = true
+    const withHead = injectHtmlBaseHref(
+      '<!doctype html><html><head><title>x</title></head><body><img src="./a.png"></body></html>',
+      '/Users/qs/demo/report.html'
+    )
+    expect(withHead).toContain('<head><base href="se-preview://localhost/Users/qs/demo/">')
+
+    const alreadyHasBase = '<head><base href="https://example.com/"></head>'
+    expect(injectHtmlBaseHref(alreadyHasBase, '/Users/qs/demo/report.html')).toBe(alreadyHasBase)
   })
 })

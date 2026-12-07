@@ -105,6 +105,58 @@ export function previewSourceUrl(filePath: string, version: number): string {
   return `${convertFileSrc(filePath, 'asset')}?v=${version}`
 }
 
+function encodePreviewPathSegments(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/')
+  return normalized
+    .split('/')
+    .filter((segment) => segment.length > 0)
+    .map((segment) =>
+      /^[A-Za-z]:$/.test(segment) ? segment : encodeURIComponent(segment)
+    )
+    .join('/')
+}
+
+function previewOriginPrefix(): string {
+  if (isTauriContext()) {
+    const isWindows =
+      typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent || '')
+    return isWindows ? 'http://se-preview.localhost' : 'se-preview://localhost'
+  }
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : ''
+  return `${origin}/fs/preview`
+}
+
+/**
+ * Slash-preserving preview URL for HTML documents and sibling assets.
+ * Unlike `asset://localhost/%2F...` (which percent-encodes slashes and breaks
+ * relative `<img src="./a.png">` / `<link>` / `<script>` URLs), both
+ * `se-preview://localhost/<segments>` (desktop) and `/fs/preview/<segments>`
+ * (web/remote) preserve real `/` directory boundaries.
+ */
+export function htmlPreviewUrl(filePath: string, version: number): string {
+  const encoded = encodePreviewPathSegments(filePath)
+  return `${previewOriginPrefix()}/${encoded}?v=${version}`
+}
+
+/**
+ * Inject a `<base href="...">` pointing to the HTML file's directory so inline
+ * `srcDoc` previews (unsaved edits) still resolve relative images & stylesheets.
+ */
+export function injectHtmlBaseHref(html: string, filePath: string): string {
+  if (/<base[\s>]/i.test(html)) return html
+  const normalized = filePath.replace(/\\/g, '/')
+  const lastSlash = normalized.lastIndexOf('/')
+  const dirPath = lastSlash > 0 ? normalized.slice(0, lastSlash) : ''
+  if (!dirPath) return html
+  const encodedDir = encodePreviewPathSegments(dirPath)
+  const baseTag = `<base href="${previewOriginPrefix()}/${encodedDir}/">`
+  if (/<head(\s[^>]*)?>/i.test(html)) {
+    return html.replace(/<head(\s[^>]*)?>/i, (match) => `${match}${baseTag}`)
+  }
+  return `${baseTag}${html}`
+}
+
 /** Data URL that renders SVG source as an image, so scripts inside it never run. */
 export function svgDataUrl(source: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(source)}`

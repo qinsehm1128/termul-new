@@ -557,6 +557,8 @@
     "save": "保存",
     "saveFailed": "无法保存 {{path}}",
     "openInWorkspace": "在工作区打开",
+    "openInBrowser": "在浏览器中打开",
+    "openInBrowserFailed": "无法在浏览器中打开 {{path}}",
     "fullscreen": "全屏",
     "exitFullscreen": "退出全屏",
     "collapse": "收起为悬浮球",

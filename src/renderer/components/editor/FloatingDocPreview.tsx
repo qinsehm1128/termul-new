@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  Globe,
   GripVertical,
   Maximize2,
   Minimize2,
@@ -36,9 +37,17 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
-import { getPreviewKind, isDiskPreview, previewSourceUrl, svgDataUrl } from '@/lib/file-preview'
+import {
+  getPreviewKind,
+  htmlPreviewUrl,
+  injectHtmlBaseHref,
+  isDiskPreview,
+  previewSourceUrl,
+  svgDataUrl
+} from '@/lib/file-preview'
 import { logFrontendError } from '@/lib/log-api'
 import { shellApi } from '@/lib/shell-api'
+import { openerApi } from '@/lib/tauri-opener-api'
 import { isTauriContext } from '@/lib/tauri-runtime'
 import { cn } from '@/lib/utils'
 import { getDefaultCwdForProject } from '@/lib/worktree-context'
@@ -295,6 +304,21 @@ export function FloatingDocPreview(): React.JSX.Element {
       setMode('collapsed')
     },
     [setMode]
+  )
+
+  const handleOpenInBrowser = useCallback(
+    async (filePath: string) => {
+      const result = await openerApi.openFileInBrowser(filePath)
+      if (!result.success) {
+        void logFrontendError({
+          level: 'warn',
+          source: 'floating-doc-preview',
+          message: `operation=open_in_browser code=${result.code ?? 'OPEN_BROWSER_ERROR'}`
+        })
+        toast.error(t('floatingDoc.openInBrowserFailed', { path: fileNameOf(filePath) }))
+      }
+    },
+    [t]
   )
 
   const handleActivateBall = useCallback(() => {
@@ -905,6 +929,22 @@ export function FloatingDocPreview(): React.JSX.Element {
 
             <div className="flex shrink-0 items-center gap-0.5" data-no-drag="true">
               {resolvedActiveDocPath && <FileLocationButton filePath={resolvedActiveDocPath} />}
+              {resolvedActiveDocPath &&
+              (isHtmlPath(resolvedActiveDocPath) ||
+                isSvgPath(resolvedActiveDocPath) ||
+                isDiskPreview(getPreviewKind(resolvedActiveDocPath))) ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  data-testid="floating-open-in-browser-btn"
+                  className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                  aria-label={t('floatingDoc.openInBrowser')}
+                  title={t('floatingDoc.openInBrowser')}
+                  onClick={() => void handleOpenInBrowser(resolvedActiveDocPath)}
+                >
+                  <Globe size={14} />
+                </Button>
+              ) : null}
               {resolvedActiveDocPath && hasRenderableView(resolvedActiveDocPath) ? (
                 <Button
                   variant="ghost"
@@ -1202,12 +1242,12 @@ function DocumentBody({
       )
     }
     if (isHtmlPath(filePath)) {
-      const inline = file.isDirty || !isTauriContext()
+      const inline = file.isDirty
       return (
         <HtmlPreview
           {...(inline
-            ? { srcDoc: file.content }
-            : { src: previewSourceUrl(filePath, file.lastModified) })}
+            ? { srcDoc: injectHtmlBaseHref(file.content, filePath) }
+            : { src: htmlPreviewUrl(filePath, file.lastModified) })}
           name={name}
           unsaved={file.isDirty}
         />

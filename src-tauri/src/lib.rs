@@ -20,6 +20,7 @@ pub mod plugin_capability_gateway;
 pub mod plugin_capability_registry;
 mod plugin_commands;
 mod plugin_ui_protocol;
+mod preview_protocol;
 pub use se_agent_session as conversation;
 pub mod core;
 /// The injectable seam every OS-keychain read/write goes through. Public
@@ -3294,6 +3295,19 @@ pub fn run() {
                 let response = plugin_ui_protocol::respond(request, &sessions, &service).await;
                 responder.respond(response);
             });
+        })
+        .register_asynchronous_uri_scheme_protocol("se-preview", |_context, request, responder| {
+            tauri::async_runtime::spawn(async move {
+                let response = tokio::task::spawn_blocking(move || preview_protocol::respond(request))
+                    .await
+                    .unwrap_or_else(|_| {
+                        tauri::http::Response::builder()
+                            .status(tauri::http::StatusCode::INTERNAL_SERVER_ERROR)
+                            .body(b"preview task failed".to_vec())
+                            .unwrap()
+                    });
+                responder.respond(response);
+            });
         });
 
     // Native menu bar:
@@ -4221,6 +4235,7 @@ pub fn run() {
             get_default_shell,
             get_home_directory,
             file_preview::read_image_preview,
+            preview_protocol::open_file_in_browser,
             suspend_app_menu,
             restore_app_menu,
             set_native_ui_language,

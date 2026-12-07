@@ -14,13 +14,16 @@
  */
 
 import type { IpcResult } from '@shared/types/ipc.types'
+import { invoke } from '@tauri-apps/api/core'
 import { openPath, openUrl, revealItemInDir } from '@tauri-apps/plugin-opener'
 import { runtimeT } from '@/i18n/runtime'
+import { htmlPreviewUrl } from './file-preview'
 import { isTauriContext } from './tauri-runtime'
 
 export interface OpenerApi {
   openWithExternalApp: (path: string) => Promise<IpcResult<void>>
   openUrlWithSystemBrowser: (url: string) => Promise<IpcResult<void>>
+  openFileInBrowser: (path: string) => Promise<IpcResult<void>>
   revealInFileManager: (path: string) => Promise<IpcResult<void>>
 }
 
@@ -79,6 +82,31 @@ function createTauriOpenerApi(): OpenerApi {
           success: false,
           error: error instanceof Error ? error.message : String(error),
           code: 'OPEN_URL_ERROR'
+        }
+      }
+    },
+
+    async openFileInBrowser(path: string): Promise<IpcResult<void>> {
+      if (!isTauriContext()) {
+        try {
+          const url = htmlPreviewUrl(path, Date.now())
+          window.open(url, '_blank', 'noopener')
+          return { success: true, data: undefined }
+        } catch (error) {
+          return {
+            success: false,
+            error: error instanceof Error ? error.message : String(error),
+            code: 'OPEN_BROWSER_ERROR'
+          }
+        }
+      }
+      try {
+        return await invoke<IpcResult<void>>('open_file_in_browser', { path })
+      } catch (error) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : String(error),
+          code: 'OPEN_BROWSER_ERROR'
         }
       }
     },

@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   desktop: false,
   isMac: true,
   reveal: vi.fn(),
+  openFileInBrowser: vi.fn(),
   clipboard: vi.fn(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
@@ -86,7 +87,8 @@ vi.mock('@/lib/tauri-opener-api', () => ({
   openerApi: {
     revealInFileManager: mocks.reveal,
     openWithExternalApp: vi.fn(),
-    openUrlWithSystemBrowser: vi.fn()
+    openUrlWithSystemBrowser: vi.fn(),
+    openFileInBrowser: mocks.openFileInBrowser
   }
 }))
 vi.mock('@/lib/clipboard-api', () => ({
@@ -121,8 +123,8 @@ vi.mock('./FilePreview', () => ({
 }))
 
 vi.mock('./HtmlPreview', () => ({
-  HtmlPreview: ({ srcDoc, name }: { srcDoc?: string; name: string }) => (
-    <div data-testid="html-preview" data-srcdoc={srcDoc ?? ''} title={name} />
+  HtmlPreview: ({ src, srcDoc, name }: { src?: string; srcDoc?: string; name: string }) => (
+    <div data-testid="html-preview" data-src={src ?? ''} data-srcdoc={srcDoc ?? ''} title={name} />
   )
 }))
 
@@ -189,6 +191,7 @@ beforeEach(() => {
   mocks.desktop = false
   mocks.isMac = true
   mocks.reveal.mockReset().mockResolvedValue({ success: true })
+  mocks.openFileInBrowser.mockReset().mockResolvedValue({ success: true })
   mocks.clipboard.mockReset().mockResolvedValue({ success: true })
   mocks.toastSuccess.mockReset()
   mocks.toastError.mockReset()
@@ -315,16 +318,35 @@ describe('FloatingDocPreview', () => {
     expect(useFloatingDocStore.getState().activePath).toBe('/repo/a.md')
   })
 
-  it('renders unsaved HTML from the buffer in the browser edition', () => {
+  it('renders unsaved HTML from the buffer with an injected base href and supports opening HTML in browser', async () => {
     openInPreview('/repo/page.html', {
-      content: '<h1>draft</h1>',
+      content: '<html><head></head><body><h1>draft</h1><img src="./pic.png"></body></html>',
       isDirty: true
     })
 
     render(<FloatingDocPreview />)
 
     const preview = screen.getByTestId('html-preview')
-    expect(preview).toHaveAttribute('data-srcdoc', '<h1>draft</h1>')
+    expect(preview.getAttribute('data-srcdoc')).toContain('<base href=')
+    expect(preview.getAttribute('data-srcdoc')).toContain('<h1>draft</h1>')
+
+    fireEvent.click(screen.getByTestId('floating-open-in-browser-btn'))
+    await waitFor(() => expect(mocks.openFileInBrowser).toHaveBeenCalledWith('/repo/page.html'))
+  })
+
+  it('loads saved HTML via slash-preserving preview URL so relative images and scripts resolve', () => {
+    mocks.desktop = true
+    openInPreview('/repo/demo/index.html', {
+      content: '<html><body><img src="./logo.png"></body></html>',
+      isDirty: false,
+      lastModified: 99
+    })
+
+    render(<FloatingDocPreview />)
+
+    const preview = screen.getByTestId('html-preview')
+    expect(preview).toHaveAttribute('data-src', 'se-preview://localhost/repo/demo/index.html?v=99')
+    expect(preview).toHaveAttribute('data-srcdoc', '')
   })
 
   it('marks a dirty tab and asks before discarding it', () => {

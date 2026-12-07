@@ -2,7 +2,7 @@ import { useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { useTocSettings } from '@/hooks/use-toc-settings'
-import { getPreviewKind, isDiskPreview, previewSourceUrl, svgDataUrl } from '@/lib/file-preview'
+import { getPreviewKind, htmlPreviewUrl, isDiskPreview, previewSourceUrl, svgDataUrl } from '@/lib/file-preview'
 import type { EditorFileState } from '@/stores/editor-store'
 import { useEditorStore } from '@/stores/editor-store'
 import { CodeEditor } from './CodeEditor'
@@ -121,7 +121,7 @@ export function EditorPanel({ filePath, isVisible }: EditorPanelProps): React.JS
           <FilePreview kind="svg" src={svgDataUrl(fileState.content)} />
         ) : isHtmlFile && fileState.viewMode === 'preview' ? (
           <HtmlPreview
-            src={previewSourceUrl(filePath, fileState.lastModified)}
+            src={htmlPreviewUrl(filePath, fileState.lastModified)}
             name={filePath.split(/[\\/]/).pop() || filePath}
             unsaved={fileState.isDirty}
           />
