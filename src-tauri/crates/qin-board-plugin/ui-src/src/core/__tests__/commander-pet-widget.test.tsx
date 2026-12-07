@@ -417,4 +417,108 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
     unmount()
     expect(setHitRects.mock.calls.length).toBe(callsBeforeUnmount)
   })
+
+  it('restores exact compact (x, y) origin when shrinking back to 96×96 after bubble expansion near screen edge', async () => {
+    const getPosition = vi.fn(async () => ({ x: 1608, y: 884 }))
+    const setBounds = vi.fn(async () => ({ x: 1492, y: 796, width: 236, height: 184 }))
+    installWindowBridge({ getPosition, setBounds })
+
+    const { rerender } = render(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'shiba-butler',
+        state: 'idle',
+        showBubble: true
+      })
+    )
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    // Expand for bubble -> captures compact origin (1608, 884)
+    rerender(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'shiba-butler',
+        state: 'alert',
+        bubble: '有审批等待拍板',
+        urgent: true,
+        showBubble: true
+      })
+    )
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(getPosition).toHaveBeenCalledTimes(1)
+    expect(setBounds).toHaveBeenLastCalledWith({
+      width: 236,
+      height: 184,
+      anchor: 'bottom-center'
+    })
+
+    // Shrink back to 96x96 -> restores exact (1608, 884) instead of drifting inward to 1562
+    rerender(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'shiba-butler',
+        state: 'idle',
+        bubble: null,
+        urgent: false,
+        showBubble: true
+      })
+    )
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(setBounds).toHaveBeenLastCalledWith({
+      width: 96,
+      height: 96,
+      x: 1608,
+      y: 884,
+      anchor: 'bottom-center'
+    })
+  })
+
+  it('useVisualViewportSync never freezes --qb-vh at 184px in pet mode or after shrinking to 96px', async () => {
+    const { useVisualViewportSync } = await import('@qb/core/viewport')
+    const listeners: Record<string, Array<() => void>> = {}
+    const fakeVv = {
+      height: 184,
+      addEventListener: vi.fn((name: string, fn: () => void) => {
+        ;(listeners[name] ||= []).push(fn)
+      }),
+      removeEventListener: vi.fn()
+    }
+    const origVv = window.visualViewport
+    Object.defineProperty(window, 'visualViewport', { value: fakeVv, configurable: true })
+
+    function Harness() {
+      useVisualViewportSync()
+      return null
+    }
+
+    try {
+      // 1. In normal mode: expands to 184px -> sets --qb-vh; shrinks to 96px -> clears --qb-vh!
+      window.history.replaceState(null, '', '/index.html')
+      const view1 = render(React.createElement(Harness))
+      expect(document.documentElement.style.getPropertyValue('--qb-vh')).toBe('184px')
+      fakeVv.height = 96
+      for (const fn of listeners.resize || []) fn()
+      expect(document.documentElement.style.getPropertyValue('--qb-vh')).toBe('')
+      view1.unmount()
+
+      // 2. In pet view mode (?view=pet): NEVER sets --qb-vh even at 184px!
+      fakeVv.height = 184
+      document.documentElement.style.setProperty('--qb-vh', '184px')
+      window.history.replaceState(null, '', '/index.html?view=pet')
+      const view2 = render(React.createElement(Harness))
+      expect(document.documentElement.style.getPropertyValue('--qb-vh')).toBe('')
+      view2.unmount()
+    } finally {
+      window.history.replaceState(null, '', '/')
+      Object.defineProperty(window, 'visualViewport', { value: origVv, configurable: true })
+    }
+  })
 })

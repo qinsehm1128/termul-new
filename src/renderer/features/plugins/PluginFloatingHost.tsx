@@ -62,7 +62,7 @@ export function PluginFloatingHost(): React.JSX.Element | null {
   if (!pluginId || !viewId || !generation) return null
   return (
     <div
-      className="h-screen w-screen overflow-hidden bg-transparent"
+      className="fixed inset-0 h-full w-full overflow-hidden bg-transparent"
       data-window-id={id ?? 'floating'}
     >
       <PluginWebView

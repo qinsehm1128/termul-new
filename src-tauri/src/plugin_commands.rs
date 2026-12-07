@@ -949,9 +949,52 @@ pub fn plugin_window_open_floating(
     if let Err(error) = floating.can_open(&target_label, &request.plugin_id) {
         return IpcResult::error(error.message, error.code);
     }
+    let route = floating_route_url(&request);
+    let areas = collect_monitor_work_areas(&app);
+    let requested_pos = request.x.zip(request.y);
+    let clamped_pos =
+        resolve_floating_position(requested_pos, request.width, request.height, &areas);
+
+    // If this exact label already exists and belongs to the same plugin, update it
+    // in place instead of destroying/rebuilding (prevents async Cocoa ghost windows
+    // and visible reload flashes when a plugin re-syncs its floating window).
+    if let (Some(existing_owner), Some(existing)) = (
+        floating.owner_for_label(&target_label),
+        app.get_webview_window(&target_label),
+    ) {
+        if existing_owner.plugin_id == request.plugin_id {
+            let route_changed = existing_owner.view_id != request.view_id
+                || existing_owner.generation != request.generation;
+            if route_changed {
+                if let Some(target) = existing.url().ok().and_then(|base| base.join(&route).ok()) {
+                    if let Err(error) = existing.navigate(target) {
+                        return IpcResult::error(
+                            format!("Unable to open plugin window: {error}"),
+                            PLUGIN_INVALID_REQUEST,
+                        );
+                    }
+                }
+            }
+            let _ = existing.set_always_on_top(request.always_on_top);
+            let _ = existing.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                request.width,
+                request.height,
+            )));
+            if requested_pos.is_some() {
+                if let Some((x, y)) = clamped_pos {
+                    let _ = existing.set_position(tauri::Position::Logical(
+                        tauri::LogicalPosition::new(x, y),
+                    ));
+                }
+            }
+            let _ = existing.set_ignore_cursor_events(request.click_through);
+            let _ = existing.show();
+            return finish_floating_open(floating.inner(), target_label, request);
+        }
+    }
+
     // Replace only the matching label (preserving other floating windows).
     close_floating_label(&app, floating.inner(), &target_label, None);
-    let route = floating_route_url(&request);
     let mut builder = WebviewWindowBuilder::new(
         &app,
         &target_label,
@@ -964,10 +1007,6 @@ pub fn plugin_window_open_floating(
     .skip_taskbar(true)
     .resizable(false)
     .inner_size(request.width, request.height);
-    let areas = collect_monitor_work_areas(&app);
-    let requested_pos = request.x.zip(request.y);
-    let clamped_pos =
-        resolve_floating_position(requested_pos, request.width, request.height, &areas);
     if let Some((x, y)) = clamped_pos {
         builder = builder.position(x, y);
     }

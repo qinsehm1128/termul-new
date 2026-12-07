@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "org.qincode.board",
   "name": "qin-code 看板",
-  "version": "0.2.19",
+  "version": "0.2.20",
   "abi": {
     "min": 1,
     "max": 1

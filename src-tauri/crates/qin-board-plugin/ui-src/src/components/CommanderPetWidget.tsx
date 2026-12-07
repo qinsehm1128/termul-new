@@ -101,6 +101,7 @@ export function CommanderPetWidget({
   const hoverLeaveTimerRef = useRef<number | null>(null)
   const nativeMenuPendingRef = useRef(false)
   const lastBoundsRef = useRef<{ width: number; height: number } | null>(null)
+  const compactOriginRef = useRef<{ x: number; y: number } | null>(null)
   const hitRectRafRef = useRef<{ id: number; isRaf: boolean } | null>(null)
   const hitRectReporterRef = useRef(
     createPetHitRectReporter((rects) => window.se?.window?.setHitRects?.(rects))
@@ -210,26 +211,80 @@ export function CommanderPetWidget({
       supportsDynamicBounds: true
     })
 
+    const prevBounds = lastBoundsRef.current
     if (
-      lastBoundsRef.current &&
-      lastBoundsRef.current.width === target.width &&
-      lastBoundsRef.current.height === target.height
+      prevBounds &&
+      prevBounds.width === target.width &&
+      prevBounds.height === target.height
     ) {
       return
     }
 
+    const expandingFromCompact =
+      (visibleBubble || hasFallbackMenu) &&
+      (!prevBounds || (prevBounds.width <= 110 && prevBounds.height <= 110))
+    const shrinkingToCompact = !visibleBubble && !hasFallbackMenu
+
     lastBoundsRef.current = { width: target.width, height: target.height }
-    void Promise.resolve(
-      setBounds({
-        width: target.width,
-        height: target.height,
-        anchor: target.anchor
-      })
-    )
-      .then(() => {
-        scheduleHitRectSync()
-      })
-      .catch(() => {})
+    let cancelled = false
+
+    const applyBounds = async () => {
+      const getPosition = window.se?.window?.getPosition
+      if (expandingFromCompact && !compactOriginRef.current && typeof getPosition === 'function') {
+        try {
+          const pos = await Promise.resolve(getPosition())
+          if (
+            !cancelled &&
+            pos &&
+            typeof pos.x === 'number' &&
+            typeof pos.y === 'number' &&
+            Number.isFinite(pos.x) &&
+            Number.isFinite(pos.y)
+          ) {
+            compactOriginRef.current = { x: pos.x, y: pos.y }
+          }
+        } catch {
+          // Fall back to pure anchor math if getPosition fails.
+        }
+      }
+      if (cancelled) return
+
+      const savedOrigin = shrinkingToCompact ? compactOriginRef.current : null
+      if (shrinkingToCompact) {
+        compactOriginRef.current = null
+      }
+
+      try {
+        await Promise.resolve(
+          savedOrigin
+            ? setBounds({
+                width: target.width,
+                height: target.height,
+                x: savedOrigin.x,
+                y: savedOrigin.y,
+                anchor: target.anchor
+              })
+            : setBounds({
+                width: target.width,
+                height: target.height,
+                anchor: target.anchor
+              })
+        )
+        if (!cancelled) {
+          scheduleHitRectSync()
+          window.setTimeout(() => {
+            if (!cancelled) scheduleHitRectSync()
+          }, 60)
+        }
+      } catch {
+        // Ignore bounds update failures on legacy hosts.
+      }
+    }
+
+    void applyBounds()
+    return () => {
+      cancelled = true
+    }
   }, [mode, visibleBubble, hasFallbackMenu, scheduleHitRectSync])
 
   // Measure and report tight hit-test rects whenever layout, bubble, menu, or viewport size changes.
@@ -313,6 +368,7 @@ export function CommanderPetWidget({
       if (step.justEnteredDrag) {
         setDragging(true)
         setMenu(null)
+        compactOriginRef.current = null
       }
       if (mode === 'floating') {
         if (dragCtrlRef.current.markNativeDragTriggered()) {

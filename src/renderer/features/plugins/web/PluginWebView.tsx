@@ -1,6 +1,7 @@
 import { type ReactNode, useContext, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
+import { logFrontendError } from '@/lib/log-api'
 import { isEmbeddedPluginHost } from '@/lib/remote-access-credential'
 import { isTauriContext } from '@/lib/tauri-runtime'
 import { cn } from '@/lib/utils'
@@ -111,6 +112,13 @@ export function PluginWebView({
     }
     const fail = (next: ViewState): void => {
       if (!live) return
+      if (floatingMode) {
+        void logFrontendError({
+          level: 'warn',
+          source: 'plugin-floating-webview',
+          message: `floating view transitioned to ${next} pluginId=${pluginId} viewId=${viewId}`
+        })
+      }
       readyRef.current = false
       close()
       setSession(null)
@@ -223,7 +231,7 @@ export function PluginWebView({
             setState('ready')
           },
           onError: (code) => {
-            if (code.includes('EXPIRED')) {
+            if (code.includes('EXPIRED') || (floatingMode && code === 'PLUGIN_UI_UNAVAILABLE')) {
               recover()
               return
             }

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { isPetViewMode } from './pet'
 
 export interface LocationParts {
   search?: string
@@ -118,12 +119,21 @@ export function useViewportMode(): { embedded: boolean; compact: boolean } {
 export function useVisualViewportSync(): void {
   useEffect(() => {
     if (typeof window === 'undefined') return
+    // The floating pet window dynamically resizes between 96×96 and 236×184.
+    // Never pin `--qb-vh` in pet view mode — leaving a stale 184px height after
+    // shrinking back to 96px pushes the bottom-aligned sprite out of the window.
+    if (isPetViewMode()) {
+      document.documentElement.style.removeProperty('--qb-vh')
+      return
+    }
     const vv = window.visualViewport
     if (!vv) return
     const sync = () => {
       const h = Math.round(vv.height)
       if (h > 180) {
         document.documentElement.style.setProperty('--qb-vh', `${h}px`)
+      } else {
+        document.documentElement.style.removeProperty('--qb-vh')
       }
     }
     sync()
