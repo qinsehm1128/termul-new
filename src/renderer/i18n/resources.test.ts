@@ -1,9 +1,29 @@
 import { brandCanonical } from '@shared/brand'
 import { describe, expect, it } from 'vitest'
-import { TERMINAL_URL_OPEN_MODE_OPTIONS } from '@/types/settings'
+import {
+  DEFAULT_KEYBOARD_SHORTCUTS,
+  type ShortcutCategory,
+  TERMINAL_URL_OPEN_MODE_OPTIONS
+} from '@/types/settings'
 import { resources } from './resources'
 
 type JsonObject = Record<string, unknown>
+
+const CJK_CHAR_RE = /[\u4e00-\u9fff]/
+
+const SHORTCUT_CATEGORIES: readonly ShortcutCategory[] = [
+  'terminal',
+  'panes',
+  'workspace',
+  'navigation',
+  'editor',
+  'worktree',
+  'appearance',
+  'plugins'
+]
+
+type ShortcutItemCatalog = Record<string, { label?: unknown; description?: unknown } | undefined>
+type ShortcutCategoryCatalog = Record<string, unknown>
 
 function leafKeys(value: JsonObject, prefix = ''): string[] {
   return Object.entries(value).flatMap(([key, child]) => {
@@ -62,6 +82,88 @@ describe('translation catalogs', () => {
           expect(value).not.toBe('')
         }
       }
+    }
+  })
+
+  it('covers every DEFAULT_KEYBOARD_SHORTCUTS id with label and description in en and zh-CN', () => {
+    const enItems = resources.en.shell.shortcuts.items as ShortcutItemCatalog
+    const zhItems = resources['zh-CN'].shell.shortcuts.items as ShortcutItemCatalog
+    const missingEn: string[] = []
+    const missingZh: string[] = []
+
+    for (const id of Object.keys(DEFAULT_KEYBOARD_SHORTCUTS)) {
+      const enEntry = enItems[id]
+      if (!enEntry || typeof enEntry.label !== 'string' || enEntry.label.trim().length === 0) {
+        missingEn.push(`shortcuts.items.${id}.label`)
+      }
+      if (
+        !enEntry ||
+        typeof enEntry.description !== 'string' ||
+        enEntry.description.trim().length === 0
+      ) {
+        missingEn.push(`shortcuts.items.${id}.description`)
+      }
+
+      const zhEntry = zhItems[id]
+      if (!zhEntry || typeof zhEntry.label !== 'string' || zhEntry.label.trim().length === 0) {
+        missingZh.push(`shortcuts.items.${id}.label`)
+      }
+      if (
+        !zhEntry ||
+        typeof zhEntry.description !== 'string' ||
+        zhEntry.description.trim().length === 0
+      ) {
+        missingZh.push(`shortcuts.items.${id}.description`)
+      }
+    }
+
+    expect(missingEn).toEqual([])
+    expect(missingZh).toEqual([])
+  })
+
+  it('translates every zh-CN shortcut label and description with CJK text', () => {
+    const zhItems = resources['zh-CN'].shell.shortcuts.items as ShortcutItemCatalog
+    const shortcutIds = new Set([
+      ...Object.keys(DEFAULT_KEYBOARD_SHORTCUTS),
+      ...Object.keys(zhItems)
+    ])
+    const untranslated: string[] = []
+
+    for (const id of shortcutIds) {
+      const entry = zhItems[id]
+      const label = typeof entry?.label === 'string' ? entry.label : ''
+      const description = typeof entry?.description === 'string' ? entry.description : ''
+
+      if (!CJK_CHAR_RE.test(label)) {
+        untranslated.push(`shortcuts.items.${id}.label=${JSON.stringify(label)}`)
+      }
+      if (!CJK_CHAR_RE.test(description)) {
+        untranslated.push(`shortcuts.items.${id}.description=${JSON.stringify(description)}`)
+      }
+    }
+
+    expect(untranslated).toEqual([])
+  })
+
+  it('defines and translates every shortcut category in en and zh-CN', () => {
+    const enCategories = resources.en.shell.shortcuts.categories as ShortcutCategoryCatalog
+    const zhCategories = resources['zh-CN'].shell.shortcuts.categories as ShortcutCategoryCatalog
+
+    const categoriesInDefaults = new Set(
+      Object.values(DEFAULT_KEYBOARD_SHORTCUTS)
+        .map((shortcut) => shortcut.category)
+        .filter((category): category is ShortcutCategory => Boolean(category))
+    )
+    for (const category of categoriesInDefaults) {
+      expect(SHORTCUT_CATEGORIES).toContain(category)
+    }
+
+    for (const category of SHORTCUT_CATEGORIES) {
+      const enValue = enCategories[category]
+      const zhValue = zhCategories[category]
+      expect(typeof enValue === 'string' && enValue.trim().length > 0).toBe(true)
+      expect(typeof zhValue === 'string' && zhValue.trim().length > 0).toBe(true)
+      expect(CJK_CHAR_RE.test(String(zhValue ?? ''))).toBe(true)
     }
   })
 })

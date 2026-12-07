@@ -293,5 +293,40 @@
       "failedTitle": "SSH known-hosts migration failed",
       "failedBody": "Host-key checking is now fail-closed: hosts you had already trusted may refuse to connect until you confirm their keys again."
     }
+  },
+  "linkActions": {
+    "ariaLabel": "Link actions",
+    "openInBuiltInBrowser": "Open in Built-in Browser",
+    "openInSystemBrowser": "Open in System Browser",
+    "openInBuiltInEditor": "Open in Built-in Editor",
+    "openWithSystemDefault": "Open with System Default",
+    "revealInFinder": "Reveal in Finder",
+    "showInFileManager": "Show in File Manager",
+    "openFolder": "Open Folder",
+    "openIn": "Open in…",
+    "openInApp": "Open in {{app}}",
+    "openInAppSsh": "Open in {{app}} (SSH)",
+    "appSshSuffix": "{{app}} (SSH)",
+    "customizeApps": "Customize apps…",
+    "copyLink": "Copy Link",
+    "copyPath": "Copy Path",
+    "copyCode": "Copy Code",
+    "quoteSelection": "Quote Selection",
+    "linkCopied": "Link copied",
+    "pathCopied": "Path copied",
+    "codeCopied": "Code copied",
+    "selectionQuoted": "Selection quoted to clipboard",
+    "errors": {
+      "sshUnsupported": "{{app}} does not support SSH remote opening",
+      "remoteUriUnavailable": "Unable to open remote URI in this environment",
+      "desktopOnly": "Opening in {{app}} is only available in the desktop app",
+      "fileManagerUnavailable": "File manager API unavailable",
+      "copyFailed": "Failed to copy to clipboard",
+      "systemBrowserUnavailable": "System browser opener unavailable",
+      "unsupportedUrlAction": "Unsupported URL action: {{action}}",
+      "externalOpenerUnavailable": "External opener unavailable",
+      "noExternalApp": "No external application configured",
+      "unsupportedAction": "Unsupported action: {{action}}"
+    }
   }
 }

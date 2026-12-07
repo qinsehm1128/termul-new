@@ -24,12 +24,12 @@ import {
   type TerminalUrlOpenMode
 } from '@/types/settings'
 
-const KIND_LABELS: Readonly<Record<OpenInAppKind, string>> = {
-  'file-manager': 'File Manager',
-  editor: 'Editor',
-  terminal: 'Terminal',
-  custom: 'Custom'
-}
+const KIND_LABEL_KEYS = {
+  'file-manager': 'openInLinks.kinds.fileManager',
+  editor: 'openInLinks.kinds.editor',
+  terminal: 'openInLinks.kinds.terminal',
+  custom: 'openInLinks.kinds.custom'
+} as const satisfies Record<OpenInAppKind, string>
 
 type PlainUrlSegment = 'actions' | 'open-url' | 'terminal'
 
@@ -39,27 +39,27 @@ function toPlainUrlSegment(action: TerminalLinkClickAction): PlainUrlSegment {
   return 'open-url'
 }
 
-const PLAIN_URL_SEGMENTS: readonly { value: PlainUrlSegment; label: string }[] = [
-  { value: 'actions', label: 'Actions' },
-  { value: 'open-url', label: 'Open URL' },
-  { value: 'terminal', label: 'Leave to terminal' }
-]
+const PLAIN_URL_SEGMENTS = [
+  { value: 'actions', labelKey: 'openInLinks.plainUrlActions' },
+  { value: 'open-url', labelKey: 'openInLinks.plainUrlOpen' },
+  { value: 'terminal', labelKey: 'openInLinks.plainUrlTerminal' }
+] as const satisfies readonly { value: PlainUrlSegment; labelKey: string }[]
 
-const MIDDLE_CLICK_SEGMENTS: readonly { value: TerminalLinkMiddleClickAction; label: string }[] = [
-  { value: 'none', label: 'Off' },
-  { value: 'open-in-app-browser', label: 'Built-in' },
-  { value: 'open-in-system-browser', label: 'System' },
-  { value: 'copy', label: 'Copy' },
-  { value: 'popover', label: 'Actions' }
-]
+const MIDDLE_CLICK_SEGMENTS = [
+  { value: 'none', labelKey: 'openInLinks.middleClickOff' },
+  { value: 'open-in-app-browser', labelKey: 'openInLinks.middleClickBuiltIn' },
+  { value: 'open-in-system-browser', labelKey: 'openInLinks.middleClickSystem' },
+  { value: 'copy', labelKey: 'openInLinks.middleClickCopy' },
+  { value: 'popover', labelKey: 'openInLinks.middleClickActions' }
+] as const satisfies readonly { value: TerminalLinkMiddleClickAction; labelKey: string }[]
 
-const FILE_CLICK_OPTIONS: readonly { value: TerminalFileLinkClickAction; label: string }[] = [
-  { value: 'open-in-editor', label: 'Built-in Editor' },
-  { value: 'open-in-external', label: 'Default External App' },
-  { value: 'reveal-in-finder', label: 'Reveal in Finder' },
-  { value: 'popover', label: 'Actions Menu' },
-  { value: 'pass-to-terminal', label: 'Leave to terminal' }
-]
+const FILE_CLICK_OPTIONS = [
+  { value: 'open-in-editor', labelKey: 'openInLinks.fileClickBuiltInEditor' },
+  { value: 'open-in-external', labelKey: 'openInLinks.fileClickExternal' },
+  { value: 'reveal-in-finder', labelKey: 'openInLinks.fileClickReveal' },
+  { value: 'popover', labelKey: 'openInLinks.fileClickActions' },
+  { value: 'pass-to-terminal', labelKey: 'openInLinks.fileClickTerminal' }
+] as const satisfies readonly { value: TerminalFileLinkClickAction; labelKey: string }[]
 
 function SegmentedControl<T extends string>({
   ariaLabel,
@@ -182,7 +182,10 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
   return (
     <div className="space-y-6">
       {/* Terminal URL & File Link Click Behavior */}
-      <SettingsGroup title="Terminal Link Click Behavior" id="terminal-link-behavior">
+      <SettingsGroup
+        title={tSettings('openInLinks.terminalLinkBehavior')}
+        id="terminal-link-behavior"
+      >
         <SettingsRow
           label={tSettings('behavior.openLinks')}
           hint={tSettings('behavior.openLinksHint')}
@@ -205,43 +208,58 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
           </select>
         </SettingsRow>
 
-        <SettingsRow label="Plain-click URL" hint="Cmd/Ctrl+Click always opens directly">
+        <SettingsRow
+          label={tSettings('openInLinks.plainClickUrl')}
+          hint={tSettings('openInLinks.plainClickUrlHint')}
+        >
           <SegmentedControl
-            ariaLabel="Plain-click URL behavior"
+            ariaLabel={tSettings('openInLinks.plainClickUrlAria')}
             value={plainUrlSegment}
-            options={PLAIN_URL_SEGMENTS}
+            options={PLAIN_URL_SEGMENTS.map((option) => ({
+              value: option.value,
+              label: tSettings(option.labelKey)
+            }))}
             onChange={handlePlainUrlSegmentChange}
           />
         </SettingsRow>
 
         {plainUrlSegment === 'open-url' ? (
-          <SettingsRow label="Open URL target" hint="Browser used for plain-click URLs">
+          <SettingsRow
+            label={tSettings('openInLinks.openUrlTarget')}
+            hint={tSettings('openInLinks.openUrlTargetHint')}
+          >
             <SegmentedControl
-              ariaLabel="Open URL target"
+              ariaLabel={tSettings('openInLinks.openUrlTarget')}
               value={
                 terminalLinkPrefs.leftClickUrl === 'open-in-system-browser'
                   ? 'open-in-system-browser'
                   : 'open-in-app-browser'
               }
               options={[
-                { value: 'open-in-app-browser', label: 'Built-in Browser' },
-                { value: 'open-in-system-browser', label: 'System Browser' }
+                { value: 'open-in-app-browser', label: tSettings('openInLinks.builtInBrowser') },
+                { value: 'open-in-system-browser', label: tSettings('openInLinks.systemBrowser') }
               ]}
               onChange={(target) => updateTerminalLinkPrefs({ leftClickUrl: target })}
             />
           </SettingsRow>
         ) : null}
 
-        <SettingsRow label="Middle-click URL">
+        <SettingsRow label={tSettings('openInLinks.middleClickUrl')}>
           <SegmentedControl
-            ariaLabel="Middle-click URL behavior"
+            ariaLabel={tSettings('openInLinks.middleClickUrlAria')}
             value={terminalLinkPrefs.middleClickUrl}
-            options={MIDDLE_CLICK_SEGMENTS}
+            options={MIDDLE_CLICK_SEGMENTS.map((option) => ({
+              value: option.value,
+              label: tSettings(option.labelKey)
+            }))}
             onChange={(next) => updateTerminalLinkPrefs({ middleClickUrl: next })}
           />
         </SettingsRow>
 
-        <SettingsRow label="Plain-click file path" htmlFor="terminal-file-link-action">
+        <SettingsRow
+          label={tSettings('openInLinks.plainClickFile')}
+          htmlFor="terminal-file-link-action"
+        >
           <select
             id="terminal-file-link-action"
             value={terminalLinkPrefs.leftClickFile}
@@ -254,14 +272,14 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
           >
             {FILE_CLICK_OPTIONS.map((option) => (
               <option key={option.value} value={option.value}>
-                {option.label}
+                {tSettings(option.labelKey)}
               </option>
             ))}
           </select>
         </SettingsRow>
 
         <SettingsRow
-          label="Mod+Shift+Click opens with OS default"
+          label={tSettings('openInLinks.modShiftClickOsDefault')}
           htmlFor="cmd-shift-click-os-default"
         >
           <Switch
@@ -275,8 +293,11 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
       </SettingsGroup>
 
       {/* Open In Built-in Applications */}
-      <SettingsGroup title="Open In — Built-in Apps" id="open-in-builtin-apps">
-        <SettingsRow label="Default external app" htmlFor="open-in-default-app">
+      <SettingsGroup title={tSettings('openInLinks.builtinAppsTitle')} id="open-in-builtin-apps">
+        <SettingsRow
+          label={tSettings('openInLinks.defaultExternalApp')}
+          htmlFor="open-in-default-app"
+        >
           <select
             id="open-in-default-app"
             value={defaultAppId}
@@ -298,7 +319,7 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
             <SettingsRow
               key={app.id}
               label={app.name}
-              hint={`${KIND_LABELS[app.kind]} · ${app.command}`}
+              hint={`${tSettings(KIND_LABEL_KEYS[app.kind])} · ${app.command}`}
               htmlFor={switchId}
             >
               <Switch
@@ -315,7 +336,7 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
 
       {/* Custom External Applications (up to 8) */}
       <SettingsGroup
-        title="Open In — Custom Apps"
+        title={tSettings('openInLinks.customAppsTitle')}
         id="open-in-custom-apps"
         action={
           <div className="flex items-center gap-2">
@@ -330,14 +351,14 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
               onClick={() => setShowAddForm((prev) => !prev)}
             >
               <Plus className="size-3.5" aria-hidden="true" />
-              Add App
+              {tSettings('openInLinks.addApp')}
             </Button>
           </div>
         }
       >
         {customApps.length === 0 && !showAddForm ? (
           <div className="px-4 py-3 text-xs text-muted-foreground">
-            No custom external apps configured. Add up to {MAX_CUSTOM_OPEN_IN_APPS} apps.
+            {tSettings('openInLinks.noCustomApps', { max: MAX_CUSTOM_OPEN_IN_APPS })}
           </div>
         ) : null}
 
@@ -345,10 +366,10 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
           <SettingsRow
             key={app.id}
             label={app.name}
-            hint={`${KIND_LABELS[app.kind]} · ${app.command}${app.argsTemplate?.length ? ` ${app.argsTemplate.join(' ')}` : ''}`}
+            hint={`${tSettings(KIND_LABEL_KEYS[app.kind])} · ${app.command}${app.argsTemplate?.length ? ` ${app.argsTemplate.join(' ')}` : ''}`}
           >
             <Switch
-              aria-label={`Toggle ${app.name}`}
+              aria-label={tSettings('openInLinks.toggleAppAria', { name: app.name })}
               checked={app.enabled}
               onCheckedChange={(checked) => updateCustomApp(app.id, { enabled: checked })}
             />
@@ -358,7 +379,7 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
               size="sm"
               className="h-7 px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
               onClick={() => removeCustomApp(app.id)}
-              aria-label={`Remove ${app.name}`}
+              aria-label={tSettings('openInLinks.removeAppAria', { name: app.name })}
             >
               <Trash2 className="size-3.5" aria-hidden="true" />
             </Button>
@@ -372,8 +393,8 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
                 type="text"
                 value={newName}
                 onChange={(event) => setNewName(event.target.value)}
-                placeholder="App name (e.g. Neovide)"
-                aria-label="Custom app name"
+                placeholder={tSettings('openInLinks.appNamePlaceholder')}
+                aria-label={tSettings('openInLinks.appNameAria')}
                 disabled={atCustomLimit}
                 className="h-8 rounded-md border border-input/80 bg-secondary/30 px-2.5 text-xs text-foreground placeholder:text-muted-foreground outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
               />
@@ -381,8 +402,8 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
                 type="text"
                 value={newCommand}
                 onChange={(event) => setNewCommand(event.target.value)}
-                placeholder="Command (e.g. neovide)"
-                aria-label="Custom app command"
+                placeholder={tSettings('openInLinks.appCommandPlaceholder')}
+                aria-label={tSettings('openInLinks.appCommandAria')}
                 disabled={atCustomLimit}
                 className="h-8 rounded-md border border-input/80 bg-secondary/30 px-2.5 font-mono text-xs text-foreground placeholder:text-muted-foreground outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
               />
@@ -390,22 +411,22 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
                 type="text"
                 value={newArgs}
                 onChange={(event) => setNewArgs(event.target.value)}
-                placeholder="Args ({path})"
-                aria-label="Custom app arguments"
+                placeholder={tSettings('openInLinks.appArgsPlaceholder')}
+                aria-label={tSettings('openInLinks.appArgsAria')}
                 disabled={atCustomLimit}
                 className="h-8 rounded-md border border-input/80 bg-secondary/30 px-2.5 font-mono text-xs text-foreground placeholder:text-muted-foreground outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
               />
               <select
                 value={newKind}
                 onChange={(event) => setNewKind(event.target.value as OpenInAppKind)}
-                aria-label="Custom app kind"
+                aria-label={tSettings('openInLinks.appKindAria')}
                 disabled={atCustomLimit}
                 className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
               >
-                <option value="editor">Editor</option>
-                <option value="terminal">Terminal</option>
-                <option value="file-manager">File Manager</option>
-                <option value="custom">Custom</option>
+                <option value="editor">{tSettings('openInLinks.kinds.editor')}</option>
+                <option value="terminal">{tSettings('openInLinks.kinds.terminal')}</option>
+                <option value="file-manager">{tSettings('openInLinks.kinds.fileManager')}</option>
+                <option value="custom">{tSettings('openInLinks.kinds.custom')}</option>
               </select>
             </div>
             <div className="flex items-center justify-between gap-2">
@@ -416,8 +437,8 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
               ) : (
                 <span className="text-2xs text-muted-foreground">
                   {atCustomLimit
-                    ? `Limit reached (${MAX_CUSTOM_OPEN_IN_APPS} custom apps).`
-                    : 'Use {path} in arguments for the target directory or file.'}
+                    ? tSettings('openInLinks.limitReached', { max: MAX_CUSTOM_OPEN_IN_APPS })
+                    : tSettings('openInLinks.argsHint')}
                 </span>
               )}
               <div className="flex items-center gap-1.5">
@@ -427,7 +448,7 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
                   size="sm"
                   onClick={() => setShowAddForm(false)}
                 >
-                  Cancel
+                  {tSettings('openInLinks.cancel')}
                 </Button>
                 <Button
                   type="submit"
@@ -435,7 +456,7 @@ export function OpenInAndLinksSettings(): React.JSX.Element {
                   size="sm"
                   disabled={atCustomLimit || !newName.trim() || !newCommand.trim()}
                 >
-                  Save App
+                  {tSettings('openInLinks.saveApp')}
                 </Button>
               </div>
             </div>

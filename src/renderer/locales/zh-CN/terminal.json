@@ -43,6 +43,21 @@
     "paste": "粘贴",
     "selectAll": "全选",
     "restart": "重启终端",
+    "clear": "清屏",
+    "addSelectionToChat": "发送选区至对话",
+    "quickCommands": "快捷命令",
+    "toggleTerminalChat": "切换终端 / 对话视图",
+    "forkOrContinueSession": "分叉 / 继续会话",
+    "copySessionContext": "复制会话上下文",
+    "equalizePanes": "均分窗格",
+    "toasts": {
+      "linkCopied": "已复制链接",
+      "selectionSentToChat": "已将选区发送至对话",
+      "selectionSentToTerminal": "已将选区发送至终端",
+      "sessionContextCopied": "已复制会话上下文",
+      "continuingInSplit": "已在分屏窗格中继续会话（{{command}}）",
+      "continuingSession": "正在继续会话（{{command}}）"
+    },
     "split": {
       "label": "分栏新建终端",
       "left": "左侧",
@@ -285,6 +300,69 @@
       "protocol": "观察器协议不兼容或无效。",
       "size-limit": "超出观察器大小限制。",
       "legacy-host": "当前宿主不提供屏幕观察状态。"
+    }
+  },
+  "agentSurface": {
+    "viewSwitcherLegend": "终端视图",
+    "viewTerminal": "终端",
+    "viewChat": "对话",
+    "viewSplit": "分屏",
+    "viewSplitTitle": "终端与对话左右并排对照",
+    "chatSectionAria": "终端 Agent 对话",
+    "waitingSession": "等待会话",
+    "adoptIntoNativeChat": "接入原生对话",
+    "adoptAvailableTitle": "在原生对话标签页中打开此会话",
+    "adoptUnavailableTitle": "当前 CLI 会话尚未关联原生 ACP 对话，无法直接接入",
+    "adoptedToast": "已切换到对应的原生对话标签页",
+    "permission": {
+      "ariaLabel": "权限审批",
+      "waitingForTool": "等待权限确认：{{tool}}",
+      "waitingGeneric": "Agent 等待权限确认",
+      "approve": "批准 (Yes)",
+      "always": "始终允许",
+      "deny": "拒绝",
+      "failed": "审批操作失败，请检查终端状态：{{cause}}"
+    },
+    "degraded": "对话视图已降级：{{reason}}。请切回终端继续操作。",
+    "degradedDefaultReason": "无法解析会话记录",
+    "absenceUnsupported": "该 Agent 会话不支持对话视图。请切回终端继续操作。",
+    "absenceNotDetected": "未检测到已连接的 Agent 会话。请在终端中启动受支持的 Agent 并启用 hooks，或切回终端。",
+    "loadingTranscript": "正在读取会话记录…",
+    "emptyMessages": "暂无会话消息",
+    "returnLatest": "返回最新消息",
+    "loadingOlder": "正在加载…",
+    "loadOlder": "加载更早消息",
+    "rewindDisabledReason": "CLI 终端转录记录为只读",
+    "terminalNotReady": "终端尚未就绪，请切回终端启动会话。",
+    "queue": {
+      "ariaLabel": "可编辑排队消息",
+      "failed": "失败",
+      "position": "队列 #{{index}}",
+      "editAria": "编辑排队消息",
+      "save": "保存",
+      "sendAria": "发送排队消息",
+      "removeAria": "移除排队消息",
+      "sendFailed": "排队消息发送失败：{{cause}}"
+    },
+    "delivery": {
+      "ariaLabel": "消息送达状态",
+      "queued": "排队中",
+      "pending": "等待确认",
+      "delivered": "已送达",
+      "unconfirmed": "未确认",
+      "edit": "编辑",
+      "forceSend": "立即发送",
+      "noAutoRetry": "不会自动重发"
+    },
+    "composer": {
+      "ariaLabel": "发送给终端 Agent",
+      "placeholder": "发送给 Agent（忙碌时自动排队）",
+      "interrupt": "中断 (Esc)",
+      "stop": "强制停止 (Ctrl-C)",
+      "enqueue": "加入队列",
+      "send": "发送",
+      "sendUncertain": "发送状态未知，请先在终端核实，不要重复发送。{{cause}}",
+      "controlFailed": "操作失败：{{cause}}"
     }
   }
 }

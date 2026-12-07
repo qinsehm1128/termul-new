@@ -355,7 +355,7 @@ export function CliSessionPanel({
             })
             if (ftsRequestIdRef.current !== requestId) return
             if (!res.success) {
-              setFtsError(res.error || 'Full-text search failed')
+              setFtsError(res.error || t('cliSessions.ftsSearchFailed', 'Full-text search failed'))
               setFtsHits([])
               setFtsLoading(false)
               return
@@ -370,7 +370,7 @@ export function CliSessionPanel({
             })
             if (ftsRequestIdRef.current !== requestId) return
             if (!res.success) {
-              setFtsError(res.error || 'Full-text search failed')
+              setFtsError(res.error || t('cliSessions.ftsSearchFailed', 'Full-text search failed'))
               setFtsHits([])
               setFtsLoading(false)
               return
@@ -421,6 +421,7 @@ export function CliSessionPanel({
     projects,
     scopeMode,
     searchMode,
+    t,
     visibleAgents
   ])
 
@@ -448,7 +449,11 @@ export function CliSessionPanel({
         }
         toast.error(t('cliSessions.notResumable', 'Not ready to resume'))
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : 'Failed to resolve session')
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : t('cliSessions.resolveSessionFailed', 'Failed to resolve session')
+        )
       }
     },
     [sessions, t]
@@ -521,7 +526,11 @@ export function CliSessionPanel({
         total={searchMode === 'fts' ? ftsHits.length : sessions.length}
         countLabel={
           searchMode === 'fts'
-            ? `${ftsHits.length} FTS hits`
+            ? ftsHits.length === 1
+              ? t('cliSessions.ftsHitsCount_one', '{{count}} FTS hit', { count: ftsHits.length })
+              : t('cliSessions.ftsHitsCount_other', '{{count}} FTS hits', {
+                  count: ftsHits.length
+                })
             : t('cliSessions.shownCount', '{{shown}} shown · {{total}} total', {
                 shown: filtered.length,
                 total: sessions.length
@@ -531,7 +540,7 @@ export function CliSessionPanel({
         onSearchChange={setSearch}
         searchLabel={
           searchMode === 'fts'
-            ? 'Full-text search (repo: path: query)'
+            ? t('cliSessions.ftsSearchLabel', 'Full-text search (repo: path: query)')
             : t('cliSessions.search', 'Search CLI sessions')
         }
         clearSearchLabel={t('cliSessions.clearSearch', 'Clear CLI session search')}
@@ -635,7 +644,7 @@ export function CliSessionPanel({
           />
           <div className="flex items-center justify-between gap-2">
             <fieldset
-              aria-label="Search mode"
+              aria-label={t('cliSessions.searchModeAria', 'Search mode')}
               className="m-0 inline-flex rounded-md border border-border/70 bg-secondary/40 p-0.5 text-3xs"
             >
               <button
@@ -649,7 +658,7 @@ export function CliSessionPanel({
                     : 'text-muted-foreground hover:text-foreground'
                 )}
               >
-                Title
+                {t('cliSessions.searchModeTitle', 'Title')}
               </button>
               <button
                 type="button"
@@ -663,7 +672,7 @@ export function CliSessionPanel({
                 )}
               >
                 <Search size={10} aria-hidden="true" />
-                Full-text
+                {t('cliSessions.searchModeFullText', 'Full-text')}
               </button>
             </fieldset>
             {searchMode === 'fts' && (
@@ -699,13 +708,21 @@ export function CliSessionPanel({
       <div className="min-h-0 flex-1 overflow-y-auto">
         {searchMode === 'fts' ? (
           ftsLoading ? (
-            <ListLoadingState density="comfortable" label="Searching transcripts…" />
+            <ListLoadingState
+              density="comfortable"
+              label={t('cliSessions.ftsLoading', 'Searching transcripts…')}
+            />
           ) : ftsError ? (
             <ListEmptyState message={ftsError} />
           ) : parsedFts.query.length < 2 ? (
-            <ListEmptyState message="Type 2+ chars (supports repo: and path: filters)" />
+            <ListEmptyState
+              message={t(
+                'cliSessions.ftsMinChars',
+                'Type 2+ chars (supports repo: and path: filters)'
+              )}
+            />
           ) : ftsHits.length === 0 ? (
-            <ListEmptyState message="No full-text memory matches." />
+            <ListEmptyState message={t('cliSessions.ftsEmpty', 'No full-text memory matches.')} />
           ) : (
             <section
               className="border-b border-sidebar-border/60"

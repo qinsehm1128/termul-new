@@ -54,6 +54,8 @@ const CATEGORY_BY_ID: Record<string, ShortcutCategoryId> = {
   clearTerminal: 'terminal',
   recoverTerminals: 'terminal',
   reloadAndRecover: 'terminal',
+  toggleTerminalChatView: 'terminal',
+  toggleFloatingTerminal: 'terminal',
   // panes
   splitRight: 'panes',
   splitDown: 'panes',
@@ -64,6 +66,11 @@ const CATEGORY_BY_ID: Record<string, ShortcutCategoryId> = {
   focusPaneNext: 'panes',
   focusPanePrev: 'panes',
   togglePaneZoom: 'panes',
+  equalizePaneSizes: 'panes',
+  resizePaneLeft: 'panes',
+  resizePaneRight: 'panes',
+  resizePaneUp: 'panes',
+  resizePaneDown: 'panes',
   // workspace
   commandPalette: 'workspace',
   commandPaletteAlt: 'workspace',
@@ -75,7 +82,10 @@ const CATEGORY_BY_ID: Record<string, ShortcutCategoryId> = {
   sidebarToggle: 'workspace',
   toggleFileExplorer: 'workspace',
   toggleCliSessionPanel: 'workspace',
+  openPortsPanel: 'workspace',
+  openAgentStatusDrawer: 'workspace',
   // navigation
+  jumpToNextAttention: 'navigation',
   openWorkspace: 'navigation',
   openConversations: 'navigation',
   openTerminalBoard: 'navigation',

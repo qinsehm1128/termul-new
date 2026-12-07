@@ -1481,7 +1481,11 @@ export default function AppPreferences(): React.JSX.Element {
                   >
                     {SYMBOL_FONT_OPTIONS.map((option) => (
                       <option key={option.label} value={option.value}>
-                        {option.label}
+                        {option.value === ''
+                          ? tSettings('options.symbolFont.auto')
+                          : option.value === 'none'
+                            ? tSettings('options.symbolFont.none')
+                            : option.label}
                       </option>
                     ))}
                   </select>
@@ -1866,7 +1870,7 @@ export default function AppPreferences(): React.JSX.Element {
             </div>
           </SettingsSection>
 
-          <SettingsDivider label="ACP" />
+          <SettingsDivider label={tSettings('groups.acp')} />
 
           {/* AI Agents Section */}
           <SettingsSection id="ai-agents">
@@ -2082,7 +2086,7 @@ export default function AppPreferences(): React.JSX.Element {
               <div className="flex items-center gap-2">
                 <ExternalLink size={16} className="text-primary" />
                 <h2 className="text-base font-medium text-foreground">
-                  {tSettings('categories.openInLinks', 'Open In & Links')}
+                  {tSettings('categories.openInLinks')}
                 </h2>
               </div>
               <OpenInAndLinksSettings />
@@ -2095,7 +2099,7 @@ export default function AppPreferences(): React.JSX.Element {
               <div className="flex items-center gap-2">
                 <Activity size={16} className="text-primary" />
                 <h2 className="text-base font-medium text-foreground">
-                  {tSettings('categories.workspaceOps', 'Usage & Ops')}
+                  {tSettings('categories.workspaceOps')}
                 </h2>
               </div>
               <div className="max-w-[720px]">
@@ -2104,7 +2108,7 @@ export default function AppPreferences(): React.JSX.Element {
             </div>
           </SettingsSection>
 
-          <SettingsDivider label="Remote & diagnostics" />
+          <SettingsDivider label={tSettings('groups.remoteAndDiagnostics')} />
 
           <SettingsSection id="remote-access">
             <div className="space-y-4 border-b border-border/70 pb-6">
@@ -2147,23 +2151,26 @@ export default function AppPreferences(): React.JSX.Element {
               </div>
               <div className="max-w-[720px] space-y-4">
                 {/* Terminal Shortcut Policy (P0-8) */}
-                <SettingsGroup title="Terminal Shortcut Policy" id="terminal-shortcut-policy">
+                <SettingsGroup
+                  title={tSettings('shortcuts.terminalPolicyTitle')}
+                  id="terminal-shortcut-policy"
+                >
                   <SettingsRow
-                    label="Conflict Priority"
+                    label={tSettings('shortcuts.conflictPriority')}
                     hint={
                       terminalShortcutPolicy === 'app-first'
-                        ? 'Se handles overlapping shortcuts while a terminal is focused'
-                        : 'Overlapping shortcuts pass through to the terminal PTY (vim, tmux, fzf)'
+                        ? tSettings('shortcuts.appFirstHint')
+                        : tSettings('shortcuts.terminalFirstHint')
                     }
                   >
                     <fieldset
-                      aria-label="Terminal Shortcut Policy"
+                      aria-label={tSettings('shortcuts.terminalPolicyTitle')}
                       className="inline-flex rounded-md border border-border/70 bg-secondary/35 p-0.5"
                     >
                       {(
                         [
-                          { value: 'app-first', label: 'App-First' },
-                          { value: 'terminal-first', label: 'Terminal-First' }
+                          { value: 'app-first', label: tSettings('shortcuts.appFirst') },
+                          { value: 'terminal-first', label: tSettings('shortcuts.terminalFirst') }
                         ] as const
                       ).map((option) => {
                         const active = terminalShortcutPolicy === option.value
@@ -2203,12 +2210,12 @@ export default function AppPreferences(): React.JSX.Element {
                       />
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="text-xs font-medium text-foreground">
-                          macOS System Hotkey Conflicts ({systemHotkeyConflicts.length})
+                          {tSettings('shortcuts.systemHotkeyConflictsTitle', {
+                            count: systemHotkeyConflicts.length
+                          })}
                         </div>
                         <p className="text-2xs text-muted-foreground">
-                          macOS Mission Control shortcuts intercept these chords before Se receives
-                          them. Disable them in System Settings → Keyboard → Keyboard Shortcuts →
-                          Mission Control.
+                          {tSettings('shortcuts.systemHotkeyConflictsHint')}
                         </p>
                       </div>
                     </div>

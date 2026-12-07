@@ -39,6 +39,11 @@
   },
   "diff": {
     "viewMode": "差异视图模式",
+    "layoutMode": "差异布局模式",
+    "singleFile": "单文件差异",
+    "allCombined": "合并所有更改",
+    "allChangesCount": "所有更改（{{count}}）",
+    "viewAllCombined": "合并查看所有更改（{{count}}）",
     "inline": "行内差异",
     "sideBySide": "并排差异",
     "staged": "已暂存",
@@ -232,5 +237,46 @@
     "days_other": "{{formattedCount}} 天",
     "weeks_one": "{{formattedCount}} 周",
     "weeks_other": "{{formattedCount}} 周"
+  },
+  "fileActions": {
+    "sendToAgent": "发送 @文件路径 到代理",
+    "copyRelativePath": "复制相对路径",
+    "copyAbsolutePath": "复制绝对路径",
+    "revealInFinder": "在访达中显示",
+    "copiedRelativePath": "已复制 {{path}}",
+    "copiedAbsolutePath": "已复制绝对路径",
+    "copyFailed": "复制路径失败",
+    "revealFailed": "在文件管理器中显示失败",
+    "sentToAgent": "已将 @{{path}} 发送给 {{label}}",
+    "sendToAgentFailed": "发送到代理失败"
+  },
+  "reviewNotes": {
+    "thisFile": "当前文件",
+    "allUnsent": "所有未发送备注",
+    "sendNotes_one": "发送 {{count}} 条备注",
+    "sendNotes_other": "发送 {{count}} 条备注",
+    "sendToAgent": "发送到代理",
+    "saveNote": "保存备注",
+    "updateNote": "更新备注",
+    "oldSide": "旧",
+    "shortcutHint": "Mod+Enter 保存 · Esc 取消",
+    "placeholder": "为 @{{filePath}}:{{line}} 添加审查备注…",
+    "inputAriaLabel": "第 {{line}} 行的审查备注",
+    "addOnLine": "在第 {{line}} 行添加审查备注",
+    "addOnLineTitle": "在第 {{line}} 行添加审查备注 (Mod+Shift+A)",
+    "edit": "编辑审查备注",
+    "delete": "删除审查备注"
+  },
+  "combined": {
+    "noteCount_one": "{{count}} 条备注",
+    "noteCount_other": "{{count}} 条备注",
+    "scrollToLoad": "滚动以加载差异…",
+    "empty": "没有可显示的更改文件。",
+    "filesAriaLabel": "合并差异文件列表",
+    "filesHeader": "文件（{{count}}）",
+    "expandAll": "全部展开",
+    "collapseAll": "全部折叠",
+    "hideFileTree": "隐藏文件树",
+    "showFileTree": "显示文件树（{{count}}）"
   }
 }

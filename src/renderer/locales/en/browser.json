@@ -11,7 +11,10 @@
   },
   "panel": {
     "loading": "Loading...",
-    "annotationUnavailable": "Annotation mode is not available on this page due to security policies"
+    "annotationUnavailable": "Annotation mode is not available on this page due to security policies",
+    "copiedElementStructure": "Copied element structure",
+    "copiedElementScreenshot": "Copied element screenshot",
+    "screenshotFallbackCopied": "Screenshot unavailable on web — copied element details instead"
   },
   "annotation": {
     "title": "Annotations",
@@ -34,6 +37,10 @@
     "sessionScoped": "Session-scoped: annotations last until app close",
     "empty": "No annotations on this page.",
     "noText": "(no text)",
+    "sendNotes_one": "Send {{count}} note",
+    "sendNotes_other": "Send {{count}} notes",
+    "sendToAgent": "Send to Agent",
+    "elementGrabHint": "Shift/Cmd multi · ↑↓←→ walk · c/s copy",
     "intent": {
       "fix": "Fix",
       "change": "Change",

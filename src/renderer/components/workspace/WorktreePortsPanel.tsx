@@ -8,6 +8,7 @@ import {
   Trash2
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
@@ -44,6 +45,7 @@ export function WorktreePortsPanel({
   open,
   onOpenChange
 }: WorktreePortsPanelProps): React.JSX.Element {
+  const { t } = useTranslation('workspace')
   const activeProjectId = useProjectStore((state) => state.activeProjectId)
   const storeProjects = useProjectStore((state) => state.projects)
   const projects = useMemo(() => storeProjects ?? [], [storeProjects])
@@ -87,14 +89,14 @@ export function WorktreePortsPanel({
     try {
       const result = await worktreeOpsApi.scanPorts(worktreePaths)
       if (!result.success) {
-        setError(result.error ?? 'Failed to scan listening ports')
+        setError(result.error ?? t('ports.errors.scanFailed'))
         return
       }
       setPorts(result.data ?? [])
     } finally {
       setScanning(false)
     }
-  }, [worktreePaths])
+  }, [worktreePaths, t])
 
   useEffect(() => {
     if (!open) return
@@ -107,45 +109,55 @@ export function WorktreePortsPanel({
         await openTerminalUrlInDedicatedBrowser(url)
         onOpenChange(false)
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : 'Failed to open built-in browser')
+        toast.error(err instanceof Error ? err.message : t('ports.errors.openBuiltInFailed'))
       }
     },
-    [onOpenChange]
+    [onOpenChange, t]
   )
 
-  const handleOpenSystem = useCallback(async (url: string) => {
-    const result = await openerApi.openUrlWithSystemBrowser(url)
-    if (!result.success) {
-      toast.error(result.error ?? 'Failed to open URL in system browser')
-    }
-  }, [])
-
-  const handleProbe = useCallback(async (port: number) => {
-    setProbingPort(port)
-    try {
-      const result = await worktreeOpsApi.probePort(port)
+  const handleOpenSystem = useCallback(
+    async (url: string) => {
+      const result = await openerApi.openUrlWithSystemBrowser(url)
       if (!result.success) {
-        toast.error(result.error || `Failed to probe port ${port}`)
-        return
+        toast.error(result.error ?? t('ports.errors.openSystemFailed'))
       }
-      if (!result.data) {
-        toast.error(`Failed to probe port ${port}`)
-        return
+    },
+    [t]
+  )
+
+  const handleProbe = useCallback(
+    async (port: number) => {
+      setProbingPort(port)
+      try {
+        const result = await worktreeOpsApi.probePort(port)
+        if (!result.success) {
+          toast.error(result.error || t('ports.errors.probeFailed', { port }))
+          return
+        }
+        if (!result.data) {
+          toast.error(t('ports.errors.probeFailed', { port }))
+          return
+        }
+        const probe = result.data
+        setProbesByPort((prev) => ({ ...prev, [port]: probe }))
+      } finally {
+        setProbingPort((current) => (current === port ? null : current))
       }
-      const probe = result.data
-      setProbesByPort((prev) => ({ ...prev, [port]: probe }))
-    } finally {
-      setProbingPort((current) => (current === port ? null : current))
-    }
-  }, [])
+    },
+    [t]
+  )
 
   const handleKill = useCallback(
     async (entry: ListeningPort) => {
       const confirmed = await requestConfirm({
-        title: `Kill process on port ${entry.port}?`,
-        message: `This sends a terminate signal to ${entry.processName} (PID ${entry.pid}) listening on localhost:${entry.port}.`,
-        confirmLabel: 'Kill process',
-        cancelLabel: 'Cancel',
+        title: t('ports.killConfirmTitle', { port: entry.port }),
+        message: t('ports.killConfirmMessage', {
+          processName: entry.processName,
+          pid: entry.pid,
+          port: entry.port
+        }),
+        confirmLabel: t('ports.killConfirmLabel'),
+        cancelLabel: t('ports.cancel'),
         variant: 'danger'
       })
       if (!confirmed) return
@@ -155,20 +167,22 @@ export function WorktreePortsPanel({
       try {
         const result = await worktreeOpsApi.killPort(entry.pid, entry.port)
         if (!result.success) {
-          toast.error(result.error || `Could not terminate PID ${entry.pid}`)
+          toast.error(result.error || t('ports.errors.killFailed', { pid: entry.pid }))
           return
         }
         if (!result.data?.killed) {
-          toast.error(`Could not terminate PID ${entry.pid}`)
+          toast.error(t('ports.errors.killFailed', { pid: entry.pid }))
           return
         }
-        toast.success(`Terminated ${entry.processName} (port ${entry.port})`)
+        toast.success(
+          t('ports.terminatedToast', { processName: entry.processName, port: entry.port })
+        )
         await refreshPorts()
       } finally {
         setKillingKey((current) => (current === rowKey ? null : current))
       }
     },
-    [refreshPorts]
+    [refreshPorts, t]
   )
 
   return (
@@ -181,7 +195,7 @@ export function WorktreePortsPanel({
         <SheetHeader className="flex-row items-center justify-between space-y-0 pr-8">
           <div className="flex items-center gap-2 min-w-0">
             <Network className="size-4 shrink-0 text-primary" aria-hidden="true" />
-            <SheetTitle className="truncate text-sm font-semibold">Worktree Ports</SheetTitle>
+            <SheetTitle className="truncate text-sm font-semibold">{t('ports.title')}</SheetTitle>
             <span className="font-mono text-2xs tabular-nums text-muted-foreground">
               {ports.length}
             </span>
@@ -192,21 +206,21 @@ export function WorktreePortsPanel({
             size="sm"
             disabled={scanning}
             onClick={() => void refreshPorts()}
-            aria-label="Refresh ports"
+            aria-label={t('ports.refreshAria')}
           >
             <RefreshCw
               className={cn('size-3.5', showScanBusy && 'animate-spin')}
               aria-hidden="true"
             />
-            {showScanBusy ? 'Scanning…' : 'Refresh'}
+            {showScanBusy ? t('ports.scanning') : t('ports.refresh')}
           </Button>
         </SheetHeader>
 
         <div className="flex items-center justify-between text-xs text-muted-foreground">
           <span className="truncate">
             {activeProject
-              ? `${activeProject.name} (${worktreePaths.length} ${worktreePaths.length === 1 ? 'path' : 'paths'})`
-              : `All projects (${worktreePaths.length} ${worktreePaths.length === 1 ? 'path' : 'paths'})`}
+              ? t('ports.projectScope', { name: activeProject.name, count: worktreePaths.length })
+              : t('ports.allProjectsScope', { count: worktreePaths.length })}
           </span>
           <span className="font-mono text-2xs tabular-nums text-muted-foreground">localhost</span>
         </div>
@@ -224,7 +238,7 @@ export function WorktreePortsPanel({
           {ports.length === 0 ? (
             <div className="flex h-36 flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed border-border/70 px-4 text-center">
               <SquareTerminal className="size-5 text-muted-foreground/60" aria-hidden="true" />
-              <p className="text-xs font-medium text-muted-foreground">No listening ports</p>
+              <p className="text-xs font-medium text-muted-foreground">{t('ports.empty')}</p>
             </div>
           ) : (
             <ul className="divide-y divide-border/60 rounded-lg border border-border/70 bg-card">
@@ -235,7 +249,7 @@ export function WorktreePortsPanel({
                 const isKilling = killingKey === rowKey
                 const worktreeLabel = labelForPath(
                   entry.worktreePath ?? entry.cwd,
-                  activeProject?.name ?? 'workspace'
+                  activeProject?.name ?? t('ports.workspaceFallback')
                 )
 
                 return (
@@ -275,8 +289,8 @@ export function WorktreePortsPanel({
                           {probe.reachable
                             ? probe.httpStatus
                               ? `${probe.httpStatus} · ${probe.latencyMs}ms`
-                              : `Reachable · ${probe.latencyMs}ms`
-                            : 'Unreachable'}
+                              : t('ports.reachable', { latencyMs: probe.latencyMs })
+                            : t('ports.unreachable')}
                         </span>
                       ) : (
                         <span className="shrink-0 font-mono text-2xs tabular-nums text-muted-foreground">
@@ -301,10 +315,10 @@ export function WorktreePortsPanel({
                           variant="default"
                           size="sm"
                           onClick={() => void handleOpenBuiltIn(entry.url)}
-                          aria-label={`Open port ${entry.port} in built-in browser`}
+                          aria-label={t('ports.openInBuiltInAria', { port: entry.port })}
                         >
                           <Globe className="size-3.5" aria-hidden="true" />
-                          Open
+                          {t('ports.open')}
                         </Button>
                         <Button
                           type="button"
@@ -312,8 +326,8 @@ export function WorktreePortsPanel({
                           size="icon-sm"
                           disabled={isProbing}
                           onClick={() => void handleProbe(entry.port)}
-                          title={`Probe port ${entry.port}`}
-                          aria-label={`Probe port ${entry.port}`}
+                          title={t('ports.probeAria', { port: entry.port })}
+                          aria-label={t('ports.probeAria', { port: entry.port })}
                         >
                           <Activity className="size-3.5" aria-hidden="true" />
                         </Button>
@@ -322,8 +336,8 @@ export function WorktreePortsPanel({
                           variant="ghost"
                           size="icon-sm"
                           onClick={() => void handleOpenSystem(entry.url)}
-                          title={`Open port ${entry.port} in system browser`}
-                          aria-label={`Open port ${entry.port} in system browser`}
+                          title={t('ports.openInSystemAria', { port: entry.port })}
+                          aria-label={t('ports.openInSystemAria', { port: entry.port })}
                         >
                           <ExternalLink className="size-3.5" aria-hidden="true" />
                         </Button>
@@ -334,8 +348,8 @@ export function WorktreePortsPanel({
                           className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                           disabled={isKilling}
                           onClick={() => void handleKill(entry)}
-                          title={`Kill port ${entry.port}`}
-                          aria-label={`Kill port ${entry.port}`}
+                          title={t('ports.killAria', { port: entry.port })}
+                          aria-label={t('ports.killAria', { port: entry.port })}
                         >
                           <Trash2 className="size-3.5" aria-hidden="true" />
                         </Button>

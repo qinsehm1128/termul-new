@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { initializeI18n } from '@/i18n'
 import {
   BUILTIN_OPEN_IN_APPS,
   DEFAULT_TERMINAL_LINK_BEHAVIOR_PREFS,
@@ -303,5 +304,23 @@ describe('link-actions', () => {
       'See https://example.com/a and src/components/ plus src/App.tsx:8'
     )
     expect(found.map((item) => item.kind)).toEqual(['url', 'directory', 'file'])
+  })
+
+  it('localizes link action labels in zh-CN', async () => {
+    await initializeI18n('zh-CN')
+    const urlActions = getLinkActionsForTarget(parseLinkTarget('https://example.com')!)
+    expect(urlActions.map((a) => a.label)).toEqual([
+      '在内置浏览器中打开',
+      '在系统浏览器中打开',
+      '复制链接'
+    ])
+
+    const fileActions = getLinkActionsForTarget(parseLinkTarget('/repo/index.ts')!, {
+      isDesktop: true,
+      apps: BUILTIN_OPEN_IN_APPS
+    })
+    expect(fileActions.map((a) => a.label)).toContain('在内置编辑器中打开')
+    expect(fileActions.map((a) => a.label)).toContain('用系统默认程序打开')
+    expect(fileActions.map((a) => a.label)).toContain('复制路径')
   })
 })

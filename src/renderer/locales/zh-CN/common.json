@@ -293,5 +293,40 @@
       "failedTitle": "SSH 已知主机迁移失败",
       "failedBody": "主机密钥校验已进入 fail-closed：此前已信任的主机可能拒绝连接，需要重新确认其密钥。"
     }
+  },
+  "linkActions": {
+    "ariaLabel": "链接操作",
+    "openInBuiltInBrowser": "在内置浏览器中打开",
+    "openInSystemBrowser": "在系统浏览器中打开",
+    "openInBuiltInEditor": "在内置编辑器中打开",
+    "openWithSystemDefault": "用系统默认程序打开",
+    "revealInFinder": "在 Finder 中显示",
+    "showInFileManager": "在文件管理器中显示",
+    "openFolder": "打开文件夹",
+    "openIn": "打开方式",
+    "openInApp": "在 {{app}} 中打开",
+    "openInAppSsh": "在 {{app}} 中打开 (SSH)",
+    "appSshSuffix": "{{app}} (SSH)",
+    "customizeApps": "自定义外部应用…",
+    "copyLink": "复制链接",
+    "copyPath": "复制路径",
+    "copyCode": "复制代码",
+    "quoteSelection": "引用选区",
+    "linkCopied": "已复制链接",
+    "pathCopied": "已复制路径",
+    "codeCopied": "已复制代码",
+    "selectionQuoted": "已复制引用选区",
+    "errors": {
+      "sshUnsupported": "{{app}} 不支持 SSH 远程打开",
+      "remoteUriUnavailable": "当前环境无法打开远程 URI",
+      "desktopOnly": "在 {{app}} 中打开仅支持桌面端应用",
+      "fileManagerUnavailable": "文件管理器接口不可用",
+      "copyFailed": "复制到剪贴板失败",
+      "systemBrowserUnavailable": "系统浏览器打开方式不可用",
+      "unsupportedUrlAction": "不支持的链接操作：{{action}}",
+      "externalOpenerUnavailable": "外部打开方式不可用",
+      "noExternalApp": "未配置外部应用",
+      "unsupportedAction": "不支持的操作：{{action}}"
+    }
   }
 }

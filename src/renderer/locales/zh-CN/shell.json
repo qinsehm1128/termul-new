@@ -108,14 +108,27 @@
     "staged_one": "{{count}} 个已暂存文件",
     "staged_other": "{{count}} 个已暂存文件",
     "untracked_one": "{{count}} 个未跟踪文件",
-    "untracked_other": "{{count}} 个未跟踪文件"
+    "untracked_other": "{{count}} 个未跟踪文件",
+    "pathCopied": "已复制路径",
+    "copyWorkingDirectory": "复制工作目录",
+    "ports": "工作树端口",
+    "portsShort": "端口",
+    "portsTooltip": "查看工作树监听端口",
+    "update": "更新",
+    "openGitChanges": "打开 Git 更改"
   },
   "commandPalette": {
     "categories": {
       "workspace": "工作区",
       "navigation": "导航",
       "projects": "项目",
-      "tools": "工具"
+      "tools": "工具",
+      "quickActions": "快捷操作",
+      "terminals": "终端",
+      "worktrees": "工作树",
+      "tabs": "已打开标签页",
+      "settings": "设置",
+      "memory": "历史记忆"
     },
     "newTerminal": "新建终端",
     "newTerminalDescription": "在活动窗格中打开新的 Shell",
@@ -155,7 +168,60 @@
     "close": "关闭",
     "pin": "固定",
     "unpin": "取消固定",
-    "pinCommand": "{{action}} {{label}}"
+    "pinCommand": "{{action}} {{label}}",
+    "quickTerminalBadge": "快捷终端",
+    "terminalFallback": "终端",
+    "activeSuffix": " · 当前",
+    "floatingTerminal": "切换悬浮快捷终端",
+    "floatingTerminalDescription": "展开或收起全局悬浮快捷终端",
+    "openWorktreePorts": "打开工作树端口",
+    "openWorktreePortsDescription": "查看和管理工作树的本地监听端口",
+    "openInBrowser": "在内置浏览器中打开",
+    "browserFallback": "浏览器",
+    "builtInBrowser": "内置浏览器",
+    "agentChatFallback": "代理对话",
+    "chatIdFallback": "对话 {{id}}",
+    "agentChatTabDescription": "代理对话标签页",
+    "gitTab": "Git · {{folder}}",
+    "gitHistoryTab": "Git 历史 · {{folder}}",
+    "createWorktreeFallback": "创建工作树“{{name}}”",
+    "needsYou": "待处理",
+    "searchingMemory": "正在搜索历史记忆…",
+    "quick": "快选",
+    "settingsLinks": {
+      "terminal": {
+        "label": "设置：终端",
+        "description": "Shell、字体、渲染器与回滚缓冲区"
+      },
+      "appearance": {
+        "label": "设置：外观",
+        "description": "主题、对比度、缩放与显示语言"
+      },
+      "shortcuts": {
+        "label": "设置：键盘快捷键",
+        "description": "快捷键方案与自定义按键绑定"
+      },
+      "agentHooks": {
+        "label": "设置：Agent Hooks",
+        "description": "实时代理生命周期通知与 Hook 集成"
+      },
+      "openInLinks": {
+        "label": "设置：外部打开与链接",
+        "description": "外部应用与终端链接点击行为"
+      },
+      "workspaceOps": {
+        "label": "设置：用量与运维",
+        "description": "Token 用量、多账号、环境诊断、清理与 GitHub PR"
+      },
+      "remoteAccess": {
+        "label": "设置：远程访问",
+        "description": "远程主机、设备管理与 Web 隧道"
+      },
+      "updates": {
+        "label": "设置：更新",
+        "description": "检查并安装应用更新"
+      }
+    }
   },
   "commandHistory": {
     "title": "命令历史",
@@ -189,6 +255,8 @@
     "searchPlaceholder": "搜索快捷键…",
     "noMatches": "没有匹配的快捷键。",
     "openAllSettings": "打开全部设置",
+    "captureToastDescription": "已被 Se 捕获。在快捷键设置中切换为「终端优先」即可透传给终端。",
+    "captureToastAction": "快捷键设置",
     "categories": {
       "terminal": "终端",
       "panes": "窗格",
@@ -199,7 +267,7 @@
       "appearance": "外观",
       "plugins": "插件"
     },
-    "reservedConflict": "与 {{label}} 相同，这个键由 Se 固定占用",
+    "reservedConflict": "与 {{label}} 冲突，该快捷键由 Se 固定保留",
     "reserved": {
       "projectSwitch": "切换项目（⌘1–9）",
       "systemEdit": "系统编辑键（复制、粘贴、剪切、全选、撤销）",
@@ -239,21 +307,21 @@
       },
       "toggleCliSessionPanel": {
         "label": "切换 CLI 会话",
-        "description": "显示或隐藏 CLI 会话保险库面板"
+        "description": "显示或隐藏 CLI 会话面板"
       },
       "fileExplorerRename": { "label": "重命名文件", "description": "重命名选中的文件" },
       "fileExplorerDelete": { "label": "删除文件", "description": "删除选中的文件" },
-      "splitRight": { "label": "向右分栏", "description": "在右侧新开一个分栏终端" },
-      "splitDown": { "label": "向下分栏", "description": "在下方新开一个分栏终端" },
-      "focusPaneLeft": { "label": "切到左侧分栏", "description": "把焦点移到左边的分栏" },
-      "focusPaneRight": { "label": "切到右侧分栏", "description": "把焦点移到右边的分栏" },
-      "focusPaneUp": { "label": "切到上方分栏", "description": "把焦点移到上面的分栏" },
-      "focusPaneDown": { "label": "切到下方分栏", "description": "把焦点移到下面的分栏" },
-      "focusPaneNext": { "label": "下一个分栏", "description": "把焦点移到下一个分栏" },
-      "focusPanePrev": { "label": "上一个分栏", "description": "把焦点移到上一个分栏" },
+      "splitRight": { "label": "向右分栏", "description": "在右侧新开一个窗格终端" },
+      "splitDown": { "label": "向下分栏", "description": "在下方新开一个窗格终端" },
+      "focusPaneLeft": { "label": "聚焦左侧窗格", "description": "将焦点移到左侧窗格" },
+      "focusPaneRight": { "label": "聚焦右侧窗格", "description": "将焦点移到右侧窗格" },
+      "focusPaneUp": { "label": "聚焦上方窗格", "description": "将焦点移到上方窗格" },
+      "focusPaneDown": { "label": "聚焦下方窗格", "description": "将焦点移到下方窗格" },
+      "focusPaneNext": { "label": "下一个窗格", "description": "将焦点移到下一个窗格" },
+      "focusPanePrev": { "label": "上一个窗格", "description": "将焦点移到上一个窗格" },
       "togglePaneZoom": {
-        "label": "最大化分栏",
-        "description": "最大化当前分栏，再按一次恢复分栏布局"
+        "label": "最大化窗格",
+        "description": "最大化当前窗格，再次按下恢复分栏布局"
       },
       "clearTerminal": { "label": "清屏", "description": "清空当前终端的屏幕和回滚内容" },
       "worktreeCreate": { "label": "创建工作树", "description": "打开新建工作树对话框" },
@@ -287,8 +355,8 @@
         "description": "打开颜色主题选择器并实时预览"
       },
       "agentLauncher": {
-        "label": "Agent 启动器",
-        "description": "打开 Agent 启动器以开始新的 Agent 会话"
+        "label": "代理启动器",
+        "description": "打开代理启动器以开始新的代理会话"
       },
       "launchAgent": { "label": "启动代理", "description": "在当前终端启动已配置的代理" },
       "toggleTerminalList": {
@@ -317,8 +385,56 @@
       "openSkills": { "label": "技能中心", "description": "打开技能中心" },
       "openMcp": { "label": "MCP 服务", "description": "管理 MCP 服务" },
       "openAiChannels": {
-        "label": "AI 模型通道",
+        "label": "AI 渠道",
         "description": "管理主机路由的 AI 提供商与回退顺序"
+      },
+      "equalizePaneSizes": {
+        "label": "均分窗格尺寸",
+        "description": "将所有分栏窗格重置为等比例大小"
+      },
+      "jumpToNextAttention": {
+        "label": "跳转到下一项待处理",
+        "description": "跳转到下一个等待你输入的终端或代理"
+      },
+      "lastTerminal": {
+        "label": "切换上一个终端",
+        "description": "跳回此前使用的终端（不限所在位置）"
+      },
+      "openAgentStatusDrawer": {
+        "label": "打开代理状态抽屉",
+        "description": "显示或隐藏全局代理状态抽屉"
+      },
+      "openPortsPanel": {
+        "label": "打开工作树端口面板",
+        "description": "查看当前工作树的本地监听与转发端口"
+      },
+      "resizePaneDown": {
+        "label": "向下调整窗格尺寸",
+        "description": "将当前窗格边界向下调整"
+      },
+      "resizePaneLeft": {
+        "label": "向左调整窗格尺寸",
+        "description": "将当前窗格边界向左调整"
+      },
+      "resizePaneRight": {
+        "label": "向右调整窗格尺寸",
+        "description": "将当前窗格边界向右调整"
+      },
+      "resizePaneUp": {
+        "label": "向上调整窗格尺寸",
+        "description": "将当前窗格边界向上调整"
+      },
+      "terminalSwitcher": {
+        "label": "终端快速切换器",
+        "description": "按名称或项目搜索全部终端并快速跳转"
+      },
+      "toggleFloatingTerminal": {
+        "label": "切换悬浮快捷终端",
+        "description": "显示或隐藏全局悬浮快捷终端"
+      },
+      "toggleTerminalChatView": {
+        "label": "切换终端 / 对话视图",
+        "description": "在当前终端标签页的终端与对话视图之间切换"
       }
     }
   },
@@ -564,7 +680,18 @@
     "detailsCwd": "目录",
     "detailsId": "会话编号",
     "detailsLog": "日志文件",
-    "resumeRow": "恢复"
+    "resumeRow": "恢复",
+    "ftsSearchFailed": "全文搜索失败",
+    "resolveSessionFailed": "解析会话失败",
+    "ftsHitsCount_one": "{{count}} 条全文命中",
+    "ftsHitsCount_other": "{{count}} 条全文命中",
+    "ftsSearchLabel": "全文搜索（支持 repo: 与 path: 筛选）",
+    "searchModeAria": "搜索模式",
+    "searchModeTitle": "标题",
+    "searchModeFullText": "全文",
+    "ftsLoading": "正在搜索历史记录…",
+    "ftsMinChars": "请输入至少 2 个字符（支持 repo: 和 path: 筛选）",
+    "ftsEmpty": "未找到全文匹配结果。"
   },
   "recovery": {
     "button": "恢复界面与终端",

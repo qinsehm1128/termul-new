@@ -66,6 +66,7 @@ export function BrowserControls({ browserTabId }: BrowserControlsProps): React.J
           type="button"
           onClick={() => browserTabGoBack(browserTabId).catch(console.error)}
           className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          aria-label={t('controls.back')}
           title={t('controls.back')}
         >
           <ArrowLeft size={14} />
@@ -74,6 +75,7 @@ export function BrowserControls({ browserTabId }: BrowserControlsProps): React.J
           type="button"
           onClick={() => browserTabGoForward(browserTabId).catch(console.error)}
           className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          aria-label={t('controls.forward')}
           title={t('controls.forward')}
         >
           <ArrowRight size={14} />
@@ -82,6 +84,7 @@ export function BrowserControls({ browserTabId }: BrowserControlsProps): React.J
           type="button"
           onClick={() => browserTabReload(browserTabId).catch(console.error)}
           className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          aria-label={t('controls.reload')}
           title={t('controls.reload')}
         >
           <RotateCcw size={14} />

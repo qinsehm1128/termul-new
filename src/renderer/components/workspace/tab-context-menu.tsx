@@ -189,12 +189,12 @@ export function TabContextMenu({
                 <ContextMenuSeparator />
                 {onToggleTerminalChat && (
                   <ContextMenuItem onSelect={onToggleTerminalChat}>
-                    <MessageSquare className="mr-2 h-4 w-4" /> Toggle Terminal / Chat View
+                    <MessageSquare className="mr-2 h-4 w-4" /> {t('tabs.toggleTerminalChat')}
                   </ContextMenuItem>
                 )}
                 {onSplitSideBySide && (
                   <ContextMenuItem onSelect={onSplitSideBySide}>
-                    <Columns2 className="mr-2 h-4 w-4" /> Split Side-by-Side
+                    <Columns2 className="mr-2 h-4 w-4" /> {t('tabs.splitSideBySide')}
                   </ContextMenuItem>
                 )}
               </>

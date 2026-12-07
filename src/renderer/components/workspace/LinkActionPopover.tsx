@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { createPortal } from 'react-dom'
+import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import type { FilePathResolutionContext } from '@/lib/file-path-links'
 import {
@@ -78,6 +79,7 @@ export function LinkActionPopover({
   onClose,
   onRestoreFocus
 }: LinkActionPopoverProps): React.JSX.Element | null {
+  const { t, i18n } = useTranslation('common')
   const popoverRef = useRef<HTMLDivElement | null>(null)
   const disabledBuiltinIds = useOpenInAppsStore((state) => state.disabledBuiltinIds)
   const customApps = useOpenInAppsStore((state) => state.customApps)
@@ -93,6 +95,7 @@ export function LinkActionPopover({
   }, [onClose, onRestoreFocus])
 
   const actions = useMemo(() => {
+    void i18n.language
     if (!target) return []
     const visibleApps = resolveOpenInApps(disabledBuiltinIds, customApps).filter(
       (app) => app.enabled && !(app.isBuiltIn && installedById[app.id] === false)
@@ -102,7 +105,7 @@ export function LinkActionPopover({
       apps: visibleApps,
       sshHost
     })
-  }, [target, disabledBuiltinIds, customApps, installedById, sshHost])
+  }, [target, disabledBuiltinIds, customApps, installedById, sshHost, i18n.language])
 
   useEffect(() => {
     if (!target || !anchor) return
@@ -155,7 +158,9 @@ export function LinkActionPopover({
       if (!result.ok && result.error) {
         toast.error(result.error)
       } else if (result.copied) {
-        toast.success?.(target.kind === 'url' ? 'Link copied' : 'Path copied')
+        toast.success?.(
+          target.kind === 'url' ? t('linkActions.linkCopied') : t('linkActions.pathCopied')
+        )
       }
     })
     dismiss()
@@ -165,7 +170,7 @@ export function LinkActionPopover({
     <div
       ref={popoverRef}
       role="dialog"
-      aria-label="Link actions"
+      aria-label={t('linkActions.ariaLabel')}
       data-link-action-popover="true"
       className="fixed z-50 w-64 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md"
       style={{ left, top }}

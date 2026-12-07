@@ -351,56 +351,85 @@ function pathTail(filePath: string): string {
   return parts[parts.length - 1] ?? filePath
 }
 
-const SETTINGS_DEEP_LINKS: ReadonlyArray<{
-  id: string
-  section: string
-  label: string
-  description: string
-  keywords: string[]
-}> = [
+const SETTINGS_DEEP_LINKS = [
   {
     id: 'settings-terminal',
     section: 'shell',
-    label: 'Settings: Terminal',
-    description: 'Shell, font, renderer, and scrollback',
-    keywords: ['settings', 'terminal', 'shell', 'font', 'scrollback', 'renderer']
+    labelKey: 'commandPalette.settingsLinks.terminal.label',
+    descriptionKey: 'commandPalette.settingsLinks.terminal.description',
+    keywords: ['settings', 'terminal', 'shell', 'font', 'scrollback', 'renderer', '设置', '终端']
   },
   {
     id: 'settings-appearance',
     section: 'appearance',
-    label: 'Settings: Appearance',
-    description: 'Theme, contrast, zoom, and language',
-    keywords: ['settings', 'appearance', 'theme', 'dark', 'light', 'zoom', 'language']
+    labelKey: 'commandPalette.settingsLinks.appearance.label',
+    descriptionKey: 'commandPalette.settingsLinks.appearance.description',
+    keywords: [
+      'settings',
+      'appearance',
+      'theme',
+      'dark',
+      'light',
+      'zoom',
+      'language',
+      '设置',
+      '外观'
+    ]
   },
   {
     id: 'settings-shortcuts',
     section: 'shortcuts',
-    label: 'Settings: Keyboard Shortcuts',
-    description: 'Keybinding scheme and custom shortcuts',
-    keywords: ['settings', 'shortcuts', 'keybindings', 'hotkeys', 'vim', 'emacs']
+    labelKey: 'commandPalette.settingsLinks.shortcuts.label',
+    descriptionKey: 'commandPalette.settingsLinks.shortcuts.description',
+    keywords: ['settings', 'shortcuts', 'keybindings', 'hotkeys', 'vim', 'emacs', '设置', '快捷键']
   },
   {
     id: 'settings-agent-hooks',
     section: 'agent-hooks',
-    label: 'Settings: Agent Hooks',
-    description: 'Live agent lifecycle notifications and hooks',
-    keywords: ['settings', 'agent', 'hooks', 'claude', 'codex', 'attention']
+    labelKey: 'commandPalette.settingsLinks.agentHooks.label',
+    descriptionKey: 'commandPalette.settingsLinks.agentHooks.description',
+    keywords: ['settings', 'agent', 'hooks', 'claude', 'codex', 'attention', '设置', '代理']
+  },
+  {
+    id: 'settings-open-in-links',
+    section: 'open-in-links',
+    labelKey: 'commandPalette.settingsLinks.openInLinks.label',
+    descriptionKey: 'commandPalette.settingsLinks.openInLinks.description',
+    keywords: ['settings', 'open in', 'links', 'url', 'editor', 'browser', '设置', '链接', '外部']
+  },
+  {
+    id: 'settings-workspace-ops',
+    section: 'workspace-ops',
+    labelKey: 'commandPalette.settingsLinks.workspaceOps.label',
+    descriptionKey: 'commandPalette.settingsLinks.workspaceOps.description',
+    keywords: [
+      'settings',
+      'workspace',
+      'ops',
+      'usage',
+      'doctor',
+      'cleanup',
+      'github',
+      '设置',
+      '用量',
+      '运维'
+    ]
   },
   {
     id: 'settings-remote-access',
     section: 'remote-access',
-    label: 'Settings: Remote Access',
-    description: 'Remote host, devices, and web bridge',
-    keywords: ['settings', 'remote', 'access', 'devices', 'mobile', 'lan']
+    labelKey: 'commandPalette.settingsLinks.remoteAccess.label',
+    descriptionKey: 'commandPalette.settingsLinks.remoteAccess.description',
+    keywords: ['settings', 'remote', 'access', 'devices', 'mobile', 'lan', '设置', '远程']
   },
   {
     id: 'settings-updates',
     section: 'updates',
-    label: 'Settings: Updates',
-    description: 'Check for application updates',
-    keywords: ['settings', 'updates', 'version', 'release', 'upgrade']
+    labelKey: 'commandPalette.settingsLinks.updates.label',
+    descriptionKey: 'commandPalette.settingsLinks.updates.description',
+    keywords: ['settings', 'updates', 'version', 'release', 'upgrade', '设置', '更新']
   }
-]
+] as const
 
 export function CommandPalette({
   isOpen,
@@ -633,9 +662,10 @@ export function CommandPalette({
         ? 'attention'
         : terminalBoardStatus(terminal)
       const owner = isQuickTerminal(terminal)
-        ? t('commandPalette.quickTerminalBadge', 'Quick Terminal')
-        : ((terminal.projectId ? projectNameById.get(terminal.projectId) : undefined) ?? 'Terminal')
-      const currentSuffix = terminal.id === activeTerminalId ? ' · Active' : ''
+        ? t('commandPalette.quickTerminalBadge')
+        : ((terminal.projectId ? projectNameById.get(terminal.projectId) : undefined) ??
+          t('commandPalette.terminalFallback'))
+      const currentSuffix = terminal.id === activeTerminalId ? t('commandPalette.activeSuffix') : ''
 
       return {
         id: `terminal:${terminal.id}`,
@@ -1028,13 +1058,13 @@ export function CommandPalette({
           })
         } else if (tab.type === 'browser') {
           const browserTab = browserTabs.get(tab.browserTabId)
-          const title = browserTab?.title || browserTab?.url || 'Browser'
+          const title = browserTab?.title || browserTab?.url || t('commandPalette.browserFallback')
           items.push({
             id: `tab:${tab.id}`,
             category: 'tabs',
             icon: <Globe aria-hidden="true" size={15} />,
             label: title,
-            description: browserTab?.url ?? 'Built-in Browser',
+            description: browserTab?.url ?? t('commandPalette.builtInBrowser'),
             keywords: ['tab', 'browser', 'web', title, browserTab?.url ?? ''].filter(Boolean),
             pinnable: false,
             execute: () => {
@@ -1047,13 +1077,17 @@ export function CommandPalette({
         } else if (tab.type === 'agent-chat') {
           const convId = tab.conversationId
           const summary = convId ? conversationSummaries[convId] : undefined
-          const title = summary?.title || (convId ? `Chat ${convId.slice(0, 8)}` : 'Agent Chat')
+          const title =
+            summary?.title ||
+            (convId
+              ? t('commandPalette.chatIdFallback', { id: convId.slice(0, 8) })
+              : t('commandPalette.agentChatFallback'))
           items.push({
             id: `tab:${tab.id}`,
             category: 'tabs',
             icon: <MessageSquare aria-hidden="true" size={15} />,
             label: title,
-            description: 'Agent Chat tab',
+            description: t('commandPalette.agentChatTabDescription'),
             keywords: ['tab', 'chat', 'agent', 'conversation', title],
             pinnable: false,
             execute: () => {
@@ -1073,7 +1107,10 @@ export function CommandPalette({
             id: `tab:${tab.id}`,
             category: 'tabs',
             icon: <GitBranch aria-hidden="true" size={15} />,
-            label: tab.type === 'git-history' ? `Git History · ${folder}` : `Git · ${folder}`,
+            label:
+              tab.type === 'git-history'
+                ? t('commandPalette.gitHistoryTab', { folder })
+                : t('commandPalette.gitTab', { folder }),
             description: tab.cwd,
             keywords: ['tab', 'git', 'diff', 'history', folder, tab.cwd],
             pinnable: false,
@@ -1088,7 +1125,7 @@ export function CommandPalette({
       }
     }
     return items
-  }, [browserTabs, conversationSummaries, isHydrated, workspaceRoot])
+  }, [browserTabs, conversationSummaries, isHydrated, t, workspaceRoot])
 
   const worktreeCommands: CommandDef[] = useMemo(() => {
     if (!isHydrated) return []
@@ -1120,13 +1157,13 @@ export function CommandPalette({
       id: link.id,
       category: 'settings' as const,
       icon: <SlidersHorizontal aria-hidden="true" size={15} />,
-      label: link.label,
-      description: link.description,
-      keywords: link.keywords,
+      label: t(link.labelKey),
+      description: t(link.descriptionKey),
+      keywords: [...link.keywords],
       pinnable: false,
       execute: () => navigateToPath(`/preferences?section=${encodeURIComponent(link.section)}`)
     }))
-  }, [isHydrated])
+  }, [isHydrated, t])
 
   const quickActionCommands: CommandDef[] = useMemo(() => {
     if (!pastedUrl) return []
@@ -1221,7 +1258,7 @@ export function CommandPalette({
           id: `fallback:create-worktree:${trimmedQuery}`,
           category: 'worktrees',
           icon: <Plus aria-hidden="true" size={15} />,
-          label: `Create worktree "${trimmedQuery}"`,
+          label: t('commandPalette.createWorktreeFallback', { name: trimmedQuery }),
           description: targetGitProject.name,
           keywords: ['worktree', 'create', 'branch', trimmedQuery],
           pinnable: false,
@@ -1249,7 +1286,15 @@ export function CommandPalette({
     }
 
     return sections
-  }, [baseCommands, getCategoryLabel, onCreateWorktree, pastedUrl, targetGitProject, trimmedQuery])
+  }, [
+    baseCommands,
+    getCategoryLabel,
+    onCreateWorktree,
+    pastedUrl,
+    t,
+    targetGitProject,
+    trimmedQuery
+  ])
 
   const { pinnedCommands, recentCommands } = useMemo(() => {
     const commandById = new Map(coreCommands.map((cmd) => [cmd.id, cmd]))
@@ -1398,7 +1443,7 @@ export function CommandPalette({
                   data-testid={`attention-badge-${cmd.id}`}
                 >
                   <Bell size={10} aria-hidden="true" />
-                  Needs you
+                  {t('commandPalette.needsYou')}
                 </span>
               )}
             </span>
@@ -1539,7 +1584,7 @@ export function CommandPalette({
                 className="flex items-center gap-2 px-3 py-2 text-2xs text-muted-foreground"
               >
                 <Loader2 size={12} className="animate-spin" aria-hidden="true" />
-                <span>Searching memory…</span>
+                <span>{t('commandPalette.searchingMemory')}</span>
               </div>
             )}
           </CommandList>

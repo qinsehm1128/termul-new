@@ -1,4 +1,5 @@
 import { toast } from 'sonner'
+import { i18n } from '@/i18n'
 import { isTuiConflictAction } from '@/stores/keyboard-shortcuts-store'
 
 export const TERMINAL_SHORTCUT_CAPTURE_STORAGE_KEY = 'se:terminal-shortcut-capture-seen:v1'
@@ -70,13 +71,24 @@ export function maybeShowTerminalShortcutCaptureToast(
 
   markTerminalShortcutCaptureSeen(actionId)
 
-  toast(`${formattedKey} → ${shortcutLabel}`, {
-    description: 'Captured by Se. Switch to Terminal-first in Shortcuts to pass it to the shell.',
+  const localizedLabel = i18n.t(`shortcuts.items.${actionId}.label`, {
+    ns: 'shell',
+    defaultValue: shortcutLabel
+  })
+
+  toast(`${formattedKey} → ${localizedLabel}`, {
+    description: i18n.t('shortcuts.captureToastDescription', {
+      ns: 'shell',
+      defaultValue: 'Captured by Se. Switch to Terminal-first in Shortcuts to pass it to the shell.'
+    }),
     duration: TERMINAL_SHORTCUT_CAPTURE_TOAST_DURATION_MS,
     ...(onOpenShortcutSettings
       ? {
           action: {
-            label: 'Shortcuts',
+            label: i18n.t('shortcuts.captureToastAction', {
+              ns: 'shell',
+              defaultValue: 'Shortcuts'
+            }),
             onClick: onOpenShortcutSettings
           }
         }

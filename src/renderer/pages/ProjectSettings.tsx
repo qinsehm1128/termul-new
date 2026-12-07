@@ -119,6 +119,7 @@ const PROJECT_SETTINGS_SEARCH_INDEX = [
 
 export default function ProjectSettings() {
   const { t } = useTranslation('projects')
+  const { t: tSettings } = useTranslation('settings')
   const navigate = useNavigate()
   const [isNewProjectModalOpen, setIsNewProjectModalOpen] = useState(false)
   const [isImportEditorOpen, setIsImportEditorOpen] = useState(false)
@@ -633,7 +634,7 @@ export default function ProjectSettings() {
             </div>
           </SettingsSection>
 
-          <SettingsDivider label="Project environment" />
+          <SettingsDivider label={tSettings('groups.projectEnvironment')} />
 
           {/* Shell Settings Section */}
           <SettingsSection id="shell">
@@ -744,7 +745,7 @@ export default function ProjectSettings() {
             </div>
           </SettingsSection>
 
-          <SettingsDivider label="Advanced" />
+          <SettingsDivider label={tSettings('groups.advanced')} />
 
           {/* Emergency Mode & Expert Workflows Section */}
           <SettingsSection id="emergency">

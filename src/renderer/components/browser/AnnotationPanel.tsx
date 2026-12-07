@@ -609,6 +609,11 @@ export function AnnotationPanel({
         {/* Primary P0-4 action: Send N notes directly to any active Agent Chat or Terminal */}
         <SendToAgentMenu
           itemCount={annotations.length}
+          label={
+            annotations.length > 0
+              ? t('annotation.sendNotes', { count: annotations.length })
+              : t('annotation.sendToAgent')
+          }
           buildPayload={buildAnnotationsPayload}
           onDelivered={handleAnnotationsDelivered}
           disabled={!hasAnnotations}
@@ -617,7 +622,7 @@ export function AnnotationPanel({
 
         {annotationSubMode === 'select' && elementGrabConnected && (
           <p className="text-3xs text-muted-foreground font-mono">
-            Shift/Cmd multi · ↑↓←→ walk · c/s copy
+            {t('annotation.elementGrabHint')}
           </p>
         )}
 

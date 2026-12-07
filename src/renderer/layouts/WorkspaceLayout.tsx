@@ -2064,21 +2064,21 @@ export default function WorkspaceLayout(): React.JSX.Element {
         const hasChanges = Boolean(dirty.success && dirty.data?.hasChanges)
         const displayName = worktree.branch || worktree.name
         const confirmed = await requestConfirm({
-          title: `Archive worktree "${displayName}"?`,
+          title: t('worktreeHover.archiveTitle', { name: displayName }),
           message: hasChanges
-            ? `This worktree has uncommitted changes at ${worktree.path}. Archiving will move it out of your active workspace.`
-            : `Archive the worktree at ${worktree.path}?`,
-          confirmLabel: 'Archive worktree',
-          cancelLabel: 'Cancel',
+            ? t('worktreeHover.archiveDirtyMessage', { path: worktree.path })
+            : t('worktreeHover.archiveCleanMessage', { path: worktree.path }),
+          confirmLabel: t('worktreeHover.archiveConfirm'),
+          cancelLabel: t('worktreeHover.archiveCancel'),
           variant: 'danger'
         })
         if (!confirmed) return
         const res = await worktreeApi.archive(project.path!, worktree.path)
         if (!res.success) {
-          toast.error(res.error ?? 'Failed to archive worktree')
+          toast.error(res.error ?? t('worktreeHover.archiveFailed'))
           return
         }
-        toast.success(`Archived worktree "${displayName}"`)
+        toast.success(t('worktreeHover.archivedToast', { name: displayName }))
         await reconcileProjectWorktreesNow(project.id)
       })()
     }

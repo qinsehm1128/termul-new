@@ -154,7 +154,7 @@ function LazyFileDiffSection({
 
         {noteCount > 0 && (
           <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-3xs font-medium text-primary">
-            {noteCount} {noteCount === 1 ? 'note' : 'notes'}
+            {t('combined.noteCount', { count: noteCount })}
           </span>
         )}
 
@@ -167,7 +167,7 @@ function LazyFileDiffSection({
         <div className="min-h-[3rem]">
           {!hasEnteredViewport ? (
             <div className="px-4 py-6 text-center text-xs text-muted-foreground">
-              Scroll to load diff…
+              {t('combined.scrollToLoad')}
             </div>
           ) : diff === undefined ? (
             <div className="flex items-center justify-center py-6 text-xs text-muted-foreground">
@@ -210,6 +210,7 @@ export function GitCombinedDiffView({
   onStageHunk,
   onUnstageHunk
 }: GitCombinedDiffViewProps): React.JSX.Element {
+  const { t } = useTranslation('git')
   const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set())
   const [treeOpen, setTreeOpen] = useState(true)
   const sectionRefs = useRef<Map<string, HTMLElement>>(new Map())
@@ -258,7 +259,7 @@ export function GitCombinedDiffView({
     return (
       <div className="flex h-full flex-col items-center justify-center p-8 text-center text-muted-foreground">
         <FileText size={20} className="mb-2 opacity-60" />
-        <p className="text-xs">No changed files to display.</p>
+        <p className="text-xs">{t('combined.empty')}</p>
       </div>
     )
   }
@@ -271,12 +272,12 @@ export function GitCombinedDiffView({
       {/* Collapsible file tree index */}
       {treeOpen && (
         <aside
-          aria-label="Combined diff files"
+          aria-label={t('combined.filesAriaLabel')}
           className="flex w-52 shrink-0 flex-col border-r border-border/60 bg-sidebar/50"
         >
           <div className="flex items-center justify-between border-b border-border/50 px-2.5 py-1.5">
             <span className="text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-              Files ({files.length})
+              {t('combined.filesHeader', { count: files.length })}
             </span>
             <div className="flex items-center gap-1">
               <button
@@ -284,12 +285,12 @@ export function GitCombinedDiffView({
                 onClick={toggleAll}
                 className="rounded px-1.5 py-0.5 text-3xs text-muted-foreground hover:bg-secondary hover:text-foreground"
               >
-                {allCollapsed ? 'Expand all' : 'Collapse all'}
+                {allCollapsed ? t('combined.expandAll') : t('combined.collapseAll')}
               </button>
               <button
                 type="button"
-                aria-label="Hide file tree"
-                title="Hide file tree"
+                aria-label={t('combined.hideFileTree')}
+                title={t('combined.hideFileTree')}
                 onClick={() => setTreeOpen(false)}
                 className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-secondary hover:text-foreground"
               >
@@ -350,7 +351,7 @@ export function GitCombinedDiffView({
               onClick={() => setTreeOpen(true)}
             >
               <FolderTree size={12} />
-              Show file tree ({files.length})
+              {t('combined.showFileTree', { count: files.length })}
             </Button>
             <Button
               type="button"
@@ -359,7 +360,7 @@ export function GitCombinedDiffView({
               className="h-6 px-2 text-2xs"
               onClick={toggleAll}
             >
-              {allCollapsed ? 'Expand all' : 'Collapse all'}
+              {allCollapsed ? t('combined.expandAll') : t('combined.collapseAll')}
             </Button>
           </div>
         )}

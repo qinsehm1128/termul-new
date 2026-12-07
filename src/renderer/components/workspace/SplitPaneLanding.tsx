@@ -1,5 +1,6 @@
 import { Bot, CornerDownLeft, FileSearch, Globe, Search, Terminal } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
 
 export type SplitPaneActionId = 'agent' | 'terminal' | 'browser' | 'quick-open'
@@ -46,13 +47,15 @@ function ActionIcon({ id }: { id: SplitPaneActionId }): React.JSX.Element {
  */
 export function SplitPaneLanding({
   paneId,
-  defaultAgentName = 'Agent',
+  defaultAgentName,
   onLaunchAgent,
   onNewTerminal,
   onOpenBrowser,
   onQuickOpenFile,
   className
 }: SplitPaneLandingProps): React.JSX.Element {
+  const { t } = useTranslation('workspace')
+  const resolvedAgentName = defaultAgentName ?? t('splitPaneLanding.defaultAgent')
   const inputRef = useRef<HTMLInputElement>(null)
   const [query, setQuery] = useState('')
   const [selectedIndex, setSelectedIndex] = useState(0)
@@ -66,35 +69,43 @@ export function SplitPaneLanding({
       [
         {
           id: 'agent' as const,
-          label: defaultAgentName,
-          keywords: ['agent', 'ai', 'claude', 'codex', 'chat', defaultAgentName.toLowerCase()],
+          label: resolvedAgentName,
+          keywords: [
+            'agent',
+            'ai',
+            'claude',
+            'codex',
+            'chat',
+            '对话',
+            resolvedAgentName.toLowerCase()
+          ],
           hint: '↵',
           available: Boolean(onLaunchAgent),
           run: () => onLaunchAgent?.()
         },
         {
           id: 'terminal' as const,
-          label: 'New Terminal',
-          keywords: ['terminal', 'shell', 'bash', 'zsh', 'sh'],
+          label: t('splitPaneLanding.newTerminal'),
+          keywords: ['terminal', 'shell', 'bash', 'zsh', 'sh', '终端'],
           available: Boolean(onNewTerminal),
           run: () => onNewTerminal?.()
         },
         {
           id: 'browser' as const,
-          label: 'Built-in Browser',
-          keywords: ['browser', 'web', 'preview', 'url', 'http'],
+          label: t('splitPaneLanding.builtInBrowser'),
+          keywords: ['browser', 'web', 'preview', 'url', 'http', '浏览器'],
           available: Boolean(onOpenBrowser),
           run: () => onOpenBrowser?.()
         },
         {
           id: 'quick-open' as const,
-          label: 'Quick Open File',
-          keywords: ['file', 'open', 'editor', 'find', 'quick'],
+          label: t('splitPaneLanding.quickOpenFile'),
+          keywords: ['file', 'open', 'editor', 'find', 'quick', '文件'],
           available: Boolean(onQuickOpenFile),
           run: () => onQuickOpenFile?.()
         }
       ].filter((action) => action.available),
-    [defaultAgentName, onLaunchAgent, onNewTerminal, onOpenBrowser, onQuickOpenFile]
+    [resolvedAgentName, onLaunchAgent, onNewTerminal, onOpenBrowser, onQuickOpenFile, t]
   )
 
   const filteredActions = useMemo(() => {
@@ -157,15 +168,15 @@ export function SplitPaneLanding({
               setSelectedIndex(0)
             }}
             onKeyDown={handleKeyDown}
-            placeholder={defaultAgentName}
-            aria-label="Open in pane"
+            placeholder={resolvedAgentName}
+            aria-label={t('splitPaneLanding.openInPane')}
             data-testid="split-pane-landing-input"
             className="h-8 w-full bg-transparent px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/60"
           />
           <CornerDownLeft className="size-3 shrink-0 text-muted-foreground/60" aria-hidden="true" />
         </div>
 
-        <div role="listbox" aria-label="Pane actions" className="p-1">
+        <div role="listbox" aria-label={t('splitPaneLanding.paneActions')} className="p-1">
           {filteredActions.map((action, index) => {
             const isSelected = index === clampedIndex
             return (

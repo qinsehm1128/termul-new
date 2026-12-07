@@ -1,3 +1,5 @@
+import { i18n } from '@/i18n'
+
 /**
  * Worktree keyboard shortcut definitions and Command Palette integration.
  *
@@ -7,6 +9,8 @@
 
 export interface WorktreeShortcut {
   id: string
+  /** Key under `shell:shortcuts.items.*` for localized label/description lookup. */
+  translationKey: string
   label: string
   description: string
   /** Default key binding (platform-appropriate) */
@@ -21,6 +25,7 @@ export interface WorktreeShortcut {
 export const WORKTREE_SHORTCUTS: WorktreeShortcut[] = [
   {
     id: 'worktree.create',
+    translationKey: 'worktreeCreate',
     label: 'Create Worktree',
     description: 'Open the new worktree creation modal',
     defaultBinding: 'Ctrl+Shift+N',
@@ -29,6 +34,7 @@ export const WORKTREE_SHORTCUTS: WorktreeShortcut[] = [
   },
   {
     id: 'worktree.switch-next',
+    translationKey: 'worktreeSwitchNext',
     label: 'Switch to Next Worktree',
     description: 'Cycle to the next worktree in the sidebar',
     defaultBinding: 'Ctrl+Shift+ArrowDown',
@@ -37,6 +43,7 @@ export const WORKTREE_SHORTCUTS: WorktreeShortcut[] = [
   },
   {
     id: 'worktree.switch-prev',
+    translationKey: 'worktreeSwitchPrev',
     label: 'Switch to Previous Worktree',
     description: 'Cycle to the previous worktree in the sidebar',
     defaultBinding: 'Ctrl+Shift+ArrowUp',
@@ -45,6 +52,7 @@ export const WORKTREE_SHORTCUTS: WorktreeShortcut[] = [
   },
   {
     id: 'worktree.switch-root',
+    translationKey: 'worktreeSwitchRoot',
     label: 'Switch to Project Root',
     description: 'Switch active context to the project root directory',
     defaultBinding: 'Ctrl+Shift+Home',
@@ -53,6 +61,7 @@ export const WORKTREE_SHORTCUTS: WorktreeShortcut[] = [
   },
   {
     id: 'worktree.open-terminal',
+    translationKey: 'worktreeOpenTerminal',
     label: 'Open Terminal in Worktree',
     description: 'Spawn a new terminal in the active worktree',
     defaultBinding: 'Ctrl+Shift+T',
@@ -61,6 +70,7 @@ export const WORKTREE_SHORTCUTS: WorktreeShortcut[] = [
   },
   {
     id: 'worktree.archive',
+    translationKey: 'worktreeArchive',
     label: 'Archive Active Worktree',
     description: 'Archive the current active worktree',
     defaultBinding: 'Ctrl+Shift+A',
@@ -69,6 +79,7 @@ export const WORKTREE_SHORTCUTS: WorktreeShortcut[] = [
   },
   {
     id: 'worktree.merge-to-main',
+    translationKey: 'worktreeMergeToMain',
     label: 'Merge Worktree to Main',
     description: 'Start merge workflow: worktree branch → main',
     defaultBinding: 'Ctrl+Shift+M',
@@ -77,6 +88,7 @@ export const WORKTREE_SHORTCUTS: WorktreeShortcut[] = [
   },
   {
     id: 'worktree.sync-from-main',
+    translationKey: 'worktreeSyncMain',
     label: 'Sync Main into Worktree',
     description: 'Start merge workflow: main → worktree branch',
     defaultBinding: 'Ctrl+Shift+S',
@@ -84,6 +96,31 @@ export const WORKTREE_SHORTCUTS: WorktreeShortcut[] = [
     category: 'merge'
   }
 ]
+
+/** Resolve the localized label for a worktree shortcut using the active UI language. */
+export function getWorktreeShortcutLabel(shortcut: WorktreeShortcut): string {
+  return i18n.t(`shortcuts.items.${shortcut.translationKey}.label`, {
+    ns: 'shell',
+    defaultValue: shortcut.label
+  })
+}
+
+/** Resolve the localized description for a worktree shortcut using the active UI language. */
+export function getWorktreeShortcutDescription(shortcut: WorktreeShortcut): string {
+  return i18n.t(`shortcuts.items.${shortcut.translationKey}.description`, {
+    ns: 'shell',
+    defaultValue: shortcut.description
+  })
+}
+
+/** Return all worktree shortcuts with labels and descriptions resolved for the active locale. */
+export function getLocalizedWorktreeShortcuts(): WorktreeShortcut[] {
+  return WORKTREE_SHORTCUTS.map((shortcut) => ({
+    ...shortcut,
+    label: getWorktreeShortcutLabel(shortcut),
+    description: getWorktreeShortcutDescription(shortcut)
+  }))
+}
 
 /**
  * Command Palette action items for worktree operations.

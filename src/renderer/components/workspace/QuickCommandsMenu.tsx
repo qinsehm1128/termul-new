@@ -1,11 +1,13 @@
 import { Check, CornerDownLeft, Pencil, Play, Plus, Trash2, X, Zap } from 'lucide-react'
 import { type FormEvent, useCallback, useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { terminalApi } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { useProjectStore } from '@/stores/project-store'
 import {
+  BUILTIN_QUICK_COMMAND_LABEL_KEYS,
   formatQuickCommandPayload,
   type QuickCommand,
   type QuickCommandScope,
@@ -62,6 +64,7 @@ export function QuickCommandsMenu({
   align = 'end',
   className
 }: QuickCommandsMenuProps): React.JSX.Element {
+  const { t } = useTranslation('workspace')
   const activeProjectId = useProjectStore((state) => state.activeProjectId)
   const effectiveProjectId = projectId !== undefined ? projectId : activeProjectId
 
@@ -105,21 +108,21 @@ export function QuickCommandsMenu({
       }
       const targetPtyId = resolveTargetPtyId()
       if (!targetPtyId) {
-        toast.error('No active terminal')
+        toast.error(t('quickCommands.noActiveTerminal'))
         return
       }
       try {
         const result = await terminalApi.write(targetPtyId, payload)
         if (result && !result.success) {
-          toast.error(result.error || 'Failed to send command')
+          toast.error(result.error || t('quickCommands.sendFailed'))
           return
         }
         if (mode === 'popover') setOpen(false)
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : 'Failed to send command')
+        toast.error(error instanceof Error ? error.message : t('quickCommands.sendFailed'))
       }
     },
-    [mode, onRunCommand, resolveTargetPtyId, setOpen]
+    [mode, onRunCommand, resolveTargetPtyId, setOpen, t]
   )
 
   const handleOpenAdd = useCallback(() => {
@@ -169,71 +172,84 @@ export function QuickCommandsMenu({
     [addCommand, draft, effectiveProjectId, updateCommand]
   )
 
-  const renderCommandRow = (cmd: QuickCommand): React.JSX.Element => (
-    <div
-      key={cmd.id}
-      className="group flex items-center gap-1 rounded-md px-1.5 py-1 transition-colors hover:bg-secondary/70"
-      data-testid={`quick-command-row-${cmd.id}`}
-    >
-      <button
-        type="button"
-        onClick={() => void handleRun(cmd)}
-        className="flex min-w-0 flex-1 items-center gap-2 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-ring rounded-sm"
-        title={cmd.command}
-      >
-        <Play size={11} className="shrink-0 text-muted-foreground group-hover:text-primary" />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-xs font-medium text-foreground">{cmd.label}</span>
-          <span className="block truncate font-mono text-3xs text-muted-foreground">
-            {cmd.command}
-          </span>
-        </span>
-      </button>
-
-      <button
-        type="button"
-        onClick={() => toggleAppendEnter(cmd.id)}
-        aria-pressed={cmd.appendEnter}
-        aria-label={`Toggle auto-enter for ${cmd.label}`}
-        title={cmd.appendEnter ? 'Auto-enter on' : 'Auto-enter off'}
-        className={cn(
-          'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded border text-3xs transition-colors',
-          cmd.appendEnter
-            ? 'border-primary/40 bg-primary/15 text-primary'
-            : 'border-border/70 bg-secondary/40 text-muted-foreground hover:text-foreground'
-        )}
-      >
-        <CornerDownLeft size={11} aria-hidden="true" />
-      </button>
-
-      <button
-        type="button"
-        onClick={() => handleOpenEdit(cmd)}
-        aria-label={`Edit ${cmd.label}`}
-        title="Edit"
-        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-secondary hover:text-foreground focus:opacity-100 group-hover:opacity-100"
-      >
-        <Pencil size={11} aria-hidden="true" />
-      </button>
-
-      <button
-        type="button"
-        onClick={() => removeCommand(cmd.id)}
-        aria-label={`Delete ${cmd.label}`}
-        title="Delete"
-        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/15 hover:text-destructive focus:opacity-100 group-hover:opacity-100"
-      >
-        <Trash2 size={11} aria-hidden="true" />
-      </button>
-    </div>
+  const getDisplayLabel = useCallback(
+    (rawLabel: string): string => {
+      const key = BUILTIN_QUICK_COMMAND_LABEL_KEYS[rawLabel]
+      return key ? t(key) : rawLabel
+    },
+    [t]
   )
+
+  const renderCommandRow = (cmd: QuickCommand): React.JSX.Element => {
+    const displayLabel = getDisplayLabel(cmd.label)
+    return (
+      <div
+        key={cmd.id}
+        className="group flex items-center gap-1 rounded-md px-1.5 py-1 transition-colors hover:bg-secondary/70"
+        data-testid={`quick-command-row-${cmd.id}`}
+      >
+        <button
+          type="button"
+          onClick={() => void handleRun(cmd)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-ring rounded-sm"
+          title={cmd.command}
+        >
+          <Play size={11} className="shrink-0 text-muted-foreground group-hover:text-primary" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-xs font-medium text-foreground">
+              {displayLabel}
+            </span>
+            <span className="block truncate font-mono text-3xs text-muted-foreground">
+              {cmd.command}
+            </span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => toggleAppendEnter(cmd.id)}
+          aria-pressed={cmd.appendEnter}
+          aria-label={t('quickCommands.toggleAutoEnterAria', { label: displayLabel })}
+          title={cmd.appendEnter ? t('quickCommands.autoEnterOn') : t('quickCommands.autoEnterOff')}
+          className={cn(
+            'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded border text-3xs transition-colors',
+            cmd.appendEnter
+              ? 'border-primary/40 bg-primary/15 text-primary'
+              : 'border-border/70 bg-secondary/40 text-muted-foreground hover:text-foreground'
+          )}
+        >
+          <CornerDownLeft size={11} aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleOpenEdit(cmd)}
+          aria-label={t('quickCommands.editAria', { label: displayLabel })}
+          title={t('quickCommands.edit')}
+          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-secondary hover:text-foreground focus:opacity-100 group-hover:opacity-100"
+        >
+          <Pencil size={11} aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => removeCommand(cmd.id)}
+          aria-label={t('quickCommands.deleteAria', { label: displayLabel })}
+          title={t('quickCommands.delete')}
+          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/15 hover:text-destructive focus:opacity-100 group-hover:opacity-100"
+        >
+          <Trash2 size={11} aria-hidden="true" />
+        </button>
+      </div>
+    )
+  }
 
   const panelBody = (
     <div className={cn('flex flex-col gap-2', className)} data-testid="quick-commands-menu">
       <div className="flex items-center justify-between border-b border-border/70 pb-1.5">
         <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
           <Zap size={12} className="text-primary" aria-hidden="true" />
-          Quick Commands
+          {t('quickCommands.title')}
         </span>
         {!draft && (
           <button
@@ -242,7 +258,7 @@ export function QuickCommandsMenu({
             className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-2xs font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
           >
             <Plus size={12} aria-hidden="true" />
-            Add
+            {t('quickCommands.add')}
           </button>
         )}
       </div>
@@ -257,16 +273,16 @@ export function QuickCommandsMenu({
             type="text"
             value={draft.label}
             onChange={(e) => setDraft({ ...draft, label: e.target.value })}
-            placeholder="Label"
-            aria-label="Command label"
+            placeholder={t('quickCommands.labelPlaceholder')}
+            aria-label={t('quickCommands.labelAria')}
             className="h-7 w-full rounded border border-input bg-background px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:ring-1 focus-visible:ring-ring"
           />
           <input
             type="text"
             value={draft.command}
             onChange={(e) => setDraft({ ...draft, command: e.target.value })}
-            placeholder="Shell command"
-            aria-label="Shell command"
+            placeholder={t('quickCommands.commandPlaceholder')}
+            aria-label={t('quickCommands.commandAria')}
             className="h-7 w-full rounded border border-input bg-background px-2 font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:ring-1 focus-visible:ring-ring"
           />
           <div className="flex items-center justify-between gap-2">
@@ -284,7 +300,7 @@ export function QuickCommandsMenu({
                         : 'text-muted-foreground hover:text-foreground'
                     )}
                   >
-                    Project
+                    {t('quickCommands.scopeProject')}
                   </button>
                   <button
                     type="button"
@@ -297,7 +313,7 @@ export function QuickCommandsMenu({
                         : 'text-muted-foreground hover:text-foreground'
                     )}
                   >
-                    Global
+                    {t('quickCommands.scopeGlobal')}
                   </button>
                 </div>
               )}
@@ -315,7 +331,7 @@ export function QuickCommandsMenu({
               <button
                 type="button"
                 onClick={() => setDraft(null)}
-                aria-label="Cancel"
+                aria-label={t('quickCommands.cancel')}
                 className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-secondary hover:text-foreground"
               >
                 <X size={12} aria-hidden="true" />
@@ -323,11 +339,11 @@ export function QuickCommandsMenu({
               <button
                 type="submit"
                 disabled={!draft.label.trim() || !draft.command.trim()}
-                aria-label="Save command"
+                aria-label={t('quickCommands.saveAria')}
                 className="inline-flex h-6 items-center gap-1 rounded bg-primary px-2 text-2xs font-medium text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Check size={11} aria-hidden="true" />
-                Save
+                {t('quickCommands.save')}
               </button>
             </div>
           </div>
@@ -338,7 +354,7 @@ export function QuickCommandsMenu({
         {scoped.project.length > 0 && (
           <div>
             <div className="px-1.5 pb-0.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-              Project
+              {t('quickCommands.scopeProject')}
             </div>
             <div className="space-y-0.5">{scoped.project.map(renderCommandRow)}</div>
           </div>
@@ -347,7 +363,7 @@ export function QuickCommandsMenu({
         {scoped.global.length > 0 && (
           <div>
             <div className="px-1.5 pb-0.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-              Global
+              {t('quickCommands.scopeGlobal')}
             </div>
             <div className="space-y-0.5">{scoped.global.map(renderCommandRow)}</div>
           </div>
@@ -355,7 +371,7 @@ export function QuickCommandsMenu({
 
         {scoped.all.length === 0 && !draft && (
           <div className="space-y-2 py-2 text-center">
-            <div className="text-xs text-muted-foreground">No quick commands</div>
+            <div className="text-xs text-muted-foreground">{t('quickCommands.empty')}</div>
             <div className="flex flex-wrap justify-center gap-1">
               {SUGGESTED_QUICK_COMMANDS.map((starter) => (
                 <button
@@ -365,7 +381,7 @@ export function QuickCommandsMenu({
                   className="inline-flex items-center gap-1 rounded border border-border/80 bg-secondary/40 px-2 py-0.5 text-2xs text-foreground transition-colors hover:bg-secondary"
                 >
                   <Plus size={10} aria-hidden="true" />
-                  {starter.label}
+                  {getDisplayLabel(starter.label)}
                 </button>
               ))}
             </div>
@@ -385,12 +401,12 @@ export function QuickCommandsMenu({
         {trigger ?? (
           <button
             type="button"
-            aria-label="Quick Commands"
-            title="Quick Commands"
+            aria-label={t('quickCommands.title')}
+            title={t('quickCommands.title')}
             className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-2xs font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             <Zap size={12} aria-hidden="true" />
-            <span>Commands</span>
+            <span>{t('quickCommands.trigger')}</span>
           </button>
         )}
       </PopoverTrigger>

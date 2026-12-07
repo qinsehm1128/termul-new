@@ -10,6 +10,7 @@ import {
   RotateCcw
 } from 'lucide-react'
 import { type ReactNode, useCallback, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import {
   ContextMenu,
@@ -24,10 +25,10 @@ import type { FilePathResolutionContext } from '@/lib/file-path-links'
 import {
   executeLinkAction,
   extractLinksFromText,
-  getRevealInFileManagerLabel,
   parseLinkTarget,
   type ResolvedLinkTarget
 } from '@/lib/link-actions'
+import { isMac } from '@/lib/platform'
 import { isTauriContext } from '@/lib/tauri-runtime'
 import { filePathFromHref } from './chat-markdown-file-links'
 
@@ -137,9 +138,11 @@ export function ChatMessageContextMenu({
   onAddSelectionToChat,
   onReply,
   onRewindToHere,
-  rewindDisabledReason = 'Not supported in this session',
+  rewindDisabledReason,
   children
 }: ChatMessageContextMenuProps): React.JSX.Element {
+  const { t } = useTranslation('chat')
+  const effectiveRewindDisabledReason = rewindDisabledReason ?? t('contextMenu.rewindNotSupported')
   const snapshotRef = useRef<SnapshotState>(EMPTY_SNAPSHOT)
   const [snapshot, setSnapshot] = useState<SnapshotState>(EMPTY_SNAPSHOT)
 
@@ -166,11 +169,13 @@ export function ChatMessageContextMenu({
         if (!result.ok && result.error) {
           toast.error(result.error)
         } else if (result.copied) {
-          toast.success?.(target.kind === 'url' ? 'Link copied' : 'Path copied')
+          toast.success?.(
+            target.kind === 'url' ? t('contextMenu.linkCopied') : t('contextMenu.pathCopied')
+          )
         }
       })
     },
-    [filePathContext, sshHost]
+    [filePathContext, sshHost, t]
   )
 
   const { selectedText, detectedLink, codeBlockText } = snapshot
@@ -192,7 +197,7 @@ export function ChatMessageContextMenu({
       return
     }
     void copyText(quoted).then((ok) => {
-      if (ok) toast.success?.('Selection quoted to clipboard')
+      if (ok) toast.success?.(t('contextMenu.selectionQuoted'))
     })
   }
 
@@ -209,7 +214,7 @@ export function ChatMessageContextMenu({
       return
     }
     void copyText(quoted).then((ok) => {
-      if (ok) toast.success?.('Reply quote copied')
+      if (ok) toast.success?.(t('contextMenu.replyQuoteCopied'))
     })
   }
 
@@ -226,7 +231,7 @@ export function ChatMessageContextMenu({
           <>
             <ContextMenuItem onSelect={handleAddSelection}>
               <MessageSquarePlus className="mr-2 h-4 w-4" />
-              Add selection to chat
+              {t('contextMenu.addSelectionToChat')}
             </ContextMenuItem>
             <ContextMenuSeparator />
           </>
@@ -236,15 +241,15 @@ export function ChatMessageContextMenu({
           <>
             <ContextMenuItem onSelect={() => runLinkAction('open-in-app-browser', detectedLink)}>
               <AppWindow className="mr-2 h-4 w-4" />
-              Open in Built-in Browser
+              {t('contextMenu.openInBuiltInBrowser')}
             </ContextMenuItem>
             <ContextMenuItem onSelect={() => runLinkAction('open-in-system-browser', detectedLink)}>
               <Globe className="mr-2 h-4 w-4" />
-              Open in System Browser
+              {t('contextMenu.openInSystemBrowser')}
             </ContextMenuItem>
             <ContextMenuItem onSelect={() => runLinkAction('copy-link', detectedLink)}>
               <Copy className="mr-2 h-4 w-4" />
-              Copy Link
+              {t('contextMenu.copyLink')}
             </ContextMenuItem>
             <ContextMenuSeparator />
           </>
@@ -255,13 +260,13 @@ export function ChatMessageContextMenu({
             {detectedLink.kind === 'file' && (
               <ContextMenuItem onSelect={() => runLinkAction('open-in-editor', detectedLink)}>
                 <FileCode2 className="mr-2 h-4 w-4" />
-                Open in Built-in Editor
+                {t('contextMenu.openInBuiltInEditor')}
               </ContextMenuItem>
             )}
             {isDesktop && !sshHost && (
               <ContextMenuItem onSelect={() => runLinkAction('reveal-in-finder', detectedLink)}>
                 <FolderOpen className="mr-2 h-4 w-4" />
-                {getRevealInFileManagerLabel()}
+                {isMac ? t('contextMenu.revealInFinder') : t('contextMenu.showInFileManager')}
               </ContextMenuItem>
             )}
             <OpenInContextSubmenu
@@ -274,7 +279,7 @@ export function ChatMessageContextMenu({
             />
             <ContextMenuItem onSelect={() => runLinkAction('copy-path', detectedLink)}>
               <Copy className="mr-2 h-4 w-4" />
-              Copy Path
+              {t('contextMenu.copyPath')}
             </ContextMenuItem>
             <ContextMenuSeparator />
           </>
@@ -284,12 +289,12 @@ export function ChatMessageContextMenu({
           <ContextMenuItem
             onSelect={() => {
               void copyText(codeBlockText).then((ok) => {
-                if (ok) toast.success?.('Code copied')
+                if (ok) toast.success?.(t('contextMenu.codeCopied'))
               })
             }}
           >
             <Code2 className="mr-2 h-4 w-4" />
-            Copy code
+            {t('contextMenu.copyCode')}
           </ContextMenuItem>
         )}
 
@@ -297,17 +302,17 @@ export function ChatMessageContextMenu({
           disabled={!messageText.trim()}
           onSelect={() => {
             void copyText(messageText).then((ok) => {
-              if (ok) toast.success?.('Message copied')
+              if (ok) toast.success?.(t('contextMenu.messageCopied'))
             })
           }}
         >
           <Copy className="mr-2 h-4 w-4" />
-          Copy message
+          {t('contextMenu.copyMessage')}
         </ContextMenuItem>
 
         <ContextMenuItem disabled={!messageText.trim()} onSelect={handleReply}>
           <Reply className="mr-2 h-4 w-4" />
-          Reply
+          {t('contextMenu.reply')}
         </ContextMenuItem>
 
         <ContextMenuSeparator />
@@ -319,14 +324,14 @@ export function ChatMessageContextMenu({
         >
           <span className="flex shrink-0 items-center">
             <RotateCcw className="mr-2 h-4 w-4" />
-            Rewind to here
+            {t('contextMenu.rewindToHere')}
           </span>
           {rewindDisabled && (
             <span
               className="min-w-0 flex-1 truncate text-right text-2xs text-muted-foreground contain-inline-size"
-              title={rewindDisabledReason}
+              title={effectiveRewindDisabledReason}
             >
-              {rewindDisabledReason}
+              {effectiveRewindDisabledReason}
             </span>
           )}
         </ContextMenuItem>

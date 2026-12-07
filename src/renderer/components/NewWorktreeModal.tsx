@@ -321,12 +321,12 @@ export function NewWorktreeModal({
             : current
         )
         toast({
-          title: 'Worktree config approved',
+          title: t('newWorktree.configApproved'),
           description: configState.loaded?.sourceFile ?? '.se-manager.yaml'
         })
       } else {
         toast({
-          title: 'Failed to approve config',
+          title: t('newWorktree.configApproveFailed'),
           description: result.error,
           variant: 'destructive'
         })
@@ -334,7 +334,7 @@ export function NewWorktreeModal({
     } finally {
       setApprovingTrust(false)
     }
-  }, [configState, projectPath])
+  }, [configState, projectPath, t])
 
   const toggleAgentSelection = useCallback((agentId: string) => {
     setSelectedAgentIds((current) =>
@@ -512,7 +512,7 @@ export function NewWorktreeModal({
           if (claimed) {
             useWorktreePromptQueueStore
               .getState()
-              .failAndHandBack(worktreePath, claimed.id, 'No active workspace pane')
+              .failAndHandBack(worktreePath, claimed.id, t('newWorktree.noActivePane'))
           }
           return { ok: true, name: result.data.name, branch: result.data.branch }
         }
@@ -537,7 +537,7 @@ export function NewWorktreeModal({
             .failAndHandBack(
               worktreePath,
               claimed.id,
-              launchResult.error ?? 'Failed to launch agent'
+              launchResult.error ?? t('newWorktree.launchAgentFailed')
             )
         }
       } else {
@@ -579,7 +579,7 @@ export function NewWorktreeModal({
       if (succeeded.length > 0 && failed.length === 0) {
         if (succeeded.length > 1) {
           toast({
-            title: `Created ${succeeded.length} fan-out worktrees`,
+            title: t('newWorktree.createdFanOut', { count: succeeded.length }),
             description: succeeded.map((s) => s.name).join(', ')
           })
         } else {
@@ -594,10 +594,15 @@ export function NewWorktreeModal({
         }
         onClose()
       } else if (succeeded.length > 0 && failed.length > 0) {
-        const errText = failed.map((f) => `${f.name}: ${f.error ?? 'failed'}`).join('; ')
+        const errText = failed
+          .map((f) => `${f.name}: ${f.error ?? t('newWorktree.failedShort')}`)
+          .join('; ')
         setValidationError(errText)
         toast({
-          title: `Created ${succeeded.length}/${outcomes.length} worktrees`,
+          title: t('newWorktree.createdPartial', {
+            succeeded: succeeded.length,
+            total: outcomes.length
+          }),
           description: errText,
           variant: 'destructive'
         })
@@ -659,9 +664,9 @@ export function NewWorktreeModal({
   const submitLabel = isCreating
     ? t('newWorktree.creating')
     : isMultiFanOut
-      ? `Create & launch ${selectedAgents.length} agents`
+      ? t('newWorktree.createAndLaunchAgents', { count: selectedAgents.length })
       : fanOutEnabled && selectedAgents.length === 1
-        ? `Create & launch ${selectedAgents[0].name}`
+        ? t('newWorktree.createAndLaunchAgent', { name: selectedAgents[0].name })
         : t('newWorktree.createAndOpen')
 
   return (
@@ -694,7 +699,7 @@ export function NewWorktreeModal({
               <button
                 type="button"
                 onClick={onClose}
-                aria-label="Close"
+                aria-label={t('newWorktree.close')}
                 className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 <X size={14} />
@@ -714,8 +719,10 @@ export function NewWorktreeModal({
                       <ShieldAlert size={13} className="shrink-0" aria-hidden="true" />
                       <span className="truncate">
                         {configState.trust.status === 'changed'
-                          ? `${configState.loaded.sourceFile} changed`
-                          : `Untrusted ${configState.loaded.sourceFile}`}
+                          ? t('newWorktree.configChanged', { file: configState.loaded.sourceFile })
+                          : t('newWorktree.configUntrusted', {
+                              file: configState.loaded.sourceFile
+                            })}
                       </span>
                     </div>
                     <button
@@ -729,7 +736,7 @@ export function NewWorktreeModal({
                       ) : (
                         <ShieldCheck size={11} aria-hidden="true" />
                       )}
-                      Approve Trust
+                      {t('newWorktree.approveTrust')}
                     </button>
                   </div>
                   <div className="flex items-center gap-2 font-mono text-3xs text-muted-foreground">
@@ -738,7 +745,9 @@ export function NewWorktreeModal({
                     </span>
                     {configState.loaded.config.scripts.setup && (
                       <span className="truncate">
-                        setup: {configState.loaded.config.scripts.setup}
+                        {t('newWorktree.configSetup', {
+                          command: configState.loaded.config.scripts.setup
+                        })}
                       </span>
                     )}
                   </div>
@@ -785,7 +794,7 @@ export function NewWorktreeModal({
                   {resolvingUrl && (
                     <span className="flex items-center gap-1 text-3xs text-muted-foreground">
                       <Loader2 size={10} className="animate-spin" aria-hidden="true" />
-                      Parsing URL…
+                      {t('newWorktree.parsingUrl')}
                     </span>
                   )}
                 </div>
@@ -794,7 +803,7 @@ export function NewWorktreeModal({
                   type="text"
                   value={worktreeName}
                   onChange={(e) => handleNameChange(e.target.value)}
-                  placeholder={`${t('newWorktree.namePlaceholder')} or paste Issue/PR URL`}
+                  placeholder={t('newWorktree.nameOrUrlPlaceholder')}
                   aria-label={t('newWorktree.name')}
                   className="h-8 w-full rounded-md border border-input/80 bg-secondary/35 px-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:border-ring/70 focus-visible:ring-1 focus-visible:ring-ring/35"
                 />
@@ -821,7 +830,7 @@ export function NewWorktreeModal({
                   htmlFor="new-worktree-startup-prompt"
                   className="mb-1 block text-xs font-medium text-muted-foreground"
                 >
-                  Startup prompt{' '}
+                  {t('newWorktree.startupPrompt')}{' '}
                   <span className="text-muted-foreground/60">{t('newWorktree.optional')}</span>
                 </label>
                 <textarea
@@ -829,8 +838,8 @@ export function NewWorktreeModal({
                   rows={2}
                   value={startupPrompt}
                   onChange={(e) => setStartupPrompt(e.target.value)}
-                  placeholder="Task prompt — queued immediately and delivered when agent boots"
-                  aria-label="Startup prompt"
+                  placeholder={t('newWorktree.startupPromptPlaceholder')}
+                  aria-label={t('newWorktree.startupPrompt')}
                   className="w-full resize-none rounded-md border border-input/80 bg-secondary/35 px-2.5 py-1.5 text-xs text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:border-ring/70 focus-visible:ring-1 focus-visible:ring-ring/35"
                 />
               </div>
@@ -845,7 +854,7 @@ export function NewWorktreeModal({
                     className="flex items-center gap-1.5 text-xs font-medium text-foreground"
                   >
                     <Bot size={13} className="text-primary" aria-hidden="true" />
-                    <span>Launch agents (fan-out)</span>
+                    <span>{t('newWorktree.launchAgentsFanOut')}</span>
                     {selectedAgents.length > 0 && (
                       <span className="rounded bg-primary/15 px-1.5 py-px font-mono text-3xs text-primary">
                         {selectedAgents.length}
@@ -894,7 +903,8 @@ export function NewWorktreeModal({
                             key={target.agent?.id}
                             className="rounded bg-secondary/70 px-1.5 py-0.5"
                           >
-                            {target.name || `<name>-${target.agent?.id}`}
+                            {target.name ||
+                              `${t('newWorktree.pathNamePlaceholder')}-${target.agent?.id}`}
                           </span>
                         ))}
                       </div>

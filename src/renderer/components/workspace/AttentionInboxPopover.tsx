@@ -1,3 +1,4 @@
+import type { TFunction } from 'i18next'
 import {
   AlertCircle,
   Bell,
@@ -15,6 +16,7 @@ import {
   X
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/shallow'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { jumpToAttentionItem } from '@/hooks/use-attention-bridge'
@@ -72,14 +74,14 @@ function AttentionKindIcon({ kind }: { kind: AttentionItem['kind'] }): React.JSX
   }
 }
 
-function formatAge(timestamp: number): string {
+function formatAge(timestamp: number, t: TFunction<'workspace'>): string {
   const deltaSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000))
-  if (deltaSec < 60) return 'now'
+  if (deltaSec < 60) return t('attention.ageNow')
   const deltaMin = Math.floor(deltaSec / 60)
-  if (deltaMin < 60) return `${deltaMin}m`
+  if (deltaMin < 60) return t('attention.ageMinutes', { count: deltaMin })
   const deltaHr = Math.floor(deltaMin / 60)
-  if (deltaHr < 24) return `${deltaHr}h`
-  return `${Math.floor(deltaHr / 24)}d`
+  if (deltaHr < 24) return t('attention.ageHours', { count: deltaHr })
+  return t('attention.ageDays', { count: Math.floor(deltaHr / 24) })
 }
 
 /**
@@ -96,6 +98,7 @@ export function AttentionInboxPopover({
   onOpenChange,
   className
 }: AttentionInboxPopoverProps): React.JSX.Element {
+  const { t } = useTranslation('workspace')
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
   const [showAllOther, setShowAllOther] = useState(false)
   const open = controlledOpen ?? uncontrolledOpen
@@ -206,7 +209,7 @@ export function AttentionInboxPopover({
             <span className="flex items-center gap-1.5">
               <span className="truncate text-xs font-medium text-foreground">{item.title}</span>
               <span className="ml-auto shrink-0 font-mono text-3xs text-muted-foreground">
-                {formatAge(item.createdAt)}
+                {formatAge(item.createdAt, t)}
               </span>
             </span>
             <span className="mt-0.5 flex items-center gap-1.5 text-2xs text-muted-foreground">
@@ -228,9 +231,15 @@ export function AttentionInboxPopover({
             <button
               type="button"
               onClick={() => toggleMuteScope(item.projectId)}
-              title={isMuted ? 'Unmute project' : 'Mute project'}
+              title={isMuted ? t('attention.unmuteProject') : t('attention.muteProject')}
               aria-label={
-                isMuted ? `Unmute ${projectName ?? 'project'}` : `Mute ${projectName ?? 'project'}`
+                isMuted
+                  ? t('attention.unmuteScopeAria', {
+                      name: projectName ?? t('attention.projectFallback')
+                    })
+                  : t('attention.muteScopeAria', {
+                      name: projectName ?? t('attention.projectFallback')
+                    })
               }
               data-testid={`attention-mute-${item.projectId}`}
               className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -241,8 +250,8 @@ export function AttentionInboxPopover({
           <button
             type="button"
             onClick={() => dismissItem(item.id)}
-            title="Dismiss"
-            aria-label={`Dismiss ${item.title}`}
+            title={t('attention.dismiss')}
+            aria-label={t('attention.dismissItem', { title: item.title })}
             data-testid={`attention-dismiss-${item.id}`}
             className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
@@ -263,9 +272,15 @@ export function AttentionInboxPopover({
             urgentCount > 0 && 'text-warning hover:text-warning',
             className
           )}
-          title={totalUnread > 0 ? `Attention (${totalUnread})` : 'Attention'}
+          title={
+            totalUnread > 0
+              ? t('attention.titleWithCount', { count: totalUnread })
+              : t('attention.title')
+          }
           aria-label={
-            totalUnread > 0 ? `Attention inbox, ${totalUnread} unread` : 'Attention inbox'
+            totalUnread > 0
+              ? t('attention.inboxUnreadAria', { count: totalUnread })
+              : t('attention.inboxAria')
           }
           data-testid="attention-inbox-trigger"
         >
@@ -295,7 +310,7 @@ export function AttentionInboxPopover({
         {/* Header */}
         <div className="flex h-9 items-center justify-between border-b border-border/70 px-2.5">
           <div className="flex items-center gap-1.5">
-            <span className="text-xs font-semibold text-foreground">Attention</span>
+            <span className="text-xs font-semibold text-foreground">{t('attention.title')}</span>
             {totalUnread > 0 && (
               <span className="rounded-full bg-secondary px-1.5 font-mono text-3xs text-secondary-foreground">
                 {totalUnread}
@@ -306,8 +321,10 @@ export function AttentionInboxPopover({
             <button
               type="button"
               onClick={() => updateSoundPrefs({ enabled: !soundPrefs.enabled })}
-              title={soundPrefs.enabled ? 'Mute sound' : 'Enable sound'}
-              aria-label={soundPrefs.enabled ? 'Mute attention sound' : 'Enable attention sound'}
+              title={soundPrefs.enabled ? t('attention.muteSound') : t('attention.enableSound')}
+              aria-label={
+                soundPrefs.enabled ? t('attention.muteSoundAria') : t('attention.enableSoundAria')
+              }
               aria-pressed={soundPrefs.enabled}
               data-testid="attention-sound-toggle"
               className="inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -322,8 +339,8 @@ export function AttentionInboxPopover({
               <button
                 type="button"
                 onClick={markAllRead}
-                title="Mark all read"
-                aria-label="Mark all read"
+                title={t('attention.markAllRead')}
+                aria-label={t('attention.markAllRead')}
                 data-testid="attention-mark-all-read"
                 className="inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
@@ -337,8 +354,8 @@ export function AttentionInboxPopover({
                   setOpen(false)
                   onOpenStatusDrawer()
                 }}
-                title="Agent Status"
-                aria-label="Open Agent Status drawer"
+                title={t('attention.agentStatus')}
+                aria-label={t('attention.openAgentStatusDrawer')}
                 data-testid="attention-open-drawer"
                 className="inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
@@ -351,7 +368,7 @@ export function AttentionInboxPopover({
         {/* Compact volume bar when sound is enabled */}
         {soundPrefs.enabled && (
           <div className="flex items-center gap-2 border-b border-border/50 px-2.5 py-1.5">
-            <span className="text-3xs text-muted-foreground">Vol</span>
+            <span className="text-3xs text-muted-foreground">{t('attention.volumeShort')}</span>
             <input
               type="range"
               min={0}
@@ -359,7 +376,7 @@ export function AttentionInboxPopover({
               step={5}
               value={Math.round(soundPrefs.volume * 100)}
               onChange={(e) => updateSoundPrefs({ volume: Number(e.target.value) / 100 })}
-              aria-label="Attention sound volume"
+              aria-label={t('attention.volumeAria')}
               data-testid="attention-sound-volume"
               className="h-1 flex-1 cursor-pointer accent-primary"
             />
@@ -376,7 +393,7 @@ export function AttentionInboxPopover({
               className="flex h-16 items-center justify-center text-xs text-muted-foreground"
               data-testid="attention-inbox-empty"
             >
-              All clear
+              {t('attention.allClear')}
             </div>
           ) : (
             <>
@@ -406,12 +423,12 @@ export function AttentionInboxPopover({
                   {showAllOther ? (
                     <>
                       <ChevronUp className="size-3" aria-hidden="true" />
-                      Show less
+                      {t('attention.showLess')}
                     </>
                   ) : (
                     <>
                       <ChevronDown className="size-3" aria-hidden="true" />
-                      Show {hiddenOtherCount} more
+                      {t('attention.showMore', { count: hiddenOtherCount })}
                     </>
                   )}
                 </button>
@@ -423,7 +440,7 @@ export function AttentionInboxPopover({
         {/* Muted projects quick restore strip */}
         {mutedScopeIds.length > 0 && (
           <div className="flex flex-wrap items-center gap-1 border-t border-border/60 px-2.5 py-1.5">
-            <span className="text-3xs text-muted-foreground">Muted:</span>
+            <span className="text-3xs text-muted-foreground">{t('attention.mutedLabel')}</span>
             {mutedScopeIds.map((scopeId) => (
               <button
                 key={scopeId}

@@ -1,6 +1,7 @@
 import type { AgentChatControlAction } from '@shared/types/agent-chat.types'
 import { ArrowUpRight, Check, Columns2, Pencil, Play, ShieldAlert, Trash2, X } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { ChatMessageList } from '../../features/agent-session/chat/ChatMessageList'
 import { buildTimeline } from '../../features/agent-session/chat/chat-timeline'
@@ -51,11 +52,11 @@ function rememberedView(terminalId: string): TerminalAgentViewMode {
   }
 }
 
-const deliveryLabels = {
-  queued: '排队中',
-  pending: '等待确认',
-  delivered: '已送达',
-  unconfirmed: '未确认'
+const deliveryLabelKeys = {
+  queued: 'agentSurface.delivery.queued',
+  pending: 'agentSurface.delivery.pending',
+  delivered: 'agentSurface.delivery.delivered',
+  unconfirmed: 'agentSurface.delivery.unconfirmed'
 } as const
 
 type PermissionDecision = 'approve' | 'always' | 'deny'
@@ -82,6 +83,7 @@ interface TerminalAgentChatProps {
 }
 
 function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentChatProps) {
+  const { t } = useTranslation('terminal')
   const {
     snapshot,
     error,
@@ -150,7 +152,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
       setDismissedApprovalKey(approvalKey)
       await refresh()
     } catch (cause) {
-      setActionError(`审批操作失败，请检查终端状态：${String(cause)}`)
+      setActionError(t('agentSurface.permission.failed', { cause: String(cause) }))
       void logFrontendError({
         source: 'terminal-agent-chat:permission',
         level: 'warn',
@@ -172,7 +174,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
       setText('')
       await refresh()
     } catch (cause) {
-      setActionError(`发送状态未知，请先在终端核实，不要重复发送。${String(cause)}`)
+      setActionError(t('agentSurface.composer.sendUncertain', { cause: String(cause) }))
       void logFrontendError({
         source: 'terminal-agent-chat:send',
         level: 'warn',
@@ -209,7 +211,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
       await refresh()
     } catch (cause) {
       failQueuedAndHandBack(queueKey, claimed.id, String(cause), { keepInQueue: true })
-      setActionError(`排队消息发送失败：${String(cause)}`)
+      setActionError(t('agentSurface.queue.sendFailed', { cause: String(cause) }))
     } finally {
       sending.current = false
       setBusy(false)
@@ -244,7 +246,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
       await agentChatApi.send(terminalId, '', { force: true, delivery_id: deliveryId })
       await refresh()
     } catch (cause) {
-      setActionError(`发送状态未知，请先在终端核实，不要重复发送。${String(cause)}`)
+      setActionError(t('agentSurface.composer.sendUncertain', { cause: String(cause) }))
     } finally {
       sending.current = false
       setBusy(false)
@@ -260,7 +262,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
       await agentChatApi.control(terminalId, action)
       await refresh()
     } catch (cause) {
-      setActionError(`操作失败：${String(cause)}`)
+      setActionError(t('agentSurface.composer.controlFailed', { cause: String(cause) }))
       void logFrontendError({
         source: 'terminal-agent-chat:control',
         level: 'warn',
@@ -297,7 +299,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
     const workspace = useWorkspaceStore.getState?.()
     if (typeof workspace?.addAgentChatTab === 'function') {
       workspace.addAgentChatTab(nativeAcpSessionId)
-      toast.success?.('已切换到对应的原生对话标签页')
+      toast.success?.(t('agentSurface.adoptedToast'))
     }
   }
 
@@ -308,13 +310,16 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
   const queuedItems = localQueue ?? []
 
   return (
-    <section className="flex h-full min-h-0 flex-col" aria-label="终端 Agent 对话">
+    <section
+      className="flex h-full min-h-0 flex-col"
+      aria-label={t('agentSurface.chatSectionAria')}
+    >
       <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2 text-xs text-muted-foreground">
         <span className="font-medium text-foreground">
           {snapshot?.agent ?? tracked?.agentId ?? 'Agent'}
         </span>
         <span className="rounded bg-muted px-1.5 py-0.5 text-2xs">
-          {hookRuntime?.state || snapshot?.hook_state || '等待会话'}
+          {hookRuntime?.state || snapshot?.hook_state || t('agentSurface.waitingSession')}
         </span>
         {tracked?.source === 'hook' && (
           <span className="rounded border border-border px-1.5 py-0.5 text-2xs">Hook</span>
@@ -325,29 +330,29 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
             disabled={!canAdoptIntoNativeChat}
             title={
               canAdoptIntoNativeChat
-                ? '在原生对话标签页中打开此会话'
-                : '当前 CLI 会话尚未关联原生 ACP 对话，无法直接接入'
+                ? t('agentSurface.adoptAvailableTitle')
+                : t('agentSurface.adoptUnavailableTitle')
             }
             className="ml-auto inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-2xs text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
             onClick={handleAdoptNativeChat}
           >
             <ArrowUpRight className="h-3 w-3" />
-            接入原生对话
+            {t('agentSurface.adoptIntoNativeChat')}
           </button>
         )}
       </div>
 
       {showApprovalBar && (
         <section
-          aria-label="权限审批"
+          aria-label={t('agentSurface.permission.ariaLabel')}
           data-testid="hook-permission-approval-bar"
           className="flex flex-wrap items-center gap-2 border-b border-border bg-secondary/40 px-3 py-2 text-xs"
         >
           <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-warning" />
           <span className="min-w-0 flex-1 truncate text-foreground">
             {hookRuntime?.tool_name
-              ? `等待权限确认：${hookRuntime.tool_name}`
-              : 'Agent 等待权限确认'}
+              ? t('agentSurface.permission.waitingForTool', { tool: hookRuntime.tool_name })
+              : t('agentSurface.permission.waitingGeneric')}
           </span>
           <div className="flex shrink-0 items-center gap-1.5">
             <button
@@ -357,7 +362,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
               onClick={() => void handlePermissionDecision('approve')}
             >
               <Check className="h-3 w-3" />
-              Approve (Yes)
+              {t('agentSurface.permission.approve')}
             </button>
             <button
               type="button"
@@ -365,7 +370,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
               className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-1 text-2xs font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
               onClick={() => void handlePermissionDecision('always')}
             >
-              Always
+              {t('agentSurface.permission.always')}
             </button>
             <button
               type="button"
@@ -374,7 +379,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
               onClick={() => void handlePermissionDecision('deny')}
             >
               <X className="h-3 w-3" />
-              Deny
+              {t('agentSurface.permission.deny')}
             </button>
           </div>
         </section>
@@ -382,23 +387,25 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
 
       {(error || snapshot?.state === 'degraded') && (
         <div role="status" className="border-b border-border px-3 py-2 text-sm text-warning">
-          对话视图已降级：{error || snapshot?.reason || '无法解析会话记录'}。请切回终端继续操作。
+          {t('agentSurface.degraded', {
+            reason: error || snapshot?.reason || t('agentSurface.degradedDefaultReason')
+          })}
         </div>
       )}
       {!snapshot && !error && absence && (
         <p role="status" className="p-3 text-sm text-muted-foreground">
           {absence === 'unsupported'
-            ? '该 Agent 会话不支持对话视图。请切回终端继续操作。'
-            : '未检测到已连接的 Agent 会话。请在终端中启动受支持的 Agent 并启用 hooks，或切回终端。'}
+            ? t('agentSurface.absenceUnsupported')
+            : t('agentSurface.absenceNotDetected')}
         </p>
       )}
       {!snapshot && !error && !absence && (
         <p role="status" className="p-3 text-sm text-muted-foreground">
-          正在读取会话记录…
+          {t('agentSurface.loadingTranscript')}
         </p>
       )}
       {snapshot?.state === 'ready' && timeline.length === 0 && (
-        <p className="p-3 text-sm text-muted-foreground">暂无会话消息</p>
+        <p className="p-3 text-sm text-muted-foreground">{t('agentSurface.emptyMessages')}</p>
       )}
       {browsingOlder && (
         <button
@@ -406,7 +413,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
           className="shrink-0 border-b border-border px-3 py-2 text-sm"
           onClick={() => void returnLatest()}
         >
-          返回最新消息
+          {t('agentSurface.returnLatest')}
         </button>
       )}
       {snapshot?.older_cursor != null && (
@@ -416,7 +423,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
           disabled={loadingOlder}
           onClick={() => void loadOlder()}
         >
-          {loadingOlder ? '正在加载…' : '加载更早消息'}
+          {loadingOlder ? t('agentSurface.loadingOlder') : t('agentSurface.loadOlder')}
         </button>
       )}
       <ChatMessageList
@@ -428,12 +435,12 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
         onEditMessage={seedComposerWithQuote}
         onAddSelectionToChat={seedComposerWithQuote}
         onReplyMessage={seedComposerWithQuote}
-        rewindDisabledReason="CLI terminal transcript is read-only"
+        rewindDisabledReason={t('agentSurface.rewindDisabledReason')}
       />
 
       {queuedItems.length > 0 && (
         <ul
-          aria-label="可编辑排队消息"
+          aria-label={t('agentSurface.queue.ariaLabel')}
           data-testid="editable-queued-prompts"
           className="max-h-36 shrink-0 space-y-1 overflow-y-auto border-t border-border bg-muted/30 px-3 py-2 text-xs"
         >
@@ -442,12 +449,14 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
             return (
               <li key={item.id} className="flex items-center gap-2 py-0.5">
                 <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
-                  {item.status === 'failed' ? '失败' : `队列 #${idx + 1}`}
+                  {item.status === 'failed'
+                    ? t('agentSurface.queue.failed')
+                    : t('agentSurface.queue.position', { index: idx + 1 })}
                 </span>
                 {isEditing ? (
                   <>
                     <input
-                      aria-label="编辑排队消息"
+                      aria-label={t('agentSurface.queue.editAria')}
                       className="min-w-0 flex-1 rounded border border-border bg-background px-2 py-0.5 text-xs text-foreground"
                       value={editingQueueText}
                       onChange={(event) => setEditingQueueText(event.target.value)}
@@ -473,7 +482,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
                         setEditingQueueId(null)
                       }}
                     >
-                      保存
+                      {t('agentSurface.queue.save')}
                     </button>
                   </>
                 ) : (
@@ -482,7 +491,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
                     {idx === 0 && ready && (
                       <button
                         type="button"
-                        aria-label="发送排队消息"
+                        aria-label={t('agentSurface.queue.sendAria')}
                         disabled={busy}
                         className="shrink-0 rounded border border-border px-1.5 py-0.5 text-2xs hover:bg-muted disabled:opacity-50"
                         onClick={() => void sendLocalQueuedNow()}
@@ -492,7 +501,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
                     )}
                     <button
                       type="button"
-                      aria-label="编辑排队消息"
+                      aria-label={t('agentSurface.queue.editAria')}
                       className="shrink-0 rounded border border-border px-1.5 py-0.5 text-2xs hover:bg-muted"
                       onClick={() => {
                         setEditingQueueId(item.id)
@@ -503,7 +512,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
                     </button>
                     <button
                       type="button"
-                      aria-label="移除排队消息"
+                      aria-label={t('agentSurface.queue.removeAria')}
                       className="shrink-0 rounded border border-border px-1.5 py-0.5 text-2xs text-destructive hover:bg-destructive/10"
                       onClick={() => removeQueuedPrompt(queueKey, item.id)}
                     >
@@ -519,13 +528,13 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
 
       {snapshot && snapshot.deliveries.length > 0 && (
         <ul
-          aria-label="消息送达状态"
+          aria-label={t('agentSurface.delivery.ariaLabel')}
           className="max-h-28 shrink-0 overflow-y-auto border-t border-border px-3 py-2 text-xs"
         >
           {snapshot.deliveries.map((delivery) => (
             <li key={delivery.id} className="flex items-center gap-2 py-1">
               <span className="shrink-0 rounded bg-muted px-1.5" data-status={delivery.status}>
-                {deliveryLabels[delivery.status]}
+                {t(deliveryLabelKeys[delivery.status])}
               </span>
               <span className="min-w-0 flex-1 truncate">{delivery.text}</span>
               {delivery.status === 'queued' && (
@@ -534,7 +543,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
                   className="shrink-0 rounded border border-border px-2 py-0.5 text-2xs hover:bg-muted"
                   onClick={() => setText(delivery.text)}
                 >
-                  编辑
+                  {t('agentSurface.delivery.edit')}
                 </button>
               )}
               {delivery.status === 'queued' && forceAllowed && (
@@ -544,11 +553,13 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
                   disabled={busy}
                   onClick={() => void forceSend(delivery.id)}
                 >
-                  立即发送
+                  {t('agentSurface.delivery.forceSend')}
                 </button>
               )}
               {delivery.status === 'unconfirmed' && (
-                <span className="shrink-0 text-muted-foreground">不会自动重发</span>
+                <span className="shrink-0 text-muted-foreground">
+                  {t('agentSurface.delivery.noAutoRetry')}
+                </span>
               )}
             </li>
           ))}
@@ -567,8 +578,8 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
           </p>
         )}
         <textarea
-          aria-label="发送给终端 Agent"
-          placeholder="发送给 Agent（忙碌时自动排队）"
+          aria-label={t('agentSurface.composer.ariaLabel')}
+          placeholder={t('agentSurface.composer.placeholder')}
           className="w-full resize-y rounded border border-border bg-background p-2 text-sm"
           rows={2}
           value={text}
@@ -582,7 +593,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
             disabled={!snapshot || busy}
             onClick={() => void control('interrupt')}
           >
-            中断 (Esc)
+            {t('agentSurface.composer.interrupt')}
           </button>
           <button
             type="button"
@@ -590,7 +601,7 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
             disabled={!snapshot || busy}
             onClick={() => void control('stop')}
           >
-            强制停止 (Ctrl-C)
+            {t('agentSurface.composer.stop')}
           </button>
           <button
             type="button"
@@ -598,14 +609,14 @@ function TerminalAgentChat({ terminalId, onAdoptIntoNativeChat }: TerminalAgentC
             disabled={!text.trim() || busy}
             onClick={handleEnqueueLocal}
           >
-            加入队列
+            {t('agentSurface.composer.enqueue')}
           </button>
           <button
             type="submit"
             className="rounded bg-primary px-3 py-1 text-xs text-primary-foreground disabled:opacity-50"
             disabled={!ready || busy || !text.trim()}
           >
-            发送
+            {t('agentSurface.composer.send')}
           </button>
         </div>
       </form>
@@ -627,6 +638,7 @@ export function TerminalAgentSurface({
   onAdoptIntoNativeChat?: (sessionId: string) => void
   children: (terminalVisible: boolean) => ReactNode
 }) {
+  const { t } = useTranslation('terminal')
   const [view, setView] = useState<TerminalAgentViewMode>(() => rememberedView(terminalId))
   const isStoreAgentTerminal = useTerminalStore((state) => {
     const term = state.terminals.find(
@@ -693,14 +705,14 @@ export function TerminalAgentSurface({
     <div className="flex h-full min-h-0 flex-col">
       {showViewSwitcher && (
         <fieldset className="flex shrink-0 items-center gap-1 border-b border-border px-2 py-1">
-          <legend className="sr-only">终端视图</legend>
+          <legend className="sr-only">{t('agentSurface.viewSwitcherLegend')}</legend>
           <button
             type="button"
             aria-pressed={view === 'terminal'}
             className="rounded px-2 py-0.5 text-xs aria-pressed:bg-muted"
             onClick={() => selectView('terminal')}
           >
-            终端
+            {t('agentSurface.viewTerminal')}
           </button>
           <button
             type="button"
@@ -708,18 +720,18 @@ export function TerminalAgentSurface({
             className="rounded px-2 py-0.5 text-xs aria-pressed:bg-muted"
             onClick={() => selectView('chat')}
           >
-            对话
+            {t('agentSurface.viewChat')}
           </button>
           <button
             type="button"
             aria-pressed={isSplit}
-            aria-label="分屏"
-            title="Terminal + Chat Side-by-Side"
+            aria-label={t('agentSurface.viewSplit')}
+            title={t('agentSurface.viewSplitTitle')}
             className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs aria-pressed:bg-muted"
             onClick={() => selectView(isSplit ? 'terminal' : 'split')}
           >
             <Columns2 className="h-3 w-3" />
-            分屏
+            {t('agentSurface.viewSplit')}
           </button>
         </fieldset>
       )}
@@ -753,7 +765,7 @@ export function TerminalAgentSurface({
               </ErrorBoundary>
             ) : (
               <p role="status" className="p-3 text-sm text-muted-foreground">
-                终端尚未就绪，请切回终端启动会话。
+                {t('agentSurface.terminalNotReady')}
               </p>
             )}
           </div>

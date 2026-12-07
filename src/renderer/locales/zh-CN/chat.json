@@ -417,5 +417,26 @@
   },
   "launcher": {
     "startTerminal": "在这个文件夹里开一个终端"
+  },
+  "contextMenu": {
+    "addSelectionToChat": "将所选内容添加到对话",
+    "openInBuiltInBrowser": "在内置浏览器中打开",
+    "openInSystemBrowser": "在系统浏览器中打开",
+    "copyLink": "复制链接",
+    "openInBuiltInEditor": "在内置编辑器中打开",
+    "revealInFinder": "在访达中显示",
+    "showInFileManager": "在文件管理器中显示",
+    "copyPath": "复制路径",
+    "copyCode": "复制代码",
+    "copyMessage": "复制消息",
+    "reply": "回复",
+    "rewindToHere": "回退到此处",
+    "rewindNotSupported": "当前会话不支持",
+    "linkCopied": "已复制链接",
+    "pathCopied": "已复制路径",
+    "selectionQuoted": "已将所选内容引用复制到剪贴板",
+    "replyQuoteCopied": "已复制回复引用",
+    "codeCopied": "已复制代码",
+    "messageCopied": "已复制消息"
   }
 }

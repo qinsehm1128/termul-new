@@ -26,6 +26,7 @@ import { reconcileProjectWorktreesNow } from '@/hooks/use-projects-persistence'
 import { toast } from '@/hooks/use-toast'
 import { worktreeApi } from '@/lib/api'
 import { requestConfirm } from '@/lib/in-app-confirm'
+import { getRevealInFileManagerLabel } from '@/lib/link-actions'
 import { openerApi } from '@/lib/tauri-opener-api'
 import { cn } from '@/lib/utils'
 import { type ListeningPort, worktreeOpsApi } from '@/lib/worktree-ops-api'
@@ -187,6 +188,7 @@ export function WorktreeSubRows({
   worktrees,
   onOpenWorktreeTerminal
 }: WorktreeSubRowsProps): React.JSX.Element | null {
+  const { t: tWorkspace } = useTranslation('workspace')
   const [portsByPath, setPortsByPath] = useState<Record<string, ListeningPort[]>>({})
   const [removingId, setRemovingId] = useState<string | null>(null)
 
@@ -252,19 +254,21 @@ export function WorktreeSubRows({
         const hasChanges = Boolean(dirty.success && dirty.data?.hasChanges)
         const displayName = worktree.branch || worktree.name
         const confirmed = await requestConfirm({
-          title: `Delete worktree "${displayName}"?`,
+          title: tWorkspace('worktreeHover.deleteTitle', { name: displayName }),
           message: hasChanges
-            ? `This worktree has uncommitted changes at ${worktree.path}. Force-deleting will permanently discard all uncommitted work.`
-            : `Remove the worktree at ${worktree.path}?`,
-          confirmLabel: hasChanges ? 'Force delete' : 'Delete worktree',
-          cancelLabel: 'Cancel',
+            ? tWorkspace('worktreeHover.deleteDirtyMessage', { path: worktree.path })
+            : tWorkspace('worktreeHover.deleteCleanMessage', { path: worktree.path }),
+          confirmLabel: hasChanges
+            ? tWorkspace('worktreeHover.forceDelete')
+            : tWorkspace('worktreeHover.deleteWorktree'),
+          cancelLabel: tWorkspace('cancel'),
           variant: 'danger'
         })
         if (!confirmed) return
         const res = await worktreeApi.remove(project.path, worktree.path, hasChanges)
         if (!res.success) {
           toast({
-            title: res.error ?? 'Failed to remove worktree',
+            title: res.error ?? tWorkspace('worktreeHover.removeFailed'),
             variant: 'destructive'
           })
           return
@@ -272,14 +276,14 @@ export function WorktreeSubRows({
         await reconcileProjectWorktreesNow(project.id)
       } catch (err) {
         toast({
-          title: err instanceof Error ? err.message : 'Failed to remove worktree',
+          title: err instanceof Error ? err.message : tWorkspace('worktreeHover.removeFailed'),
           variant: 'destructive'
         })
       } finally {
         setRemovingId(null)
       }
     },
-    [project.id, project.path]
+    [project.id, project.path, tWorkspace]
   )
 
   if (worktrees.length === 0) return null
@@ -381,7 +385,7 @@ export function WorktreeSubRows({
                   <BellOff
                     size={10}
                     className="shrink-0 text-muted-foreground/60"
-                    aria-label="Muted"
+                    aria-label={tWorkspace('worktreeHover.muted')}
                   />
                 )}
 
@@ -414,7 +418,9 @@ export function WorktreeSubRows({
 
                 {/* Active terminals */}
                 <div className="flex items-center justify-between text-2xs">
-                  <span className="text-muted-foreground">Terminals</span>
+                  <span className="text-muted-foreground">
+                    {tWorkspace('worktreeHover.terminals')}
+                  </span>
                   <span className="font-mono text-foreground">{wtTerminals.length}</span>
                 </div>
 
@@ -422,7 +428,7 @@ export function WorktreeSubRows({
                 {listeningPorts.length > 0 && (
                   <div className="space-y-1">
                     <span className="text-3xs font-medium text-muted-foreground">
-                      Listening Ports
+                      {tWorkspace('worktreeHover.listeningPorts')}
                     </span>
                     <div className="flex flex-wrap gap-1">
                       {listeningPorts.map((lp) => (
@@ -453,8 +459,8 @@ export function WorktreeSubRows({
                     type="button"
                     onClick={() => void handleRevealInFinder(worktree.path)}
                     className="inline-flex size-6 items-center justify-center rounded-sm border border-border/70 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
-                    title="Reveal in Finder"
-                    aria-label="Reveal in Finder"
+                    title={getRevealInFileManagerLabel()}
+                    aria-label={getRevealInFileManagerLabel()}
                   >
                     <FolderOpen className="size-3" />
                   </button>
@@ -462,8 +468,16 @@ export function WorktreeSubRows({
                     type="button"
                     onClick={() => toggleMuteScope(worktree.id)}
                     className="inline-flex size-6 items-center justify-center rounded-sm border border-border/70 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
-                    title={isMuted ? 'Unmute notifications' : 'Mute notifications'}
-                    aria-label={isMuted ? 'Unmute notifications' : 'Mute notifications'}
+                    title={
+                      isMuted
+                        ? tWorkspace('worktreeHover.unmuteNotifications')
+                        : tWorkspace('worktreeHover.muteNotifications')
+                    }
+                    aria-label={
+                      isMuted
+                        ? tWorkspace('worktreeHover.unmuteNotifications')
+                        : tWorkspace('worktreeHover.muteNotifications')
+                    }
                   >
                     {isMuted ? <Bell className="size-3" /> : <BellOff className="size-3" />}
                   </button>
@@ -472,8 +486,8 @@ export function WorktreeSubRows({
                     disabled={removingId === worktree.id}
                     onClick={() => void handleDeleteWorktree(worktree)}
                     className="inline-flex size-6 items-center justify-center rounded-sm border border-border/70 text-muted-foreground transition-colors hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive disabled:opacity-50"
-                    title="Delete worktree"
-                    aria-label="Delete worktree"
+                    title={tWorkspace('worktreeHover.deleteWorktree')}
+                    aria-label={tWorkspace('worktreeHover.deleteWorktree')}
                   >
                     <Trash2 className="size-3" />
                   </button>

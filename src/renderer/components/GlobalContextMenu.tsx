@@ -197,11 +197,13 @@ export function GlobalContextMenu({ children }: GlobalContextMenuProps): React.J
         if (!result.ok && result.error) {
           toast.error(result.error)
         } else if (result.copied) {
-          toast.success?.(target.kind === 'url' ? 'Link copied' : 'Path copied')
+          toast.success?.(
+            target.kind === 'url' ? t('linkActions.linkCopied') : t('linkActions.pathCopied')
+          )
         }
       })
     },
-    []
+    [t]
   )
 
   return (
@@ -257,17 +259,17 @@ export function GlobalContextMenu({ children }: GlobalContextMenuProps): React.J
                   onSelect={() => runLinkAction('open-in-app-browser', detectedLink)}
                 >
                   <AppWindow className="mr-2 h-4 w-4" />
-                  Open in Built-in Browser
+                  {t('linkActions.openInBuiltInBrowser')}
                 </ContextMenuItem>
                 <ContextMenuItem
                   onSelect={() => runLinkAction('open-in-system-browser', detectedLink)}
                 >
                   <Globe className="mr-2 h-4 w-4" />
-                  Open in System Browser
+                  {t('linkActions.openInSystemBrowser')}
                 </ContextMenuItem>
                 <ContextMenuItem onSelect={() => runLinkAction('copy-link', detectedLink)}>
                   <Copy className="mr-2 h-4 w-4" />
-                  Copy Link
+                  {t('linkActions.copyLink')}
                 </ContextMenuItem>
               </>
             )}
@@ -277,7 +279,7 @@ export function GlobalContextMenu({ children }: GlobalContextMenuProps): React.J
                 {detectedLink.kind === 'file' && (
                   <ContextMenuItem onSelect={() => runLinkAction('open-in-editor', detectedLink)}>
                     <FileCode2 className="mr-2 h-4 w-4" />
-                    Open in Built-in Editor
+                    {t('linkActions.openInBuiltInEditor')}
                   </ContextMenuItem>
                 )}
                 {isDesktop && (
@@ -288,7 +290,7 @@ export function GlobalContextMenu({ children }: GlobalContextMenuProps): React.J
                 )}
                 <ContextMenuItem onSelect={() => runLinkAction('copy-path', detectedLink)}>
                   <Copy className="mr-2 h-4 w-4" />
-                  Copy Path
+                  {t('linkActions.copyPath')}
                 </ContextMenuItem>
               </>
             )}
@@ -297,12 +299,12 @@ export function GlobalContextMenu({ children }: GlobalContextMenuProps): React.J
               <ContextMenuItem
                 onSelect={() => {
                   void copyText(codeBlockText).then((ok) => {
-                    if (ok) toast.success?.('Code copied')
+                    if (ok) toast.success?.(t('linkActions.codeCopied'))
                   })
                 }}
               >
                 <Code2 className="mr-2 h-4 w-4" />
-                Copy Code
+                {t('linkActions.copyCode')}
               </ContextMenuItem>
             )}
 
@@ -315,12 +317,12 @@ export function GlobalContextMenu({ children }: GlobalContextMenuProps): React.J
                     .map((line) => `> ${line}`)
                     .join('\n')
                   void copyText(quoted).then((ok) => {
-                    if (ok) toast.success?.('Selection quoted to clipboard')
+                    if (ok) toast.success?.(t('linkActions.selectionQuoted'))
                   })
                 }}
               >
                 <Quote className="mr-2 h-4 w-4" />
-                Quote Selection
+                {t('linkActions.quoteSelection')}
               </ContextMenuItem>
             )}
           </>

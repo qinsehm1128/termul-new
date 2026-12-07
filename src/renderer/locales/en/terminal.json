@@ -43,6 +43,21 @@
     "paste": "Paste",
     "selectAll": "Select All",
     "restart": "Restart Terminal",
+    "clear": "Clear Terminal",
+    "addSelectionToChat": "Add selection to Chat",
+    "quickCommands": "Quick Commands",
+    "toggleTerminalChat": "Toggle Terminal / Chat View",
+    "forkOrContinueSession": "Fork / Continue Session",
+    "copySessionContext": "Copy Session Context",
+    "equalizePanes": "Equalize Panes",
+    "toasts": {
+      "linkCopied": "Link copied",
+      "selectionSentToChat": "Selection sent to chat",
+      "selectionSentToTerminal": "Selection sent to terminal",
+      "sessionContextCopied": "Session context copied",
+      "continuingInSplit": "Continuing session in split pane ({{command}})",
+      "continuingSession": "Continuing session ({{command}})"
+    },
     "split": {
       "label": "Split terminal",
       "left": "Left",
@@ -285,6 +300,69 @@
       "protocol": "Observer protocol is incompatible or invalid.",
       "size-limit": "Observer size limit exceeded.",
       "legacy-host": "This host does not provide screen observation status."
+    }
+  },
+  "agentSurface": {
+    "viewSwitcherLegend": "Terminal view",
+    "viewTerminal": "Terminal",
+    "viewChat": "Chat",
+    "viewSplit": "Split",
+    "viewSplitTitle": "Terminal + Chat Side-by-Side",
+    "chatSectionAria": "Terminal Agent Chat",
+    "waitingSession": "Waiting for session",
+    "adoptIntoNativeChat": "Adopt into Native Chat",
+    "adoptAvailableTitle": "Open this session in a native chat tab",
+    "adoptUnavailableTitle": "This CLI session is not linked to a native ACP conversation yet",
+    "adoptedToast": "Switched to the native chat tab",
+    "permission": {
+      "ariaLabel": "Permission approval",
+      "waitingForTool": "Waiting for permission: {{tool}}",
+      "waitingGeneric": "Agent is waiting for permission",
+      "approve": "Approve (Yes)",
+      "always": "Always",
+      "deny": "Deny",
+      "failed": "Approval failed, please check terminal status: {{cause}}"
+    },
+    "degraded": "Chat view degraded: {{reason}}. Switch back to Terminal to continue.",
+    "degradedDefaultReason": "Unable to parse session transcript",
+    "absenceUnsupported": "This agent session does not support Chat view. Switch back to Terminal to continue.",
+    "absenceNotDetected": "No connected agent session detected. Start a supported agent with hooks enabled in the terminal, or switch back to Terminal.",
+    "loadingTranscript": "Loading session transcript…",
+    "emptyMessages": "No conversation messages yet",
+    "returnLatest": "Return to latest messages",
+    "loadingOlder": "Loading…",
+    "loadOlder": "Load older messages",
+    "rewindDisabledReason": "CLI terminal transcript is read-only",
+    "terminalNotReady": "Terminal is not ready yet. Switch back to Terminal to start a session.",
+    "queue": {
+      "ariaLabel": "Editable queued messages",
+      "failed": "Failed",
+      "position": "Queue #{{index}}",
+      "editAria": "Edit queued message",
+      "save": "Save",
+      "sendAria": "Send queued message",
+      "removeAria": "Remove queued message",
+      "sendFailed": "Failed to send queued message: {{cause}}"
+    },
+    "delivery": {
+      "ariaLabel": "Message delivery status",
+      "queued": "Queued",
+      "pending": "Pending",
+      "delivered": "Delivered",
+      "unconfirmed": "Unconfirmed",
+      "edit": "Edit",
+      "forceSend": "Send now",
+      "noAutoRetry": "Will not retry automatically"
+    },
+    "composer": {
+      "ariaLabel": "Send to terminal agent",
+      "placeholder": "Send to agent (queued automatically while busy)",
+      "interrupt": "Interrupt (Esc)",
+      "stop": "Force Stop (Ctrl-C)",
+      "enqueue": "Queue",
+      "send": "Send",
+      "sendUncertain": "Delivery status unknown. Verify in Terminal before retrying; do not resend. {{cause}}",
+      "controlFailed": "Action failed: {{cause}}"
     }
   }
 }

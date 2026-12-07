@@ -1,5 +1,7 @@
+import type { TFunction } from 'i18next'
 import { Search, X } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/shallow'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { jumpToAttentionItem } from '@/hooks/use-attention-bridge'
@@ -48,14 +50,14 @@ export interface AgentStatusDrawerProps {
   }) => void
 }
 
-function formatRelativeTime(timestamp: number): string {
+function formatRelativeTime(timestamp: number, t: TFunction<'workspace'>): string {
   const deltaSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000))
-  if (deltaSec < 60) return 'now'
+  if (deltaSec < 60) return t('attention.ageNow')
   const deltaMin = Math.floor(deltaSec / 60)
-  if (deltaMin < 60) return `${deltaMin}m`
+  if (deltaMin < 60) return t('attention.ageMinutes', { count: deltaMin })
   const deltaHr = Math.floor(deltaMin / 60)
-  if (deltaHr < 24) return `${deltaHr}h`
-  return `${Math.floor(deltaHr / 24)}d`
+  if (deltaHr < 24) return t('attention.ageHours', { count: deltaHr })
+  return t('attention.ageDays', { count: Math.floor(deltaHr / 24) })
 }
 
 const CARD_ACCENT_CLASS: Readonly<Record<StatusColumnKey, string>> = {
@@ -74,6 +76,7 @@ export function AgentStatusDrawer({
   onOpenChange,
   onJump
 }: AgentStatusDrawerProps): React.JSX.Element {
+  const { t } = useTranslation('workspace')
   const [query, setQuery] = useState('')
 
   const { items, mutedScopeIds } = useAttentionStore(
@@ -93,7 +96,7 @@ export function AgentStatusDrawer({
     const result: StatusCardEntry[] = []
 
     const resolveProjectName = (projectId: string): string =>
-      projectMap.get(projectId)?.name ?? 'Workspace'
+      projectMap.get(projectId)?.name ?? t('agentStatus.workspaceFallback')
 
     const resolveBranch = (
       projectId: string,
@@ -154,7 +157,11 @@ export function AgentStatusDrawer({
           terminalId: hook.terminal_id,
           worktreeId: terminal?.worktreeId,
           title: terminal?.name ?? hook.identity.adapter_id,
-          detail: hook.tool_name ?? hook.state.replace('_', ' '),
+          detail:
+            hook.tool_name ??
+            t(`agentStatus.hookStates.${hook.state}`, {
+              defaultValue: hook.state.replace('_', ' ')
+            }),
           toolName: hook.tool_name,
           branch: resolveBranch(projectId, hook.terminal_id, terminal?.worktreeId),
           updatedAt: hook.hook_at ?? Date.now()
@@ -245,7 +252,7 @@ export function AgentStatusDrawer({
     }
 
     return result
-  }, [items, mutedScopeIds, hookStates, projects, terminals])
+  }, [items, mutedScopeIds, hookStates, projects, terminals, t])
 
   const normalizedQuery = query.trim().toLowerCase()
   const filteredEntries = useMemo(() => {
@@ -263,21 +270,21 @@ export function AgentStatusDrawer({
     () => [
       {
         key: 'needs_you' as const,
-        label: 'Needs You',
+        label: t('agentStatus.needsYou'),
         items: filteredEntries.filter((e) => e.column === 'needs_you')
       },
       {
         key: 'working' as const,
-        label: 'Working',
+        label: t('agentStatus.working'),
         items: filteredEntries.filter((e) => e.column === 'working')
       },
       {
         key: 'done' as const,
-        label: 'Done',
+        label: t('agentStatus.done'),
         items: filteredEntries.filter((e) => e.column === 'done')
       }
     ],
-    [filteredEntries]
+    [filteredEntries, t]
   )
 
   const handleCardClick = (entry: StatusCardEntry): void => {
@@ -316,7 +323,7 @@ export function AgentStatusDrawer({
       >
         <SheetHeader className="flex-row items-center justify-between space-y-0 pr-8">
           <div className="flex items-center gap-2">
-            <SheetTitle className="text-sm font-semibold">Agent Status</SheetTitle>
+            <SheetTitle className="text-sm font-semibold">{t('agentStatus.title')}</SheetTitle>
             <span className="font-mono text-2xs tabular-nums text-muted-foreground">
               {filteredEntries.length}
             </span>
@@ -330,8 +337,8 @@ export function AgentStatusDrawer({
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Filter..."
-              aria-label="Filter agents"
+              placeholder={t('agentStatus.filterPlaceholder')}
+              aria-label={t('agentStatus.filterAria')}
               data-testid="agent-status-search"
               className="h-7 w-full rounded-sm border border-input bg-background pl-7 pr-6 text-xs text-foreground outline-none placeholder:text-muted-foreground/60 focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring/40 [&::-webkit-search-cancel-button]:hidden"
             />
@@ -339,7 +346,7 @@ export function AgentStatusDrawer({
               <button
                 type="button"
                 onClick={() => setQuery('')}
-                aria-label="Clear filter"
+                aria-label={t('agentStatus.clearFilter')}
                 className="absolute right-1 top-1/2 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
               >
                 <X className="size-3" />
@@ -387,7 +394,7 @@ export function AgentStatusDrawer({
                           {entry.title}
                         </span>
                         <span className="shrink-0 font-mono text-3xs text-muted-foreground">
-                          {formatRelativeTime(entry.updatedAt)}
+                          {formatRelativeTime(entry.updatedAt, t)}
                         </span>
                       </div>
                       <div className="flex items-center gap-1.5 text-2xs text-muted-foreground">

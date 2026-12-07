@@ -299,12 +299,12 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
   const reviewNoteScopes = useMemo(() => {
     if (diffLayoutMode === 'single' && selectedFile) {
       return [
-        { id: 'file', label: 'This file', count: fileReviewNotes.length },
-        { id: 'all', label: 'All unsent notes', count: repoReviewNotes.length }
+        { id: 'file', label: t('reviewNotes.thisFile'), count: fileReviewNotes.length },
+        { id: 'all', label: t('reviewNotes.allUnsent'), count: repoReviewNotes.length }
       ]
     }
-    return [{ id: 'all', label: 'All unsent notes', count: repoReviewNotes.length }]
-  }, [diffLayoutMode, selectedFile, fileReviewNotes.length, repoReviewNotes.length])
+    return [{ id: 'all', label: t('reviewNotes.allUnsent'), count: repoReviewNotes.length }]
+  }, [diffLayoutMode, selectedFile, fileReviewNotes.length, repoReviewNotes.length, t])
 
   const agentTargets = useMemo(() => {
     const collected = collectAgentTargets({
@@ -319,26 +319,29 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
     return [...collected.chats, ...collected.terminals]
   }, [acpSessions, acpPermissions, acpQuestions, terminals, hookStates, activeProjectId, cwd])
 
-  const handleCopyRelativePath = useCallback(async (relativePath: string) => {
-    const res = await clipboardApi.writeText(relativePath)
-    if (res.success) {
-      toast.success(`Copied ${relativePath}`)
-    } else {
-      toast.error('Failed to copy path')
-    }
-  }, [])
+  const handleCopyRelativePath = useCallback(
+    async (relativePath: string) => {
+      const res = await clipboardApi.writeText(relativePath)
+      if (res.success) {
+        toast.success(t('fileActions.copiedRelativePath', { path: relativePath }))
+      } else {
+        toast.error(t('fileActions.copyFailed'))
+      }
+    },
+    [t]
+  )
 
   const handleCopyAbsolutePath = useCallback(
     async (relativePath: string) => {
       const absPath = joinRepoPath(cwd, relativePath)
       const res = await clipboardApi.writeText(absPath)
       if (res.success) {
-        toast.success('Copied absolute path')
+        toast.success(t('fileActions.copiedAbsolutePath'))
       } else {
-        toast.error('Failed to copy path')
+        toast.error(t('fileActions.copyFailed'))
       }
     },
-    [cwd]
+    [cwd, t]
   )
 
   const handleRevealInFinder = useCallback(
@@ -346,22 +349,22 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
       const absPath = joinRepoPath(cwd, relativePath)
       const res = await openerApi.revealInFileManager(absPath)
       if (!res.success) {
-        toast.error(res.error || 'Failed to reveal in file manager')
+        toast.error(res.error || t('fileActions.revealFailed'))
       }
     },
-    [cwd]
+    [cwd, t]
   )
 
   const handleSendFileToAgent = useCallback(
     async (relativePath: string, target: AgentDeliveryTarget) => {
       try {
         await deliverToAgentTarget(target, `@${relativePath}`, 'send')
-        toast.success(`Sent @${relativePath} to ${target.label}`)
+        toast.success(t('fileActions.sentToAgent', { path: relativePath, label: target.label }))
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : 'Failed to send to agent')
+        toast.error(error instanceof Error ? error.message : t('fileActions.sendToAgentFailed'))
       }
     },
-    []
+    [t]
   )
 
   const handleRequestCombinedDiff = useCallback(
@@ -939,6 +942,11 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                 {repoReviewNotes.length > 0 && (
                   <SendToAgentMenu
                     itemCount={activeReviewNotes.length}
+                    label={
+                      activeReviewNotes.length > 0
+                        ? t('reviewNotes.sendNotes', { count: activeReviewNotes.length })
+                        : t('reviewNotes.sendToAgent')
+                    }
                     buildPayload={buildReviewNotesPayload}
                     onDelivered={handleReviewNotesDelivered}
                     cwd={cwd}
@@ -1604,7 +1612,7 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
             <div className="flex items-center gap-1">
               <div
                 role="group"
-                aria-label="Diff layout mode"
+                aria-label={t('diff.layoutMode')}
                 className="flex items-center rounded-md bg-secondary/40 p-0.5"
               >
                 <Button
@@ -1612,8 +1620,8 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                   variant={diffLayoutMode === 'single' ? 'secondary' : 'ghost'}
                   size="icon"
                   className="h-7 w-7"
-                  title="Single file diff"
-                  aria-label="Single file diff"
+                  title={t('diff.singleFile')}
+                  aria-label={t('diff.singleFile')}
                   aria-pressed={diffLayoutMode === 'single'}
                   onClick={() => setDiffLayoutMode('single')}
                 >
@@ -1624,8 +1632,8 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                   variant={diffLayoutMode === 'combined' ? 'secondary' : 'ghost'}
                   size="icon"
                   className="h-7 w-7"
-                  title="All changes combined"
-                  aria-label="All changes combined"
+                  title={t('diff.allCombined')}
+                  aria-label={t('diff.allCombined')}
                   aria-pressed={diffLayoutMode === 'combined'}
                   onClick={() => setDiffLayoutMode('combined')}
                 >
@@ -1959,13 +1967,14 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
               <div className="flex items-center gap-2 overflow-hidden min-w-0">
                 <Layers size={15} className="text-primary shrink-0" />
                 <span className="text-sm font-medium truncate">
-                  All Changes ({formatNumber(combinedFiles.length)})
+                  {t('diff.allChangesCount', { count: formatNumber(combinedFiles.length) })}
                 </span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 {repoReviewNotes.length > 0 && (
                   <SendToAgentMenu
                     itemCount={repoReviewNotes.length}
+                    label={t('reviewNotes.sendNotes', { count: repoReviewNotes.length })}
                     buildPayload={buildReviewNotesPayload}
                     onDelivered={handleReviewNotesDelivered}
                     cwd={cwd}
@@ -2035,6 +2044,11 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                 {repoReviewNotes.length > 0 && (
                   <SendToAgentMenu
                     itemCount={activeReviewNotes.length}
+                    label={
+                      activeReviewNotes.length > 0
+                        ? t('reviewNotes.sendNotes', { count: activeReviewNotes.length })
+                        : t('reviewNotes.sendToAgent')
+                    }
                     buildPayload={buildReviewNotesPayload}
                     onDelivered={handleReviewNotesDelivered}
                     cwd={cwd}
@@ -2129,7 +2143,7 @@ export function GitPanel({ cwd, isVisible }: GitPanelProps) {
                 onClick={() => setDiffLayoutMode('combined')}
               >
                 <Layers size={13} />
-                View all changes combined ({formatNumber(combinedFiles.length)})
+                {t('diff.viewAllCombined', { count: formatNumber(combinedFiles.length) })}
               </Button>
             )}
           </div>
@@ -2478,7 +2492,7 @@ function GitFileContextMenuContent({
         <ContextMenuSub>
           <ContextMenuSubTrigger>
             <Send className="mr-2 h-3.5 w-3.5" />
-            Send @filepath to Agent
+            {t('fileActions.sendToAgent')}
           </ContextMenuSubTrigger>
           <ContextMenuSubContent className="w-56">
             {agentTargets.map((target) => (
@@ -2496,24 +2510,24 @@ function GitFileContextMenuContent({
       ) : (
         <ContextMenuItem disabled>
           <Send className="mr-2 h-3.5 w-3.5" />
-          Send @filepath to Agent
+          {t('fileActions.sendToAgent')}
         </ContextMenuItem>
       )}
       <ContextMenuSeparator />
       <ContextMenuItem onSelect={onCopyRelativePath}>
         <Copy className="mr-2 h-3.5 w-3.5" />
-        Copy relative path
+        {t('fileActions.copyRelativePath')}
       </ContextMenuItem>
       <ContextMenuItem onSelect={onCopyAbsolutePath}>
         <Copy className="mr-2 h-3.5 w-3.5" />
-        Copy absolute path
+        {t('fileActions.copyAbsolutePath')}
       </ContextMenuItem>
       {isTauriContext() && (
         <>
           <ContextMenuSeparator />
           <ContextMenuItem onSelect={onRevealInFinder}>
             <FolderOpen className="mr-2 h-3.5 w-3.5" />
-            Reveal in Finder
+            {t('fileActions.revealInFinder')}
           </ContextMenuItem>
         </>
       )}

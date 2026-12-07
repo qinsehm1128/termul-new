@@ -49,6 +49,20 @@ export const SUGGESTED_QUICK_COMMANDS: readonly Omit<
   { label: 'Kill Port', command: 'lsof -i :', scope: 'global', appendEnter: false, category: 'dev' }
 ] as const
 
+export type BuiltinQuickCommandLabelKey =
+  | 'quickCommands.suggested.gitStatus'
+  | 'quickCommands.suggested.gitDiffStat'
+  | 'quickCommands.suggested.killPort'
+
+/** Map built-in quick command labels to their `workspace` i18n keys while keeping persisted labels stable. */
+export const BUILTIN_QUICK_COMMAND_LABEL_KEYS: Readonly<
+  Record<string, BuiltinQuickCommandLabelKey>
+> = {
+  'Git Status': 'quickCommands.suggested.gitStatus',
+  'Git Diff Stat': 'quickCommands.suggested.gitDiffStat',
+  'Kill Port': 'quickCommands.suggested.killPort'
+}
+
 let seq = 0
 function nextQuickCommandId(): string {
   seq += 1

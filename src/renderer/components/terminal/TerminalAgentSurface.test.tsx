@@ -2,6 +2,7 @@ import type { AgentChatSnapshot } from '@shared/types/agent-chat.types'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useEffect } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { initializeI18n } from '../../i18n'
 import { useAgentHookStateStore } from '../../stores/agent-hook-state-store'
 import { useWorktreePromptQueueStore } from '../../stores/worktree-prompt-queue-store'
 import { dispatchTerminalAgentViewAction, TerminalAgentSurface } from './TerminalAgentSurface'
@@ -83,7 +84,7 @@ function surface(id = `tab-${++nextId}`) {
   )
 }
 function openChat() {
-  fireEvent.click(screen.getByRole('button', { name: '对话', exact: true }))
+  fireEvent.click(screen.getByRole('button', { name: 'Chat', exact: true }))
 }
 
 beforeEach(() => {
@@ -147,7 +148,7 @@ describe('terminal agent surface', () => {
     expect(holder.style.visibility).toBe('hidden')
     expect(mocks.mount).toHaveBeenCalledTimes(1)
     expect(mocks.unmount).not.toHaveBeenCalled()
-    fireEvent.click(screen.getByRole('button', { name: '终端', exact: true }))
+    fireEvent.click(screen.getByRole('button', { name: 'Terminal', exact: true }))
     expect(screen.getByTestId('pty')).toBe(pty)
     expect(pty).toBeVisible()
     expect(pty).toHaveAttribute('data-visible', 'true')
@@ -160,7 +161,7 @@ describe('terminal agent surface', () => {
     const pty = screen.getByTestId('pty')
     openChat()
     expect(screen.getByText('chat render failed')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: '终端', exact: true }))
+    fireEvent.click(screen.getByRole('button', { name: 'Terminal', exact: true }))
     expect(screen.getByTestId('pty')).toBe(pty)
     expect(pty).toBeVisible()
     expect(mocks.unmount).not.toHaveBeenCalled()
@@ -173,13 +174,13 @@ describe('terminal agent surface', () => {
     openChat()
     mounted.unmount()
     const restored = render(surface(first))
-    expect(screen.getByRole('button', { name: '对话', exact: true })).toHaveAttribute(
+    expect(screen.getByRole('button', { name: 'Chat', exact: true })).toHaveAttribute(
       'aria-pressed',
       'true'
     )
     restored.unmount()
     render(surface())
-    expect(screen.getByRole('button', { name: '终端', exact: true })).toHaveAttribute(
+    expect(screen.getByRole('button', { name: 'Terminal', exact: true })).toHaveAttribute(
       'aria-pressed',
       'true'
     )
@@ -189,18 +190,18 @@ describe('terminal agent surface', () => {
     const view = surface()
     const mounted = render(view)
     openChat()
-    fireEvent.click(screen.getByRole('button', { name: '加载更早消息' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Load older messages' }))
     expect(mocks.loadOlder).toHaveBeenCalledOnce()
     mocks.browsingOlder = true
     mounted.rerender(surface(view.props.terminalId))
-    fireEvent.click(screen.getByRole('button', { name: '返回最新消息' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Return to latest messages' }))
     expect(mocks.returnLatest).toHaveBeenCalledOnce()
     mocks.loadingOlder = true
     mounted.rerender(surface(view.props.terminalId))
-    expect(screen.getByRole('button', { name: '正在加载…' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Loading…' })).toBeDisabled()
     mocks.snapshot!.older_cursor = null
     mounted.rerender(surface(view.props.terminalId))
-    expect(screen.queryByRole('button', { name: '加载更早消息' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Load older messages' })).not.toBeInTheDocument()
   })
   it('sends exactly once while pending, preserves multiline text and refreshes delivery state', async () => {
     let resolve: (() => void) | undefined
@@ -213,7 +214,7 @@ describe('terminal agent surface', () => {
     render(surface())
     openChat()
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'one\ntwo' } })
-    const send = screen.getByRole('button', { name: '发送', exact: true })
+    const send = screen.getByRole('button', { name: 'Send', exact: true })
     fireEvent.click(send)
     fireEvent.click(send)
     expect(mocks.send).toHaveBeenCalledExactlyOnceWith('host-pty', 'one\ntwo')
@@ -224,12 +225,12 @@ describe('terminal agent surface', () => {
   it('exposes interrupt/stop explicitly through the host control contract', async () => {
     render(surface())
     openChat()
-    fireEvent.click(screen.getByRole('button', { name: '中断 (Esc)' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Interrupt (Esc)' }))
     await waitFor(() => expect(mocks.control).toHaveBeenCalledWith('host-pty', 'interrupt'))
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: '强制停止 (Ctrl-C)' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: 'Force Stop (Ctrl-C)' })).toBeEnabled()
     )
-    fireEvent.click(screen.getByRole('button', { name: '强制停止 (Ctrl-C)' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Force Stop (Ctrl-C)' }))
     await waitFor(() => expect(mocks.control).toHaveBeenCalledWith('host-pty', 'stop'))
   })
   it('renders queue and unconfirmed badges without retrying delivery', () => {
@@ -239,9 +240,9 @@ describe('terminal agent surface', () => {
     ]
     render(surface())
     openChat()
-    expect(screen.getByText('排队中')).toBeInTheDocument()
-    expect(screen.getByText('未确认')).toBeInTheDocument()
-    expect(screen.getByText('不会自动重发')).toBeInTheDocument()
+    expect(screen.getByText('Queued')).toBeInTheDocument()
+    expect(screen.getByText('Unconfirmed')).toBeInTheDocument()
+    expect(screen.getByText('Will not retry automatically')).toBeInTheDocument()
     expect(mocks.send).not.toHaveBeenCalled()
   })
   it('offers an explicit cold queued override only with the server flag and reuses the receipt', () => {
@@ -253,7 +254,7 @@ describe('terminal agent surface', () => {
     mocks.send.mockReturnValue(new Promise(() => {}))
     render(surface())
     openChat()
-    const action = screen.getByRole('button', { name: '立即发送' })
+    const action = screen.getByRole('button', { name: 'Send now' })
     fireEvent.click(action)
     fireEvent.click(action)
     expect(mocks.send).toHaveBeenCalledExactlyOnceWith(expect.any(String), '', {
@@ -288,7 +289,7 @@ describe('terminal agent surface', () => {
     ]
     render(surface())
     openChat()
-    expect(screen.queryByRole('button', { name: '立即发送' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Send now' })).not.toBeInTheDocument()
     expect(mocks.send).not.toHaveBeenCalled()
   })
 
@@ -298,15 +299,15 @@ describe('terminal agent surface', () => {
     openChat()
     expect(screen.getByRole('status')).toHaveTextContent('unsupported record')
     expect(screen.getByRole('textbox')).toBeDisabled()
-    expect(screen.getByRole('button', { name: '终端', exact: true })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Terminal', exact: true })).toBeEnabled()
   })
   it('shows uncertain failed sends and does not automatically retry', async () => {
     mocks.send.mockRejectedValue(new Error('network lost'))
     render(surface())
     openChat()
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'hello' } })
-    fireEvent.click(screen.getByRole('button', { name: '发送', exact: true }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('不要重复发送')
+    fireEvent.click(screen.getByRole('button', { name: 'Send', exact: true }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('do not resend')
     expect(mocks.send).toHaveBeenCalledTimes(1)
   })
 
@@ -361,8 +362,8 @@ describe('terminal agent surface', () => {
         {(visible) => <Pty visible={visible} />}
       </TerminalAgentSurface>
     )
-    expect(screen.queryByRole('button', { name: '终端', exact: true })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: '对话', exact: true })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Terminal', exact: true })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Chat', exact: true })).not.toBeInTheDocument()
     expect(screen.getByTestId('pty')).toHaveAttribute('data-visible', 'true')
   })
 
@@ -408,21 +409,21 @@ describe('terminal agent surface', () => {
 
     // Enqueue and edit a queued prompt
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'initial queued task' } })
-    fireEvent.click(screen.getByRole('button', { name: '加入队列' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Queue' }))
     expect(screen.getByTestId('editable-queued-prompts')).toBeInTheDocument()
     expect(screen.getByText('initial queued task')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: '编辑排队消息' }))
-    fireEvent.change(screen.getByLabelText('编辑排队消息'), {
+    fireEvent.click(screen.getByRole('button', { name: 'Edit queued message' }))
+    fireEvent.change(screen.getByLabelText('Edit queued message'), {
       target: { value: 'updated queued task' }
     })
-    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     expect(screen.getByText('updated queued task')).toBeInTheDocument()
 
     // Raw CLI session without a matching ACP session disables Adopt instead of opening a broken tab
-    const adoptBtn = screen.getByRole('button', { name: '接入原生对话' })
+    const adoptBtn = screen.getByRole('button', { name: 'Adopt into Native Chat' })
     expect(adoptBtn).toBeDisabled()
-    expect(adoptBtn).toHaveAttribute('title', expect.stringContaining('原生 ACP'))
+    expect(adoptBtn).toHaveAttribute('title', expect.stringContaining('native ACP'))
     fireEvent.click(adoptBtn)
     expect(mocks.addAgentChatTab).not.toHaveBeenCalled()
   })
@@ -434,9 +435,44 @@ describe('terminal agent surface', () => {
     render(surface())
     openChat()
 
-    const adoptBtn = screen.getByRole('button', { name: '接入原生对话' })
+    const adoptBtn = screen.getByRole('button', { name: 'Adopt into Native Chat' })
     expect(adoptBtn).toBeEnabled()
     fireEvent.click(adoptBtn)
     expect(mocks.addAgentChatTab).toHaveBeenCalledWith('s1')
+  })
+
+  it('renders Simplified Chinese labels when locale is zh-CN', async () => {
+    await initializeI18n('zh-CN')
+    mocks.snapshot!.deliveries = [{ id: 'q', text: 'queued text', status: 'queued' }]
+    useAgentHookStateStore.getState().applySync({
+      kind: 'snapshot',
+      instance_id: 'inst-1',
+      current_revision: 1,
+      states: [
+        {
+          instance_id: 'inst-1',
+          terminal_id: 'host-pty',
+          session_id: 's1',
+          agent: 'claude',
+          state: 'needs_approval',
+          revision: 1,
+          updated_at: 1000,
+          tool_name: 'Bash'
+        } as never
+      ],
+      tombstones: []
+    })
+
+    render(surface())
+    expect(screen.getByRole('button', { name: '终端', exact: true })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '分屏', exact: true })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '对话', exact: true }))
+
+    expect(screen.getByRole('button', { name: '接入原生对话' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '批准 (Yes)' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '始终允许' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '拒绝' })).toBeInTheDocument()
+    expect(screen.getByText('排队中')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '发送', exact: true })).toBeInTheDocument()
   })
 })

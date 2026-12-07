@@ -113,6 +113,7 @@ import {
 } from '@/stores/open-in-apps-store'
 import { useProjectStore } from '@/stores/project-store'
 import {
+  BUILTIN_QUICK_COMMAND_LABEL_KEYS,
   formatQuickCommandPayload,
   SUGGESTED_QUICK_COMMANDS,
   selectQuickCommandsForProject,
@@ -1670,7 +1671,7 @@ function ConnectedTerminalComponent({
       if (decision === 'copy' && parsed) {
         const copied = await executeLinkAction('copy-link', parsed)
         if (copied.ok) {
-          toast.success?.('Link copied')
+          toast.success?.(tRef.current('contextMenu.toasts.linkCopied'))
         }
         return
       }
@@ -1900,7 +1901,7 @@ function ConnectedTerminalComponent({
         terminal.clear()
         triggerShortcutCaptureToast(
           'clearTerminal',
-          clearShortcut.label || 'Clear Terminal',
+          clearShortcut.label || tRef.current('contextMenu.clear'),
           clearShortcut.customKey ?? clearShortcut.defaultKey
         )
         return false
@@ -3454,7 +3455,7 @@ function ConnectedTerminalComponent({
 
     if (decision === 'copy') {
       void executeLinkAction('copy-link', parsed).then((res) => {
-        if (res.ok) toast.success?.('Link copied')
+        if (res.ok) toast.success?.(tRef.current('contextMenu.toasts.linkCopied'))
       })
       return
     }
@@ -3506,11 +3507,11 @@ function ConnectedTerminalComponent({
     void agentChatApi
       .send(targetPtyId, payload)
       .then(() => {
-        toast.success?.('Selection sent to chat')
+        toast.success?.(tRef.current('contextMenu.toasts.selectionSentToChat'))
       })
       .catch(() => {
         void terminalApi.write(targetPtyId, `${selection}\r`)
-        toast.success?.('Selection sent to terminal')
+        toast.success?.(tRef.current('contextMenu.toasts.selectionSentToTerminal'))
       })
   }, [])
 
@@ -3536,7 +3537,7 @@ function ConnectedTerminalComponent({
       ? `<!-- ${header} -->\n\`\`\`\n${snippet}\n\`\`\``
       : `\`\`\`\n${snippet}\n\`\`\``
     void copyText(formatted).then((ok) => {
-      if (ok) toast.success?.('Session context copied')
+      if (ok) toast.success?.(tRef.current('contextMenu.toasts.sessionContextCopied'))
     })
   }, [terminalCwd, terminalAgentId])
 
@@ -3580,7 +3581,7 @@ function ConnectedTerminalComponent({
       }
       onSplit('right')
       dispatchResumeToNewPane(useTerminalStore.getState().terminals)
-      toast.success?.(`Continuing session in split pane (${resumeCmd})`)
+      toast.success?.(tRef.current('contextMenu.toasts.continuingInSplit', { command: resumeCmd }))
       return
     }
 
@@ -3588,7 +3589,7 @@ function ConnectedTerminalComponent({
     if (!activePtyId) return
     if (resumeCmd) {
       void terminalApi.write(activePtyId, `${resumeCmd}\r`)
-      toast.success?.(`Continuing session (${resumeCmd})`)
+      toast.success?.(tRef.current('contextMenu.toasts.continuingSession', { command: resumeCmd }))
     } else if (onSplit) {
       onSplit('right')
     }
@@ -3832,7 +3833,7 @@ function ConnectedTerminalComponent({
               <ContextMenuSub>
                 <ContextMenuSubTrigger className="cursor-pointer">
                   <MessageSquarePlus size={14} className="mr-2" />
-                  Add selection to Chat
+                  {t('contextMenu.addSelectionToChat')}
                 </ContextMenuSubTrigger>
                 <ContextMenuSubContent className="w-52">
                   {chatTargets.map((target) => (
@@ -3855,7 +3856,7 @@ function ConnectedTerminalComponent({
               <ContextMenuSub>
                 <ContextMenuSubTrigger className="cursor-pointer">
                   <Zap size={14} className="mr-2" />
-                  Quick Commands
+                  {t('contextMenu.quickCommands')}
                 </ContextMenuSubTrigger>
                 <ContextMenuSubContent className="w-56">
                   {scopedQuickCommands.project.map((cmd) => (
@@ -3864,7 +3865,11 @@ function ConnectedTerminalComponent({
                       onSelect={() => handleRunQuickCommand(cmd)}
                       className="cursor-pointer"
                     >
-                      <span className="truncate">{cmd.label}</span>
+                      <span className="truncate">
+                        {BUILTIN_QUICK_COMMAND_LABEL_KEYS[cmd.label]
+                          ? t(BUILTIN_QUICK_COMMAND_LABEL_KEYS[cmd.label], { ns: 'workspace' })
+                          : cmd.label}
+                      </span>
                     </ContextMenuItem>
                   ))}
                   {scopedQuickCommands.project.length > 0 &&
@@ -3878,7 +3883,11 @@ function ConnectedTerminalComponent({
                       onSelect={() => handleRunQuickCommand(cmd)}
                       className="cursor-pointer"
                     >
-                      <span className="truncate">{cmd.label}</span>
+                      <span className="truncate">
+                        {BUILTIN_QUICK_COMMAND_LABEL_KEYS[cmd.label]
+                          ? t(BUILTIN_QUICK_COMMAND_LABEL_KEYS[cmd.label], { ns: 'workspace' })
+                          : cmd.label}
+                      </span>
                     </ContextMenuItem>
                   ))}
                 </ContextMenuSubContent>
@@ -3896,16 +3905,16 @@ function ConnectedTerminalComponent({
               }
               className="cursor-pointer"
             >
-              <MessageSquare size={14} className="mr-2" /> Toggle Terminal / Chat View
+              <MessageSquare size={14} className="mr-2" /> {t('contextMenu.toggleTerminalChat')}
             </ContextMenuItem>
           )}
           {isAgentTerminal && (
             <ContextMenuItem onSelect={handleForkOrContinueSession} className="cursor-pointer">
-              <GitBranch size={14} className="mr-2" /> Fork / Continue Session
+              <GitBranch size={14} className="mr-2" /> {t('contextMenu.forkOrContinueSession')}
             </ContextMenuItem>
           )}
           <ContextMenuItem onSelect={handleCopySessionContext} className="cursor-pointer">
-            <ClipboardCopy size={14} className="mr-2" /> Copy Session Context
+            <ClipboardCopy size={14} className="mr-2" /> {t('contextMenu.copySessionContext')}
           </ContextMenuItem>
           {terminalCwd && <OpenInContextSubmenu path={terminalCwd} isDirectory />}
           {onSplit && ContextMenuSub && ContextMenuSubTrigger && ContextMenuSubContent && (
@@ -3933,14 +3942,14 @@ function ConnectedTerminalComponent({
               </ContextMenuSub>
               {isWorkspaceSplit && (
                 <ContextMenuItem onSelect={handleEqualizePanes} className="cursor-pointer">
-                  <Columns2 size={14} className="mr-2" /> Equalize Panes
+                  <Columns2 size={14} className="mr-2" /> {t('contextMenu.equalizePanes')}
                 </ContextMenuItem>
               )}
             </>
           )}
           <ContextMenuSeparator />
           <ContextMenuItem onSelect={handleClearTerminal} className="cursor-pointer">
-            <Eraser size={14} className="mr-2" /> Clear Terminal
+            <Eraser size={14} className="mr-2" /> {t('contextMenu.clear')}
           </ContextMenuItem>
           <ContextMenuItem
             onSelect={handleRestartTerminal}

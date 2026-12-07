@@ -20,6 +20,7 @@ import {
   ContextMenuSeparator
 } from '@/components/ui/context-menu'
 import { OpenInContextSubmenu } from '@/components/workspace/OpenInContextSubmenu'
+import { i18n } from '@/i18n'
 import { terminalApi } from '@/lib/api'
 import { copyText } from '@/lib/copy-text'
 import { isTauriContext } from '@/lib/tauri-runtime'
@@ -67,12 +68,17 @@ function sendFilePathToActiveTarget(filePath: string): void {
 
   if (activeTerminal?.ptyId) {
     void terminalApi.write(activeTerminal.ptyId, mention)
-    toast.success?.(`Sent @${filePath.split(/[\\/]/).pop() ?? filePath} to terminal`)
+    toast.success?.(
+      i18n.t('fileExplorer.sentFileToTerminal', {
+        ns: 'workspace',
+        name: filePath.split(/[\\/]/).pop() ?? filePath
+      })
+    )
     return
   }
 
   void copyText(mention.trim()).then((ok) => {
-    if (ok) toast.success?.('Copied @filepath to clipboard')
+    if (ok) toast.success?.(i18n.t('fileExplorer.copiedFileMention', { ns: 'workspace' }))
   })
 }
 
@@ -105,6 +111,7 @@ export function FileTreeContextMenuContent({
   hasClipboardContent = false
 }: FileTreeContextMenuContentProps): React.JSX.Element {
   const { t } = useTranslation('projects')
+  const { t: tWorkspace } = useTranslation('workspace')
   const isDir = entry.type === 'directory'
   const selectionLabel =
     selectedCount > 1 ? t('fileContext.selectedSuffix', { count: selectedCount }) : ''
@@ -167,7 +174,7 @@ export function FileTreeContextMenuContent({
         <Copy className="mr-2 h-4 w-4" /> {t('fileContext.copyPath')}
       </ContextMenuItem>
       <ContextMenuItem onSelect={handleSendToAgent}>
-        <Send className="mr-2 h-4 w-4" /> Send @filepath to Active Agent / Terminal
+        <Send className="mr-2 h-4 w-4" /> {tWorkspace('fileExplorer.sendFileToAgent')}
       </ContextMenuItem>
 
       {/* External operations — separator only when at least one following

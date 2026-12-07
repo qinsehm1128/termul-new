@@ -1,4 +1,5 @@
 import { openPath, openUrl } from '@tauri-apps/plugin-opener'
+import { i18n } from '@/i18n'
 import * as apiModule from '@/lib/api'
 import * as terminalUrlNav from '@/lib/browser/terminal-url-navigation'
 import { copyText } from '@/lib/copy-text'
@@ -370,7 +371,9 @@ export function buildRemoteOpenUri(
 }
 
 export function getRevealInFileManagerLabel(): string {
-  return isMac ? 'Reveal in Finder' : 'Show in File Manager'
+  return isMac
+    ? i18n.t('linkActions.revealInFinder', { ns: 'common' })
+    : i18n.t('linkActions.showInFileManager', { ns: 'common' })
 }
 
 /**
@@ -420,15 +423,24 @@ export function getLinkActionsForTarget(
 
   if (target.kind === 'url') {
     return [
-      { id: 'open-in-app-browser', label: 'Open in Built-in Browser' },
-      { id: 'open-in-system-browser', label: 'Open in System Browser' },
-      { id: 'copy-link', label: 'Copy Link' }
+      {
+        id: 'open-in-app-browser',
+        label: i18n.t('linkActions.openInBuiltInBrowser', { ns: 'common' })
+      },
+      {
+        id: 'open-in-system-browser',
+        label: i18n.t('linkActions.openInSystemBrowser', { ns: 'common' })
+      },
+      { id: 'copy-link', label: i18n.t('linkActions.copyLink', { ns: 'common' }) }
     ]
   }
 
   const actions: LinkActionDescriptor[] = []
   if (target.kind === 'file') {
-    actions.push({ id: 'open-in-editor', label: 'Open in Built-in Editor' })
+    actions.push({
+      id: 'open-in-editor',
+      label: i18n.t('linkActions.openInBuiltInEditor', { ns: 'common' })
+    })
   }
 
   if (isDesktop && !sshHost) {
@@ -440,13 +452,13 @@ export function getLinkActionsForTarget(
       })
       actions.push({
         id: 'open-with-system-default',
-        label: 'Open with System Default',
+        label: i18n.t('linkActions.openWithSystemDefault', { ns: 'common' }),
         desktopOnly: true
       })
     } else {
       actions.push({
         id: 'open-with-system-default',
-        label: 'Open with System Default',
+        label: i18n.t('linkActions.openWithSystemDefault', { ns: 'common' }),
         desktopOnly: true
       })
       actions.push({
@@ -468,14 +480,16 @@ export function getLinkActionsForTarget(
     for (const app of externalApps) {
       actions.push({
         id: 'open-in-app',
-        label: sshHost ? `Open in ${app.name} (SSH)` : `Open in ${app.name}`,
+        label: sshHost
+          ? i18n.t('linkActions.openInAppSsh', { ns: 'common', app: app.name })
+          : i18n.t('linkActions.openInApp', { ns: 'common', app: app.name }),
         app,
         desktopOnly: !sshHost
       })
     }
   }
 
-  actions.push({ id: 'copy-path', label: 'Copy Path' })
+  actions.push({ id: 'copy-path', label: i18n.t('linkActions.copyPath', { ns: 'common' }) })
   return actions
 }
 
@@ -500,7 +514,10 @@ export async function openPathInExternalApp(
       column: options?.column
     })
     if (!uri) {
-      return { ok: false, error: `${app.name} does not support SSH remote opening` }
+      return {
+        ok: false,
+        error: i18n.t('linkActions.errors.sshUnsupported', { ns: 'common', app: app.name })
+      }
     }
     try {
       if (isTauriContext()) {
@@ -511,7 +528,10 @@ export async function openPathInExternalApp(
         window.open(uri, '_blank', 'noopener')
         return { ok: true }
       }
-      return { ok: false, error: 'Unable to open remote URI in this environment' }
+      return {
+        ok: false,
+        error: i18n.t('linkActions.errors.remoteUriUnavailable', { ns: 'common' })
+      }
     } catch (error) {
       return {
         ok: false,
@@ -523,13 +543,18 @@ export async function openPathInExternalApp(
   if (!isTauriContext()) {
     return {
       ok: false,
-      error: `Opening in ${app.name} is only available in the desktop app`
+      error: i18n.t('linkActions.errors.desktopOnly', { ns: 'common', app: app.name })
     }
   }
 
   if (app.id === 'finder' || app.kind === 'file-manager') {
     const revealed = await apiModule.openerApi?.revealInFileManager?.(targetPath)
-    if (!revealed) return { ok: false, error: 'File manager API unavailable' }
+    if (!revealed) {
+      return {
+        ok: false,
+        error: i18n.t('linkActions.errors.fileManagerUnavailable', { ns: 'common' })
+      }
+    }
     return revealed.success ? { ok: true } : { ok: false, error: revealed.error }
   }
 
@@ -573,7 +598,9 @@ export async function executeLinkAction(
   if (actionId === 'copy-link' || actionId === 'copy-path') {
     const value = target.kind === 'url' ? target.url : (target.resolvedPath ?? target.path)
     const copied = await copyText(value)
-    return copied ? { ok: true, copied: true } : { ok: false, error: 'Failed to copy to clipboard' }
+    return copied
+      ? { ok: true, copied: true }
+      : { ok: false, error: i18n.t('linkActions.errors.copyFailed', { ns: 'common' }) }
   }
 
   if (target.kind === 'url') {
@@ -591,10 +618,18 @@ export async function executeLinkAction(
     }
     if (actionId === 'open-in-system-browser') {
       const result = await apiModule.openerApi?.openUrlWithSystemBrowser?.(target.url)
-      if (!result) return { ok: false, error: 'System browser opener unavailable' }
+      if (!result) {
+        return {
+          ok: false,
+          error: i18n.t('linkActions.errors.systemBrowserUnavailable', { ns: 'common' })
+        }
+      }
       return result.success ? { ok: true } : { ok: false, error: result.error }
     }
-    return { ok: false, error: `Unsupported URL action: ${actionId}` }
+    return {
+      ok: false,
+      error: i18n.t('linkActions.errors.unsupportedUrlAction', { ns: 'common', action: actionId })
+    }
   }
 
   const sshHost = options?.sshHost ?? target.sshHost
@@ -608,13 +643,23 @@ export async function executeLinkAction(
 
   if (actionId === 'reveal-in-finder') {
     const res = await apiModule.openerApi?.revealInFileManager?.(resolvedTargetPath)
-    if (!res) return { ok: false, error: 'File manager API unavailable' }
+    if (!res) {
+      return {
+        ok: false,
+        error: i18n.t('linkActions.errors.fileManagerUnavailable', { ns: 'common' })
+      }
+    }
     return res.success ? { ok: true } : { ok: false, error: res.error }
   }
 
   if (actionId === 'open-with-system-default') {
     const res = await apiModule.openerApi?.openWithExternalApp?.(resolvedTargetPath)
-    if (!res) return { ok: false, error: 'External opener unavailable' }
+    if (!res) {
+      return {
+        ok: false,
+        error: i18n.t('linkActions.errors.externalOpenerUnavailable', { ns: 'common' })
+      }
+    }
     return res.success ? { ok: true } : { ok: false, error: res.error }
   }
 
@@ -627,7 +672,10 @@ export async function executeLinkAction(
         .find((item) => item.id === useOpenInAppsStore.getState().defaultAppId) ??
       useOpenInAppsStore.getState().getVisibleApps()[0]
     if (!app) {
-      return { ok: false, error: 'No external application configured' }
+      return {
+        ok: false,
+        error: i18n.t('linkActions.errors.noExternalApp', { ns: 'common' })
+      }
     }
     return openPathInExternalApp(app, resolvedTargetPath, {
       sshHost,
@@ -636,7 +684,10 @@ export async function executeLinkAction(
     })
   }
 
-  return { ok: false, error: `Unsupported action: ${actionId}` }
+  return {
+    ok: false,
+    error: i18n.t('linkActions.errors.unsupportedAction', { ns: 'common', action: actionId })
+  }
 }
 
 /**

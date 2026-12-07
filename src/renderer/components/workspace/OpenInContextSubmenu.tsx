@@ -1,5 +1,6 @@
 import { Code2, ExternalLink, FolderOpen, Terminal } from 'lucide-react'
 import { useMemo } from 'react'
+import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as ContextMenuPrimitives from '@/components/ui/context-menu'
 import { ContextMenuItem, ContextMenuSeparator } from '@/components/ui/context-menu'
@@ -61,10 +62,12 @@ export function OpenInContextSubmenu({
   line,
   column,
   includeFinder = true,
-  label = 'Open in…',
+  label,
   showWebFallback = false,
   onOpened
 }: OpenInContextSubmenuProps): React.JSX.Element | null {
+  const { t } = useTranslation('common')
+  const resolvedLabel = label ?? t('linkActions.openIn')
   const disabledBuiltinIds = useOpenInAppsStore((state) => state.disabledBuiltinIds)
   const customApps = useOpenInAppsStore((state) => state.customApps)
   const installedById = useOpenInAppsStore((state) => state.installedById)
@@ -102,13 +105,13 @@ export function OpenInContextSubmenu({
       <ContextMenuItem
         onSelect={() => {
           void copyText(path).then((ok) => {
-            if (ok) toast.success('Path copied')
+            if (ok) toast.success(t('linkActions.pathCopied'))
           })
           onOpened?.('copy-path')
         }}
       >
         <ExternalLink className="mr-2 h-4 w-4" />
-        Copy Path
+        {t('linkActions.copyPath')}
       </ContextMenuItem>
     )
   }
@@ -131,7 +134,7 @@ export function OpenInContextSubmenu({
     <ContextMenuSub>
       <ContextMenuSubTrigger className="cursor-pointer">
         <ExternalLink className="mr-2 h-4 w-4" />
-        {label}
+        {resolvedLabel}
       </ContextMenuSubTrigger>
       <ContextMenuSubContent className="w-48">
         {finderApp && (
@@ -146,7 +149,9 @@ export function OpenInContextSubmenu({
         {otherApps.map((app) => (
           <ContextMenuItem key={app.id} className="cursor-pointer" onSelect={() => handleOpen(app)}>
             <AppKindIcon app={app} />
-            <span className="truncate">{hasSshHost ? `${app.name} (SSH)` : app.name}</span>
+            <span className="truncate">
+              {hasSshHost ? t('linkActions.appSshSuffix', { app: app.name }) : app.name}
+            </span>
           </ContextMenuItem>
         ))}
       </ContextMenuSubContent>

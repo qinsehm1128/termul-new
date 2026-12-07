@@ -39,6 +39,11 @@
   },
   "diff": {
     "viewMode": "Diff view mode",
+    "layoutMode": "Diff layout mode",
+    "singleFile": "Single file diff",
+    "allCombined": "All changes combined",
+    "allChangesCount": "All Changes ({{count}})",
+    "viewAllCombined": "View all changes combined ({{count}})",
     "inline": "Inline diff",
     "sideBySide": "Side-by-side diff",
     "staged": "Staged",
@@ -232,5 +237,46 @@
     "days_other": "{{formattedCount}}d",
     "weeks_one": "{{formattedCount}}w",
     "weeks_other": "{{formattedCount}}w"
+  },
+  "fileActions": {
+    "sendToAgent": "Send @filepath to Agent",
+    "copyRelativePath": "Copy relative path",
+    "copyAbsolutePath": "Copy absolute path",
+    "revealInFinder": "Reveal in Finder",
+    "copiedRelativePath": "Copied {{path}}",
+    "copiedAbsolutePath": "Copied absolute path",
+    "copyFailed": "Failed to copy path",
+    "revealFailed": "Failed to reveal in file manager",
+    "sentToAgent": "Sent @{{path}} to {{label}}",
+    "sendToAgentFailed": "Failed to send to agent"
+  },
+  "reviewNotes": {
+    "thisFile": "This file",
+    "allUnsent": "All unsent notes",
+    "sendNotes_one": "Send {{count}} note",
+    "sendNotes_other": "Send {{count}} notes",
+    "sendToAgent": "Send to Agent",
+    "saveNote": "Save note",
+    "updateNote": "Update note",
+    "oldSide": "old",
+    "shortcutHint": "Mod+Enter to save · Esc to cancel",
+    "placeholder": "Add review note for @{{filePath}}:{{line}}…",
+    "inputAriaLabel": "Review note for line {{line}}",
+    "addOnLine": "Add review note on line {{line}}",
+    "addOnLineTitle": "Add review note on line {{line}} (Mod+Shift+A)",
+    "edit": "Edit review note",
+    "delete": "Delete review note"
+  },
+  "combined": {
+    "noteCount_one": "{{count}} note",
+    "noteCount_other": "{{count}} notes",
+    "scrollToLoad": "Scroll to load diff…",
+    "empty": "No changed files to display.",
+    "filesAriaLabel": "Combined diff files",
+    "filesHeader": "Files ({{count}})",
+    "expandAll": "Expand all",
+    "collapseAll": "Collapse all",
+    "hideFileTree": "Hide file tree",
+    "showFileTree": "Show file tree ({{count}})"
   }
 }

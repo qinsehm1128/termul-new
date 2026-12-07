@@ -315,7 +315,7 @@ function InlineNoteComposer({
   filePath,
   target,
   initialValue = '',
-  submitLabel = 'Save note',
+  submitLabel,
   onSave,
   onCancel
 }: {
@@ -326,7 +326,9 @@ function InlineNoteComposer({
   onSave: (note: string) => void
   onCancel: () => void
 }): React.JSX.Element {
+  const { t } = useTranslation('git')
   const [value, setValue] = useState(initialValue)
+  const resolvedSubmitLabel = submitLabel ?? t('reviewNotes.saveNote')
 
   const handleSubmit = () => {
     const trimmed = value.trim()
@@ -342,9 +344,9 @@ function InlineNoteComposer({
       <div className="mb-1 flex items-center justify-between text-3xs text-muted-foreground">
         <span className="font-mono">
           @{filePath}:{target.lineNumber}
-          {target.side === 'old' ? ' (old)' : ''}
+          {target.side === 'old' ? ` (${t('reviewNotes.oldSide')})` : ''}
         </span>
-        <span>Mod+Enter to save · Esc to cancel</span>
+        <span>{t('reviewNotes.shortcutHint')}</span>
       </div>
       <textarea
         // biome-ignore lint/a11y/noAutofocus: explicit user action opened this inline review note composer
@@ -363,8 +365,8 @@ function InlineNoteComposer({
             handleSubmit()
           }
         }}
-        placeholder={`Add review note for @${filePath}:${target.lineNumber}…`}
-        aria-label={`Review note for line ${target.lineNumber}`}
+        placeholder={t('reviewNotes.placeholder', { filePath, line: target.lineNumber })}
+        aria-label={t('reviewNotes.inputAriaLabel', { line: target.lineNumber })}
         className="w-full resize-none rounded border border-border/70 bg-background px-2 py-1.5 text-xs text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
       />
       <div className="mt-1.5 flex items-center justify-end gap-1.5">
@@ -375,7 +377,7 @@ function InlineNoteComposer({
           className="h-6 px-2 text-2xs"
           onClick={onCancel}
         >
-          Cancel
+          {t('common.cancel')}
         </Button>
         <Button
           type="button"
@@ -384,7 +386,7 @@ function InlineNoteComposer({
           disabled={!value.trim()}
           onClick={handleSubmit}
         >
-          {submitLabel}
+          {resolvedSubmitLabel}
         </Button>
       </div>
     </div>
@@ -400,6 +402,7 @@ function InlineNoteThread({
   onUpdate: (id: string, note: string) => void
   onDelete: (id: string) => void
 }): React.JSX.Element | null {
+  const { t } = useTranslation('git')
   const [editingId, setEditingId] = useState<string | null>(null)
 
   if (notes.length === 0) return null
@@ -418,7 +421,7 @@ function InlineNoteThread({
               lineContent: entry.lineContent
             }}
             initialValue={entry.note}
-            submitLabel="Update note"
+            submitLabel={t('reviewNotes.updateNote')}
             onSave={(nextText) => {
               onUpdate(entry.id, nextText)
               setEditingId(null)
@@ -435,7 +438,7 @@ function InlineNoteThread({
             <div className="min-w-0 flex-1">
               <div className="mb-0.5 text-3xs font-mono text-muted-foreground">
                 @{entry.filePath}:{entry.lineNumber}
-                {entry.side === 'old' ? ' (old)' : ''}
+                {entry.side === 'old' ? ` (${t('reviewNotes.oldSide')})` : ''}
               </div>
               <p className="whitespace-pre-wrap break-words text-xs text-foreground">
                 {entry.note}
@@ -444,8 +447,8 @@ function InlineNoteThread({
             <div className="flex shrink-0 items-center gap-0.5 opacity-70 transition-opacity group-hover/note:opacity-100">
               <button
                 type="button"
-                aria-label="Edit review note"
-                title="Edit review note"
+                aria-label={t('reviewNotes.edit')}
+                title={t('reviewNotes.edit')}
                 onClick={() => setEditingId(entry.id)}
                 className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-secondary hover:text-foreground"
               >
@@ -453,8 +456,8 @@ function InlineNoteThread({
               </button>
               <button
                 type="button"
-                aria-label="Delete review note"
-                title="Delete review note"
+                aria-label={t('reviewNotes.delete')}
+                title={t('reviewNotes.delete')}
                 onClick={() => onDelete(entry.id)}
                 className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
               >
@@ -496,6 +499,7 @@ function InlineDiff({
   onAction?: (patch: string) => void
   review: ReviewCallbacks
 }): React.JSX.Element {
+  const { t } = useTranslation('git')
   const lines = useMemo(() => parseUnifiedDiffInline(diff), [diff])
   const wordDiffRanges = useMemo(() => computeInlineWordDiffRanges(lines), [lines])
 
@@ -535,8 +539,8 @@ function InlineDiff({
                   {target ? (
                     <button
                       type="button"
-                      aria-label={`Add review note on line ${target.lineNumber}`}
-                      title={`Add review note on line ${target.lineNumber} (Mod+Shift+A)`}
+                      aria-label={t('reviewNotes.addOnLine', { line: target.lineNumber })}
+                      title={t('reviewNotes.addOnLineTitle', { line: target.lineNumber })}
                       onClick={() => review.onOpenComposer(target)}
                       className={cn(
                         'flex h-4 w-4 items-center justify-center rounded bg-primary/15 text-primary transition-opacity hover:bg-primary hover:text-primary-foreground',
@@ -635,6 +639,7 @@ function SplitCell({
   showLineNumber?: boolean
   review: ReviewCallbacks
 }): React.JSX.Element {
+  const { t } = useTranslation('git')
   const lineNumber = side === 'left' ? cell?.oldLineNumber : cell?.newLineNumber
   const noteSide: DiffReviewNoteSide = side === 'left' ? 'old' : 'new'
   const target = review.enabled && cell ? getLineReviewTarget(cell, noteSide) : null
@@ -651,8 +656,8 @@ function SplitCell({
           {target ? (
             <button
               type="button"
-              aria-label={`Add review note on line ${target.lineNumber}`}
-              title={`Add review note on line ${target.lineNumber} (Mod+Shift+A)`}
+              aria-label={t('reviewNotes.addOnLine', { line: target.lineNumber })}
+              title={t('reviewNotes.addOnLineTitle', { line: target.lineNumber })}
               onClick={() => review.onOpenComposer(target)}
               className="flex h-4 w-4 items-center justify-center rounded bg-primary/15 text-primary opacity-0 transition-opacity hover:bg-primary hover:text-primary-foreground group-hover/splitcell:opacity-100 focus-visible:opacity-100"
             >

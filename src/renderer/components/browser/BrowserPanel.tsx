@@ -266,7 +266,7 @@ export function BrowserPanel({ browserTabId, isVisible }: BrowserPanelProps): Re
           .join('\n\n')
         const result = await clipboardApi.writeText(formatted)
         if (result.success) {
-          toast.success('Copied element structure')
+          toast.success(t('panel.copiedElementStructure'))
         } else {
           toast.error(t('export.copyFailed'))
         }
@@ -279,7 +279,7 @@ export function BrowserPanel({ browserTabId, isVisible }: BrowserPanelProps): Re
         if (shot) {
           const result = await clipboardApi.writeText(shot)
           if (result.success) {
-            toast.success('Copied element screenshot')
+            toast.success(t('panel.copiedElementScreenshot'))
             return
           }
         }
@@ -287,7 +287,7 @@ export function BrowserPanel({ browserTabId, isVisible }: BrowserPanelProps): Re
         const fallbackText = formatGrabbedElementForAgent(target)
         const result = await clipboardApi.writeText(fallbackText)
         if (result.success) {
-          toast.success('Screenshot unavailable on web — copied element details instead')
+          toast.success(t('panel.screenshotFallbackCopied'))
         } else {
           toast.error(t('export.copyFailed'))
         }

@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { initializeI18n } from '@/i18n'
 import { useProjectStore } from '@/stores/project-store'
 import { useQuickCommandsStore } from '@/stores/quick-commands-store'
 import { useTerminalStore } from '@/stores/terminal-store'
@@ -128,5 +129,17 @@ describe('QuickCommandsMenu', () => {
     render(<QuickCommandsMenu mode="panel" terminalPtyId="pty-drawer" />)
     fireEvent.click(screen.getByText('Pwd'))
     await waitFor(() => expect(mockTerminalWrite).toHaveBeenCalledWith('pty-drawer', 'pwd\r'))
+  })
+
+  it('localizes chrome and built-in starter labels in zh-CN', async () => {
+    await initializeI18n('zh-CN')
+    render(<QuickCommandsMenu mode="panel" />)
+
+    expect(screen.getByText('快捷命令')).toBeInTheDocument()
+    expect(screen.getByText('添加')).toBeInTheDocument()
+    expect(screen.getByText('暂无快捷命令')).toBeInTheDocument()
+    expect(screen.getByText('查看 Git 状态')).toBeInTheDocument()
+    expect(screen.getByText('查看 Git 变更统计')).toBeInTheDocument()
+    expect(screen.getByText('查询占用端口')).toBeInTheDocument()
   })
 })

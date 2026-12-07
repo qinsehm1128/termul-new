@@ -108,14 +108,27 @@
     "staged_one": "{{count}} staged file",
     "staged_other": "{{count}} staged files",
     "untracked_one": "{{count}} untracked file",
-    "untracked_other": "{{count}} untracked files"
+    "untracked_other": "{{count}} untracked files",
+    "pathCopied": "Path copied",
+    "copyWorkingDirectory": "Copy working directory",
+    "ports": "Worktree Ports",
+    "portsShort": "Ports",
+    "portsTooltip": "Inspect listening worktree ports",
+    "update": "Update",
+    "openGitChanges": "Open Git Changes"
   },
   "commandPalette": {
     "categories": {
       "workspace": "Workspace",
       "navigation": "Navigation",
       "projects": "Projects",
-      "tools": "Tools"
+      "tools": "Tools",
+      "quickActions": "Quick Actions",
+      "terminals": "Terminals",
+      "worktrees": "Worktrees",
+      "tabs": "Open Tabs",
+      "settings": "Settings",
+      "memory": "Memory"
     },
     "newTerminal": "New Terminal",
     "newTerminalDescription": "Open a new shell in the active pane",
@@ -155,7 +168,60 @@
     "close": "Close",
     "pin": "Pin",
     "unpin": "Unpin",
-    "pinCommand": "{{action}} {{label}}"
+    "pinCommand": "{{action}} {{label}}",
+    "quickTerminalBadge": "Quick Terminal",
+    "terminalFallback": "Terminal",
+    "activeSuffix": " · Active",
+    "floatingTerminal": "Toggle Quick Terminal Drawer",
+    "floatingTerminalDescription": "Open or collapse the floating quick terminal overlay",
+    "openWorktreePorts": "Open Worktree Ports",
+    "openWorktreePortsDescription": "Inspect and manage listening localhost ports across worktrees",
+    "openInBrowser": "Open in Built-in Browser",
+    "browserFallback": "Browser",
+    "builtInBrowser": "Built-in Browser",
+    "agentChatFallback": "Agent Chat",
+    "chatIdFallback": "Chat {{id}}",
+    "agentChatTabDescription": "Agent Chat tab",
+    "gitTab": "Git · {{folder}}",
+    "gitHistoryTab": "Git History · {{folder}}",
+    "createWorktreeFallback": "Create worktree \"{{name}}\"",
+    "needsYou": "Needs you",
+    "searchingMemory": "Searching memory…",
+    "quick": "Quick",
+    "settingsLinks": {
+      "terminal": {
+        "label": "Settings: Terminal",
+        "description": "Shell, font, renderer, and scrollback"
+      },
+      "appearance": {
+        "label": "Settings: Appearance",
+        "description": "Theme, contrast, zoom, and language"
+      },
+      "shortcuts": {
+        "label": "Settings: Keyboard Shortcuts",
+        "description": "Keybinding scheme and custom shortcuts"
+      },
+      "agentHooks": {
+        "label": "Settings: Agent Hooks",
+        "description": "Live agent lifecycle notifications and hooks"
+      },
+      "openInLinks": {
+        "label": "Settings: Open In & Links",
+        "description": "External apps and terminal link click behavior"
+      },
+      "workspaceOps": {
+        "label": "Settings: Workspace Ops",
+        "description": "Usage, accounts, doctor, cleanup, and GitHub PR"
+      },
+      "remoteAccess": {
+        "label": "Settings: Remote Access",
+        "description": "Remote host, devices, and web bridge"
+      },
+      "updates": {
+        "label": "Settings: Updates",
+        "description": "Check for application updates"
+      }
+    }
   },
   "commandHistory": {
     "title": "Command History",
@@ -189,6 +255,8 @@
     "searchPlaceholder": "Search shortcuts…",
     "noMatches": "No shortcuts match.",
     "openAllSettings": "Open all settings",
+    "captureToastDescription": "Captured by Se. Switch to Terminal-first in Shortcuts to pass it to the shell.",
+    "captureToastAction": "Shortcuts",
     "categories": {
       "terminal": "Terminal",
       "panes": "Panes",
@@ -391,6 +459,54 @@
       "openAiChannels": {
         "label": "AI Channels",
         "description": "Manage host-routed AI providers and fallback routes"
+      },
+      "equalizePaneSizes": {
+        "label": "Equalize Pane Sizes",
+        "description": "Reset split panes to equal proportions"
+      },
+      "jumpToNextAttention": {
+        "label": "Jump to Next Attention",
+        "description": "Jump to the next terminal or agent waiting for your input"
+      },
+      "lastTerminal": {
+        "label": "Last Terminal",
+        "description": "Jump back to the previously active terminal, wherever it lives"
+      },
+      "openAgentStatusDrawer": {
+        "label": "Open Agent Status Drawer",
+        "description": "Toggle the global agent status drawer"
+      },
+      "openPortsPanel": {
+        "label": "Open Ports Panel",
+        "description": "Show listening local and forwarded ports for the active worktree"
+      },
+      "resizePaneDown": {
+        "label": "Resize Pane Down",
+        "description": "Adjust the active pane boundary downward"
+      },
+      "resizePaneLeft": {
+        "label": "Resize Pane Left",
+        "description": "Adjust the active pane boundary to the left"
+      },
+      "resizePaneRight": {
+        "label": "Resize Pane Right",
+        "description": "Adjust the active pane boundary to the right"
+      },
+      "resizePaneUp": {
+        "label": "Resize Pane Up",
+        "description": "Adjust the active pane boundary upward"
+      },
+      "terminalSwitcher": {
+        "label": "Switch Terminal",
+        "description": "Search every terminal by name or project and jump to it"
+      },
+      "toggleFloatingTerminal": {
+        "label": "Toggle Floating Terminal",
+        "description": "Show or hide the global floating quick terminal overlay"
+      },
+      "toggleTerminalChatView": {
+        "label": "Toggle Terminal / Chat View",
+        "description": "Switch the active terminal tab between terminal and chat view"
       }
     }
   },
@@ -636,7 +752,18 @@
     "detailsCwd": "Directory",
     "detailsId": "Session id",
     "detailsLog": "Log file",
-    "resumeRow": "Resume"
+    "resumeRow": "Resume",
+    "ftsSearchFailed": "Full-text search failed",
+    "resolveSessionFailed": "Failed to resolve session",
+    "ftsHitsCount_one": "{{count}} FTS hit",
+    "ftsHitsCount_other": "{{count}} FTS hits",
+    "ftsSearchLabel": "Full-text search (repo: path: query)",
+    "searchModeAria": "Search mode",
+    "searchModeTitle": "Title",
+    "searchModeFullText": "Full-text",
+    "ftsLoading": "Searching transcripts…",
+    "ftsMinChars": "Type 2+ chars (supports repo: and path: filters)",
+    "ftsEmpty": "No full-text memory matches."
   },
   "recovery": {
     "button": "Restore UI and terminals",

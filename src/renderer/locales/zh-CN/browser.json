@@ -11,7 +11,10 @@
   },
   "panel": {
     "loading": "加载中...",
-    "annotationUnavailable": "由于页面安全策略，当前页面无法使用标注模式"
+    "annotationUnavailable": "由于页面安全策略，当前页面无法使用标注模式",
+    "copiedElementStructure": "已复制元素结构",
+    "copiedElementScreenshot": "已复制元素截图",
+    "screenshotFallbackCopied": "Web 端不支持元素截图 — 已改为复制元素详情"
   },
   "annotation": {
     "title": "标注",
@@ -34,6 +37,10 @@
     "sessionScoped": "仅当前会话：应用关闭后标注将被清除",
     "empty": "当前页面没有标注。",
     "noText": "（无文本）",
+    "sendNotes_one": "发送 {{count}} 条标注",
+    "sendNotes_other": "发送 {{count}} 条标注",
+    "sendToAgent": "发送到代理",
+    "elementGrabHint": "Shift/Cmd 多选 · ↑↓←→ 导航 · c/s 复制",
     "intent": {
       "fix": "修复",
       "change": "更改",

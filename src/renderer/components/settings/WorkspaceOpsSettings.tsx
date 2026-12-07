@@ -11,6 +11,7 @@ import {
   XCircle
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { SettingsGroup, SettingsRow } from '@/components/settings/SettingsGroup'
 import { Button } from '@/components/ui/button'
@@ -46,13 +47,15 @@ function formatUsd(amount: number): string {
   return `$${amount.toFixed(2)}`
 }
 
-function cooldownRemainingText(rateLimitedUntil: number | undefined): string | null {
+function cooldownRemainingParts(
+  rateLimitedUntil: number | undefined
+): { unit: 'seconds' | 'minutes'; count: number } | null {
   if (!rateLimitedUntil) return null
   const untilMs = rateLimitedUntil < 1_000_000_000_000 ? rateLimitedUntil * 1000 : rateLimitedUntil
   const diffSec = Math.ceil((untilMs - Date.now()) / 1000)
   if (diffSec <= 0) return null
-  if (diffSec < 60) return `${diffSec}s cooldown`
-  return `${Math.ceil(diffSec / 60)}m cooldown`
+  if (diffSec < 60) return { unit: 'seconds', count: diffSec }
+  return { unit: 'minutes', count: Math.ceil(diffSec / 60) }
 }
 
 function DoctorStatusIcon({ status }: { status: DoctorStatus }): React.JSX.Element {
@@ -81,6 +84,7 @@ function shortProjectLabel(projectPath: string): string {
  * 3. GitHub CLI Bridge (availability, branch PR & CI rollup, Auto-Merge toggle)
  */
 export function WorkspaceOpsSettings(): React.JSX.Element {
+  const { t: tSettings } = useTranslation('settings')
   const activeProjectId = useProjectStore((state) => state.activeProjectId)
   const projects = useProjectStore((state) => state.projects)
 
@@ -148,7 +152,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
     try {
       const result = await worktreeOpsApi.scanUsage()
       if (!result.success) {
-        setUsageError(result.error || 'Failed to scan token usage')
+        setUsageError(result.error || tSettings('workspaceOps.usage.scanFailed'))
         return
       }
       if (!result.data) return
@@ -156,7 +160,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
     } finally {
       setUsageBusy(false)
     }
-  }, [])
+  }, [tSettings])
 
   const loadAccounts = useCallback(async () => {
     setAccountsBusy(true)
@@ -164,7 +168,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
     try {
       const result = await worktreeOpsApi.listAgentAccounts()
       if (!result.success) {
-        setAccountsError(result.error || 'Failed to load agent accounts')
+        setAccountsError(result.error || tSettings('workspaceOps.accounts.loadFailed'))
         return
       }
       if (!result.data || !Array.isArray(result.data.accounts)) return
@@ -172,7 +176,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
     } finally {
       setAccountsBusy(false)
     }
-  }, [])
+  }, [tSettings])
 
   const refreshGithub = useCallback(async () => {
     setGhBusy(true)
@@ -181,7 +185,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
     try {
       const availResult = await worktreeOpsApi.getGithubAvailability()
       if (!availResult.success) {
-        setGhError(availResult.error || 'Failed to check GitHub CLI availability')
+        setGhError(availResult.error || tSettings('workspaceOps.github.checkFailed'))
         return
       }
       if (!availResult.data || typeof availResult.data.installed !== 'boolean') {
@@ -206,7 +210,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
         selectedProject.gitBranch
       )
       if (!prResult.success) {
-        setGhError(prResult.error ?? 'Failed to fetch PR status')
+        setGhError(prResult.error ?? tSettings('workspaceOps.github.prStatusFailed'))
         setPrStatus(null)
         return
       }
@@ -217,7 +221,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
     } finally {
       setGhBusy(false)
     }
-  }, [selectedProject?.path, selectedProject?.gitBranch])
+  }, [selectedProject?.path, selectedProject?.gitBranch, tSettings])
 
   useEffect(() => {
     void loadAccounts()
@@ -237,7 +241,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
         configDir: newAccConfigDir.trim() || undefined
       })
       if (!result.success) {
-        setAccountsError(result.error ?? 'Failed to add account')
+        setAccountsError(result.error ?? tSettings('workspaceOps.accounts.addFailed'))
         return
       }
       setNewAccName('')
@@ -255,7 +259,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
     try {
       const result = await worktreeOpsApi.setActiveAgentAccount(account.provider, account.id)
       if (!result.success) {
-        setAccountsError(result.error || 'Failed to activate account')
+        setAccountsError(result.error || tSettings('workspaceOps.accounts.activateFailed'))
         return
       }
       if (!result.data || !Array.isArray(result.data.accounts)) return
@@ -267,10 +271,14 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
 
   const handleRemoveAccount = async (account: AgentAccountProfile): Promise<void> => {
     const confirmed = await requestConfirm({
-      title: `Remove ${account.name}?`,
-      message: `Removes the ${account.provider} profile "${account.name}" from Se. Local credentials in ${account.configDir} are untouched.`,
-      confirmLabel: 'Remove',
-      cancelLabel: 'Cancel',
+      title: tSettings('workspaceOps.accounts.removeTitle', { name: account.name }),
+      message: tSettings('workspaceOps.accounts.removeMessage', {
+        provider: account.provider,
+        name: account.name,
+        configDir: account.configDir
+      }),
+      confirmLabel: tSettings('workspaceOps.accounts.removeConfirm'),
+      cancelLabel: tSettings('workspaceOps.accounts.cancel'),
       variant: 'danger'
     })
     if (!confirmed) return
@@ -280,7 +288,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
     try {
       const result = await worktreeOpsApi.removeAgentAccount(account.id)
       if (!result.success) {
-        setAccountsError(result.error ?? 'Failed to remove account')
+        setAccountsError(result.error ?? tSettings('workspaceOps.accounts.removeFailed'))
         return
       }
       await loadAccounts()
@@ -295,13 +303,20 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
     try {
       const result = await worktreeOpsApi.rotateAgentAccount(provider)
       if (!result.success) {
-        setAccountsError(result.error ?? `Failed to rotate ${provider} account`)
+        setAccountsError(
+          result.error ?? tSettings('workspaceOps.accounts.rotateFailed', { provider })
+        )
         return
       }
       if (!result.data) {
-        toast.info(`No alternative ${provider} account available to rotate to.`)
+        toast.info(tSettings('workspaceOps.accounts.rotateNone', { provider }))
       } else {
-        toast.success(`Switched active ${provider} account to ${result.data.name}`)
+        toast.success(
+          tSettings('workspaceOps.accounts.rotateSuccess', {
+            provider,
+            name: result.data.name
+          })
+        )
       }
       await loadAccounts()
     } finally {
@@ -317,7 +332,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
         projectPath: selectedProject?.path
       })
       if (!result.success) {
-        setDoctorError(result.error || 'Environment Doctor failed')
+        setDoctorError(result.error || tSettings('workspaceOps.doctor.failed'))
         return
       }
       if (!result.data || !Array.isArray(result.data.checks)) return
@@ -329,7 +344,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
 
   const handleScanCleanup = async (): Promise<void> => {
     if (!selectedProject?.path) {
-      setCleanupError('Select a project first to scan worktrees.')
+      setCleanupError(tSettings('workspaceOps.cleanup.selectProjectFirst'))
       return
     }
     setCleanupBusy(true)
@@ -338,7 +353,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
     try {
       const result = await worktreeOpsApi.scanWorktreeCleanup(selectedProject.path)
       if (!result.success) {
-        setCleanupError(result.error || 'Failed to scan worktrees for cleanup')
+        setCleanupError(result.error || tSettings('workspaceOps.cleanup.scanFailed'))
         return
       }
       if (!result.data || !Array.isArray(result.data.candidates)) return
@@ -358,12 +373,12 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
   const handleExecuteCleanup = async (): Promise<void> => {
     if (!selectedProject?.path || selectedWorktrees.length === 0) return
     const confirmed = await requestConfirm({
-      title: `Remove ${selectedWorktrees.length} worktree${selectedWorktrees.length === 1 ? '' : 's'}?`,
+      title: tSettings('workspaceOps.cleanup.removeTitle', { count: selectedWorktrees.length }),
       message: deleteBranches
-        ? 'Selected worktree directories and their merged local branches will be removed.'
-        : 'Selected worktree directories will be removed. Local git branches will be kept.',
-      confirmLabel: 'Remove worktrees',
-      cancelLabel: 'Cancel',
+        ? tSettings('workspaceOps.cleanup.removeMessageWithBranches')
+        : tSettings('workspaceOps.cleanup.removeMessageKeepBranches'),
+      confirmLabel: tSettings('workspaceOps.cleanup.removeConfirm'),
+      cancelLabel: tSettings('workspaceOps.accounts.cancel'),
       variant: 'danger'
     })
     if (!confirmed) return
@@ -377,7 +392,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
         { deleteBranches }
       )
       if (!result.success) {
-        setCleanupError(result.error || 'Worktree cleanup failed')
+        setCleanupError(result.error || tSettings('workspaceOps.cleanup.executeFailed'))
         return
       }
       if (!Array.isArray(result.data)) return
@@ -409,11 +424,11 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
         enable
       })
       if (!result.success) {
-        setGhError(result.error || 'Failed to update auto-merge')
+        setGhError(result.error || tSettings('workspaceOps.github.autoMergeFailed'))
         return
       }
       if (!result.data?.data) {
-        setGhError(result.data?.error ?? 'Failed to update auto-merge')
+        setGhError(result.data?.error ?? tSettings('workspaceOps.github.autoMergeFailed'))
         return
       }
       const next = result.data.data
@@ -438,8 +453,11 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
     <div className="space-y-6">
       {/* Project scope selector when multiple projects exist */}
       {selectableProjects.length > 0 ? (
-        <SettingsGroup title="Target Project Scope">
-          <SettingsRow label="Project" htmlFor="workspace-ops-project-select">
+        <SettingsGroup title={tSettings('workspaceOps.targetProjectScope')}>
+          <SettingsRow
+            label={tSettings('workspaceOps.project')}
+            htmlFor="workspace-ops-project-select"
+          >
             <select
               id="workspace-ops-project-select"
               value={selectedProject?.id ?? ''}
@@ -459,7 +477,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
 
       {/* 1A. Usage Scanner (Claude / Codex) */}
       <SettingsGroup
-        title="Usage — Claude & Codex"
+        title={tSettings('workspaceOps.usage.title')}
         id="workspace-ops-usage"
         action={
           <Button
@@ -473,7 +491,9 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
               className={cn('size-3.5', showUsageBusy && 'animate-spin')}
               aria-hidden="true"
             />
-            {showUsageBusy ? 'Scanning…' : 'Scan Usage'}
+            {showUsageBusy
+              ? tSettings('workspaceOps.usage.scanning')
+              : tSettings('workspaceOps.usage.scan')}
           </Button>
         }
       >
@@ -486,12 +506,18 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
         {usageReport ? (
           <>
             <SettingsRow
-              label="Total Token Usage"
-              hint={`${usageReport.totals.messageCount} messages · ${usageReport.filesScanned} files scanned (${usageReport.filesSkippedUnchanged} cached)`}
+              label={tSettings('workspaceOps.usage.totalTitle')}
+              hint={tSettings('workspaceOps.usage.totalHint', {
+                messages: usageReport.totals.messageCount,
+                scanned: usageReport.filesScanned,
+                cached: usageReport.filesSkippedUnchanged
+              })}
             >
               <div className="flex items-center gap-2 font-mono text-xs">
                 <span className="font-semibold text-foreground">
-                  {formatTokenCount(usageReport.totals.totalTokens)} tok
+                  {tSettings('workspaceOps.usage.tokenUnit', {
+                    count: formatTokenCount(usageReport.totals.totalTokens)
+                  })}
                 </span>
                 <span className="rounded-full bg-primary/15 px-2 py-0.5 font-medium text-primary">
                   {formatUsd(usageReport.totals.estimatedCostUsd)}
@@ -503,7 +529,11 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
               <SettingsRow
                 key={provider}
                 label={provider.charAt(0).toUpperCase() + provider.slice(1)}
-                hint={`In ${formatTokenCount(stats.inputTokens)} · Out ${formatTokenCount(stats.outputTokens)} · Cache ${formatTokenCount(stats.cacheReadTokens)}`}
+                hint={tSettings('workspaceOps.usage.providerBreakdown', {
+                  input: formatTokenCount(stats.inputTokens),
+                  output: formatTokenCount(stats.outputTokens),
+                  cache: formatTokenCount(stats.cacheReadTokens)
+                })}
               >
                 <span className="font-mono text-xs text-foreground">
                   {formatUsd(stats.estimatedCostUsd)}
@@ -514,7 +544,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
             {usageReport.daily.length > 0 ? (
               <div className="px-3.5 py-2.5 space-y-1.5">
                 <div className="text-2xs font-medium uppercase tracking-wide text-muted-foreground">
-                  Daily Breakdown
+                  {tSettings('workspaceOps.usage.dailyBreakdown')}
                 </div>
                 <div className="space-y-1">
                   {usageReport.daily.slice(0, 7).map((bucket) => (
@@ -538,7 +568,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
             {usageReport.byProject.length > 0 ? (
               <div className="px-3.5 py-2.5 space-y-1.5">
                 <div className="text-2xs font-medium uppercase tracking-wide text-muted-foreground">
-                  By Project
+                  {tSettings('workspaceOps.usage.byProject')}
                 </div>
                 <div className="space-y-1">
                   {usageReport.byProject.slice(0, 5).map((bucket) => (
@@ -561,15 +591,14 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
           </>
         ) : (
           <div className="px-3.5 py-3 text-xs text-muted-foreground">
-            Run an incremental scan to summarize local Claude Code and Codex token usage & estimated
-            USD cost.
+            {tSettings('workspaceOps.usage.empty')}
           </div>
         )}
       </SettingsGroup>
 
       {/* 1B. Multi-Account Profiles */}
       <SettingsGroup
-        title="Multi-Account Profiles"
+        title={tSettings('workspaceOps.accounts.title')}
         id="workspace-ops-accounts"
         action={
           <div className="flex items-center gap-1.5">
@@ -582,7 +611,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                 onClick={() => void handleRotateAccount('claude')}
               >
                 <RotateCw className="size-3" aria-hidden="true" />
-                Rotate Claude
+                {tSettings('workspaceOps.accounts.rotateClaude')}
               </Button>
             ) : null}
             {providerCounts.codex > 1 ? (
@@ -594,7 +623,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                 onClick={() => void handleRotateAccount('codex')}
               >
                 <RotateCw className="size-3" aria-hidden="true" />
-                Rotate Codex
+                {tSettings('workspaceOps.accounts.rotateCodex')}
               </Button>
             ) : null}
             <Button
@@ -605,7 +634,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
               onClick={() => setShowAddAccountForm((prev) => !prev)}
             >
               <Plus className="size-3.5" aria-hidden="true" />
-              Add Account
+              {tSettings('workspaceOps.accounts.add')}
             </Button>
           </div>
         }
@@ -618,12 +647,20 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
 
         {accountsSnapshot.accounts.length === 0 ? (
           <div className="px-3.5 py-3 text-xs text-muted-foreground">
-            No agent account profiles configured yet.
+            {tSettings('workspaceOps.accounts.empty')}
           </div>
         ) : (
           accountsSnapshot.accounts.map((account) => {
             const isActive = accountsSnapshot.activeByProvider[account.provider] === account.id
-            const cooldown = cooldownRemainingText(account.rateLimitedUntil)
+            const cooldownParts = cooldownRemainingParts(account.rateLimitedUntil)
+            const cooldown = cooldownParts
+              ? tSettings(
+                  cooldownParts.unit === 'seconds'
+                    ? 'workspaceOps.accounts.cooldownSeconds'
+                    : 'workspaceOps.accounts.cooldownMinutes',
+                  { count: cooldownParts.count }
+                )
+              : null
             return (
               <SettingsRow
                 key={account.id}
@@ -635,7 +672,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                     </span>
                     {isActive ? (
                       <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-3xs font-medium text-primary">
-                        Active
+                        {tSettings('workspaceOps.accounts.active')}
                       </span>
                     ) : null}
                     {cooldown ? (
@@ -656,7 +693,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                     disabled={accountsBusy}
                     onClick={() => void handleSetActiveAccount(account)}
                   >
-                    Set Active
+                    {tSettings('workspaceOps.accounts.setActive')}
                   </Button>
                 ) : null}
                 <Button
@@ -666,7 +703,9 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                   className="h-7 px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
                   disabled={accountsBusy}
                   onClick={() => void handleRemoveAccount(account)}
-                  aria-label={`Remove account ${account.name}`}
+                  aria-label={tSettings('workspaceOps.accounts.removeAria', {
+                    name: account.name
+                  })}
                 >
                   <Trash2 className="size-3.5" aria-hidden="true" />
                 </Button>
@@ -684,7 +723,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
               <select
                 value={newAccProvider}
                 onChange={(event) => setNewAccProvider(event.target.value as AgentProvider)}
-                aria-label="Account provider"
+                aria-label={tSettings('workspaceOps.accounts.providerAria')}
                 className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring"
               >
                 <option value="claude">Claude</option>
@@ -694,25 +733,25 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                 type="text"
                 value={newAccName}
                 onChange={(event) => setNewAccName(event.target.value)}
-                placeholder="Profile name (e.g. Work)"
-                aria-label="Account profile name"
+                placeholder={tSettings('workspaceOps.accounts.profileNamePlaceholder')}
+                aria-label={tSettings('workspaceOps.accounts.profileNameAria')}
                 className="h-8 rounded-md border border-input/80 bg-secondary/30 px-2.5 text-xs text-foreground placeholder:text-muted-foreground outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring"
               />
               <select
                 value={newAccAuthMode}
                 onChange={(event) => setNewAccAuthMode(event.target.value as AccountAuthMode)}
-                aria-label="Account auth mode"
+                aria-label={tSettings('workspaceOps.accounts.authModeAria')}
                 className="h-8 rounded-md border border-input/80 bg-secondary/35 px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring"
               >
-                <option value="oauth">OAuth</option>
-                <option value="api-key">API Key</option>
+                <option value="oauth">{tSettings('workspaceOps.accounts.authOAuth')}</option>
+                <option value="api-key">{tSettings('workspaceOps.accounts.authApiKey')}</option>
               </select>
               <input
                 type="text"
                 value={newAccConfigDir}
                 onChange={(event) => setNewAccConfigDir(event.target.value)}
-                placeholder="Config dir (optional)"
-                aria-label="Account config directory"
+                placeholder={tSettings('workspaceOps.accounts.configDirPlaceholder')}
+                aria-label={tSettings('workspaceOps.accounts.configDirAria')}
                 className="h-8 rounded-md border border-input/80 bg-secondary/30 px-2.5 font-mono text-xs text-foreground placeholder:text-muted-foreground outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring"
               />
             </div>
@@ -723,7 +762,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                 size="sm"
                 onClick={() => setShowAddAccountForm(false)}
               >
-                Cancel
+                {tSettings('workspaceOps.accounts.cancel')}
               </Button>
               <Button
                 type="submit"
@@ -731,7 +770,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                 size="sm"
                 disabled={accountsBusy || !newAccName.trim()}
               >
-                Save Account
+                {tSettings('workspaceOps.accounts.save')}
               </Button>
             </div>
           </form>
@@ -740,7 +779,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
 
       {/* 2A. Environment Doctor */}
       <SettingsGroup
-        title="Environment Doctor"
+        title={tSettings('workspaceOps.doctor.title')}
         id="workspace-ops-doctor"
         action={
           <Button
@@ -751,7 +790,9 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
             onClick={() => void handleRunDoctor()}
           >
             <Stethoscope className="size-3.5" aria-hidden="true" />
-            {showDoctorBusy ? 'Running…' : 'Run Doctor'}
+            {showDoctorBusy
+              ? tSettings('workspaceOps.doctor.running')
+              : tSettings('workspaceOps.doctor.run')}
           </Button>
         }
       >
@@ -764,8 +805,16 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
         {doctorReport ? (
           <>
             <SettingsRow
-              label={doctorReport.summary.healthy ? 'Environment Healthy' : 'Issues Detected'}
-              hint={`${doctorReport.summary.passed} pass · ${doctorReport.summary.warnings} warn · ${doctorReport.summary.failed} fail`}
+              label={
+                doctorReport.summary.healthy
+                  ? tSettings('workspaceOps.doctor.healthy')
+                  : tSettings('workspaceOps.doctor.issuesDetected')
+              }
+              hint={tSettings('workspaceOps.doctor.summaryHint', {
+                passed: doctorReport.summary.passed,
+                warnings: doctorReport.summary.warnings,
+                failed: doctorReport.summary.failed
+              })}
             >
               <span
                 className={cn(
@@ -775,7 +824,9 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                     : 'border-warning/40 bg-warning/10 text-warning'
                 )}
               >
-                {doctorReport.summary.healthy ? 'Pass' : 'Attention'}
+                {doctorReport.summary.healthy
+                  ? tSettings('workspaceOps.doctor.passBadge')
+                  : tSettings('workspaceOps.doctor.attentionBadge')}
               </span>
             </SettingsRow>
             {doctorReport.checks.map((check) => (
@@ -788,7 +839,13 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                     </span>
                   </div>
                   <span className="shrink-0 font-mono text-3xs uppercase text-muted-foreground">
-                    {check.status}
+                    {check.status === 'pass'
+                      ? tSettings('workspaceOps.doctor.statusPass')
+                      : check.status === 'warn'
+                        ? tSettings('workspaceOps.doctor.statusWarn')
+                        : check.status === 'fail'
+                          ? tSettings('workspaceOps.doctor.statusFail')
+                          : tSettings('workspaceOps.doctor.statusSkip')}
                   </span>
                 </div>
                 <p className="pl-5 text-2xs text-muted-foreground">{check.detail}</p>
@@ -800,14 +857,14 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
           </>
         ) : (
           <div className="px-3.5 py-3 text-xs text-muted-foreground">
-            Run diagnostics for Git, shells, CLI agents, hooks, and local port tooling.
+            {tSettings('workspaceOps.doctor.empty')}
           </div>
         )}
       </SettingsGroup>
 
       {/* 2B. Worktree Cleanup */}
       <SettingsGroup
-        title="Worktree Cleanup"
+        title={tSettings('workspaceOps.cleanup.title')}
         id="workspace-ops-cleanup"
         action={
           <Button
@@ -821,7 +878,9 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
               className={cn('size-3.5', showCleanupBusy && 'animate-spin')}
               aria-hidden="true"
             />
-            {showCleanupBusy ? 'Scanning…' : 'Scan Worktrees'}
+            {showCleanupBusy
+              ? tSettings('workspaceOps.cleanup.scanning')
+              : tSettings('workspaceOps.cleanup.scan')}
           </Button>
         }
       >
@@ -834,8 +893,10 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
         {cleanupReport ? (
           cleanupReport.candidates.length === 0 ? (
             <div className="px-3.5 py-3 text-xs text-muted-foreground">
-              No merged or stale worktrees found (base: {cleanupReport.baseBranch}, total:{' '}
-              {cleanupReport.totalWorktrees}).
+              {tSettings('workspaceOps.cleanup.noCandidates', {
+                base: cleanupReport.baseBranch,
+                total: cleanupReport.totalWorktrees
+              })}
             </div>
           ) : (
             <>
@@ -863,10 +924,14 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                           </span>
                         </div>
                         <div className="text-2xs text-muted-foreground">
-                          {candidate.idleDays}d idle ·{' '}
                           {candidate.isClean
-                            ? 'clean'
-                            : `${candidate.dirtyChanges} uncommitted change(s)`}
+                            ? tSettings('workspaceOps.cleanup.candidateClean', {
+                                days: candidate.idleDays
+                              })
+                            : tSettings('workspaceOps.cleanup.candidateDirty', {
+                                days: candidate.idleDays,
+                                changes: candidate.dirtyChanges
+                              })}
                         </div>
                       </div>
                     </div>
@@ -878,7 +943,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                       ) : null}
                       {!candidate.safeToRemove ? (
                         <span className="rounded-full bg-warning/15 px-2 py-0.5 text-3xs font-medium text-warning">
-                          Dirty
+                          {tSettings('workspaceOps.cleanup.dirtyBadge')}
                         </span>
                       ) : null}
                     </div>
@@ -894,7 +959,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                     onChange={(event) => setDeleteBranches(event.target.checked)}
                     className="rounded border-border bg-background"
                   />
-                  Also delete merged local branches
+                  {tSettings('workspaceOps.cleanup.deleteBranches')}
                 </label>
                 <Button
                   type="button"
@@ -905,14 +970,16 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                   onClick={() => void handleExecuteCleanup()}
                 >
                   <Trash2 className="size-3.5" aria-hidden="true" />
-                  Clean Selected ({selectedWorktrees.length})
+                  {tSettings('workspaceOps.cleanup.cleanSelected', {
+                    count: selectedWorktrees.length
+                  })}
                 </Button>
               </div>
             </>
           )
         ) : (
           <div className="px-3.5 py-3 text-xs text-muted-foreground">
-            Scan for merged or stale worktrees before explicitly confirming removal.
+            {tSettings('workspaceOps.cleanup.empty')}
           </div>
         )}
 
@@ -924,9 +991,9 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                 <span className={res.removed ? 'text-connection' : 'text-destructive'}>
                   {res.removed
                     ? res.branchDeleted
-                      ? 'Removed + branch deleted'
-                      : 'Removed'
-                    : (res.error ?? 'Failed')}
+                      ? tSettings('workspaceOps.cleanup.removedWithBranch')
+                      : tSettings('workspaceOps.cleanup.removed')
+                    : (res.error ?? tSettings('workspaceOps.cleanup.failed'))}
                 </span>
               </div>
             ))}
@@ -936,7 +1003,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
 
       {/* 3. GitHub CLI Bridge */}
       <SettingsGroup
-        title="GitHub CLI Bridge"
+        title={tSettings('workspaceOps.github.title')}
         id="workspace-ops-github"
         action={
           <Button
@@ -950,12 +1017,12 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
               className={cn('size-3.5', showGhBusy && 'animate-spin')}
               aria-hidden="true"
             />
-            Refresh
+            {tSettings('workspaceOps.github.refresh')}
           </Button>
         }
       >
         <SettingsRow
-          label="gh CLI Status"
+          label={tSettings('workspaceOps.github.cliStatus')}
           hint={ghAvailability?.version ?? ghAvailability?.reason ?? undefined}
         >
           <span
@@ -970,11 +1037,11 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
           >
             {ghAvailability
               ? ghAvailability.installed && ghAvailability.authenticated
-                ? 'Authenticated'
+                ? tSettings('workspaceOps.github.authenticated')
                 : ghAvailability.installed
-                  ? 'Not Authenticated'
-                  : 'Not Installed'
-              : 'Checking…'}
+                  ? tSettings('workspaceOps.github.notAuthenticated')
+                  : tSettings('workspaceOps.github.notInstalled')
+              : tSettings('workspaceOps.github.checking')}
           </span>
         </SettingsRow>
 
@@ -995,7 +1062,7 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                   </span>
                 </span>
               }
-              hint={`${prStatus.headBranch} → ${prStatus.baseBranch} · ${prStatus.isDraft ? 'Draft' : prStatus.state}`}
+              hint={`${prStatus.headBranch} → ${prStatus.baseBranch} · ${prStatus.isDraft ? tSettings('workspaceOps.github.draft') : prStatus.state}`}
             >
               <Button
                 type="button"
@@ -1005,13 +1072,18 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                 onClick={() => void openerApi.openUrlWithSystemBrowser(prStatus.url)}
               >
                 <ExternalLink className="size-3" aria-hidden="true" />
-                Open PR
+                {tSettings('workspaceOps.github.openPr')}
               </Button>
             </SettingsRow>
 
             <SettingsRow
-              label="CI Checks Rollup"
-              hint={`${prStatus.ci.passed}/${prStatus.ci.total} passed · ${prStatus.ci.failed} failed · ${prStatus.ci.pending} pending`}
+              label={tSettings('workspaceOps.github.ciRollup')}
+              hint={tSettings('workspaceOps.github.ciRollupHint', {
+                passed: prStatus.ci.passed,
+                total: prStatus.ci.total,
+                failed: prStatus.ci.failed,
+                pending: prStatus.ci.pending
+              })}
             >
               <span
                 className={cn(
@@ -1023,13 +1095,18 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
                       : 'border-warning/40 bg-warning/10 text-warning'
                 )}
               >
-                {prStatus.ci.conclusion}
+                {tSettings(`workspaceOps.github.ciConclusion.${prStatus.ci.conclusion}`, {
+                  defaultValue: prStatus.ci.conclusion
+                })}
               </span>
             </SettingsRow>
 
             <SettingsRow
-              label="Auto-Merge"
-              hint={autoMergeNotice ?? `Merge state: ${prStatus.mergeStateStatus}`}
+              label={tSettings('workspaceOps.github.autoMerge')}
+              hint={
+                autoMergeNotice ??
+                tSettings('workspaceOps.github.mergeState', { state: prStatus.mergeStateStatus })
+              }
               htmlFor="github-pr-auto-merge"
             >
               <Switch
@@ -1043,8 +1120,8 @@ export function WorkspaceOpsSettings(): React.JSX.Element {
         ) : ghAvailability?.installed && ghAvailability.authenticated ? (
           <div className="px-3.5 py-3 text-xs text-muted-foreground">
             {selectedProject?.path
-              ? 'No open pull request found for the current branch.'
-              : 'Open a Git project to inspect branch PR & CI status.'}
+              ? tSettings('workspaceOps.github.noOpenPr')
+              : tSettings('workspaceOps.github.openGitProject')}
           </div>
         ) : null}
       </SettingsGroup>

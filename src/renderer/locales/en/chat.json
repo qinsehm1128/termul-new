@@ -417,5 +417,26 @@
   },
   "launcher": {
     "startTerminal": "Start a terminal in this folder"
+  },
+  "contextMenu": {
+    "addSelectionToChat": "Add selection to chat",
+    "openInBuiltInBrowser": "Open in Built-in Browser",
+    "openInSystemBrowser": "Open in System Browser",
+    "copyLink": "Copy Link",
+    "openInBuiltInEditor": "Open in Built-in Editor",
+    "revealInFinder": "Reveal in Finder",
+    "showInFileManager": "Show in File Manager",
+    "copyPath": "Copy Path",
+    "copyCode": "Copy code",
+    "copyMessage": "Copy message",
+    "reply": "Reply",
+    "rewindToHere": "Rewind to here",
+    "rewindNotSupported": "Not supported in this session",
+    "linkCopied": "Link copied",
+    "pathCopied": "Path copied",
+    "selectionQuoted": "Selection quoted to clipboard",
+    "replyQuoteCopied": "Reply quote copied",
+    "codeCopied": "Code copied",
+    "messageCopied": "Message copied"
   }
 }

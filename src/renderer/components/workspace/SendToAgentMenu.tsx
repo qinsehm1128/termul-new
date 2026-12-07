@@ -9,6 +9,7 @@ import {
 } from 'lucide-react'
 import type React from 'react'
 import { useCallback, useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import {
@@ -25,6 +26,7 @@ import {
   type PendingQuestion,
   useAcpStore
 } from '@/features/agent-session/stores/acp-store'
+import { i18n } from '@/i18n'
 import { persistenceApi } from '@/lib/persistence-api'
 import { terminalApi } from '@/lib/terminal-api'
 import { cn } from '@/lib/utils'
@@ -225,7 +227,9 @@ export function collectAgentTargets({
     chats.push({
       id: `chat:${session.id}`,
       kind: 'agent-chat',
-      label: session.title?.trim() || `Agent Chat ${session.id.slice(0, 6)}`,
+      label:
+        session.title?.trim() ||
+        i18n.t('sendToAgent.defaultChatLabel', { ns: 'workspace', id: session.id.slice(0, 6) }),
       subtitle: session.worktreeBranch || undefined,
       status,
       sessionId: session.id,
@@ -265,7 +269,12 @@ export function collectAgentTargets({
     liveTerminals.push({
       id: `terminal:${terminal.id}`,
       kind: 'terminal',
-      label: terminal.name?.trim() || `Terminal ${terminal.id.slice(0, 6)}`,
+      label:
+        terminal.name?.trim() ||
+        i18n.t('sendToAgent.defaultTerminalLabel', {
+          ns: 'workspace',
+          id: terminal.id.slice(0, 6)
+        }),
       subtitle,
       status,
       terminalId: terminal.id,
@@ -298,17 +307,17 @@ export async function deliverToAgentTarget(
 ): Promise<void> {
   const payload = text.trim()
   if (!payload) {
-    throw new Error('Nothing to send')
+    throw new Error(i18n.t('sendToAgent.nothingToSend', { ns: 'workspace' }))
   }
 
   if (target.kind === 'agent-chat') {
     if (!target.sessionId) {
-      throw new Error('Missing agent chat session id')
+      throw new Error(i18n.t('sendToAgent.errors.missingSessionId', { ns: 'workspace' }))
     }
     if (mode === 'send') {
       const sendPrompt = useAcpStore.getState().sendPrompt
       if (typeof sendPrompt !== 'function') {
-        throw new Error('Agent chat sendPrompt is unavailable')
+        throw new Error(i18n.t('sendToAgent.errors.sendUnavailable', { ns: 'workspace' }))
       }
       await sendPrompt(target.sessionId, payload)
       return
@@ -330,7 +339,9 @@ export async function deliverToAgentTarget(
     const nextDraft = existing.trim().length > 0 ? `${existing.trimEnd()}\n\n${payload}` : payload
     const writeRes = await persistenceApi.write(draftKey, nextDraft)
     if (!writeRes.success) {
-      throw new Error(writeRes.error || 'Failed to save draft')
+      throw new Error(
+        writeRes.error || i18n.t('sendToAgent.errors.saveDraftFailed', { ns: 'workspace' })
+      )
     }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
@@ -349,14 +360,16 @@ export async function deliverToAgentTarget(
 
   const ptyId = target.ptyId ?? target.terminalId
   if (!ptyId) {
-    throw new Error('Missing terminal pty id')
+    throw new Error(i18n.t('sendToAgent.errors.missingPtyId', { ns: 'workspace' }))
   }
 
   // `send` submits with carriage return; `draft` inserts into the prompt without submitting.
   const data = mode === 'send' ? `${payload}\r` : payload
   const result = await terminalApi.write(ptyId, data)
   if (!result.success) {
-    throw new Error(result.error || 'Failed to write to terminal')
+    throw new Error(
+      result.error || i18n.t('sendToAgent.errors.writeTerminalFailed', { ns: 'workspace' })
+    )
   }
 }
 
@@ -367,12 +380,14 @@ export function AgentStatusDot({
   status: AgentTargetStatus
   className?: string
 }): React.JSX.Element {
+  const { t } = useTranslation('workspace')
+  const statusLabel = t(`sendToAgent.status.${status}`)
   return (
     <span
       role="status"
       data-agent-status={status}
-      aria-label={AGENT_STATUS_LABEL[status]}
-      title={AGENT_STATUS_LABEL[status]}
+      aria-label={statusLabel}
+      title={statusLabel}
       className={cn('size-2 shrink-0 rounded-full', AGENT_STATUS_DOT_CLASS[status], className)}
     />
   )
@@ -403,6 +418,7 @@ export function SendToAgentMenu({
   className,
   ariaLabel
 }: SendToAgentMenuProps): React.JSX.Element {
+  const { t } = useTranslation('workspace')
   const sessions = useAcpStore((s) => s.sessions ?? EMPTY_SESSIONS)
   const pendingPermissions = useAcpStore((s) => s.pendingPermissions ?? EMPTY_PERMISSIONS)
   const pendingQuestions = useAcpStore((s) => s.pendingQuestions ?? EMPTY_QUESTIONS)
@@ -457,11 +473,9 @@ export function SendToAgentMenu({
   const triggerDisabled = disabled || isSending || (itemCount !== undefined && itemCount <= 0)
 
   const defaultLabel =
-    effectiveCount === 1
-      ? 'Send 1 note'
-      : effectiveCount > 1
-        ? `Send ${effectiveCount} notes`
-        : 'Send to Agent'
+    effectiveCount > 0
+      ? t('sendToAgent.sendNotes', { count: effectiveCount })
+      : t('sendToAgent.sendToAgent')
 
   const triggerText = label ?? defaultLabel
 
@@ -473,22 +487,24 @@ export function SendToAgentMenu({
       try {
         const text = buildPayload ? await buildPayload() : (payload ?? '')
         if (!text.trim()) {
-          toast.error('Nothing to send')
+          toast.error(t('sendToAgent.nothingToSend'))
           return
         }
         await deliverToAgentTarget(target, text, deliveryMode)
         await onDelivered?.({ target, mode: deliveryMode, payload: text })
         toast.success(
-          deliveryMode === 'send' ? `Sent to ${target.label}` : `Added to draft for ${target.label}`
+          deliveryMode === 'send'
+            ? t('sendToAgent.sentToast', { target: target.label })
+            : t('sendToAgent.draftAddedToast', { target: target.label })
         )
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : 'Failed to deliver to agent target')
+        toast.error(error instanceof Error ? error.message : t('sendToAgent.deliverFailed'))
       } finally {
         inFlightRef.current = false
         setIsSending(false)
       }
     },
-    [buildPayload, payload, onDelivered]
+    [buildPayload, payload, onDelivered, t]
   )
 
   return (
@@ -508,7 +524,7 @@ export function SendToAgentMenu({
           ) : (
             <Send size={13} className="shrink-0" />
           )}
-          <span className="truncate">{isSending ? 'Sending…' : triggerText}</span>
+          <span className="truncate">{isSending ? t('sendToAgent.sending') : triggerText}</span>
           <ChevronDown size={12} className="shrink-0 opacity-70" />
         </Button>
       </DropdownMenuTrigger>
@@ -517,7 +533,7 @@ export function SendToAgentMenu({
         {/* Delivery mode toggle: Send now vs Add to draft */}
         <div
           role="group"
-          aria-label="Delivery mode"
+          aria-label={t('sendToAgent.deliveryMode')}
           className="mb-1.5 grid grid-cols-2 gap-1 rounded-md bg-secondary/50 p-0.5"
         >
           <button
@@ -536,7 +552,7 @@ export function SendToAgentMenu({
             )}
           >
             <Send size={11} />
-            Send now
+            {t('sendToAgent.sendNow')}
           </button>
           <button
             type="button"
@@ -554,7 +570,7 @@ export function SendToAgentMenu({
             )}
           >
             <FileEdit size={11} />
-            Add to draft
+            {t('sendToAgent.addToDraft')}
           </button>
         </div>
 
@@ -562,7 +578,7 @@ export function SendToAgentMenu({
         {scopes && scopes.length > 0 && onScopeChange && (
           <div
             role="group"
-            aria-label="Note scope"
+            aria-label={t('sendToAgent.noteScope')}
             className="mb-1.5 flex items-center gap-1 rounded-md border border-border/60 bg-background/60 p-0.5"
           >
             {scopes.map((scope) => {
@@ -597,14 +613,14 @@ export function SendToAgentMenu({
         {totalTargets === 0 ? (
           <div className="px-2 py-4 text-center text-xs text-muted-foreground">
             <Bot size={16} className="mx-auto mb-1.5 opacity-60" />
-            <p>No active Agent Chats or Terminals in this workspace.</p>
+            <p>{t('sendToAgent.empty')}</p>
           </div>
         ) : (
           <>
             {chats.length > 0 && (
               <>
                 <DropdownMenuLabel className="px-2 py-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  Agent Chats
+                  {t('sendToAgent.agentChats')}
                 </DropdownMenuLabel>
                 {chats.map((target) => (
                   <DropdownMenuItem
@@ -628,7 +644,7 @@ export function SendToAgentMenu({
                       )}
                     </div>
                     <span className="shrink-0 text-3xs text-muted-foreground">
-                      {mode === 'send' ? 'Send' : 'Draft'}
+                      {mode === 'send' ? t('sendToAgent.sendShort') : t('sendToAgent.draftShort')}
                     </span>
                   </DropdownMenuItem>
                 ))}
@@ -640,7 +656,7 @@ export function SendToAgentMenu({
             {terminalTargets.length > 0 && (
               <>
                 <DropdownMenuLabel className="px-2 py-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  Terminals
+                  {t('sendToAgent.terminals')}
                 </DropdownMenuLabel>
                 {terminalTargets.map((target) => (
                   <DropdownMenuItem
@@ -664,7 +680,7 @@ export function SendToAgentMenu({
                       )}
                     </div>
                     <span className="shrink-0 text-3xs text-muted-foreground">
-                      {mode === 'send' ? 'Send' : 'Draft'}
+                      {mode === 'send' ? t('sendToAgent.sendShort') : t('sendToAgent.draftShort')}
                     </span>
                   </DropdownMenuItem>
                 ))}

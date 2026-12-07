@@ -9,6 +9,7 @@ import {
   useRef,
   useState
 } from 'react'
+import { useTranslation } from 'react-i18next'
 import { create } from 'zustand'
 import { QuickCommandsMenu } from '@/components/workspace/QuickCommandsMenu'
 import { terminalApi } from '@/lib/api'
@@ -113,6 +114,7 @@ export function FloatingTerminalDrawer({
   renderTerminal,
   listenToShortcut = true
 }: FloatingTerminalDrawerProps): React.JSX.Element | null {
+  const { t } = useTranslation('workspace')
   const storeIsOpen = useFloatingTerminalDrawerStore((state) => state.isOpen)
   const storeSetOpen = useFloatingTerminalDrawerStore((state) => state.setOpen)
 
@@ -283,7 +285,7 @@ export function FloatingTerminalDrawer({
   return (
     <section
       ref={sectionRef}
-      aria-label="Quick Terminal"
+      aria-label={t('quickTerminal.title')}
       aria-hidden={!isOpen}
       data-testid="floating-terminal-drawer"
       data-state={isOpen ? 'open' : 'collapsed'}
@@ -301,7 +303,7 @@ export function FloatingTerminalDrawer({
       {!prefs.maximized && (
         <button
           type="button"
-          aria-label="Resize quick terminal"
+          aria-label={t('quickTerminal.resizeAria')}
           onPointerDown={handleResizePointerDown}
           onKeyDown={(event) => {
             if (event.key === 'ArrowUp') {
@@ -328,7 +330,9 @@ export function FloatingTerminalDrawer({
       <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-sidebar px-3">
         <div className="flex min-w-0 items-center gap-2">
           <Terminal size={13} className="shrink-0 text-muted-foreground" aria-hidden="true" />
-          <span className="shrink-0 text-xs font-semibold text-foreground">Quick Terminal</span>
+          <span className="shrink-0 text-xs font-semibold text-foreground">
+            {t('quickTerminal.title')}
+          </span>
           {resolvedCwd && (
             <span
               className="truncate rounded bg-secondary/60 px-1.5 py-0.5 font-mono text-3xs text-muted-foreground"
@@ -345,8 +349,10 @@ export function FloatingTerminalDrawer({
           <button
             type="button"
             onClick={handleToggleMaximize}
-            aria-label={prefs.maximized ? 'Restore quick terminal' : 'Maximize quick terminal'}
-            title={prefs.maximized ? 'Restore' : 'Maximize'}
+            aria-label={
+              prefs.maximized ? t('quickTerminal.restoreAria') : t('quickTerminal.maximizeAria')
+            }
+            title={prefs.maximized ? t('quickTerminal.restore') : t('quickTerminal.maximize')}
             className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             {prefs.maximized ? (
@@ -359,8 +365,8 @@ export function FloatingTerminalDrawer({
           <button
             type="button"
             onClick={handleCollapse}
-            aria-label="Collapse quick terminal"
-            title="Collapse"
+            aria-label={t('quickTerminal.collapseAria')}
+            title={t('quickTerminal.collapse')}
             className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             <ChevronDown size={14} aria-hidden="true" />
@@ -369,8 +375,8 @@ export function FloatingTerminalDrawer({
           <button
             type="button"
             onClick={handleCloseAndReset}
-            aria-label="Close quick terminal"
-            title="Close"
+            aria-label={t('quickTerminal.closeAria')}
+            title={t('quickTerminal.close')}
             className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             <X size={14} aria-hidden="true" />
@@ -396,7 +402,7 @@ export function FloatingTerminalDrawer({
           <Suspense
             fallback={
               <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-                Starting shell…
+                {t('quickTerminal.startingShell')}
               </div>
             }
           >
@@ -422,14 +428,14 @@ export function FloatingTerminalDrawer({
 
         {exited && (
           <div className="absolute inset-x-0 bottom-0 flex items-center justify-between border-t border-border bg-card/95 px-3 py-1.5 text-xs">
-            <span className="text-muted-foreground">Shell exited</span>
+            <span className="text-muted-foreground">{t('quickTerminal.shellExited')}</span>
             <button
               type="button"
               onClick={handleRestart}
               className="inline-flex h-6 items-center gap-1 rounded bg-secondary px-2 text-2xs font-medium text-foreground hover:bg-secondary/80"
             >
               <RotateCcw size={11} aria-hidden="true" />
-              Restart
+              {t('quickTerminal.restart')}
             </button>
           </div>
         )}
