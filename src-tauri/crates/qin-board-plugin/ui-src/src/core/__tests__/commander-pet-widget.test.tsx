@@ -419,8 +419,16 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
   })
 
   it('restores exact compact (x, y) origin when shrinking back to 96×96 after bubble expansion near screen edge', async () => {
-    const getPosition = vi.fn(async () => ({ x: 1608, y: 884 }))
-    const setBounds = vi.fn(async () => ({ x: 1492, y: 796, width: 236, height: 184 }))
+    let currentPos = { x: 1608, y: 884 }
+    const getPosition = vi.fn(async () => ({ ...currentPos }))
+    const setBounds = vi.fn(async (bounds: { width: number; height: number; x?: number; y?: number }) => {
+      if (bounds.width === 236 && bounds.height === 184) {
+        currentPos = { x: 1492, y: 796 }
+      } else if (typeof bounds.x === 'number' && typeof bounds.y === 'number') {
+        currentPos = { x: bounds.x, y: bounds.y }
+      }
+      return { x: currentPos.x, y: currentPos.y, width: bounds.width, height: bounds.height }
+    })
     installWindowBridge({ getPosition, setBounds })
 
     const { rerender } = render(
@@ -435,7 +443,7 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
       await Promise.resolve()
     })
 
-    // Expand for bubble -> captures compact origin (1608, 884)
+    // Expand for bubble -> captures compact origin (1608, 884) and records expanded origin (1492, 796)
     rerender(
       React.createElement(CommanderPetWidget, {
         mode: 'floating',
@@ -450,14 +458,154 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(getPosition).toHaveBeenCalledTimes(1)
     expect(setBounds).toHaveBeenLastCalledWith({
       width: 236,
       height: 184,
       anchor: 'bottom-center'
     })
 
-    // Shrink back to 96x96 -> restores exact (1608, 884) instead of drifting inward to 1562
+    // Shrink back without dragging -> live position still matches (1492, 796), so exact (1608, 884) is restored
+    rerender(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'shiba-butler',
+        state: 'idle',
+        bubble: null,
+        urgent: false,
+        showBubble: true
+      })
+    )
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(setBounds).toHaveBeenLastCalledWith({
+      width: 96,
+      height: 96,
+      x: 1608,
+      y: 884,
+      anchor: 'bottom-center'
+    })
+  })
+
+  it('never snaps back to pre-drag origin when user drags the expanded pet window and then shrinks to 96×96', async () => {
+    let currentPos = { x: 1608, y: 884 }
+    const getPosition = vi.fn(async () => ({ ...currentPos }))
+    const setBounds = vi.fn(async (bounds: { width: number; height: number; x?: number; y?: number }) => {
+      if (bounds.width === 236 && bounds.height === 184) {
+        currentPos = { x: 1492, y: 796 }
+      }
+      return { x: currentPos.x, y: currentPos.y, width: bounds.width, height: bounds.height }
+    })
+    installWindowBridge({ getPosition, setBounds })
+
+    const { rerender } = render(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'shiba-butler',
+        state: 'idle',
+        showBubble: true
+      })
+    )
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    // Expand bubble at initial edge position
+    rerender(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'shiba-butler',
+        state: 'alert',
+        bubble: '有审批等待拍板',
+        urgent: true,
+        showBubble: true
+      })
+    )
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // Simulate OS native window drag moving the window to (640, 320) even without JS pointermove clearing refs
+    currentPos = { x: 640, y: 320 }
+
+    // Bubble hides / mouse leaves -> MUST shrink in place without x/y (never teleport back to 1608, 884!)
+    rerender(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'shiba-butler',
+        state: 'idle',
+        bubble: null,
+        urgent: false,
+        showBubble: true
+      })
+    )
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(setBounds).toHaveBeenLastCalledWith({
+      width: 96,
+      height: 96,
+      anchor: 'bottom-center'
+    })
+  })
+
+  it('drops stale in-flight getPosition when user presses down to drag before getPosition resolves', async () => {
+    let resolvePos!: (v: { x: number; y: number }) => void
+    const getPosition = vi.fn(
+      () =>
+        new Promise<{ x: number; y: number }>((resolve) => {
+          resolvePos = resolve
+        })
+    )
+    const setBounds = vi.fn(async (bounds: { width: number; height: number }) => ({
+      x: 1492,
+      y: 796,
+      width: bounds.width,
+      height: bounds.height
+    }))
+    installWindowBridge({ getPosition, setBounds })
+
+    const { rerender, getByRole } = render(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'shiba-butler',
+        state: 'idle',
+        showBubble: true
+      })
+    )
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    // Start expanding -> triggers async getPosition()
+    rerender(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'shiba-butler',
+        state: 'alert',
+        bubble: '紧急提醒',
+        urgent: true,
+        showBubble: true
+      })
+    )
+
+    // User immediately pointerdowns to drag BEFORE getPosition resolves
+    const petBtn = getByRole('button', { name: /主总控桌宠/ })
+    fireEvent.pointerDown(petBtn, { pointerId: 1, clientX: 40, clientY: 40, button: 0 })
+
+    // Stale getPosition resolves afterwards -> dragEpochRef must reject it!
+    await act(async () => {
+      resolvePos({ x: 1608, y: 884 })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // Now shrink back -> MUST NOT pass stale (1608, 884)
     rerender(
       React.createElement(CommanderPetWidget, {
         mode: 'floating',
@@ -472,13 +620,9 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(setBounds).toHaveBeenLastCalledWith({
-      width: 96,
-      height: 96,
-      x: 1608,
-      y: 884,
-      anchor: 'bottom-center'
-    })
+    for (const call of setBounds.mock.calls) {
+      expect(call[0]).not.toMatchObject({ x: 1608, y: 884 })
+    }
   })
 
   it('useVisualViewportSync never freezes --qb-vh at 184px in pet mode or after shrinking to 96px', async () => {

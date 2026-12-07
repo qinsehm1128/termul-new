@@ -6,6 +6,8 @@ import type { BoardSession } from './types'
 const BUSY_RE =
   /generat|stream|tool|think|running|busy|working|processing|background|compact|retry|reload|queue|spawn|block|wait|stall/i
 const WAIT_RE = /wait|ask|permission|approval|block/i
+const CONNECTION_PHASE_BUSY_RE = /generat|stream|think|tool|working|processing/i
+const CONNECTION_PHASE_IDLE_RE = /idle|ready|done|complete|standby|open|connected/i
 const TERMINAL_STOP_REASONS = new Set([
   'end_turn',
   'stop',
@@ -20,6 +22,14 @@ const TERMINAL_STOP_REASONS = new Set([
 
 /** Dedup window between live stream `turn_done` / `message_end` and subsequent `list_board` snapshots. */
 const TURN_DONE_DEDUP_MS = 15_000
+
+/**
+ * Grace window before an idle board snapshot self-heals a stale `liveBusy = true`
+ * (e.g. missed `turn_done` or a `nothing_to_do` silent turn).
+ */
+export const IDLE_SELF_HEAL_GRACE_MS = 4_000
+/** Longer grace window to self-heal even leaked `activeTools` when board continuously reports idle. */
+export const IDLE_SELF_HEAL_STALE_TOOLS_MS = 15_000
 
 /**
  * Auto-decay window for unacknowledged proactive P0 reminders (10 minutes).
@@ -108,6 +118,7 @@ export function createCommanderMonitor(): CommanderMonitor {
 
   let liveAttached = false
   let liveBusy = false
+  let lastLiveActivityAtMs: number | null = null
   let turnStartedAt: number | null = null
   const activeTools = new Set<string>()
   const pendingPermissions = new Map<string, string>()
@@ -145,6 +156,7 @@ export function createCommanderMonitor(): CommanderMonitor {
   function clearLiveTransient() {
     liveAttached = false
     liveBusy = false
+    lastLiveActivityAtMs = null
     turnStartedAt = null
     activeTools.clear()
     pendingPermissions.clear()
@@ -267,6 +279,11 @@ export function createCommanderMonitor(): CommanderMonitor {
       boardTurnStartedAt = cmdBusy ? root.streaming_since_ms || now : null
       if (!root.live) {
         clearLiveTransient()
+      } else if (!cmdBusy && liveBusy) {
+        liveBusy = false
+        lastLiveActivityAtMs = null
+        turnStartedAt = null
+        activeTools.clear()
       }
       const unacked = Math.max(0, nextProactiveP0 - acknowledgedProactiveP0)
       if (unacked > 0) {
@@ -291,6 +308,16 @@ export function createCommanderMonitor(): CommanderMonitor {
 
     if (!root.live) {
       clearLiveTransient()
+    } else if (!cmdBusy && !cmdWaiting && liveBusy) {
+      const idleElapsed = lastLiveActivityAtMs === null ? Infinity : now - lastLiveActivityAtMs
+      const canHealClean = activeTools.size === 0 && idleElapsed >= IDLE_SELF_HEAL_GRACE_MS
+      const canHealStaleTools = idleElapsed >= IDLE_SELF_HEAL_STALE_TOOLS_MS
+      if (canHealClean || canHealStaleTools) {
+        liveBusy = false
+        lastLiveActivityAtMs = null
+        turnStartedAt = null
+        activeTools.clear()
+      }
     }
 
     // Proactive unread P0 increment (triggers ONLY when strictly above both previous raw & acked watermark).
@@ -459,10 +486,12 @@ export function createCommanderMonitor(): CommanderMonitor {
     const changed = !liveAttached || liveBusy !== nextBusy
     liveAttached = true
     liveBusy = nextBusy
+    lastLiveActivityAtMs = nextBusy ? now : null
     if (nextBusy && !turnStartedAt) {
       turnStartedAt = commander.streaming_since_ms || now
     } else if (!nextBusy) {
       turnStartedAt = null
+      activeTools.clear()
     }
     return changed
   }
@@ -494,17 +523,37 @@ export function createCommanderMonitor(): CommanderMonitor {
     switch (ev) {
       case 'message_accepted':
       case 'text_delta':
-      case 'reasoning_delta':
-      case 'connection_phase': {
+      case 'reasoning_delta': {
         const wasBusy = liveBusy
         liveBusy = true
+        lastLiveActivityAtMs = now
         if (!turnStartedAt) turnStartedAt = now
         return { changed: !wasBusy, signals }
+      }
+      case 'connection_phase': {
+        const phase = String(frame.phase ?? frame.state ?? frame.status ?? '').trim()
+        if (phase && CONNECTION_PHASE_BUSY_RE.test(phase)) {
+          const wasBusy = liveBusy
+          liveBusy = true
+          lastLiveActivityAtMs = now
+          if (!turnStartedAt) turnStartedAt = now
+          return { changed: !wasBusy, signals }
+        }
+        if (phase && CONNECTION_PHASE_IDLE_RE.test(phase)) {
+          const changed = liveBusy || activeTools.size > 0
+          liveBusy = false
+          lastLiveActivityAtMs = null
+          turnStartedAt = null
+          activeTools.clear()
+          return { changed, signals }
+        }
+        return { changed: false, signals }
       }
       case 'tool_start':
       case 'tool_exec': {
         const wasBusy = liveBusy
         liveBusy = true
+        lastLiveActivityAtMs = now
         if (!turnStartedAt) turnStartedAt = now
         if (typeof frame.call_id === 'string' && frame.call_id) {
           activeTools.add(frame.call_id)
@@ -513,6 +562,7 @@ export function createCommanderMonitor(): CommanderMonitor {
       }
       case 'tool_done': {
         let changed = false
+        lastLiveActivityAtMs = now
         if (typeof frame.call_id === 'string' && frame.call_id) {
           activeTools.delete(frame.call_id)
           for (const [reqId, item] of Array.from(pendingAsks.entries())) {
@@ -654,6 +704,7 @@ export function createCommanderMonitor(): CommanderMonitor {
         const wasBusy = liveBusy || prevBoardBusy
         const elapsed = turnStartedAt ? now - turnStartedAt : 0
         liveBusy = false
+        lastLiveActivityAtMs = null
         turnStartedAt = null
         activeTools.clear()
         prevBoardBusy = false
@@ -662,11 +713,16 @@ export function createCommanderMonitor(): CommanderMonitor {
         }
         return { changed: true, signals }
       }
+      case 'silent_turn':
+      case 'nothing_to_do':
+      case 'turn_cancelled':
+      case 'turn_aborted':
       case 'interrupted':
       case 'error':
       case 'session_close_requested': {
         const changed = liveBusy || activeTools.size > 0
         liveBusy = false
+        lastLiveActivityAtMs = null
         turnStartedAt = null
         activeTools.clear()
         prevBoardBusy = false

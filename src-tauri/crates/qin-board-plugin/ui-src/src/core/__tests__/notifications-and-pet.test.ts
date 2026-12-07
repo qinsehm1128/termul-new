@@ -6,7 +6,11 @@ import { describe, expect, it, vi } from 'vitest'
 import { CommanderPetWidget } from '../../components/CommanderPetWidget'
 import { createApi } from '../api'
 import { buildModel } from '../board-model'
-import { createCommanderMonitor, PROACTIVE_P0_STALE_MS } from '../commander-monitor'
+import {
+  createCommanderMonitor,
+  IDLE_SELF_HEAL_GRACE_MS,
+  PROACTIVE_P0_STALE_MS
+} from '../commander-monitor'
 import {
   createNotificationDispatcher,
   createNotificationGate,
@@ -746,6 +750,55 @@ describe('desktop pet Chinese context menu & drag-to-move threshold', () => {
     )
     expect(htmlHidden).toContain('显示气泡')
     expect(htmlHidden).toContain('关闭桌宠')
+  })
+
+  it('never gets stuck in thinking on idle connection_phase, silent turns, or missed turn_done', () => {
+    const makeCommander = (overrides: Record<string, unknown> = {}) =>
+      ({
+        session_id: 'session_hub_commander',
+        title: 'Hub Commander',
+        name: 'spry-bonehound',
+        working_dir: '/Users/qs/.qin-code/hub',
+        is_commander: true,
+        state: 'idle',
+        live: true,
+        streaming: false,
+        proactive_unread_p0: 0,
+        ...overrides
+      }) as any
+
+    const monitor = createCommanderMonitor()
+    monitor.onConnectionChange(true)
+    const root = makeCommander()
+    monitor.applyBoardCard({ root, subs: [] } as any, 1_000)
+
+    // 1. Non-busy connection_phase (e.g. "connected" / "idle") must NOT flip liveBusy to true
+    monitor.applySessionFrame(root.session_id, { ev: 'connection_phase', phase: 'connected' }, 1_100)
+    expect(monitor.snapshot(1_100).liveBusy).toBe(false)
+    expect(resolveCommanderPetState(monitor.snapshot(1_100)).state).toBe('idle')
+
+    // 2. Active streaming phase sets liveBusy=true, and nothing_to_do / silent_turn clears it immediately
+    monitor.applySessionFrame(root.session_id, { ev: 'connection_phase', phase: 'streaming' }, 1_200)
+    expect(monitor.snapshot(1_200).liveBusy).toBe(true)
+    expect(resolveCommanderPetState(monitor.snapshot(1_200)).state).toBe('thinking')
+
+    monitor.applySessionFrame(root.session_id, { ev: 'nothing_to_do' }, 1_300)
+    expect(monitor.snapshot(1_300).liveBusy).toBe(false)
+    expect(resolveCommanderPetState(monitor.snapshot(1_300)).state).toBe('idle')
+
+    // 3. Missed turn_done: board polling confirms idle after IDLE_SELF_HEAL_GRACE_MS -> self-heals to idle
+    monitor.applySessionFrame(root.session_id, { ev: 'text_delta', text: 'working' }, 2_000)
+    expect(monitor.snapshot(2_000).liveBusy).toBe(true)
+
+    // Within grace period (2s later): still trusts live stream
+    monitor.applyBoardCard({ root: makeCommander(), subs: [] } as any, 4_000)
+    expect(monitor.snapshot(4_000).liveBusy).toBe(true)
+
+    // Past IDLE_SELF_HEAL_GRACE_MS: self-heals back to idle cleanly!
+    const afterGrace = 2_000 + IDLE_SELF_HEAL_GRACE_MS + 100
+    monitor.applyBoardCard({ root: makeCommander(), subs: [] } as any, afterGrace)
+    expect(monitor.snapshot(afterGrace).liveBusy).toBe(false)
+    expect(resolveCommanderPetState(monitor.snapshot(afterGrace)).state).toBe('idle')
   })
 
   it('enforces ~5px drag threshold, triggers native drag once, suppresses post-drag click, and clamps docked coordinates', () => {

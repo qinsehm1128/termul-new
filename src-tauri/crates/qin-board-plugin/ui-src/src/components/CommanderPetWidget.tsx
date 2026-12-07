@@ -35,7 +35,9 @@ import { cn } from '@qb/core/utils'
 const MENU_WIDTH = 152
 const MAIN_MENU_HEIGHT = 128
 const STYLE_MENU_HEIGHT = 184
+const HOVER_ENTER_DELAY_MS = 220
 const HOVER_LEAVE_GRACE_MS = 120
+const POSITION_DRIFT_TOLERANCE_PX = 2
 
 export interface CommanderPetWidgetProps {
   style: PetStyleId
@@ -98,10 +100,13 @@ export function CommanderPetWidget({
   const menuRef = useRef<HTMLDivElement | null>(null)
   const dragCtrlRef = useRef(createPetDragController())
   const dragOriginRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null)
+  const hoverEnterTimerRef = useRef<number | null>(null)
   const hoverLeaveTimerRef = useRef<number | null>(null)
   const nativeMenuPendingRef = useRef(false)
   const lastBoundsRef = useRef<{ width: number; height: number } | null>(null)
   const compactOriginRef = useRef<{ x: number; y: number } | null>(null)
+  const expandedOriginRef = useRef<{ x: number; y: number } | null>(null)
+  const dragEpochRef = useRef(0)
   const hitRectRafRef = useRef<{ id: number; isRaf: boolean } | null>(null)
   const hitRectReporterRef = useRef(
     createPetHitRectReporter((rects) => window.se?.window?.setHitRects?.(rects))
@@ -114,6 +119,13 @@ export function CommanderPetWidget({
   const visibleBubble = Boolean(!menu && showBubble && bubble && (urgent || state === 'celebrate' || isUnknown || hovered))
   const hasFallbackMenu = Boolean(menu)
 
+  const cancelHoverEnter = useCallback(() => {
+    if (hoverEnterTimerRef.current !== null) {
+      window.clearTimeout(hoverEnterTimerRef.current)
+      hoverEnterTimerRef.current = null
+    }
+  }, [])
+
   const cancelHoverLeave = useCallback(() => {
     if (hoverLeaveTimerRef.current !== null) {
       window.clearTimeout(hoverLeaveTimerRef.current)
@@ -123,22 +135,30 @@ export function CommanderPetWidget({
 
   const handleHoverEnter = useCallback(() => {
     cancelHoverLeave()
-    setHovered(true)
-  }, [cancelHoverLeave])
+    if (dragging) return
+    if (hovered) return
+    cancelHoverEnter()
+    hoverEnterTimerRef.current = window.setTimeout(() => {
+      hoverEnterTimerRef.current = null
+      setHovered(true)
+    }, HOVER_ENTER_DELAY_MS)
+  }, [cancelHoverEnter, cancelHoverLeave, dragging, hovered])
 
   const handleHoverLeave = useCallback(() => {
+    cancelHoverEnter()
     cancelHoverLeave()
     hoverLeaveTimerRef.current = window.setTimeout(() => {
       hoverLeaveTimerRef.current = null
       setHovered(false)
     }, HOVER_LEAVE_GRACE_MS)
-  }, [cancelHoverLeave])
+  }, [cancelHoverEnter, cancelHoverLeave])
 
   useEffect(() => {
     return () => {
+      cancelHoverEnter()
       cancelHoverLeave()
     }
-  }, [cancelHoverLeave])
+  }, [cancelHoverEnter, cancelHoverLeave])
 
   useEffect(() => {
     setGifFailed(false)
@@ -227,6 +247,7 @@ export function CommanderPetWidget({
 
     lastBoundsRef.current = { width: target.width, height: target.height }
     let cancelled = false
+    const myEpoch = dragEpochRef.current
 
     const applyBounds = async () => {
       const getPosition = window.se?.window?.getPosition
@@ -235,6 +256,7 @@ export function CommanderPetWidget({
           const pos = await Promise.resolve(getPosition())
           if (
             !cancelled &&
+            dragEpochRef.current === myEpoch &&
             pos &&
             typeof pos.x === 'number' &&
             typeof pos.y === 'number' &&
@@ -247,15 +269,43 @@ export function CommanderPetWidget({
           // Fall back to pure anchor math if getPosition fails.
         }
       }
-      if (cancelled) return
+      if (cancelled || dragEpochRef.current !== myEpoch) return
 
-      const savedOrigin = shrinkingToCompact ? compactOriginRef.current : null
+      let savedOrigin: { x: number; y: number } | null = shrinkingToCompact ? compactOriginRef.current : null
+      const expectedExpandedOrigin = shrinkingToCompact ? expandedOriginRef.current : null
       if (shrinkingToCompact) {
         compactOriginRef.current = null
+        expandedOriginRef.current = null
       }
 
+      // Verify the user did not drag the expanded window elsewhere before restoring savedOrigin.
+      if (savedOrigin && expectedExpandedOrigin && typeof getPosition === 'function') {
+        try {
+          const livePos = await Promise.resolve(getPosition())
+          if (cancelled || dragEpochRef.current !== myEpoch) return
+          if (
+            livePos &&
+            typeof livePos.x === 'number' &&
+            typeof livePos.y === 'number' &&
+            Number.isFinite(livePos.x) &&
+            Number.isFinite(livePos.y)
+          ) {
+            const movedByUser =
+              Math.abs(livePos.x - expectedExpandedOrigin.x) > POSITION_DRIFT_TOLERANCE_PX ||
+              Math.abs(livePos.y - expectedExpandedOrigin.y) > POSITION_DRIFT_TOLERANCE_PX
+            if (movedByUser) {
+              savedOrigin = null
+            }
+          }
+        } catch {
+          // If live position check fails, shrink in place rather than risking teleportation.
+          savedOrigin = null
+        }
+      }
+      if (cancelled || dragEpochRef.current !== myEpoch) return
+
       try {
-        await Promise.resolve(
+        const applied = await Promise.resolve(
           savedOrigin
             ? setBounds({
                 width: target.width,
@@ -270,7 +320,17 @@ export function CommanderPetWidget({
                 anchor: target.anchor
               })
         )
-        if (!cancelled) {
+        if (!cancelled && dragEpochRef.current === myEpoch) {
+          if (
+            expandingFromCompact &&
+            applied &&
+            typeof applied.x === 'number' &&
+            typeof applied.y === 'number' &&
+            Number.isFinite(applied.x) &&
+            Number.isFinite(applied.y)
+          ) {
+            expandedOriginRef.current = { x: applied.x, y: applied.y }
+          }
           scheduleHitRectSync()
           window.setTimeout(() => {
             if (!cancelled) scheduleHitRectSync()
@@ -368,7 +428,11 @@ export function CommanderPetWidget({
       if (step.justEnteredDrag) {
         setDragging(true)
         setMenu(null)
+        cancelHoverEnter()
+        setHovered(false)
+        dragEpochRef.current += 1
         compactOriginRef.current = null
+        expandedOriginRef.current = null
       }
       if (mode === 'floating') {
         if (dragCtrlRef.current.markNativeDragTriggered()) {
@@ -414,6 +478,10 @@ export function CommanderPetWidget({
   const handlePetPointerDown = useCallback(
     (e: React.PointerEvent<HTMLButtonElement>) => {
       if (e.button !== 0) return
+      cancelHoverEnter()
+      dragEpochRef.current += 1
+      compactOriginRef.current = null
+      expandedOriginRef.current = null
       if (dragCtrlRef.current.begin(e.pointerId, e.clientX, e.clientY, e.button)) {
         if (mode === 'docked' && rootRef.current) {
           const rect = rootRef.current.getBoundingClientRect()
@@ -428,7 +496,7 @@ export function CommanderPetWidget({
         }
       }
     },
-    [mode]
+    [cancelHoverEnter, mode]
   )
 
   const handlePetClick = useCallback(() => {
@@ -441,6 +509,7 @@ export function CommanderPetWidget({
     (e: React.MouseEvent) => {
       e.preventDefault()
       e.stopPropagation()
+      cancelHoverEnter()
       cancelHoverLeave()
       setHovered(false)
 
