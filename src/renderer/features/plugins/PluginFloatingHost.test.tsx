@@ -1,6 +1,6 @@
 import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { PluginFloatingHost } from './PluginFloatingHost'
+import { PluginFloatingHost, parsePluginFloatingParams } from './PluginFloatingHost'
 
 const listenMock = vi.hoisted(() => vi.fn())
 const invokeMock = vi.hoisted(() => vi.fn())
@@ -221,6 +221,31 @@ describe('PluginFloatingHost end-to-end host-event ACL, iframe rendering and cle
     expect(invokeMock).not.toHaveBeenCalledWith('plugin_web_open', expect.anything())
     expect(container.querySelector('iframe')).toBeNull()
 
+    unmount()
+  })
+
+  it('parses optional windowId from hash query and exposes it on the floating host shell', () => {
+    expect(parsePluginFloatingParams(FLOATING_HASH)).toEqual({
+      pluginId: PLUGIN_ID,
+      viewId: VIEW_ID,
+      generation: GENERATION,
+      entry: 'index.html?view=pet'
+    })
+
+    const namedHash = `${FLOATING_HASH}&windowId=bubble`
+    expect(parsePluginFloatingParams(namedHash)).toEqual({
+      pluginId: PLUGIN_ID,
+      viewId: VIEW_ID,
+      generation: GENERATION,
+      entry: 'index.html?view=pet',
+      id: 'bubble'
+    })
+
+    listenMock.mockResolvedValue(vi.fn())
+    invokeMock.mockResolvedValue({ success: false, error: 'noop' })
+    window.location.hash = namedHash
+    const { container, unmount } = render(<PluginFloatingHost />)
+    expect(container.firstElementChild?.getAttribute('data-window-id')).toBe('bubble')
     unmount()
   })
 })

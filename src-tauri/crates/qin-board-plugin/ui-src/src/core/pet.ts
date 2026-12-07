@@ -1,4 +1,4 @@
-import type { BoardSession } from './types'
+import type { BoardSession, FloatingHitRect, FloatingPopupMenuItem, FloatingWindowAnchor } from './types'
 
 export type PetStyleId = 'pixel-cat' | 'mini-mecha' | 'shiba-butler' | 'neon-orb' | 'cyber-fox'
 export type PetState = 'idle' | 'thinking' | 'busy' | 'alert' | 'celebrate'
@@ -386,9 +386,9 @@ export function clampDockedPetPosition(params: {
 }
 
 /**
- * Computes a context menu's `(left, top)` inside a small viewport (such as the
- * 240×220 floating pet window) by flipping left/up when near edges and clamping
- * with safe padding so menu items are never clipped.
+ * Computes a context menu's `(left, top)` inside a compact viewport (such as the
+ * fallback floating pet menu or docked viewport) by flipping left/up when near
+ * edges and clamping with safe padding so menu items are never clipped.
  */
 export function computePetMenuPosition(params: {
   x: number
@@ -410,4 +410,209 @@ export function computePetMenuPosition(params: {
     left: Math.round(Math.max(padding, Math.min(maxLeft, preferLeft))),
     top: Math.round(Math.max(padding, Math.min(maxTop, preferTop)))
   }
+}
+
+/** Tight default floating pet window size hugging the ~88px pet sprite with zero wasted skirt. */
+export const PET_FLOATING_COMPACT_BOUNDS = { width: 96, height: 96 } as const
+/** Expanded floating pet window size when a speech bubble is visible above the pet. */
+export const PET_FLOATING_BUBBLE_BOUNDS = { width: 236, height: 184 } as const
+/** Temporary floating pet window size when the fallback DOM context menu opens without native `popupMenu`. */
+export const PET_FLOATING_MENU_FALLBACK_BOUNDS = { width: 236, height: 220 } as const
+/** Legacy static floating window dimensions used only when host lacks `setBounds`. */
+export const PET_FLOATING_LEGACY_BOUNDS = { width: 240, height: 220 } as const
+/** Anchor keeping the pet's feet planted at the exact same screen coordinates during expand/shrink. */
+export const PET_FLOATING_ANCHOR: FloatingWindowAnchor = 'bottom-center'
+/** Interactive hit-test cushion (logical px) around measured pet/bubble DOM rects. */
+export const PET_HIT_RECT_CUSHION_PX = 2
+
+export function resolveFloatingPetBounds(opts: {
+  hasBubble: boolean
+  hasFallbackMenu: boolean
+  supportsDynamicBounds?: boolean
+}): { width: number; height: number; anchor: FloatingWindowAnchor } {
+  if (opts.supportsDynamicBounds === false) {
+    return { ...PET_FLOATING_LEGACY_BOUNDS, anchor: PET_FLOATING_ANCHOR }
+  }
+  if (opts.hasFallbackMenu) {
+    return { ...PET_FLOATING_MENU_FALLBACK_BOUNDS, anchor: PET_FLOATING_ANCHOR }
+  }
+  if (opts.hasBubble) {
+    return { ...PET_FLOATING_BUBBLE_BOUNDS, anchor: PET_FLOATING_ANCHOR }
+  }
+  return { ...PET_FLOATING_COMPACT_BOUNDS, anchor: PET_FLOATING_ANCHOR }
+}
+
+/** Builds the crisp Chinese native popup menu payload for `window.se.window.popupMenu`. */
+export function buildPetNativeMenuItems(opts: {
+  style: PetStyleId
+  showBubble: boolean
+  canActivate?: boolean
+  canToggleBubble?: boolean
+  canChangeStyle?: boolean
+  canClose?: boolean
+}): FloatingPopupMenuItem[] {
+  const items: FloatingPopupMenuItem[] = []
+  if (opts.canActivate !== false) {
+    items.push({ kind: 'item', id: 'open-board', label: '打开总控看板', enabled: true })
+  }
+  if (opts.canToggleBubble !== false) {
+    items.push({
+      kind: 'item',
+      id: 'toggle-bubble',
+      label: opts.showBubble ? '隐藏气泡' : '显示气泡',
+      enabled: true
+    })
+  }
+  if (opts.canChangeStyle !== false) {
+    if (items.length > 0) items.push({ kind: 'separator' })
+    items.push({
+      kind: 'submenu',
+      id: 'pet-style',
+      label: '宠物风格',
+      enabled: true,
+      items: PET_STYLES.map((s) => ({
+        kind: 'item' as const,
+        id: `style:${s.id}`,
+        label: s.name,
+        enabled: true,
+        checked: s.id === opts.style
+      }))
+    })
+  }
+  if (opts.canClose !== false) {
+    if (items.length > 0) items.push({ kind: 'separator' })
+    items.push({ kind: 'item', id: 'close-pet', label: '关闭桌面宠物', enabled: true })
+  }
+  return items
+}
+
+/** Dispatches a `popupMenu` returned `actionId` to the corresponding pet widget callback. */
+export function dispatchPetMenuAction(
+  actionId: string | null | undefined,
+  handlers: {
+    showBubble: boolean
+    onActivate?: () => void
+    onToggleBubble?: (showBubble: boolean) => void
+    onChangeStyle?: (style: PetStyleId) => void
+    onClose?: () => void
+  }
+): boolean {
+  if (!actionId) return false
+  if (actionId === 'open-board') {
+    handlers.onActivate?.()
+    return true
+  }
+  if (actionId === 'toggle-bubble') {
+    handlers.onToggleBubble?.(!handlers.showBubble)
+    return true
+  }
+  if (actionId === 'close-pet') {
+    handlers.onClose?.()
+    return true
+  }
+  if (actionId.startsWith('style:')) {
+    const styleId = actionId.slice('style:'.length) as PetStyleId
+    if (VALID_STYLES.has(styleId)) {
+      handlers.onChangeStyle?.(styleId)
+      return true
+    }
+  }
+  return false
+}
+
+export interface RawRectLike {
+  left: number
+  top: number
+  right?: number
+  bottom?: number
+  width: number
+  height: number
+}
+
+/**
+ * Normalizes measured DOM rects into integer logical hit rects with a small
+ * interactive cushion (default 2px), strictly clamped to the viewport.
+ */
+export function normalizePetHitRects(
+  rawRects: ReadonlyArray<RawRectLike | null | undefined>,
+  viewport: { width: number; height: number },
+  cushion: number = PET_HIT_RECT_CUSHION_PX
+): FloatingHitRect[] {
+  const vw = Math.max(0, Math.round(viewport.width))
+  const vh = Math.max(0, Math.round(viewport.height))
+  if (vw <= 0 || vh <= 0) return []
+  const pad = Math.max(0, cushion)
+  const out: FloatingHitRect[] = []
+  for (const r of rawRects) {
+    if (!r) continue
+    if (
+      !Number.isFinite(r.left) ||
+      !Number.isFinite(r.top) ||
+      !Number.isFinite(r.width) ||
+      !Number.isFinite(r.height)
+    ) {
+      continue
+    }
+    if (r.width <= 0 || r.height <= 0) continue
+    const right = r.right ?? r.left + r.width
+    const bottom = r.bottom ?? r.top + r.height
+    const x1 = Math.max(0, Math.floor(r.left - pad))
+    const y1 = Math.max(0, Math.floor(r.top - pad))
+    const x2 = Math.min(vw, Math.ceil(right + pad))
+    const y2 = Math.min(vh, Math.ceil(bottom + pad))
+    const width = x2 - x1
+    const height = y2 - y1
+    if (width > 0 && height > 0) {
+      out.push({ x: x1, y: y1, width, height })
+    }
+  }
+  return out
+}
+
+export function arePetHitRectsEqual(
+  a: ReadonlyArray<FloatingHitRect> | null | undefined,
+  b: ReadonlyArray<FloatingHitRect> | null | undefined
+): boolean {
+  if (!a || !b) return a === b
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].x !== b[i].x ||
+      a[i].y !== b[i].y ||
+      a[i].width !== b[i].width ||
+      a[i].height !== b[i].height
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * Deduplicating reporter for `window.se.window.setHitRects`.
+ * Skips redundant IPC calls when measured logical rects are unchanged.
+ */
+export function createPetHitRectReporter(
+  send: (rects: FloatingHitRect[]) => Promise<unknown> | unknown
+) {
+  let lastSent: FloatingHitRect[] | null = null
+
+  function report(rects: FloatingHitRect[], opts?: { force?: boolean }): boolean {
+    if (!opts?.force && arePetHitRectsEqual(lastSent, rects)) {
+      return false
+    }
+    lastSent = rects.map((r) => ({ ...r }))
+    try {
+      void Promise.resolve(send(lastSent)).catch(() => {})
+    } catch {
+      // Ignore synchronous bridge errors on older hosts.
+    }
+    return true
+  }
+
+  function reset() {
+    lastSent = null
+  }
+
+  return { report, reset }
 }

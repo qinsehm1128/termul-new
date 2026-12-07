@@ -16,6 +16,8 @@ mod cli_session;
 mod commands;
 pub mod doctor;
 pub mod github;
+pub mod plugin_capability_gateway;
+pub mod plugin_capability_registry;
 mod plugin_commands;
 mod plugin_ui_protocol;
 pub use se_agent_session as conversation;
@@ -1506,6 +1508,9 @@ fn build_app_menu<R: tauri::Runtime>(
 }
 
 fn handle_menu_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: tauri::menu::MenuEvent) {
+    if plugin_commands::handle_plugin_popup_menu_event(app, event.id().as_ref()) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     if event.id() == MENU_ID_QUIT_END_SESSIONS {
         request_renderer_quit(app, true);
@@ -3274,6 +3279,9 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(Arc::new(plugin_ui_protocol::PluginUiSessions::default()))
         .manage(plugin_commands::PluginFloatingWindowState::default())
+        .manage(plugin_commands::PluginHitTestState::default())
+        .manage(plugin_commands::PluginPopupMenuState::default())
+        .manage(plugin_capability_gateway::PluginHostGatewayState::default())
         // Seeded from the launcher arguments collected in `main`, so files
         // opened from Finder/Explorer before the webview exists survive the
         // boot and are drained by `take_pending_external_files`.
@@ -4257,6 +4265,15 @@ pub fn run() {
             plugin_commands::plugin_window_start_dragging,
             plugin_commands::plugin_window_get_position,
             plugin_commands::plugin_window_set_position,
+            plugin_commands::plugin_window_set_bounds,
+            plugin_commands::plugin_window_set_hit_rects,
+            plugin_commands::plugin_window_popup_menu,
+            plugin_capability_gateway::plugin_host_capabilities,
+            plugin_capability_gateway::plugin_host_invoke,
+            plugin_capability_gateway::plugin_host_authorize_renderer_op,
+            plugin_capability_gateway::plugin_host_confirm_capability,
+            plugin_capability_gateway::plugin_host_subscribe_events,
+            plugin_capability_gateway::plugin_host_poll_events,
             // Restart-required Conversation migration maintenance
             commands::conversation_migration_control,
             // Terminal commands

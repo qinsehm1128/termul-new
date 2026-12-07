@@ -7,12 +7,20 @@
 use super::{auth::RemoteRouteClass, fs_api::IpcBody, router::classified_routes, ws::AppState};
 use crate::core::plugin::{METHOD_PROCESS_CONTROL, METHOD_PROCESS_LIST, METHOD_PROCESS_LOGS};
 use crate::core::PluginServiceHandle;
+use crate::plugin_capability_gateway::{
+    dispatch_pure_capability, evaluate_capability_gate, redact_capability_value, CapabilitiesReply,
+    HostInvokeReply, HostInvokeRequest, PluginHostGatewayState, PollEventsReply, PollEventsRequest,
+    SubscribeEventsRequest, SubscriptionAck, WHITELISTED_EVENT_PREFIXES,
+};
+use crate::plugin_capability_registry::{
+    callable_capabilities_by_group, catalog_revision, CapabilityExposure, CapabilityGroup,
+};
 use crate::plugin_ui_protocol::{respond_web_with_headers, web_session_url, PluginUiSessions};
 use axum::{
     body::Body,
     extract::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
-        Extension, FromRequestParts, Json, Path, Request,
+        Extension, FromRequestParts, Json, Path, Query, Request,
     },
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -543,6 +551,113 @@ async fn relay_plugin_ws(
 }
 
 // ---------------------------------------------------------------------------
+// Unified plugin capability & event gateway HTTP twins (Phase 2 web parity)
+// ---------------------------------------------------------------------------
+
+static WEB_HOST_GATEWAY: std::sync::OnceLock<PluginHostGatewayState> = std::sync::OnceLock::new();
+
+fn web_host_gateway() -> &'static PluginHostGatewayState {
+    WEB_HOST_GATEWAY.get_or_init(PluginHostGatewayState::default)
+}
+
+#[derive(serde::Deserialize)]
+struct HostCapabilitiesQuery {
+    group: Option<String>,
+}
+
+async fn host_capabilities(Query(query): Query<HostCapabilitiesQuery>) -> Response {
+    let parsed_group = match query.group.as_deref() {
+        Some("A" | "a") => Some(CapabilityGroup::A),
+        Some("B" | "b") => Some(CapabilityGroup::B),
+        Some("C" | "c") => Some(CapabilityGroup::C),
+        Some(_) => return Json(invalid::<CapabilitiesReply>()).into_response(),
+        None => None,
+    };
+    let capabilities = callable_capabilities_by_group(parsed_group);
+    Json(IpcBody::ok(CapabilitiesReply {
+        revision: catalog_revision(),
+        capabilities,
+        event_topics: WHITELISTED_EVENT_PREFIXES,
+    }))
+    .into_response()
+}
+
+async fn host_invoke(Json(request): Json<HostInvokeRequest>) -> Response {
+    let gateway = web_host_gateway();
+    let desc = match evaluate_capability_gate(
+        &gateway.confirmations,
+        &request.plugin_id,
+        &request.op,
+        request.confirmation_token.as_deref(),
+    ) {
+        Ok(desc) => desc,
+        Err(error) => {
+            log_failure("plugin_host_invoke", error.code);
+            return Json(IpcBody::<HostInvokeReply>::err(error.message, error.code)).into_response();
+        }
+    };
+    let params = request.params;
+    match dispatch_pure_capability(desc.op, &params, &[]) {
+        Some(Ok(mut data)) => {
+            if desc.exposure == CapabilityExposure::OpenRedacted {
+                redact_capability_value(&mut data);
+            }
+            Json(IpcBody::ok(HostInvokeReply {
+                op: desc.op.to_string(),
+                exposure: desc.exposure,
+                data,
+            }))
+            .into_response()
+        }
+        Some(Err(error)) => {
+            log_failure("plugin_host_invoke", error.code);
+            Json(IpcBody::<HostInvokeReply>::err(error.message, error.code)).into_response()
+        }
+        None => {
+            log_failure("plugin_host_invoke", "CAPABILITY_UNAVAILABLE");
+            Json(IpcBody::<HostInvokeReply>::err(
+                format!(
+                    "Capability `{}` requires the desktop host runtime",
+                    desc.op
+                ),
+                "CAPABILITY_UNAVAILABLE",
+            ))
+            .into_response()
+        }
+    }
+}
+
+async fn host_subscribe(Json(request): Json<SubscribeEventsRequest>) -> Response {
+    let gateway = web_host_gateway();
+    match gateway
+        .event_bus
+        .subscribe(&request.plugin_id, request.topics)
+    {
+        Ok(ack) => Json(IpcBody::ok(ack)).into_response(),
+        Err(error) => {
+            log_failure("plugin_host_subscribe", error.code);
+            Json(IpcBody::<SubscriptionAck>::err(error.message, error.code)).into_response()
+        }
+    }
+}
+
+async fn host_poll(Json(request): Json<PollEventsRequest>) -> Response {
+    let gateway = web_host_gateway();
+    match gateway.event_bus.poll(
+        &request.plugin_id,
+        &request.subscription_id,
+        request.after_sequence,
+        request.limit.unwrap_or(32),
+    ) {
+        Ok(reply) => Json(IpcBody::ok(reply)).into_response(),
+        Err(error) => {
+            log_failure("plugin_host_poll", error.code);
+            Json(IpcBody::<PollEventsReply>::err(error.message, error.code)).into_response()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Route table
 // ---------------------------------------------------------------------------
 
@@ -556,6 +671,10 @@ pub fn routes() -> Router<AppState> {
             .route("/plugins/host-ui", get(host_ui))
             .route("/plugins/host-ui/dismiss", post(dismiss_host_ui))
             .route("/plugins/contribution", post(execute_contribution))
+            .route("/plugins/host/capabilities", get(host_capabilities))
+            .route("/plugins/host/invoke", post(host_invoke))
+            .route("/plugins/host/subscribe", post(host_subscribe))
+            .route("/plugins/host/poll", post(host_poll))
             .route("/plugins/web/open", post(web_open))
             .route("/plugins/web/request", post(web_request))
             .route("/plugins/web/read", post(web_read))

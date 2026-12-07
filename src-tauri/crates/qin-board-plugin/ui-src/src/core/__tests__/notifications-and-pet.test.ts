@@ -14,21 +14,32 @@ import {
   normalizeNotificationPrefs
 } from '../notifications'
 import {
+  arePetHitRectsEqual,
+  buildPetNativeMenuItems,
   CELEBRATE_WINDOW_MS,
   clampDockedPetPosition,
   computePetMenuPosition,
   createPetDragController,
+  createPetHitRectReporter,
   DEFAULT_PET_PREFS,
+  dispatchPetMenuAction,
   exceededPetDragThreshold,
   isPetViewMode,
+  normalizePetHitRects,
   normalizePetPrefs,
   PET_DRAG_THRESHOLD_PX,
+  PET_FLOATING_ANCHOR,
+  PET_FLOATING_BUBBLE_BOUNDS,
+  PET_FLOATING_COMPACT_BOUNDS,
+  PET_FLOATING_LEGACY_BOUNDS,
+  PET_FLOATING_MENU_FALLBACK_BOUNDS,
   PET_STATES,
   PET_STYLES,
   petGifState,
   petGifUrl,
   petStateMeta,
   resolveCommanderPetState,
+  resolveFloatingPetBounds,
   shouldShowDockedPetFallback
 } from '../pet'
 import type { Transport } from '../transport'
@@ -886,5 +897,157 @@ describe('soft_interrupt with image attachments during running turn', () => {
       if (prevWindow === undefined) delete (globalThis as any).window
       else (globalThis as any).window = prevWindow
     }
+  })
+})
+
+describe('floating pet window primitives (96x96 compact bounds, native popupMenu, tight hit rects)', () => {
+  it('resolves tight 96x96 default bounds, bottom-center bubble/menu expansion, and legacy host fallback', () => {
+    expect(PET_FLOATING_COMPACT_BOUNDS).toEqual({ width: 96, height: 96 })
+    expect(PET_FLOATING_BUBBLE_BOUNDS).toEqual({ width: 236, height: 184 })
+    expect(PET_FLOATING_MENU_FALLBACK_BOUNDS).toEqual({ width: 236, height: 220 })
+    expect(PET_FLOATING_ANCHOR).toBe('bottom-center')
+
+    // Compact default (upgraded host)
+    expect(resolveFloatingPetBounds({ hasBubble: false, hasFallbackMenu: false })).toEqual({
+      width: 96,
+      height: 96,
+      anchor: 'bottom-center'
+    })
+
+    // Speech bubble expands upward with bottom-center anchor
+    expect(resolveFloatingPetBounds({ hasBubble: true, hasFallbackMenu: false })).toEqual({
+      width: 236,
+      height: 184,
+      anchor: 'bottom-center'
+    })
+
+    // Fallback DOM menu expands with bottom-center anchor
+    expect(resolveFloatingPetBounds({ hasBubble: false, hasFallbackMenu: true })).toEqual({
+      width: 236,
+      height: 220,
+      anchor: 'bottom-center'
+    })
+
+    // Legacy host without setBounds falls back cleanly to static 240x220
+    expect(
+      resolveFloatingPetBounds({ hasBubble: false, hasFallbackMenu: false, supportsDynamicBounds: false })
+    ).toEqual({
+      ...PET_FLOATING_LEGACY_BOUNDS,
+      anchor: 'bottom-center'
+    })
+  })
+
+  it('builds Chinese native popupMenu items and dispatches all action IDs safely', () => {
+    const itemsShow = buildPetNativeMenuItems({ style: 'shiba-butler', showBubble: true })
+    expect(itemsShow).toEqual([
+      { kind: 'item', id: 'open-board', label: '打开总控看板', enabled: true },
+      { kind: 'item', id: 'toggle-bubble', label: '隐藏气泡', enabled: true },
+      { kind: 'separator' },
+      {
+        kind: 'submenu',
+        id: 'pet-style',
+        label: '宠物风格',
+        enabled: true,
+        items: PET_STYLES.map((s) => ({
+          kind: 'item',
+          id: `style:${s.id}`,
+          label: s.name,
+          enabled: true,
+          checked: s.id === 'shiba-butler'
+        }))
+      },
+      { kind: 'separator' },
+      { kind: 'item', id: 'close-pet', label: '关闭桌面宠物', enabled: true }
+    ])
+
+    const itemsHidden = buildPetNativeMenuItems({ style: 'pixel-cat', showBubble: false })
+    expect(itemsHidden[1]).toMatchObject({ id: 'toggle-bubble', label: '显示气泡' })
+
+    const onActivate = vi.fn()
+    const onToggleBubble = vi.fn()
+    const onChangeStyle = vi.fn()
+    const onClose = vi.fn()
+
+    expect(
+      dispatchPetMenuAction('open-board', { showBubble: true, onActivate, onToggleBubble, onChangeStyle, onClose })
+    ).toBe(true)
+    expect(onActivate).toHaveBeenCalledTimes(1)
+
+    expect(
+      dispatchPetMenuAction('toggle-bubble', { showBubble: true, onActivate, onToggleBubble, onChangeStyle, onClose })
+    ).toBe(true)
+    expect(onToggleBubble).toHaveBeenLastCalledWith(false)
+
+    expect(
+      dispatchPetMenuAction('toggle-bubble', { showBubble: false, onActivate, onToggleBubble, onChangeStyle, onClose })
+    ).toBe(true)
+    expect(onToggleBubble).toHaveBeenLastCalledWith(true)
+
+    expect(
+      dispatchPetMenuAction('style:neon-orb', { showBubble: true, onActivate, onToggleBubble, onChangeStyle, onClose })
+    ).toBe(true)
+    expect(onChangeStyle).toHaveBeenCalledWith('neon-orb')
+
+    expect(
+      dispatchPetMenuAction('style:invalid-id', { showBubble: true, onActivate, onToggleBubble, onChangeStyle, onClose })
+    ).toBe(false)
+    expect(onChangeStyle).toHaveBeenCalledTimes(1)
+
+    expect(
+      dispatchPetMenuAction('close-pet', { showBubble: true, onActivate, onToggleBubble, onChangeStyle, onClose })
+    ).toBe(true)
+    expect(onClose).toHaveBeenCalledTimes(1)
+
+    expect(dispatchPetMenuAction(null, { showBubble: true, onActivate })).toBe(false)
+  })
+
+  it('normalizes tight hit rects with 2px cushion, clamps to viewport, and deduplicates unchanged reports', () => {
+    const rects = normalizePetHitRects(
+      [
+        { left: 4, top: 4, width: 88, height: 88 },
+        { left: -3, top: 1, width: 20, height: 10 },
+        { left: 0, top: 0, width: 0, height: 40 },
+        null
+      ],
+      { width: 96, height: 96 }
+    )
+    expect(rects).toEqual([
+      { x: 2, y: 2, width: 92, height: 92 },
+      { x: 0, y: 0, width: 19, height: 13 }
+    ])
+
+    expect(arePetHitRectsEqual(rects, [{ x: 2, y: 2, width: 92, height: 92 }, { x: 0, y: 0, width: 19, height: 13 }])).toBe(
+      true
+    )
+    expect(arePetHitRectsEqual(rects, [{ x: 2, y: 2, width: 92, height: 92 }])).toBe(false)
+
+    const send = vi.fn(async () => ({ count: 1 }))
+    const reporter = createPetHitRectReporter(send)
+
+    expect(reporter.report([{ x: 2, y: 2, width: 92, height: 92 }])).toBe(true)
+    expect(send).toHaveBeenCalledTimes(1)
+
+    // Identical rects are deduped (no IPC spam)
+    expect(reporter.report([{ x: 2, y: 2, width: 92, height: 92 }])).toBe(false)
+    expect(send).toHaveBeenCalledTimes(1)
+
+    // Adding bubble rect sends updated array
+    expect(
+      reporter.report([
+        { x: 72, y: 90, width: 92, height: 92 },
+        { x: 24, y: 34, width: 188, height: 48 }
+      ])
+    ).toBe(true)
+    expect(send).toHaveBeenCalledTimes(2)
+
+    // Reset allows re-sending same rects on next mount
+    reporter.reset()
+    expect(
+      reporter.report([
+        { x: 72, y: 90, width: 92, height: 92 },
+        { x: 24, y: 34, width: 188, height: 48 }
+      ])
+    ).toBe(true)
+    expect(send).toHaveBeenCalledTimes(3)
   })
 })

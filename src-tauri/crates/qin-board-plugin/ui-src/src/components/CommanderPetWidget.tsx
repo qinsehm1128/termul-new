@@ -13,14 +13,20 @@ import {
 } from 'lucide-react'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  buildPetNativeMenuItems,
   clampDockedPetPosition,
   computePetMenuPosition,
   createPetDragController,
+  createPetHitRectReporter,
+  dispatchPetMenuAction,
+  normalizePetHitRects,
+  PET_FLOATING_MENU_FALLBACK_BOUNDS,
   PET_STYLES,
   petGifState,
   petGifUrl,
   petStateMeta,
   petStyleMeta,
+  resolveFloatingPetBounds,
   type PetDisplayState,
   type PetStyleId
 } from '@qb/core/pet'
@@ -29,6 +35,7 @@ import { cn } from '@qb/core/utils'
 const MENU_WIDTH = 152
 const MAIN_MENU_HEIGHT = 128
 const STYLE_MENU_HEIGHT = 184
+const HOVER_LEAVE_GRACE_MS = 120
 
 export interface CommanderPetWidgetProps {
   style: PetStyleId
@@ -53,11 +60,15 @@ export interface CommanderPetWidgetProps {
 /**
  * Hub Commander exclusive desktop pet renderer.
  * - Renders the transparent looping GIF for the active style + state (with visual fallback on load error).
- * - Displays crisp P0 / completion / disconnect speech bubbles above the pet.
- * - Intercepts right-click everywhere with a compact Chinese context menu sized for 240×220 viewports.
- * - Supports press-and-drag repositioning (>5px threshold prevents accidental `onActivate` on release):
- *   - `floating` calls `window.se?.window?.startDragging?.()` (silently no-ops on older hosts).
- *   - `docked` drags freely inside the page while clamping within the viewport.
+ * - In `floating` mode on upgraded hosts:
+ *   - Hugs the ~88px sprite inside a tight `96×96` window with zero wasted transparent skirt.
+ *   - Dynamically expands upward via `setBounds(..., anchor: 'bottom-center')` when a speech bubble appears,
+ *     and immediately shrinks back to `96×96` on hide/dismiss so the pet's feet stay planted.
+ *   - Opens a native overflowing Chinese `popupMenu` on right-click (falling back to the compact DOM menu
+ *     in `docked` mode or on older hosts without `popupMenu`).
+ *   - Continuously reports tight measured DOM rects via `setHitRects` (rAF-debounced, ResizeObserver-driven,
+ *     deduped) so transparent corners around the pet and bubble pass clicks through to underlying chrome.
+ * - Supports press-and-drag repositioning (>5px threshold prevents accidental `onActivate` on release).
  */
 export function CommanderPetWidget({
   style,
@@ -82,21 +93,171 @@ export function CommanderPetWidget({
   )
 
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const petButtonRef = useRef<HTMLButtonElement | null>(null)
+  const bubbleRef = useRef<HTMLDivElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const dragCtrlRef = useRef(createPetDragController())
   const dragOriginRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null)
+  const hoverLeaveTimerRef = useRef<number | null>(null)
+  const nativeMenuPendingRef = useRef(false)
+  const lastBoundsRef = useRef<{ width: number; height: number } | null>(null)
+  const hitRectRafRef = useRef<{ id: number; isRaf: boolean } | null>(null)
+  const hitRectReporterRef = useRef(
+    createPetHitRectReporter((rects) => window.se?.window?.setHitRects?.(rects))
+  )
 
   const styleInfo = petStyleMeta(style)
   const stateInfo = petStateMeta(state)
   const isUnknown = state === 'unknown'
   const gifSrc = petGifUrl(style, petGifState(state))
-  const visibleBubble = !menu && showBubble && bubble && (urgent || state === 'celebrate' || isUnknown || hovered)
+  const visibleBubble = Boolean(!menu && showBubble && bubble && (urgent || state === 'celebrate' || isUnknown || hovered))
+  const hasFallbackMenu = Boolean(menu)
+
+  const cancelHoverLeave = useCallback(() => {
+    if (hoverLeaveTimerRef.current !== null) {
+      window.clearTimeout(hoverLeaveTimerRef.current)
+      hoverLeaveTimerRef.current = null
+    }
+  }, [])
+
+  const handleHoverEnter = useCallback(() => {
+    cancelHoverLeave()
+    setHovered(true)
+  }, [cancelHoverLeave])
+
+  const handleHoverLeave = useCallback(() => {
+    cancelHoverLeave()
+    hoverLeaveTimerRef.current = window.setTimeout(() => {
+      hoverLeaveTimerRef.current = null
+      setHovered(false)
+    }, HOVER_LEAVE_GRACE_MS)
+  }, [cancelHoverLeave])
+
+  useEffect(() => {
+    return () => {
+      cancelHoverLeave()
+    }
+  }, [cancelHoverLeave])
 
   useEffect(() => {
     setGifFailed(false)
   }, [gifSrc])
 
-  // Close context menu on outside click, Escape, or window blur.
+  const cancelPendingHitRectSync = useCallback(() => {
+    const pending = hitRectRafRef.current
+    if (!pending) return
+    hitRectRafRef.current = null
+    if (pending.isRaf && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(pending.id)
+    } else if (typeof window !== 'undefined') {
+      window.clearTimeout(pending.id)
+    }
+  }, [])
+
+  const flushHitRectsNow = useCallback(() => {
+    if (mode !== 'floating' || typeof window === 'undefined') return
+    if (typeof window.se?.window?.setHitRects !== 'function') return
+    const rawRects: DOMRect[] = []
+    if (petButtonRef.current) rawRects.push(petButtonRef.current.getBoundingClientRect())
+    if (bubbleRef.current) rawRects.push(bubbleRef.current.getBoundingClientRect())
+    if (menuRef.current) rawRects.push(menuRef.current.getBoundingClientRect())
+    const rects = normalizePetHitRects(rawRects, {
+      width: window.innerWidth,
+      height: window.innerHeight
+    })
+    // Keep the last valid pet hit rect during transient 0x0 frames or drag transitions.
+    if (rects.length === 0) return
+    hitRectReporterRef.current.report(rects)
+  }, [mode])
+
+  const scheduleHitRectSync = useCallback(() => {
+    if (mode !== 'floating' || typeof window === 'undefined') return
+    if (typeof window.se?.window?.setHitRects !== 'function') return
+    if (hitRectRafRef.current !== null) return
+    if (typeof window.requestAnimationFrame === 'function') {
+      const id = window.requestAnimationFrame(() => {
+        hitRectRafRef.current = null
+        flushHitRectsNow()
+      })
+      hitRectRafRef.current = { id, isRaf: true }
+    } else {
+      const id = window.setTimeout(() => {
+        hitRectRafRef.current = null
+        flushHitRectsNow()
+      }, 0)
+      hitRectRafRef.current = { id, isRaf: false }
+    }
+  }, [mode, flushHitRectsNow])
+
+  // Reset deduplication state on unmount / mode change without clearing native hit rects (avoids blocking drag).
+  useEffect(() => {
+    return () => {
+      cancelPendingHitRectSync()
+      hitRectReporterRef.current.reset()
+      lastBoundsRef.current = null
+    }
+  }, [mode, cancelPendingHitRectSync])
+
+  // Dynamic anchored window sizing in `floating` mode (expands upward for bubbles / fallback DOM menu, shrinks to 96×96).
+  useEffect(() => {
+    if (mode !== 'floating' || typeof window === 'undefined') return
+    const setBounds = window.se?.window?.setBounds
+    if (typeof setBounds !== 'function') return
+
+    const target = resolveFloatingPetBounds({
+      hasBubble: visibleBubble,
+      hasFallbackMenu,
+      supportsDynamicBounds: true
+    })
+
+    if (
+      lastBoundsRef.current &&
+      lastBoundsRef.current.width === target.width &&
+      lastBoundsRef.current.height === target.height
+    ) {
+      return
+    }
+
+    lastBoundsRef.current = { width: target.width, height: target.height }
+    void Promise.resolve(
+      setBounds({
+        width: target.width,
+        height: target.height,
+        anchor: target.anchor
+      })
+    )
+      .then(() => {
+        scheduleHitRectSync()
+      })
+      .catch(() => {})
+  }, [mode, visibleBubble, hasFallbackMenu, scheduleHitRectSync])
+
+  // Measure and report tight hit-test rects whenever layout, bubble, menu, or viewport size changes.
+  useEffect(() => {
+    if (mode !== 'floating' || typeof window === 'undefined') return
+    if (typeof window.se?.window?.setHitRects !== 'function') return
+
+    scheduleHitRectSync()
+
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(() => {
+        scheduleHitRectSync()
+      })
+      if (rootRef.current) ro.observe(rootRef.current)
+      if (petButtonRef.current) ro.observe(petButtonRef.current)
+      if (bubbleRef.current) ro.observe(bubbleRef.current)
+      if (menuRef.current) ro.observe(menuRef.current)
+    }
+
+    window.addEventListener('resize', scheduleHitRectSync)
+    return () => {
+      window.removeEventListener('resize', scheduleHitRectSync)
+      ro?.disconnect()
+    }
+  }, [mode, visibleBubble, bubble, hasFallbackMenu, menu?.view, state, style, gifFailed, dragging, scheduleHitRectSync])
+
+  // Close fallback DOM context menu on outside click, Escape, or window blur.
   useEffect(() => {
     if (!menu) return
     const close = () => setMenu(null)
@@ -220,11 +381,68 @@ export function CommanderPetWidget({
     onActivate?.()
   }, [onActivate])
 
-  const handleContextMenu = useCallback((e: React.MouseEvent) => {
-    e.preventDefault()
-    e.stopPropagation()
-    setMenu({ x: e.clientX, y: e.clientY, view: 'main' })
-  }, [])
+  const handleContextMenu = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault()
+      e.stopPropagation()
+      cancelHoverLeave()
+      setHovered(false)
+
+      const popupMenu = mode === 'floating' && typeof window !== 'undefined' ? window.se?.window?.popupMenu : undefined
+      if (typeof popupMenu === 'function') {
+        if (nativeMenuPendingRef.current) return
+        setMenu(null)
+        nativeMenuPendingRef.current = true
+        const items = buildPetNativeMenuItems({
+          style,
+          showBubble,
+          canActivate: true,
+          canToggleBubble: Boolean(onToggleBubble),
+          canChangeStyle: Boolean(onChangeStyle),
+          canClose: Boolean(onClose)
+        })
+        const clientX = Math.round(e.clientX)
+        const clientY = Math.round(e.clientY)
+        void Promise.resolve(popupMenu(items, { x: clientX, y: clientY }))
+          .then((res) => {
+            if (res && res.selected && res.actionId) {
+              dispatchPetMenuAction(res.actionId, {
+                showBubble,
+                onActivate,
+                onToggleBubble,
+                onChangeStyle,
+                onClose
+              })
+            }
+          })
+          .catch(() => {
+            setMenu({ x: clientX, y: clientY, view: 'main' })
+          })
+          .finally(() => {
+            nativeMenuPendingRef.current = false
+          })
+        return
+      }
+
+      setMenu({ x: e.clientX, y: e.clientY, view: 'main' })
+    },
+    [mode, style, showBubble, onActivate, onToggleBubble, onChangeStyle, onClose, cancelHoverLeave]
+  )
+
+  const floatingCanExpand =
+    mode === 'floating' && typeof window !== 'undefined' && typeof window.se?.window?.setBounds === 'function'
+  const fallbackViewportWidth =
+    typeof window !== 'undefined'
+      ? floatingCanExpand
+        ? Math.max(window.innerWidth, PET_FLOATING_MENU_FALLBACK_BOUNDS.width)
+        : window.innerWidth
+      : 240
+  const fallbackViewportHeight =
+    typeof window !== 'undefined'
+      ? floatingCanExpand
+        ? Math.max(window.innerHeight, PET_FLOATING_MENU_FALLBACK_BOUNDS.height)
+        : window.innerHeight
+      : 220
 
   const menuPos = menu
     ? computePetMenuPosition({
@@ -232,8 +450,8 @@ export function CommanderPetWidget({
         y: menu.y,
         menuWidth: MENU_WIDTH,
         menuHeight: menu.view === 'styles' ? STYLE_MENU_HEIGHT : MAIN_MENU_HEIGHT,
-        viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 240,
-        viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 220
+        viewportWidth: fallbackViewportWidth,
+        viewportHeight: fallbackViewportHeight
       })
     : null
 
@@ -250,13 +468,15 @@ export function CommanderPetWidget({
       }
       className={cn(
         'relative flex select-none flex-col items-center justify-end bg-transparent',
-        mode === 'floating' ? 'h-full w-full p-2' : 'pointer-events-none fixed bottom-4 right-4 z-30'
+        mode === 'floating' ? 'h-full w-full p-1' : 'pointer-events-none fixed bottom-4 right-4 z-30'
       )}
     >
       {visibleBubble ? (
         <div
-          onMouseEnter={() => setHovered(true)}
-          onMouseLeave={() => setHovered(false)}
+          ref={bubbleRef}
+          data-pet-bubble="true"
+          onMouseEnter={handleHoverEnter}
+          onMouseLeave={handleHoverLeave}
           onContextMenu={handleContextMenu}
           onClick={onActivate}
           role="button"
@@ -269,6 +489,7 @@ export function CommanderPetWidget({
           }}
           className={cn(
             'pointer-events-auto mb-1.5 flex max-w-[220px] cursor-pointer items-start gap-1.5 rounded-2xl border px-2.5 py-1.5 text-[11.5px] leading-snug shadow-xl backdrop-blur-md transition-transform hover:scale-[1.02]',
+            mode === 'floating' && 'max-h-[80px] overflow-hidden',
             urgent
               ? 'border-[color-mix(in_srgb,var(--qb-wait)_65%,transparent)] bg-[color-mix(in_srgb,var(--qb-wait)_18%,var(--qb-elevated))] text-foreground'
               : isUnknown
@@ -287,6 +508,8 @@ export function CommanderPetWidget({
               type="button"
               onClick={(e) => {
                 e.stopPropagation()
+                cancelHoverLeave()
+                setHovered(false)
                 onDismissBubble()
               }}
               className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-secondary hover:text-foreground"
@@ -299,8 +522,8 @@ export function CommanderPetWidget({
       ) : null}
 
       <div
-        onMouseEnter={() => setHovered(true)}
-        onMouseLeave={() => setHovered(false)}
+        onMouseEnter={handleHoverEnter}
+        onMouseLeave={handleHoverLeave}
         className="pointer-events-auto group relative flex flex-col items-center"
       >
         {mode === 'docked' && onClose ? (
@@ -319,21 +542,27 @@ export function CommanderPetWidget({
         ) : null}
 
         <button
+          ref={petButtonRef}
           type="button"
+          data-pet-sprite="true"
           onPointerDown={handlePetPointerDown}
           onClick={handlePetClick}
           onContextMenu={handleContextMenu}
           title={`${styleInfo.name} · ${stateInfo.label}（点击打开主总控，拖拽挪位，右键菜单）`}
           aria-label={`主总控桌宠：${styleInfo.name}，当前状态：${stateInfo.label}，点击打开主总控`}
           className={cn(
-            'relative flex size-[96px] touch-none items-center justify-center rounded-2xl bg-transparent transition-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:size-[108px]',
-            dragging ? 'cursor-grabbing scale-[0.98]' : 'cursor-grab hover:scale-105 active:scale-95'
+            'relative flex shrink-0 touch-none items-center justify-center rounded-2xl bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary',
+            mode === 'floating' ? 'size-[88px]' : 'size-[96px] sm:size-[108px]',
+            dragging ? 'cursor-grabbing' : 'cursor-grab'
           )}
         >
           {gifFailed ? (
             <span
               data-pet-fallback="true"
-              className="flex h-full w-full flex-col items-center justify-center gap-1 rounded-2xl border border-border/80 bg-popover/90 px-2 text-center text-[11px] font-medium text-foreground shadow-lg"
+              className={cn(
+                'flex h-full w-full flex-col items-center justify-center gap-1 rounded-2xl border border-border/80 bg-popover/90 px-2 text-center text-[11px] font-medium text-foreground shadow-lg transition-transform',
+                dragging ? 'scale-[0.98]' : 'group-hover:scale-105 group-active:scale-95'
+              )}
             >
               <Sparkles className="size-5 text-primary" />
               <span className="max-w-full truncate">{styleInfo.name}</span>
@@ -344,12 +573,15 @@ export function CommanderPetWidget({
               src={gifSrc}
               alt={`${styleInfo.name} - ${stateInfo.label}`}
               draggable={false}
+              onLoad={() => scheduleHitRectSync()}
               onError={() => {
                 console.warn('qin-board: pet gif failed to load', gifSrc)
                 setGifFailed(true)
+                scheduleHitRectSync()
               }}
               className={cn(
-                'h-full w-full object-contain drop-shadow-[0_6px_12px_rgba(0,0,0,0.35)] transition-opacity',
+                'h-full w-full object-contain drop-shadow-[0_6px_12px_rgba(0,0,0,0.35)] transition-[opacity,transform]',
+                dragging ? 'scale-[0.98]' : 'group-hover:scale-105 group-active:scale-95',
                 isUnknown && 'opacity-65 grayscale-[45%]'
               )}
               style={styleInfo.pixelated ? { imageRendering: 'pixelated' } : undefined}

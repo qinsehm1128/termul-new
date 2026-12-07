@@ -1048,6 +1048,20 @@ bridge 的独立 token 不是外部 MCP bearer，也不是插件授权令牌。H
 | se.memory.globalSearch | memory_global_search — worktree_ops_commands.rs; POST /api/memory/search | R | project | none | OPEN | Searches redacted `memory_index` SQLite FTS across authorized registered project roots. |
 | se.system.hotkeysScan | system_hotkeys_scan — worktree_ops_commands.rs; GET /system/hotkeys | R | profile | none | OPEN | Reads macOS `AppleSymbolicHotKeys` 118–126 enabled desktop chords (`ctrl+1..9`) for shortcut conflict warnings; empty on non-macOS. |
 
+### Generic Plugin Floating Window Primitives & Unified Plugin Capability Gateway (v0.19.0)
+
+| op id | source cmd (file:line) | class | scope | confirm | exposure | notes |
+|---|---|---|---|---|---|---|
+| se.plugins.windowSetBounds | plugin_window_set_bounds — plugin_commands.rs | W | plugin | none | OPEN | Resizes and repositions an owned floating plugin window (supports multi-window `id` and 6 anchors including `bottom-center`, clamped to monitor work area). |
+| se.plugins.windowSetHitRects | plugin_window_set_hit_rects — plugin_commands.rs; plugin_window_hit_test.rs | W | plugin | none | OPEN | Registers logical hit rectangles for region-based click-through on an owned floating window; macOS uses zero-permission `NSEvent::mouseLocation()` adaptive 35ms/120ms polling. |
+| se.plugins.windowPopupMenu | plugin_window_popup_menu — plugin_commands.rs | W | plugin | none | OPEN | Displays a native OS popup menu (`NSMenu` on macOS) overflowing floating window bounds and returns `{selected, actionId}`. |
+| se.host.capabilities | plugin_host_capabilities — plugin_capability_gateway.rs; GET /plugins/host/capabilities | R | plugin | none | OPEN | Lists all callable `OPEN` and `OPEN-REDACTED` host capabilities across Groups A/B/C; physically omits `SECRET-EXCLUDED` and `INTERNAL` operations. |
+| se.host.invoke | plugin_host_invoke — plugin_capability_gateway.rs; POST /plugins/host/invoke | W | plugin | per-call | OPEN | Unified host capability gateway: physically refuses `SECRET-EXCLUDED`/`INTERNAL`, enforces single-use main-window confirmation tokens for `per-call` ops, redacts `OPEN-REDACTED` outputs, and logs metadata-only audit records. |
+| se.host.authorizeRendererOp | plugin_host_authorize_renderer_op — plugin_capability_gateway.rs | R | plugin | none | INTERNAL | Pre-flight Rust policy/confirmation authorization helper invoked by the trusted parent renderer bridge before executing Group C renderer-owned capabilities. |
+| se.host.confirmCapability | plugin_host_confirm_capability — plugin_capability_gateway.rs | W | window | per-call | INTERNAL | Main-window-only command issuing a single-use, 60s TTL confirmation token bound to `(pluginId, op)` after human in-app confirmation. |
+| se.host.subscribe | plugin_host_subscribe_events — plugin_capability_gateway.rs; POST /plugins/host/subscribe | R | plugin | none | OPEN | Subscribes a plugin session to whitelisted host event topics (`terminal.*`, `git.*`, `agentHooks.*`, `acp.*`, `conversation.*`, `project.*`, `theme.*`, `layout.*`, `attention.*`, `ports.*`, `plugins.*`). |
+| se.host.pollEvents | plugin_host_poll_events — plugin_capability_gateway.rs; POST /plugins/host/poll | R | plugin | none | INTERNAL | Polls redacted events from a plugin's bounded host event bus subscription ring buffer. |
+
 ## 不变量
 
 1. **密钥不出宿主。** 9 个 SECRET-EXCLUDED 操作在注册表中不存在。即使用户授权，也没有任何 op、事件、日志或审计条目能返回密钥值。OPEN-REDACTED 的输出由契约测试用哨兵值验证不含密钥。

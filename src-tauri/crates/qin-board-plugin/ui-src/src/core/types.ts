@@ -299,6 +299,69 @@ export type ChatItem =
       tone: 'info' | 'muted' | 'error'
     }
 
+export type FloatingWindowAnchor =
+  | 'top-left'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-right'
+  | 'bottom-center'
+  | 'center'
+
+export interface FloatingHitRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface FloatingPopupMenuItem {
+  kind?: 'item' | 'separator' | 'submenu'
+  id?: string
+  label?: string
+  enabled?: boolean
+  checked?: boolean
+  items?: FloatingPopupMenuItem[]
+}
+
+export interface SeHostWindowBridge {
+  openFloating?: (params?: {
+    id?: string
+    entry?: string
+    width?: number
+    height?: number
+    x?: number
+    y?: number
+    transparent?: boolean
+    alwaysOnTop?: boolean
+    clickThrough?: boolean
+    [key: string]: unknown
+  }) => Promise<unknown>
+  closeFloating?: (params?: { id?: string; [key: string]: unknown }) => Promise<unknown>
+  focusMain?: (params?: { viewId?: string; sessionId?: string; [key: string]: unknown }) => Promise<unknown>
+  setIgnoreCursorEvents?: (ignore: boolean, id?: string) => Promise<unknown>
+  /**
+   * Ask the host to begin a native window drag for the current pointer gesture.
+   * Optional: hosts that predate the call simply omit it and the pet falls back
+   * to a no-op (never throws).
+   */
+  startDragging?: (id?: string) => Promise<unknown>
+  getPosition?: (id?: string) => Promise<{ x: number; y: number }>
+  setPosition?: (params: { x: number; y: number; id?: string }) => Promise<unknown>
+  setBounds?: (params: {
+    width: number
+    height: number
+    x?: number
+    y?: number
+    anchor?: FloatingWindowAnchor
+    id?: string
+  }) => Promise<{ x: number; y: number; width: number; height: number }>
+  setHitRects?: (rects: FloatingHitRect[], id?: string) => Promise<{ count: number }>
+  popupMenu?: (
+    items: FloatingPopupMenuItem[],
+    options?: { x?: number; y?: number; id?: string }
+  ) => Promise<{ selected: boolean; actionId?: string | null }>
+}
+
 export interface SeHostBridge {
   ready: Promise<void>
   host?: { embedded?: boolean; platform?: string }
@@ -334,18 +397,7 @@ export interface SeHostBridge {
     }
   }
   /** Optional host floating window API (when supported by Se host). */
-  window?: {
-    openFloating?: (params: Record<string, unknown>) => Promise<unknown>
-    closeFloating?: (params?: Record<string, unknown>) => Promise<unknown>
-    focusMain?: (params?: Record<string, unknown>) => Promise<unknown>
-    setIgnoreCursorEvents?: (ignore: boolean) => Promise<unknown>
-    /**
-     * Ask the host to begin a native window drag for the current pointer gesture.
-     * Optional: hosts that predate the call simply omit it and the pet falls back
-     * to a no-op (never throws).
-     */
-    startDragging?: () => Promise<unknown>
-  }
+  window?: SeHostWindowBridge
   onInvalidate: (cb: (ev: { code?: string } | null) => void) => () => void
   onResyncRequired: (cb: () => void) => () => void
 }

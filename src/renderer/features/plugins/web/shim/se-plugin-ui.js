@@ -242,9 +242,14 @@
     ) {
       if (data.event === 'themeChanged') applyTheme(data.payload)
       else if (
-        ['message', 'invalidate', 'configChanged', 'contextEvent', 'resyncRequired'].includes(
-          data.event
-        )
+        [
+          'message',
+          'invalidate',
+          'configChanged',
+          'contextEvent',
+          'resyncRequired',
+          'hostEvent'
+        ].includes(data.event)
       ) {
         emit(data.event, data.payload)
         // Invalidation normally asks authors to refresh; only lifecycle invalidation revokes.
@@ -265,7 +270,38 @@
   Object.freeze(Object.assign(progress, { upsert: progress }))
   window.se = Object.freeze({
     version: 1,
-    host: Object.freeze({ embedded: isEmbedded, platform: isEmbedded ? 'ios' : 'web' }),
+    host: Object.freeze({
+      embedded: isEmbedded,
+      platform: isEmbedded ? 'ios' : 'web',
+      capabilities: (options = {}) => request('host.capabilities', options),
+      invoke: (op, params = {}, options = {}) => {
+        const payload = { op, params }
+        if (options && typeof options.confirmationToken === 'string') {
+          payload.confirmationToken = options.confirmationToken
+        }
+        return request('host.invoke', payload)
+      },
+      subscribe: async (topics, handler) => {
+        if (typeof handler !== 'function') throw new TypeError('Listener must be a function')
+        const list = Array.isArray(topics) ? topics : [topics]
+        const ack = await request('host.subscribe', { topics: list })
+        const subscriptionId = ack && ack.subscriptionId
+        const stop = subscribe('hostEvent', (ev) => {
+          if (ev && (!subscriptionId || ev.subscriptionId === subscriptionId)) handler(ev)
+        })
+        const unsubscribe = async () => {
+          stop()
+          if (subscriptionId) {
+            try {
+              await request('host.unsubscribe', { subscriptionId })
+            } catch {
+              /* Ignore teardown errors if session already closed. */
+            }
+          }
+        }
+        return Object.freeze({ ...(ack || {}), unsubscribe })
+      }
+    }),
     ready,
     invoke: (command, args = {}) => request('invoke', { command, args }),
     view: Object.freeze({
@@ -317,11 +353,33 @@
             openFloating: (params = {}) => request('window.openFloating', params),
             closeFloating: (params = {}) => request('window.closeFloating', params),
             focusMain: (params = {}) => request('window.focusMain', params),
-            setIgnoreCursorEvents: (ignore) =>
-              request('window.setIgnoreCursorEvents', { ignore: Boolean(ignore) }),
-            startDragging: () => request('window.startDragging', {}),
-            getPosition: () => request('window.getPosition', {}),
-            setPosition: (params = {}) => request('window.setPosition', params)
+            setIgnoreCursorEvents: (ignore, windowId) =>
+              request('window.setIgnoreCursorEvents', {
+                ignore: Boolean(ignore),
+                ...(typeof windowId === 'string' && windowId ? { id: windowId } : {})
+              }),
+            startDragging: (windowId) =>
+              request(
+                'window.startDragging',
+                typeof windowId === 'string' && windowId ? { id: windowId } : {}
+              ),
+            getPosition: (windowId) =>
+              request(
+                'window.getPosition',
+                typeof windowId === 'string' && windowId ? { id: windowId } : {}
+              ),
+            setPosition: (params = {}) => request('window.setPosition', params),
+            setBounds: (params = {}) => request('window.setBounds', params),
+            setHitRects: (rects, windowId) =>
+              request('window.setHitRects', {
+                rects: Array.isArray(rects) ? rects : [],
+                ...(typeof windowId === 'string' && windowId ? { id: windowId } : {})
+              }),
+            popupMenu: (items, options = {}) =>
+              request('window.popupMenu', {
+                items: Array.isArray(items) ? items : [],
+                ...(options && typeof options === 'object' ? options : {})
+              })
           })
         }
       : {})

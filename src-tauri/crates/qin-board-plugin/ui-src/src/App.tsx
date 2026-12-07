@@ -26,6 +26,7 @@ import {
   DEFAULT_PET_PREFS,
   isPetViewMode,
   resolveCommanderPetState,
+  resolveFloatingPetBounds,
   shouldShowDockedPetFallback,
   type FloatingWindowState,
   type PetPrefs
@@ -400,15 +401,20 @@ export function App() {
         }
         setFloatingWindowState('opening')
         try {
+          const initialBounds = resolveFloatingPetBounds({
+            hasBubble: false,
+            hasFallbackMenu: false,
+            supportsDynamicBounds: typeof se.window.setBounds === 'function'
+          })
           await se.window.openFloating({
             id: 'commander-pet',
             entry: 'index.html?view=pet',
-            width: 240,
-            height: 220,
+            width: initialBounds.width,
+            height: initialBounds.height,
             transparent: true,
             alwaysOnTop: true,
-            // macOS stops delivering DOM mouseEnter once NSWindow.ignoresMouseEvents
-            // is true, so the 240x220 pet window must stay interactive for hover/click.
+            // Upgraded hosts use tight 96x96 bounds + `setBounds(bottom-center)` + `setHitRects`
+            // so transparent corners pass clicks straight through while the pet remains interactive.
             clickThrough: false
           })
           if (!disposedRef.current) setFloatingWindowState('open')

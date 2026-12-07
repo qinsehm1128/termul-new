@@ -6,7 +6,16 @@ import { webSession } from './test-fixtures'
 
 interface ShimApi {
   ready: Promise<void>
-  host: { embedded: boolean; platform: string }
+  host: {
+    embedded: boolean
+    platform: string
+    capabilities(options?: object): Promise<unknown>
+    invoke(op: string, params?: object, options?: object): Promise<unknown>
+    subscribe(
+      topics: string | string[],
+      fn: (value: unknown) => void
+    ): Promise<{ subscriptionId?: string; unsubscribe(): Promise<void> }>
+  }
   invoke(command: string): Promise<unknown>
   view: { dispatch(action: string): Promise<unknown> }
   config: { get(): Promise<unknown>; set(params: object): Promise<unknown> }
@@ -26,10 +35,13 @@ interface ShimApi {
     openFloating(params?: object): Promise<unknown>
     closeFloating(params?: object): Promise<unknown>
     focusMain(params?: object): Promise<unknown>
-    setIgnoreCursorEvents(ignore: unknown): Promise<unknown>
-    startDragging(): Promise<unknown>
-    getPosition(): Promise<unknown>
+    setIgnoreCursorEvents(ignore: unknown, windowId?: string): Promise<unknown>
+    startDragging(windowId?: string): Promise<unknown>
+    getPosition(windowId?: string): Promise<unknown>
     setPosition(params?: Record<string, unknown>): Promise<unknown>
+    setBounds(params?: Record<string, unknown>): Promise<unknown>
+    setHitRects(rects: unknown, windowId?: string): Promise<unknown>
+    popupMenu(items: unknown, options?: Record<string, unknown>): Promise<unknown>
   }
 }
 let dom: JSDOM
@@ -259,14 +271,35 @@ describe('classic se-plugin-ui shim in jsdom with fake parent', () => {
     dom.window.close()
     dom = boot({ embedded: '1' })
     api = (dom.window as unknown as { se: ShimApi }).se
-    expect(api.host).toEqual({ embedded: true, platform: 'ios' })
+    expect(api.host).toMatchObject({ embedded: true, platform: 'ios' })
+    expect(typeof api.host.capabilities).toBe('function')
+    expect(typeof api.host.invoke).toBe('function')
+    expect(typeof api.host.subscribe).toBe('function')
     expect(Object.isFrozen(api.host)).toBe(true)
     expect(dom.window.document.documentElement.dataset.seEmbedded).toBe('1')
   })
 
-  it('reports platform web outside the iOS plugin host', () => {
-    expect(api.host).toEqual({ embedded: false, platform: 'web' })
+  it('reports platform web outside the iOS plugin host and bridges host capability gateway', async () => {
+    expect(api.host).toMatchObject({ embedded: false, platform: 'web' })
     expect(dom.window.document.documentElement.dataset.seEmbedded).toBeUndefined()
+    welcome()
+    await api.ready
+
+    const capReq = api.host.capabilities(realm({ group: 'A' }))
+    await Promise.resolve()
+    const capMsg = last()
+    expect(capMsg.method).toBe('host.capabilities')
+    expect(capMsg.params).toEqual({ group: 'A' })
+    receive({ type: 'response', requestId: capMsg.requestId, ok: true, result: { capabilities: [] } })
+    await expect(capReq).resolves.toEqual({ capabilities: [] })
+
+    const invReq = api.host.invoke('se.projects.list', realm({}))
+    await Promise.resolve()
+    const invMsg = last()
+    expect(invMsg.method).toBe('host.invoke')
+    expect(invMsg.params).toEqual({ op: 'se.projects.list', params: {} })
+    receive({ type: 'response', requestId: invMsg.requestId, ok: true, result: { data: [] } })
+    await expect(invReq).resolves.toEqual({ data: [] })
   })
 
   it('exposes a frozen se.window only when the desktop host flags the capability', async () => {
@@ -288,7 +321,19 @@ describe('classic se-plugin-ui shim in jsdom with fake parent', () => {
       ['window.setIgnoreCursorEvents', () => windowApi.setIgnoreCursorEvents(1)],
       ['window.startDragging', () => windowApi.startDragging()],
       ['window.getPosition', () => windowApi.getPosition()],
-      ['window.setPosition', () => windowApi.setPosition(realm({ x: 320, y: 180 }))]
+      ['window.setPosition', () => windowApi.setPosition(realm({ x: 320, y: 180 }))],
+      [
+        'window.setBounds',
+        () => windowApi.setBounds(realm({ width: 96, height: 96, anchor: 'bottom-center' }))
+      ],
+      [
+        'window.setHitRects',
+        () => windowApi.setHitRects(realm([{ x: 4, y: 4, width: 88, height: 88 }]), 'pet')
+      ],
+      [
+        'window.popupMenu',
+        () => windowApi.popupMenu(realm([{ id: 'open', label: 'Open' }]), realm({ x: 10, y: 20 }))
+      ]
     ]
     for (const [method, call] of calls) {
       const result = call()
@@ -300,6 +345,19 @@ describe('classic se-plugin-ui shim in jsdom with fake parent', () => {
       if (method === 'window.startDragging' || method === 'window.getPosition')
         expect(request.params).toEqual({})
       if (method === 'window.setPosition') expect(request.params).toEqual({ x: 320, y: 180 })
+      if (method === 'window.setBounds')
+        expect(request.params).toEqual({ width: 96, height: 96, anchor: 'bottom-center' })
+      if (method === 'window.setHitRects')
+        expect(request.params).toEqual({
+          rects: [{ x: 4, y: 4, width: 88, height: 88 }],
+          id: 'pet'
+        })
+      if (method === 'window.popupMenu')
+        expect(request.params).toEqual({
+          items: [{ id: 'open', label: 'Open' }],
+          x: 10,
+          y: 20
+        })
       receive({ type: 'response', requestId: request.requestId, ok: true, result: null })
       await expect(result).resolves.toBeNull()
     }

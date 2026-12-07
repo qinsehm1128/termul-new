@@ -13,11 +13,21 @@ import {
   focusPluginMainWindow,
   getPluginFloatingWindowPosition,
   openPluginFloatingWindow,
+  type PluginPopupMenuItem,
+  type PluginWindowBoundsAnchor,
+  type PluginWindowHitRect,
+  popupPluginFloatingWindowMenu,
+  setPluginFloatingWindowBounds,
+  setPluginFloatingWindowHitRects,
   setPluginFloatingWindowPosition,
   setPluginWindowIgnoreCursorEvents,
   startDraggingPluginFloatingWindow
 } from '@/lib/plugin-window-api'
 import type { PluginWebSession, TauriPluginApi } from '../plugin-api'
+import {
+  createHostGatewaySessionController,
+  type HostGatewayMethod
+} from './host-capability-router'
 import { collectTheme, observeTheme } from './theme'
 
 type BridgeOptions = {
@@ -106,6 +116,10 @@ export function createWebBridge({
     send({ ...base, type: 'response', requestId, ok: false, error: { code, message } })
   }
   const windowPresent = (method: WebMethod): boolean => method.startsWith('window.')
+  const hostPresent = (method: WebMethod): boolean => method.startsWith('host.')
+  const hostController = createHostGatewaySessionController(session, (payload) =>
+    event('hostEvent', payload as unknown as JsonValue)
+  )
   const windowRecord = (value: JsonValue): Record<string, JsonValue> =>
     value && typeof value === 'object' && !Array.isArray(value) ? value : {}
   const windowString = (value: JsonValue | undefined, max: number): string | undefined =>
@@ -161,20 +175,30 @@ export function createWebBridge({
           ...(sessionId ? { sessionId } : {})
         })
       }
-      case 'window.setIgnoreCursorEvents':
+      case 'window.setIgnoreCursorEvents': {
+        const id = windowString(input.id, 64)
         return setPluginWindowIgnoreCursorEvents({
           pluginId: session.pluginId,
+          ...(id ? { id } : {}),
           ignore: input.ignore === true
         })
-      case 'window.startDragging':
+      }
+      case 'window.startDragging': {
+        const id = windowString(input.id, 64)
         return startDraggingPluginFloatingWindow({
-          pluginId: session.pluginId
+          pluginId: session.pluginId,
+          ...(id ? { id } : {})
         })
-      case 'window.getPosition':
+      }
+      case 'window.getPosition': {
+        const id = windowString(input.id, 64)
         return getPluginFloatingWindowPosition({
-          pluginId: session.pluginId
+          pluginId: session.pluginId,
+          ...(id ? { id } : {})
         })
+      }
       case 'window.setPosition': {
+        const id = windowString(input.id, 64)
         const x = windowNumber(input.x)
         const y = windowNumber(input.y)
         if (x === undefined || y === undefined) {
@@ -186,8 +210,83 @@ export function createWebBridge({
         }
         return setPluginFloatingWindowPosition({
           pluginId: session.pluginId,
+          ...(id ? { id } : {}),
           x,
           y
+        })
+      }
+      case 'window.setBounds': {
+        const id = windowString(input.id, 64)
+        const width = windowNumber(input.width)
+        const height = windowNumber(input.height)
+        const x = windowNumber(input.x)
+        const y = windowNumber(input.y)
+        const anchor = windowString(input.anchor, 32) as PluginWindowBoundsAnchor | undefined
+        if (width === undefined || height === undefined) {
+          return Promise.resolve({
+            success: false as const,
+            code: 'PLUGIN_INVALID_REQUEST',
+            error: 'Invalid plugin window bounds'
+          })
+        }
+        return setPluginFloatingWindowBounds({
+          pluginId: session.pluginId,
+          ...(id ? { id } : {}),
+          width,
+          height,
+          ...(x === undefined ? {} : { x }),
+          ...(y === undefined ? {} : { y }),
+          ...(anchor ? { anchor } : {})
+        })
+      }
+      case 'window.setHitRects': {
+        const id = windowString(input.id, 64)
+        if (!Array.isArray(input.rects)) {
+          return Promise.resolve({
+            success: false as const,
+            code: 'PLUGIN_INVALID_REQUEST',
+            error: 'Invalid plugin window hit rects'
+          })
+        }
+        const rects: PluginWindowHitRect[] = []
+        for (const item of input.rects) {
+          const rec = windowRecord(item)
+          const x = windowNumber(rec.x)
+          const y = windowNumber(rec.y)
+          const width = windowNumber(rec.width)
+          const height = windowNumber(rec.height)
+          if (x === undefined || y === undefined || width === undefined || height === undefined) {
+            return Promise.resolve({
+              success: false as const,
+              code: 'PLUGIN_INVALID_REQUEST',
+              error: 'Invalid plugin window hit rect'
+            })
+          }
+          rects.push({ x, y, width, height })
+        }
+        return setPluginFloatingWindowHitRects({
+          pluginId: session.pluginId,
+          ...(id ? { id } : {}),
+          rects
+        })
+      }
+      case 'window.popupMenu': {
+        const id = windowString(input.id, 64)
+        const x = windowNumber(input.x)
+        const y = windowNumber(input.y)
+        if (!Array.isArray(input.items) || input.items.length === 0) {
+          return Promise.resolve({
+            success: false as const,
+            code: 'PLUGIN_INVALID_REQUEST',
+            error: 'Invalid plugin popup menu items'
+          })
+        }
+        return popupPluginFloatingWindowMenu({
+          pluginId: session.pluginId,
+          ...(id ? { id } : {}),
+          items: input.items as unknown as PluginPopupMenuItem[],
+          ...(x === undefined ? {} : { x }),
+          ...(y === undefined ? {} : { y })
         })
       }
       default:
@@ -335,6 +434,31 @@ export function createWebBridge({
       errorReply(requestId, 'PLUGIN_UI_TIMEOUT', 'Request timed out')
     }, PLUGIN_WEB_LIMITS.requestTimeoutMs)
     pending.set(requestId, timeout)
+    if (hostPresent(method)) {
+      void hostController
+        .handle(method as HostGatewayMethod, params)
+        .then((result) => {
+          if (!active || !pending.has(requestId)) return
+          clearTimeout(timeout)
+          pending.delete(requestId)
+          if (result.success)
+            send({
+              ...base,
+              type: 'response',
+              requestId,
+              ok: true,
+              result: (result.data ?? null) as JsonValue
+            })
+          else errorReply(requestId, result.code, result.error)
+        })
+        .catch(() => {
+          if (!active || !pending.has(requestId)) return
+          clearTimeout(timeout)
+          pending.delete(requestId)
+          errorReply(requestId, 'PLUGIN_UI_UNAVAILABLE', 'Host capability request failed')
+        })
+      return
+    }
     if (windowPresent(method)) {
       void handleWindowRequest(method, params)
         .then((result) => {
@@ -401,6 +525,7 @@ export function createWebBridge({
     clearTimeout(handshakeTimer)
     clearTimeout(pollTimer)
     stopTheme()
+    hostController.dispose()
     for (const timer of pending.values()) clearTimeout(timer)
     pending.clear()
     seen.clear()

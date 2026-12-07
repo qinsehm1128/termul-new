@@ -21,9 +21,10 @@ export interface PluginFloatingParams {
   viewId: string | null
   generation: string | null
   entry?: string
+  id?: string
 }
 
-/** Parse `#/plugin-floating?pluginId=…&viewId=…&generation=…&entry=…`. */
+/** Parse `#/plugin-floating?pluginId=…&viewId=…&generation=…&entry=…&windowId=…`. */
 export function parsePluginFloatingParams(
   hash: string = window.location.hash
 ): PluginFloatingParams {
@@ -34,16 +35,18 @@ export function parsePluginFloatingParams(
     return item && item.length > 0 && item.length <= 4096 ? item : null
   }
   const entry = value('entry')
+  const id = value('windowId') ?? value('id')
   return {
     pluginId: value('pluginId'),
     viewId: value('viewId'),
     generation: value('generation'),
-    ...(entry ? { entry } : {})
+    ...(entry ? { entry } : {}),
+    ...(id ? { id } : {})
   }
 }
 
 export function PluginFloatingHost(): React.JSX.Element | null {
-  const { pluginId, viewId, generation, entry } = parsePluginFloatingParams()
+  const { pluginId, viewId, generation, entry, id } = parsePluginFloatingParams()
   useEffect(() => {
     const root = document.documentElement
     const body = document.body
@@ -58,7 +61,10 @@ export function PluginFloatingHost(): React.JSX.Element | null {
   }, [])
   if (!pluginId || !viewId || !generation) return null
   return (
-    <div className="h-screen w-screen overflow-hidden bg-transparent">
+    <div
+      className="h-screen w-screen overflow-hidden bg-transparent"
+      data-window-id={id ?? 'floating'}
+    >
       <PluginWebView
         pluginId={pluginId}
         viewId={viewId}

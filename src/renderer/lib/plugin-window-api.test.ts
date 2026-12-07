@@ -7,6 +7,9 @@ import {
   openPluginFloatingWindow,
   PLUGIN_WINDOW_NOT_SUPPORTED,
   PLUGIN_WINDOW_NOT_SUPPORTED_MESSAGE,
+  popupPluginFloatingWindowMenu,
+  setPluginFloatingWindowBounds,
+  setPluginFloatingWindowHitRects,
   setPluginFloatingWindowPosition,
   setPluginWindowIgnoreCursorEvents,
   startDraggingPluginFloatingWindow
@@ -50,6 +53,26 @@ describe('plugin window facade', () => {
     await expect(
       setPluginFloatingWindowPosition({ pluginId: 'org.test', x: 10, y: 20 })
     ).resolves.toEqual(unsupported)
+    await expect(
+      setPluginFloatingWindowBounds({
+        pluginId: 'org.test',
+        width: 240,
+        height: 180,
+        anchor: 'bottom-center'
+      })
+    ).resolves.toEqual(unsupported)
+    await expect(
+      setPluginFloatingWindowHitRects({
+        pluginId: 'org.test',
+        rects: [{ x: 0, y: 0, width: 96, height: 96 }]
+      })
+    ).resolves.toEqual(unsupported)
+    await expect(
+      popupPluginFloatingWindowMenu({
+        pluginId: 'org.test',
+        items: [{ id: 'open', label: 'Open' }]
+      })
+    ).resolves.toEqual(unsupported)
     expect(ipc.invokeDecodedIpcResult).not.toHaveBeenCalled()
   })
 
@@ -59,6 +82,7 @@ describe('plugin window facade', () => {
       pluginId: 'org.test',
       viewId: 'pet',
       generation: '22222222-2222-4222-8222-222222222222',
+      id: 'hud',
       entry: 'index.html?view=pet',
       x: 120,
       y: 240
@@ -74,7 +98,7 @@ describe('plugin window facade', () => {
       { payload: open }
     )
 
-    const close = { pluginId: 'org.test', id: 'pet' }
+    const close = { pluginId: 'org.test', id: 'hud' }
     await closePluginFloatingWindow(close)
     expect(ipc.invokeDecodedIpcResult).toHaveBeenNthCalledWith(
       2,
@@ -92,7 +116,7 @@ describe('plugin window facade', () => {
       { payload: focus }
     )
 
-    const ignore = { pluginId: 'org.test', ignore: true }
+    const ignore = { pluginId: 'org.test', id: 'hud', ignore: true }
     await setPluginWindowIgnoreCursorEvents(ignore)
     expect(ipc.invokeDecodedIpcResult).toHaveBeenNthCalledWith(
       4,
@@ -101,7 +125,7 @@ describe('plugin window facade', () => {
       { payload: ignore }
     )
 
-    const drag = { pluginId: 'org.test' }
+    const drag = { pluginId: 'org.test', id: 'hud' }
     await startDraggingPluginFloatingWindow(drag)
     expect(ipc.invokeDecodedIpcResult).toHaveBeenNthCalledWith(
       5,
@@ -110,7 +134,7 @@ describe('plugin window facade', () => {
       { payload: drag }
     )
 
-    const getPos = { pluginId: 'org.test' }
+    const getPos = { pluginId: 'org.test', id: 'hud' }
     await getPluginFloatingWindowPosition(getPos)
     expect(ipc.invokeDecodedIpcResult).toHaveBeenNthCalledWith(
       6,
@@ -119,13 +143,60 @@ describe('plugin window facade', () => {
       { payload: getPos }
     )
 
-    const setPos = { pluginId: 'org.test', x: 300, y: 400 }
+    const setPos = { pluginId: 'org.test', id: 'hud', x: 300, y: 400 }
     await setPluginFloatingWindowPosition(setPos)
     expect(ipc.invokeDecodedIpcResult).toHaveBeenNthCalledWith(
       7,
       'plugin_window_set_position',
       expect.any(Function),
       { payload: setPos }
+    )
+
+    const setBounds = {
+      pluginId: 'org.test',
+      id: 'hud',
+      width: 260,
+      height: 180,
+      anchor: 'bottom-center' as const
+    }
+    await setPluginFloatingWindowBounds(setBounds)
+    expect(ipc.invokeDecodedIpcResult).toHaveBeenNthCalledWith(
+      8,
+      'plugin_window_set_bounds',
+      expect.any(Function),
+      { payload: setBounds }
+    )
+
+    const setHitRects = {
+      pluginId: 'org.test',
+      id: 'hud',
+      rects: [{ x: 8, y: 8, width: 80, height: 80 }]
+    }
+    await setPluginFloatingWindowHitRects(setHitRects)
+    expect(ipc.invokeDecodedIpcResult).toHaveBeenNthCalledWith(
+      9,
+      'plugin_window_set_hit_rects',
+      expect.any(Function),
+      { payload: setHitRects }
+    )
+
+    const popupMenu = {
+      pluginId: 'org.test',
+      id: 'hud',
+      items: [
+        { id: 'open', label: 'Open' },
+        { kind: 'separator' as const },
+        { id: 'mute', label: 'Mute', checked: true }
+      ],
+      x: 40,
+      y: 60
+    }
+    await popupPluginFloatingWindowMenu(popupMenu)
+    expect(ipc.invokeDecodedIpcResult).toHaveBeenNthCalledWith(
+      10,
+      'plugin_window_popup_menu',
+      expect.any(Function),
+      { payload: popupMenu }
     )
   })
 

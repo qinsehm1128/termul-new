@@ -49,21 +49,92 @@ export interface PluginMainWindowFocusRequest {
 
 export interface PluginSetIgnoreCursorEventsRequest {
   pluginId: string
+  id?: string
   ignore: boolean
 }
 
 export interface PluginStartDraggingRequest {
   pluginId: string
+  id?: string
 }
 
 export interface PluginWindowPositionRequest {
   pluginId: string
+  id?: string
 }
 
 export interface PluginSetWindowPositionRequest {
   pluginId: string
+  id?: string
   x: number
   y: number
+}
+
+export type PluginWindowBoundsAnchor =
+  | 'top-left'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-right'
+  | 'bottom-center'
+  | 'center'
+
+export interface PluginSetWindowBoundsRequest {
+  pluginId: string
+  id?: string
+  width: number
+  height: number
+  x?: number
+  y?: number
+  anchor?: PluginWindowBoundsAnchor
+}
+
+export interface PluginWindowBoundsReply {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface PluginWindowHitRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface PluginSetWindowHitRectsRequest {
+  pluginId: string
+  id?: string
+  rects: PluginWindowHitRect[]
+}
+
+export interface PluginWindowHitRectsReply {
+  active: boolean
+  count: number
+}
+
+export type PluginPopupMenuItemKind = 'item' | 'separator' | 'submenu'
+
+export interface PluginPopupMenuItem {
+  kind?: PluginPopupMenuItemKind
+  id?: string
+  label?: string
+  enabled?: boolean
+  checked?: boolean
+  items?: PluginPopupMenuItem[]
+}
+
+export interface PluginPopupMenuRequest {
+  pluginId: string
+  id?: string
+  items: PluginPopupMenuItem[]
+  x?: number
+  y?: number
+}
+
+export interface PluginPopupMenuReply {
+  selected: boolean
+  actionId: string | null
 }
 
 export interface PluginFocusMainEvent {
@@ -131,6 +202,24 @@ export function setPluginFloatingWindowPosition(
   request: PluginSetWindowPositionRequest
 ): Promise<PluginFloatingWindowResult> {
   return invokeWindowCommand('plugin_window_set_position', request)
+}
+
+export function setPluginFloatingWindowBounds(
+  request: PluginSetWindowBoundsRequest
+): Promise<PluginFloatingWindowResult<PluginWindowBoundsReply>> {
+  return invokeWindowCommand<PluginWindowBoundsReply>('plugin_window_set_bounds', request)
+}
+
+export function setPluginFloatingWindowHitRects(
+  request: PluginSetWindowHitRectsRequest
+): Promise<PluginFloatingWindowResult<PluginWindowHitRectsReply>> {
+  return invokeWindowCommand<PluginWindowHitRectsReply>('plugin_window_set_hit_rects', request)
+}
+
+export function popupPluginFloatingWindowMenu(
+  request: PluginPopupMenuRequest
+): Promise<PluginFloatingWindowResult<PluginPopupMenuReply>> {
+  return invokeWindowCommand<PluginPopupMenuReply>('plugin_window_popup_menu', request)
 }
 
 function isFocusMainEvent(value: unknown): value is PluginFocusMainEvent {

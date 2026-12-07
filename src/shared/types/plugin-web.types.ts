@@ -35,7 +35,13 @@ export const WEB_SHIM_API_METHODS = [
   'se.window.setIgnoreCursorEvents',
   'se.window.startDragging',
   'se.window.getPosition',
-  'se.window.setPosition'
+  'se.window.setPosition',
+  'se.window.setBounds',
+  'se.window.setHitRects',
+  'se.window.popupMenu',
+  'se.host.capabilities',
+  'se.host.invoke',
+  'se.host.subscribe'
 ] as const
 export const PLUGIN_WEB_JSON_MAX_BYTES = 256 * 1024
 export const PLUGIN_WEB_PAYLOAD_MAX_BYTES = 256 * 1024
@@ -96,7 +102,14 @@ export const WEB_METHODS = [
   'window.setIgnoreCursorEvents',
   'window.startDragging',
   'window.getPosition',
-  'window.setPosition'
+  'window.setPosition',
+  'window.setBounds',
+  'window.setHitRects',
+  'window.popupMenu',
+  'host.capabilities',
+  'host.invoke',
+  'host.subscribe',
+  'host.unsubscribe'
 ] as const
 export type WebMethod = (typeof WEB_METHODS)[number]
 export type JsonValue =
@@ -151,7 +164,8 @@ export const WEB_EVENT_NAMES = [
   'configChanged',
   'contextEvent',
   'themeChanged',
-  'resyncRequired'
+  'resyncRequired',
+  'hostEvent'
 ] as const
 export type WebEventName = (typeof WEB_EVENT_NAMES)[number]
 export interface WebEvent {
