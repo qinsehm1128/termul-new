@@ -514,6 +514,52 @@ fn clamp_position_in_work_area(
     (x.clamp(area.x, max_x), y.clamp(area.y, max_y))
 }
 
+/// Clamp a user-repositioned floating window inside full monitor bounds:
+/// - Horizontally keep the full window onscreen so expanded bubbles never clip off-edge.
+/// - Vertically keep top below the menu bar (`area.y`), while allowing placement down into
+///   the bottom Dock area so at least `min(win_height, 48px)` remains visible instead of
+///   forcibly yanking a bottom-parked pet upward by ~137px whenever a bubble opens/closes.
+fn clamp_position_in_full_monitor(
+    x: f64,
+    y: f64,
+    win_width: f64,
+    win_height: f64,
+    area: LogicalWorkArea,
+) -> (f64, f64) {
+    let max_x = area.x + (area.width - win_width).max(0.0);
+    let visible_tail = win_height.min(48.0);
+    let max_y = area.y + (area.height - visible_tail).max(0.0);
+    (x.clamp(area.x, max_x), y.clamp(area.y, max_y))
+}
+
+fn resolve_floating_bounds_position(
+    requested: (f64, f64),
+    win_width: f64,
+    win_height: f64,
+    areas: &[LogicalWorkArea],
+) -> Option<(f64, f64)> {
+    let primary = *areas.first()?;
+    let (req_x, req_y) = requested;
+    if !req_x.is_finite() || !req_y.is_finite() {
+        return None;
+    }
+    let center_x = req_x + win_width / 2.0;
+    let center_y = req_y + win_height / 2.0;
+    let target = areas
+        .iter()
+        .copied()
+        .find(|area| {
+            center_x >= area.x
+                && center_x <= area.x + area.width
+                && center_y >= area.y
+                && center_y <= area.y + area.height
+        })
+        .unwrap_or(primary);
+    Some(clamp_position_in_full_monitor(
+        req_x, req_y, win_width, win_height, target,
+    ))
+}
+
 fn resolve_floating_position(
     requested: Option<(f64, f64)>,
     win_width: f64,
@@ -573,6 +619,48 @@ fn collect_monitor_work_areas(app: &tauri::AppHandle) -> Vec<LogicalWorkArea> {
     if let Ok(monitors) = app.available_monitors() {
         for monitor in monitors {
             if let Some(area) = monitor_work_area(&monitor) {
+                if !areas.iter().any(|existing| existing == &area) {
+                    areas.push(area);
+                }
+            }
+        }
+    }
+    areas
+}
+
+fn monitor_full_bounds(monitor: &tauri::Monitor) -> Option<LogicalWorkArea> {
+    let scale = monitor.scale_factor();
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let pos = monitor.position();
+    let size = monitor.size();
+    let work = monitor.work_area();
+    let x = pos.x as f64 / scale;
+    let full_top = pos.y as f64 / scale;
+    let full_bottom = (pos.y + size.height as i32) as f64 / scale;
+    // Keep top safely below the menu bar while extending bottom through the full screen
+    // (including the Dock zone on macOS) so user-dragged pets stay where dropped.
+    let top = (work.position.y as f64 / scale).max(full_top);
+    let height = (full_bottom - top).max(1.0);
+    Some(LogicalWorkArea {
+        x,
+        y: top,
+        width: size.width as f64 / scale,
+        height,
+    })
+}
+
+fn collect_monitor_full_bounds(app: &tauri::AppHandle) -> Vec<LogicalWorkArea> {
+    let mut areas = Vec::new();
+    if let Ok(Some(primary)) = app.primary_monitor() {
+        if let Some(area) = monitor_full_bounds(&primary) {
+            areas.push(area);
+        }
+    }
+    if let Ok(monitors) = app.available_monitors() {
+        for monitor in monitors {
+            if let Some(area) = monitor_full_bounds(&monitor) {
                 if !areas.iter().any(|existing| existing == &area) {
                     areas.push(area);
                 }
@@ -976,12 +1064,20 @@ pub fn plugin_window_open_floating(
                 }
             }
             let _ = existing.set_always_on_top(request.always_on_top);
-            let _ = existing.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-                request.width,
-                request.height,
-            )));
-            if requested_pos.is_some() {
-                if let Some((x, y)) = clamped_pos {
+            if route_changed || requested_pos.is_some() {
+                let _ = existing.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                    request.width,
+                    request.height,
+                )));
+            }
+            if let Some(req_pos) = requested_pos {
+                let full_bounds = collect_monitor_full_bounds(&app);
+                if let Some((x, y)) = resolve_floating_bounds_position(
+                    req_pos,
+                    request.width,
+                    request.height,
+                    &full_bounds,
+                ) {
                     let _ = existing.set_position(tauri::Position::Logical(
                         tauri::LogicalPosition::new(x, y),
                     ));
@@ -1386,11 +1482,17 @@ pub fn plugin_window_set_position(
         .ok()
         .map(|size| (size.width as f64 / scale, size.height as f64 / scale))
         .unwrap_or((FLOATING_DEFAULT_WIDTH, FLOATING_DEFAULT_HEIGHT));
-    let areas = collect_monitor_work_areas(&app);
-    let (x, y) = resolve_floating_position(Some((req_x, req_y)), win_w, win_h, &areas)
+    let areas = collect_monitor_full_bounds(&app);
+    let (x, y) = resolve_floating_bounds_position((req_x, req_y), win_w, win_h, &areas)
         .unwrap_or((req_x.max(0.0), req_y.max(0.0)));
     match target.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y))) {
-        Ok(()) => IpcResult::success(FloatingPositionReply { x, y }),
+        Ok(()) => {
+            log::info!(
+                target: "se_manager::core",
+                "operation=plugin_window_set_position plugin_id={plugin_id} label={target_label} req=({req_x:.1},{req_y:.1}) final=({x:.1},{y:.1})"
+            );
+            IpcResult::success(FloatingPositionReply { x, y })
+        }
         Err(error) => {
             log::warn!(
                 target: "se_manager::core",
@@ -1528,42 +1630,53 @@ pub fn plugin_window_set_bounds(
         .ok()
         .filter(|s| s.is_finite() && *s > 0.0)
         .unwrap_or(1.0);
-    let desired_pos = match (request.x, request.y) {
-        (Some(x), Some(y)) => (x, y),
-        _ => {
-            let cur_pos = match target.outer_position() {
-                Ok(pos) => (pos.x as f64 / scale, pos.y as f64 / scale),
-                Err(error) => {
-                    return IpcResult::error(
-                        format!("Unable to read plugin window position: {error}"),
-                        PLUGIN_INVALID_REQUEST,
-                    );
-                }
-            };
-            let cur_size = match target.inner_size() {
-                Ok(size) => (size.width as f64 / scale, size.height as f64 / scale),
-                Err(error) => {
-                    return IpcResult::error(
-                        format!("Unable to read plugin window size: {error}"),
-                        PLUGIN_INVALID_REQUEST,
-                    );
-                }
-            };
-            compute_anchored_origin(
-                cur_pos.0,
-                cur_pos.1,
-                cur_size.0,
-                cur_size.1,
-                request.width,
-                request.height,
-                request.anchor,
-            )
+    let cur_pos = match target.outer_position() {
+        Ok(pos) => (pos.x as f64 / scale, pos.y as f64 / scale),
+        Err(error) => {
+            return IpcResult::error(
+                format!("Unable to read plugin window position: {error}"),
+                PLUGIN_INVALID_REQUEST,
+            );
         }
     };
-    let areas = collect_monitor_work_areas(&app);
-    let (x, y) =
-        resolve_floating_position(Some(desired_pos), request.width, request.height, &areas)
-            .unwrap_or((desired_pos.0.max(0.0), desired_pos.1.max(0.0)));
+    let cur_size = match target.inner_size() {
+        Ok(size) => (size.width as f64 / scale, size.height as f64 / scale),
+        Err(error) => {
+            return IpcResult::error(
+                format!("Unable to read plugin window size: {error}"),
+                PLUGIN_INVALID_REQUEST,
+            );
+        }
+    };
+    // No-op resize with no explicit target coordinates: leave the window untouched
+    // so a redundant setBounds call never shifts or re-clamps a user-dragged position.
+    if request.x.is_none()
+        && request.y.is_none()
+        && (cur_size.0 - request.width).abs() < 0.5
+        && (cur_size.1 - request.height).abs() < 0.5
+    {
+        return IpcResult::success(FloatingBoundsReply {
+            x: cur_pos.0,
+            y: cur_pos.1,
+            width: cur_size.0,
+            height: cur_size.1,
+        });
+    }
+    let desired_pos = match (request.x, request.y) {
+        (Some(x), Some(y)) => (x, y),
+        _ => compute_anchored_origin(
+            cur_pos.0,
+            cur_pos.1,
+            cur_size.0,
+            cur_size.1,
+            request.width,
+            request.height,
+            request.anchor,
+        ),
+    };
+    let areas = collect_monitor_full_bounds(&app);
+    let (x, y) = resolve_floating_bounds_position(desired_pos, request.width, request.height, &areas)
+        .unwrap_or((desired_pos.0.max(0.0), desired_pos.1.max(0.0)));
     // Resize before positioning so Cocoa's bottom-left resize anchoring never shifts our final top-left origin.
     if let Err(error) = target.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
         request.width,
@@ -1592,6 +1705,22 @@ pub fn plugin_window_set_bounds(
             PLUGIN_INVALID_REQUEST,
         );
     }
+    log::info!(
+        target: "se_manager::core",
+        "operation=plugin_window_set_bounds plugin_id={} label={target_label} cur=({:.1},{:.1},{:.0}x{:.0}) explicit_xy={} desired=({:.1},{:.1}) final=({:.1},{:.1},{:.0}x{:.0})",
+        request.plugin_id,
+        cur_pos.0,
+        cur_pos.1,
+        cur_size.0,
+        cur_size.1,
+        request.x.is_some(),
+        desired_pos.0,
+        desired_pos.1,
+        x,
+        y,
+        request.width,
+        request.height
+    );
     IpcResult::success(FloatingBoundsReply {
         x,
         y,
@@ -2943,6 +3072,38 @@ mod tests {
         assert_eq!(
             resolve_floating_position(Some((10.0, 10.0)), 240.0, 220.0, &[]),
             None
+        );
+    }
+
+    #[test]
+    fn floating_bounds_position_preserves_bottom_dock_zone_without_snapping_upward() {
+        // Real MacBook Pro 16" logical full bounds below 33px menu bar: y=33..1117 (height=1084).
+        // Unlike work_area (which stops at y=1004 due to Dock and yanked y=1045 up to y=908),
+        // full monitor bounds keep a user-parked pet at (1632, 1045) rock-solid on bubble expand/shrink.
+        let full = LogicalWorkArea {
+            x: 0.0,
+            y: 33.0,
+            width: 1728.0,
+            height: 1084.0,
+        };
+        assert_eq!(
+            resolve_floating_bounds_position((1632.0, 1045.0), 96.0, 96.0, &[full]),
+            Some((1632.0, 1045.0))
+        );
+        // Expanding horizontally to 236px keeps the bubble fully inside horizontal screen bounds
+        // while still preserving the bottom-anchored y without jumping upward by 137px.
+        assert_eq!(
+            resolve_floating_bounds_position((1562.0, 957.0), 236.0, 184.0, &[full]),
+            Some((1492.0, 957.0))
+        );
+        // Top still clamps below menu bar and far off-bottom clamps keeping >= 48px visible.
+        assert_eq!(
+            resolve_floating_bounds_position((800.0, -20.0), 96.0, 96.0, &[full]),
+            Some((800.0, 33.0))
+        );
+        assert_eq!(
+            resolve_floating_bounds_position((800.0, 2000.0), 96.0, 96.0, &[full]),
+            Some((800.0, 1069.0))
         );
     }
 }

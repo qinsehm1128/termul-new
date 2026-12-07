@@ -438,7 +438,16 @@ export function CommanderPetWidget({
         if (dragCtrlRef.current.markNativeDragTriggered()) {
           const startDrag = window.se?.window?.startDragging
           if (typeof startDrag === 'function') {
-            void Promise.resolve(startDrag()).catch(() => {})
+            void Promise.resolve(startDrag())
+              .catch(() => {})
+              .finally(() => {
+                // macOS `performWindowDragWithEvent:` swallows `pointerup`; always reset drag state
+                // once the native drag loop returns so hover & subsequent clicks keep working.
+                dragCtrlRef.current.reset()
+                setDragging(false)
+                dragOriginRef.current = null
+                scheduleHitRectSync()
+              })
           }
         }
         return
@@ -458,30 +467,33 @@ export function CommanderPetWidget({
     }
 
     const onPointerEnd = (e: PointerEvent) => {
-      const { wasDragging } = dragCtrlRef.current.end(e.pointerId)
-      if (wasDragging) {
-        setDragging(false)
-        dragOriginRef.current = null
-      }
+      dragCtrlRef.current.end(e.pointerId)
+      setDragging(false)
+      dragOriginRef.current = null
+    }
+
+    const onWindowBlur = () => {
+      dragCtrlRef.current.reset()
+      setDragging(false)
+      dragOriginRef.current = null
     }
 
     window.addEventListener('pointermove', onPointerMove)
     window.addEventListener('pointerup', onPointerEnd)
     window.addEventListener('pointercancel', onPointerEnd)
+    window.addEventListener('blur', onWindowBlur)
     return () => {
       window.removeEventListener('pointermove', onPointerMove)
       window.removeEventListener('pointerup', onPointerEnd)
       window.removeEventListener('pointercancel', onPointerEnd)
+      window.removeEventListener('blur', onWindowBlur)
     }
-  }, [mode])
+  }, [mode, cancelHoverEnter, scheduleHitRectSync])
 
   const handlePetPointerDown = useCallback(
     (e: React.PointerEvent<HTMLButtonElement>) => {
       if (e.button !== 0) return
       cancelHoverEnter()
-      dragEpochRef.current += 1
-      compactOriginRef.current = null
-      expandedOriginRef.current = null
       if (dragCtrlRef.current.begin(e.pointerId, e.clientX, e.clientY, e.button)) {
         if (mode === 'docked' && rootRef.current) {
           const rect = rootRef.current.getBoundingClientRect()
@@ -501,9 +513,20 @@ export function CommanderPetWidget({
 
   const handlePetClick = useCallback(() => {
     if (dragCtrlRef.current.shouldSuppressClick()) return
+    cancelHoverEnter()
+    cancelHoverLeave()
+    setHovered(false)
     setMenu(null)
     onActivate?.()
-  }, [onActivate])
+  }, [cancelHoverEnter, cancelHoverLeave, onActivate])
+
+  const handleBubbleClick = useCallback(() => {
+    cancelHoverEnter()
+    cancelHoverLeave()
+    setHovered(false)
+    setMenu(null)
+    onActivate?.()
+  }, [cancelHoverEnter, cancelHoverLeave, onActivate])
 
   const handleContextMenu = useCallback(
     (e: React.MouseEvent) => {
@@ -603,13 +626,13 @@ export function CommanderPetWidget({
           onMouseEnter={handleHoverEnter}
           onMouseLeave={handleHoverLeave}
           onContextMenu={handleContextMenu}
-          onClick={onActivate}
+          onClick={handleBubbleClick}
           role="button"
           tabIndex={0}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault()
-              onActivate?.()
+              handleBubbleClick()
             }
           }}
           className={cn(
@@ -633,6 +656,7 @@ export function CommanderPetWidget({
               type="button"
               onClick={(e) => {
                 e.stopPropagation()
+                cancelHoverEnter()
                 cancelHoverLeave()
                 setHovered(false)
                 onDismissBubble()

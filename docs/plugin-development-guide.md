@@ -2,8 +2,8 @@
 
 | 元信息 | 当前值 |
 |---|---|
-| **文档版本** | **`v1.1.0`** |
-| **适用宿主版本** | `Se Manager v0.19.2+`（插件 ABI `v1`） |
+| **文档版本** | **`v1.1.1`** |
+| **适用宿主版本** | `Se Manager v0.19.3+`（插件 ABI `v1`） |
 | **能力目录修订** | `CAPABILITY_CATALOG_REVISION = "2026-12-07.phase2.v1"` |
 | **最后更新** | `2026-12-07` |
 
@@ -16,6 +16,7 @@
 
 | 文档版本 | 日期 | 对应宿主版本 | 变更摘要 |
 |---|---|---|---|
+| `v1.1.1` | 2026-12-07 | `v0.19.3` | 补充 macOS `startDragging()` 吞 `pointerup` 防卡死避坑说明；同步宿主 `setBounds`/`setPosition` 全屏底部（含 Dock 区）防回弹钳制与 `openFloating` 原地复用保留动态尺寸行为。 |
 | `v1.1.0` | 2026-12-07 | `v0.19.2` | 新增规范文档版本号与持续维护契约；同步能力目录最新计数（546 项注册 / 509 项可调用），补充 `se.fs.previewFile`（`GET /fs/preview/{*path}`）与 `se.system.openFileInBrowser`（`open_file_in_browser`）。 |
 | `v1.0.0` | 2026-12-07 | `v0.19.1` | 首次发布面向 AI Agent 的完整插件开发权威手册，覆盖选型决策树、`.seplugin` 打包与 `manifest.json` 契约、四端兼容、`window.se` 全量 SDK、4 项桌面悬浮窗原语、`se.host` 全量能力网关与安全红线、生产避坑清单及验收流程。 |
 

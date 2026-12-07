@@ -554,7 +554,7 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
     })
   })
 
-  it('drops stale in-flight getPosition when user presses down to drag before getPosition resolves', async () => {
+  it('drops stale in-flight getPosition when user actually drags (>=5px) before getPosition resolves, while preserving origin on plain click', async () => {
     let resolvePos!: (v: { x: number; y: number }) => void
     const getPosition = vi.fn(
       () =>
@@ -568,7 +568,8 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
       width: bounds.width,
       height: bounds.height
     }))
-    installWindowBridge({ getPosition, setBounds })
+    const startDragging = vi.fn(async () => {})
+    installWindowBridge({ getPosition, setBounds, startDragging })
 
     const { rerender, getByRole } = render(
       React.createElement(CommanderPetWidget, {
@@ -594,9 +595,10 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
       })
     )
 
-    // User immediately pointerdowns to drag BEFORE getPosition resolves
+    // User actually drags (>= 5px) BEFORE getPosition resolves
     const petBtn = getByRole('button', { name: /主总控桌宠/ })
     fireEvent.pointerDown(petBtn, { pointerId: 1, clientX: 40, clientY: 40, button: 0 })
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 60, clientY: 40 })
 
     // Stale getPosition resolves afterwards -> dragEpochRef must reject it!
     await act(async () => {
@@ -604,6 +606,10 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
       await Promise.resolve()
       await Promise.resolve()
     })
+    // startDragging settled -> dragging class must be cleared even without pointerup (macOS behavior)
+    expect(startDragging).toHaveBeenCalledTimes(1)
+    expect(petBtn.className).toContain('cursor-grab')
+    expect(petBtn.className).not.toContain('cursor-grabbing')
 
     // Now shrink back -> MUST NOT pass stale (1608, 884)
     rerender(
