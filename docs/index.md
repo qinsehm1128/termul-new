@@ -35,6 +35,7 @@ Se Manager is a project-aware desktop workspace built with Tauri 2. The GitHub r
   - [NyaTerm 借鉴报告](./borrowing/nyaterm-borrowing-plan.md) - 同栈运维终端的 SSH 远程系统监控采样器模式、主题导入导出/自定义主题/终端主题独立等借鉴项
 - [Obsidian 式文档能力可行性](./borrowing/obsidian-doc-capability-feasibility.md) - vault/wiki 链接/backlinks + WebDAV 同步(reqwest_dav)+ 本地向量化(sqlite-vec+fastembed)的实现路径与可借鉴项目清单
 - [Development Guide](./development-guide.md) - Local setup, commands, and developer workflows
+- [插件开发指南](./plugin-development-guide.md) - 面向 AI Agent 与开发者的插件开发、`.seplugin` 打包、`window.se` SDK、原生悬浮窗原语与全量宿主能力网关权威手册
 - [API Contracts](./api-contracts.md) - Internal Tauri IPC command/event contracts
 - [Terminal Runtime Evaluation](./terminal-runtime-evaluation.md) - Terminal rendering audit and tmux/RMUX replacement analysis
 - [Leftover / stacked glyphs handoff](./leftover-glyphs-handoff.md) - Unsolved zsh/WebGL leftover investigation, failed attempts, and next experiments
@@ -96,6 +97,7 @@ This documentation is intended to help AI tools understand and safely extend the
 - **Runtime/native features:** Reference `architecture.md`, `api-contracts.md`, and `source-tree-analysis.md`
 - **Terminal features:** Start with `architecture.md` and `api-contracts.md`
 - **Browser annotation features:** Start with `architecture.md`, `component-inventory.md`, and `api-contracts.md`
+- **Plugin development:** Start with [`plugin-development-guide.md`](./plugin-development-guide.md) and the authoritative host capability catalog [`.qin-code/docs/specs/plugin-capability-catalog-spec.md`](../.qin-code/docs/specs/plugin-capability-catalog-spec.md)
 - **Release/deployment changes:** Reference `deployment-guide.md` and `auto-update-release-verification.md`
 
 ---

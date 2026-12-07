@@ -547,9 +547,11 @@
     "message": "确定要将所有应用设置重置为默认值吗？此操作无法撤销。"
   },
   "floatingDoc": {
-    "title": "文档预览",
-    "ballAria": "文档预览（{{count}} 个文档：{{name}}）",
-    "tabsAria": "已打开的文档",
+    "title": "悬浮工具窗",
+    "ballAria": "悬浮工具窗（{{count}} 项：{{name}}）",
+    "ballEmptyAria": "打开悬浮工具窗（新建当前项目终端）",
+    "ballEmptyTitle": "点击打开项目终端，右键更多操作",
+    "tabsAria": "已打开的文档与终端",
     "close": "关闭",
     "closeAll": "全部关闭",
     "save": "保存",
@@ -565,7 +567,21 @@
     "saveAndClose": "保存并关闭",
     "discardAndClose": "放弃修改并关闭",
     "cancel": "取消",
-    "openFailed": "无法打开 {{path}}"
+    "openFailed": "无法打开 {{path}}",
+    "newTerminal": "新建项目终端",
+    "newTerminalWithShell": "使用 {{shell}} 新建终端",
+    "terminalPicker": "选择当前项目终端",
+    "projectTerminals": "当前项目已有终端",
+    "availableShells": "在当前项目打开终端",
+    "noProjectTerminals": "当前项目暂无运行中的终端",
+    "focusWorkspaceTerminal": "切换到工作区终端",
+    "openSiblingTerminal": "在同目录新建浮窗终端",
+    "resetBounds": "重置浮窗位置与大小",
+    "resizeAria": "拖动调整浮窗大小",
+    "dragHandleAria": "拖动移动浮窗位置",
+    "terminalExited": "终端进程已退出",
+    "restartTerminal": "重启终端",
+    "startingTerminal": "正在启动终端..."
   },
   "options": {
     "lineCount_one": "{{formattedCount}} 行",

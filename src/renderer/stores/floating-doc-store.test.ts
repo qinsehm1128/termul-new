@@ -145,11 +145,46 @@ describe('floating document store', () => {
     expect(useFloatingDocStore.getState().mode).toBe('floating')
   })
 
-  it('ignores mode changes with no documents', () => {
+  it('allows mode changes even with no documents so the floating ball can be opened anytime', () => {
+    expect(useFloatingDocStore.getState().mode).toBe('collapsed')
     useFloatingDocStore.getState().toggleCollapse()
-    useFloatingDocStore.getState().toggleFullscreen()
-    useFloatingDocStore.getState().setMode('fullscreen')
     expect(useFloatingDocStore.getState().mode).toBe('floating')
+    useFloatingDocStore.getState().toggleFullscreen()
+    expect(useFloatingDocStore.getState().mode).toBe('fullscreen')
+    useFloatingDocStore.getState().setMode('collapsed')
+    expect(useFloatingDocStore.getState().mode).toBe('collapsed')
+  })
+
+  it('clamps and persists window rect and resets cleanly', () => {
+    useFloatingDocStore.getState().setRect({ x: -120, y: -40, width: 120, height: 100 })
+    const rect = useFloatingDocStore.getState().rect
+    expect(rect.x).toBe(FLOATING_BALL_MARGIN)
+    expect(rect.y).toBe(FLOATING_BALL_MARGIN)
+    expect(rect.width).toBeGreaterThanOrEqual(380)
+    expect(rect.height).toBeGreaterThanOrEqual(260)
+
+    const stored = window.localStorage.getItem('floating-doc-preview/window-rect')
+    expect(stored).not.toBeNull()
+    expect(JSON.parse(String(stored))).toEqual(rect)
+
+    useFloatingDocStore.getState().resetRect()
+    expect(window.localStorage.getItem('floating-doc-preview/window-rect')).toBeNull()
+  })
+
+  it('manages floating project terminal tabs alongside documents', async () => {
+    await useFloatingDocStore.getState().openDocument('/repo/a.md')
+    const termId = useFloatingDocStore
+      .getState()
+      .openTerminal({ title: 'demo', cwd: '/repo', projectId: 'p1', shell: '/bin/zsh' })
+
+    expect(useFloatingDocStore.getState().activeItem).toEqual({ kind: 'terminal', id: termId })
+    expect(useFloatingDocStore.getState().activePath).toBeNull()
+    expect(useFloatingDocStore.getState().terminalTabs).toHaveLength(1)
+
+    useFloatingDocStore.getState().closeTerminal(termId)
+    expect(useFloatingDocStore.getState().terminalTabs).toHaveLength(0)
+    expect(useFloatingDocStore.getState().activeItem).toEqual({ kind: 'doc', path: '/repo/a.md' })
+    expect(useFloatingDocStore.getState().activePath).toBe('/repo/a.md')
   })
 
   it('clamps and persists the ball position', () => {

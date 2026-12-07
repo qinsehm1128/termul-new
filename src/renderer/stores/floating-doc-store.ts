@@ -5,13 +5,14 @@ import {
   type PendingRevealLineWindow
 } from '@/lib/editor-events'
 import { releaseShownFile } from '@/lib/file-open-target'
+import { terminalApi } from '@/lib/terminal-api'
 import { useEditorStore } from '@/stores/editor-store'
 import { getAllLeafPanes, useWorkspaceStore } from '@/stores/workspace-store'
 
 /**
- * The floating document preview shows files in three shapes. A collapsed ball
- * survives everything else so the preview can be parked without losing the
- * open documents; the window and full-screen shapes share the same content.
+ * The floating utility surface shows documents and quick project terminals in
+ * three shapes. A collapsed ball stays available on the viewport edge so users
+ * can open a terminal or return to open documents at any time.
  */
 export type FloatingDocMode = 'collapsed' | 'floating' | 'fullscreen'
 
@@ -27,6 +28,21 @@ export interface FloatingDocRect {
   height: number
 }
 
+export interface FloatingTerminalTab {
+  id: string
+  title: string
+  cwd?: string
+  projectId?: string
+  shell?: string
+  sessionKey: number
+  ptyId: string | null
+  exited: boolean
+}
+
+export type FloatingActiveItem =
+  | { kind: 'doc'; path: string }
+  | { kind: 'terminal'; id: string }
+
 export interface OpenDocumentOptions {
   line?: number
   column?: number
@@ -34,15 +50,28 @@ export interface OpenDocumentOptions {
   mode?: 'floating' | 'fullscreen'
 }
 
+export interface OpenFloatingTerminalOptions {
+  title?: string
+  cwd?: string
+  projectId?: string
+  shell?: string
+  mode?: 'floating' | 'fullscreen'
+}
+
 /** Ball diameter in px. Kept here so clamping and the component agree. */
 export const FLOATING_BALL_SIZE = 44
-/** Gap the ball keeps from every viewport edge. */
+/** Gap the ball and window keep from viewport edges. */
 export const FLOATING_BALL_MARGIN = 8
 /** Default floating card size; the component shrinks it on small viewports. */
 export const FLOATING_DOC_DEFAULT_WIDTH = 760
 export const FLOATING_DOC_DEFAULT_HEIGHT = 600
+export const FLOATING_DOC_MIN_WIDTH = 380
+export const FLOATING_DOC_MIN_HEIGHT = 260
 
 const BALL_POSITION_STORAGE_KEY = 'floating-doc-preview/ball-position'
+const WINDOW_RECT_STORAGE_KEY = 'floating-doc-preview/window-rect'
+
+let terminalTabSeq = 1
 
 interface ViewportSize {
   width: number
@@ -50,8 +79,11 @@ interface ViewportSize {
 }
 
 function currentViewport(): ViewportSize {
-  if (typeof window === 'undefined') return { width: 0, height: 0 }
-  return { width: window.innerWidth, height: window.innerHeight }
+  if (typeof window === 'undefined') return { width: 1280, height: 800 }
+  return {
+    width: window.innerWidth > 0 ? window.innerWidth : 1280,
+    height: window.innerHeight > 0 ? window.innerHeight : 800
+  }
 }
 
 /**
@@ -69,6 +101,37 @@ export function clampBallPosition(
   return {
     x: Math.min(maxX, Math.max(margin, position.x)),
     y: Math.min(maxY, Math.max(margin, position.y))
+  }
+}
+
+/**
+ * Keep the floating window reachable inside the viewport while allowing free
+ * drag positioning and resizing.
+ */
+export function clampFloatingRect(
+  rect: FloatingDocRect,
+  viewport: ViewportSize = currentViewport(),
+  margin: number = FLOATING_BALL_MARGIN
+): FloatingDocRect {
+  const maxWidth = Math.max(FLOATING_DOC_MIN_WIDTH, viewport.width - margin * 2)
+  const maxHeight = Math.max(FLOATING_DOC_MIN_HEIGHT, viewport.height - margin * 2)
+  const width = Math.min(
+    maxWidth,
+    Math.max(FLOATING_DOC_MIN_WIDTH, Math.round(Number.isFinite(rect.width) ? rect.width : FLOATING_DOC_DEFAULT_WIDTH))
+  )
+  const height = Math.min(
+    maxHeight,
+    Math.max(FLOATING_DOC_MIN_HEIGHT, Math.round(Number.isFinite(rect.height) ? rect.height : FLOATING_DOC_DEFAULT_HEIGHT))
+  )
+  const maxX = Math.max(margin, viewport.width - width - margin)
+  const maxY = Math.max(margin, viewport.height - Math.min(height, 44) - margin)
+  const rawX = Number.isFinite(rect.x) ? rect.x : Math.round((viewport.width - width) / 2)
+  const rawY = Number.isFinite(rect.y) ? rect.y : Math.round((viewport.height - height) / 2)
+  return {
+    x: Math.min(maxX, Math.max(margin, Math.round(rawX))),
+    y: Math.min(maxY, Math.max(margin, Math.round(rawY))),
+    width,
+    height
   }
 }
 
@@ -103,13 +166,44 @@ function writeStoredBallPosition(position: FloatingDocPoint): void {
 
 function defaultRect(): FloatingDocRect {
   const viewport = currentViewport()
-  const width = Math.min(FLOATING_DOC_DEFAULT_WIDTH, Math.max(320, viewport.width - 32))
-  const height = Math.min(FLOATING_DOC_DEFAULT_HEIGHT, Math.max(280, viewport.height - 32))
+  const width = Math.min(FLOATING_DOC_DEFAULT_WIDTH, Math.max(FLOATING_DOC_MIN_WIDTH, viewport.width - 32))
+  const height = Math.min(FLOATING_DOC_DEFAULT_HEIGHT, Math.max(FLOATING_DOC_MIN_HEIGHT, viewport.height - 32))
   return {
     x: Math.max(FLOATING_BALL_MARGIN, Math.round((viewport.width - width) / 2)),
     y: Math.max(FLOATING_BALL_MARGIN, Math.round((viewport.height - height) / 2)),
     width,
     height
+  }
+}
+
+function readStoredRect(): FloatingDocRect {
+  if (typeof window === 'undefined') return defaultRect()
+  try {
+    const raw = window.localStorage.getItem(WINDOW_RECT_STORAGE_KEY)
+    if (!raw) return defaultRect()
+    const parsed: unknown = JSON.parse(raw)
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof (parsed as FloatingDocRect).x !== 'number' ||
+      typeof (parsed as FloatingDocRect).y !== 'number' ||
+      typeof (parsed as FloatingDocRect).width !== 'number' ||
+      typeof (parsed as FloatingDocRect).height !== 'number'
+    ) {
+      return defaultRect()
+    }
+    return clampFloatingRect(parsed as FloatingDocRect)
+  } catch {
+    return defaultRect()
+  }
+}
+
+function writeStoredRect(rect: FloatingDocRect): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(WINDOW_RECT_STORAGE_KEY, JSON.stringify(rect))
+  } catch {
+    // Ignore storage quota errors while dragging/resizing.
   }
 }
 
@@ -120,9 +214,33 @@ function nextActivePath(docPaths: string[], removed: string, activePath: string 
   return neighbour ?? docPaths.find((path) => path !== removed) ?? ''
 }
 
+function resolveFallbackAfterDocRemoval(
+  remainingDocs: string[],
+  terminalTabs: FloatingTerminalTab[],
+  docPaths: string[],
+  removed: string,
+  activeItem: FloatingActiveItem | null,
+  activePath: string | null
+): { activeItem: FloatingActiveItem | null; activePath: string | null } {
+  if (activeItem?.kind === 'terminal' && terminalTabs.some((tab) => tab.id === activeItem.id)) {
+    return { activeItem, activePath: null }
+  }
+  if (remainingDocs.length > 0) {
+    const next = nextActivePath(docPaths, removed, activePath) || remainingDocs[0]
+    return { activeItem: { kind: 'doc', path: next }, activePath: next }
+  }
+  if (terminalTabs.length > 0) {
+    const lastTerminal = terminalTabs[terminalTabs.length - 1]
+    return { activeItem: { kind: 'terminal', id: lastTerminal.id }, activePath: null }
+  }
+  return { activeItem: null, activePath: null }
+}
+
 export interface FloatingDocState {
   docPaths: string[]
   activePath: string | null
+  terminalTabs: FloatingTerminalTab[]
+  activeItem: FloatingActiveItem | null
   mode: FloatingDocMode
   ballPosition: FloatingDocPoint | null
   rect: FloatingDocRect
@@ -137,11 +255,22 @@ export interface FloatingDocState {
   closeDocument: (path: string, options?: { discard?: boolean }) => void
   pruneMissingDocuments: () => void
   closeAllDocuments: () => void
+
+  /** Spawn and focus a quick shell terminal tab inside the floating window. */
+  openTerminal: (options?: OpenFloatingTerminalOptions) => string
+  setActiveTerminal: (id: string) => void
+  setTerminalPtyId: (id: string, ptyId: string | null) => void
+  setTerminalExited: (id: string, exited: boolean) => void
+  restartTerminal: (id: string) => void
+  closeTerminal: (id: string) => void
+  closeAllItems: () => void
+
   setMode: (mode: FloatingDocMode) => void
   toggleCollapse: () => void
   toggleFullscreen: () => void
   setBallPosition: (position: FloatingDocPoint) => void
   setRect: (rect: FloatingDocRect) => void
+  resetRect: () => void
   /** Move a preview document into the workspace tab strip instead. */
   moveToWorkspaceTab: (path: string) => void
 }
@@ -149,9 +278,11 @@ export interface FloatingDocState {
 export const useFloatingDocStore = create<FloatingDocState>((set, get) => ({
   docPaths: [],
   activePath: null,
-  mode: 'floating',
+  terminalTabs: [],
+  activeItem: null,
+  mode: 'collapsed',
   ballPosition: readStoredBallPosition(),
-  rect: defaultRect(),
+  rect: readStoredRect(),
 
   openDocument: async (path, options = {}): Promise<void> => {
     await useEditorStore.getState().openFile(path)
@@ -178,23 +309,34 @@ export const useFloatingDocStore = create<FloatingDocState>((set, get) => ({
     set((state) => ({
       docPaths: state.docPaths.includes(path) ? state.docPaths : [...state.docPaths, path],
       activePath: path,
+      activeItem: { kind: 'doc', path },
       mode: options.mode ?? (state.mode === 'fullscreen' ? 'fullscreen' : 'floating')
     }))
   },
 
   setActiveDoc: (path): void => {
     if (!get().docPaths.includes(path)) return
-    set({ activePath: path })
+    set({ activePath: path, activeItem: { kind: 'doc', path } })
   },
 
   closeDocument: (path, options = {}): void => {
-    const { docPaths, activePath, mode } = get()
+    const { docPaths, terminalTabs, activePath, activeItem, mode } = get()
     if (!docPaths.includes(path)) return
     const remaining = docPaths.filter((candidate) => candidate !== path)
+    const next = resolveFallbackAfterDocRemoval(
+      remaining,
+      terminalTabs,
+      docPaths,
+      path,
+      activeItem,
+      activePath
+    )
+    const isEmpty = remaining.length === 0 && terminalTabs.length === 0
     set({
       docPaths: remaining,
-      activePath: remaining.length === 0 ? null : nextActivePath(docPaths, path, activePath),
-      mode: remaining.length === 0 ? 'floating' : mode
+      activePath: next.activePath,
+      activeItem: next.activeItem,
+      mode: isEmpty ? 'collapsed' : mode
     })
     if (options.discard) {
       const inPanes = getAllLeafPanes(useWorkspaceStore.getState().root).some((leaf) =>
@@ -210,40 +352,174 @@ export const useFloatingDocStore = create<FloatingDocState>((set, get) => ({
   },
 
   pruneMissingDocuments: (): void => {
-    const { docPaths, activePath, mode } = get()
+    const { docPaths, terminalTabs, activePath, activeItem, mode } = get()
     if (docPaths.length === 0) return
     const { openFiles } = useEditorStore.getState()
     const remaining = docPaths.filter((path) => openFiles.has(path))
     if (remaining.length === docPaths.length) return
-    const nextActive =
-      activePath && remaining.includes(activePath) ? activePath : (remaining[0] ?? null)
+    let nextItem: FloatingActiveItem | null = activeItem
+    let nextPath: string | null = activePath
+    if (activeItem?.kind === 'doc' && !remaining.includes(activeItem.path)) {
+      if (remaining.length > 0) {
+        nextPath = remaining[0]
+        nextItem = { kind: 'doc', path: remaining[0] }
+      } else if (terminalTabs.length > 0) {
+        nextPath = null
+        nextItem = { kind: 'terminal', id: terminalTabs[terminalTabs.length - 1].id }
+      } else {
+        nextPath = null
+        nextItem = null
+      }
+    } else if (!activeItem && remaining.length > 0) {
+      nextPath = remaining[0]
+      nextItem = { kind: 'doc', path: remaining[0] }
+    } else if (remaining.length === 0 && activeItem?.kind !== 'terminal') {
+      nextPath = null
+    }
+    const isEmpty = remaining.length === 0 && terminalTabs.length === 0
     set({
       docPaths: remaining,
-      activePath: nextActive,
-      mode: remaining.length === 0 ? 'floating' : mode
+      activePath: nextPath,
+      activeItem: nextItem,
+      mode: isEmpty ? 'collapsed' : mode
     })
   },
 
   closeAllDocuments: (): void => {
-    const { docPaths } = get()
-    set({ docPaths: [], activePath: null, mode: 'floating' })
+    const { docPaths, terminalTabs, activeItem, mode } = get()
+    const nextItem =
+      activeItem?.kind === 'terminal' && terminalTabs.some((tab) => tab.id === activeItem.id)
+        ? activeItem
+        : terminalTabs.length > 0
+          ? ({ kind: 'terminal', id: terminalTabs[terminalTabs.length - 1].id } as const)
+          : null
+    set({
+      docPaths: [],
+      activePath: null,
+      activeItem: nextItem,
+      mode: terminalTabs.length === 0 ? 'collapsed' : mode
+    })
     docPaths.forEach(releaseShownFile)
   },
 
+  openTerminal: (options = {}): string => {
+    const id = `floating-term-${terminalTabSeq++}`
+    const existingCount = get().terminalTabs.length
+    const title = options.title?.trim() || `Terminal ${existingCount + 1}`
+    const tab: FloatingTerminalTab = {
+      id,
+      title,
+      cwd: options.cwd,
+      projectId: options.projectId,
+      shell: options.shell,
+      sessionKey: 1,
+      ptyId: null,
+      exited: false
+    }
+    set((state) => ({
+      terminalTabs: [...state.terminalTabs, tab],
+      activePath: null,
+      activeItem: { kind: 'terminal', id },
+      mode: options.mode ?? (state.mode === 'fullscreen' ? 'fullscreen' : 'floating')
+    }))
+    return id
+  },
+
+  setActiveTerminal: (id): void => {
+    if (!get().terminalTabs.some((tab) => tab.id === id)) return
+    set({ activePath: null, activeItem: { kind: 'terminal', id } })
+  },
+
+  setTerminalPtyId: (id, ptyId): void => {
+    set((state) => ({
+      terminalTabs: state.terminalTabs.map((tab) =>
+        tab.id === id ? { ...tab, ptyId, exited: ptyId ? false : tab.exited } : tab
+      )
+    }))
+  },
+
+  setTerminalExited: (id, exited): void => {
+    set((state) => ({
+      terminalTabs: state.terminalTabs.map((tab) => (tab.id === id ? { ...tab, exited } : tab))
+    }))
+  },
+
+  restartTerminal: (id): void => {
+    const target = get().terminalTabs.find((tab) => tab.id === id)
+    if (!target) return
+    if (target.ptyId) {
+      void terminalApi.terminate(target.ptyId).catch(() => undefined)
+    }
+    set((state) => ({
+      terminalTabs: state.terminalTabs.map((tab) =>
+        tab.id === id
+          ? { ...tab, ptyId: null, exited: false, sessionKey: tab.sessionKey + 1 }
+          : tab
+      )
+    }))
+  },
+
+  closeTerminal: (id): void => {
+    const { terminalTabs, docPaths, activeItem, mode } = get()
+    const index = terminalTabs.findIndex((tab) => tab.id === id)
+    if (index === -1) return
+    const removed = terminalTabs[index]
+    const remainingTerminals = terminalTabs.filter((tab) => tab.id !== id)
+    let nextItem: FloatingActiveItem | null = activeItem
+    let nextPath: string | null = get().activePath
+    if (activeItem?.kind === 'terminal' && activeItem.id === id) {
+      const neighbour = remainingTerminals[index] ?? remainingTerminals[index - 1]
+      if (neighbour) {
+        nextItem = { kind: 'terminal', id: neighbour.id }
+        nextPath = null
+      } else if (docPaths.length > 0) {
+        nextPath = docPaths[docPaths.length - 1]
+        nextItem = { kind: 'doc', path: nextPath }
+      } else {
+        nextItem = null
+        nextPath = null
+      }
+    }
+    const isEmpty = remainingTerminals.length === 0 && docPaths.length === 0
+    set({
+      terminalTabs: remainingTerminals,
+      activeItem: nextItem,
+      activePath: nextPath,
+      mode: isEmpty ? 'collapsed' : mode
+    })
+    if (removed.ptyId) {
+      void terminalApi.terminate(removed.ptyId).catch(() => undefined)
+    }
+  },
+
+  closeAllItems: (): void => {
+    const { docPaths, terminalTabs } = get()
+    set({
+      docPaths: [],
+      activePath: null,
+      terminalTabs: [],
+      activeItem: null,
+      mode: 'collapsed'
+    })
+    docPaths.forEach(releaseShownFile)
+    for (const tab of terminalTabs) {
+      if (tab.ptyId) {
+        void terminalApi.terminate(tab.ptyId).catch(() => undefined)
+      }
+    }
+  },
+
   setMode: (mode): void => {
-    if (get().docPaths.length === 0) return
     set({ mode })
   },
 
   toggleCollapse: (): void => {
-    const { mode, docPaths } = get()
-    if (docPaths.length === 0) return
+    const { mode } = get()
     set({ mode: mode === 'collapsed' ? 'floating' : 'collapsed' })
   },
 
   toggleFullscreen: (): void => {
-    const { mode, docPaths } = get()
-    if (docPaths.length === 0) return
+    const { mode } = get()
     set({ mode: mode === 'fullscreen' ? 'floating' : 'fullscreen' })
   },
 
@@ -254,26 +530,52 @@ export const useFloatingDocStore = create<FloatingDocState>((set, get) => ({
   },
 
   setRect: (rect): void => {
-    set({ rect })
+    const clamped = clampFloatingRect(rect)
+    set({ rect: clamped })
+    writeStoredRect(clamped)
+  },
+
+  resetRect: (): void => {
+    const next = defaultRect()
+    set({ rect: next })
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.removeItem(WINDOW_RECT_STORAGE_KEY)
+      } catch {
+        // Ignore storage errors.
+      }
+    }
   },
 
   moveToWorkspaceTab: (path): void => {
-    const { docPaths, activePath } = get()
+    const { docPaths, terminalTabs, activePath, activeItem, mode } = get()
     useWorkspaceStore.getState().addEditorTab(path)
     const remaining = docPaths.filter((candidate) => candidate !== path)
+    const next = resolveFallbackAfterDocRemoval(
+      remaining,
+      terminalTabs,
+      docPaths,
+      path,
+      activeItem,
+      activePath
+    )
+    const isEmpty = remaining.length === 0 && terminalTabs.length === 0
     set({
       docPaths: remaining,
-      activePath: remaining.length === 0 ? null : nextActivePath(docPaths, path, activePath),
-      mode: remaining.length === 0 ? 'floating' : get().mode
+      activePath: next.activePath,
+      activeItem: next.activeItem,
+      mode: isEmpty ? 'collapsed' : mode
     })
   }
 }))
 
-/** Reset helper for tests: no documents, defaults, no stored position. */
+/** Reset helper for tests: no documents/terminals, defaults, no stored position. */
 export function resetFloatingDocStoreForTests(): void {
+  terminalTabSeq = 1
   if (typeof window !== 'undefined') {
     try {
       window.localStorage.removeItem(BALL_POSITION_STORAGE_KEY)
+      window.localStorage.removeItem(WINDOW_RECT_STORAGE_KEY)
     } catch {
       // Ignore storage errors in tests.
     }
@@ -281,7 +583,9 @@ export function resetFloatingDocStoreForTests(): void {
   useFloatingDocStore.setState({
     docPaths: [],
     activePath: null,
-    mode: 'floating',
+    terminalTabs: [],
+    activeItem: null,
+    mode: 'collapsed',
     ballPosition: null,
     rect: defaultRect()
   })

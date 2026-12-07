@@ -547,9 +547,11 @@
     "message": "Are you sure you want to reset all application settings to their default values? This cannot be undone."
   },
   "floatingDoc": {
-    "title": "Document Preview",
-    "ballAria": "Document preview ({{count}} open: {{name}})",
-    "tabsAria": "Open documents",
+    "title": "Floating Utility Window",
+    "ballAria": "Floating utility window ({{count}} open: {{name}})",
+    "ballEmptyAria": "Open floating utility window (new project terminal)",
+    "ballEmptyTitle": "Click to open a project terminal, right-click for actions",
+    "tabsAria": "Open documents and terminals",
     "close": "Close",
     "closeAll": "Close all",
     "save": "Save",
@@ -565,7 +567,21 @@
     "saveAndClose": "Save and close",
     "discardAndClose": "Discard and close",
     "cancel": "Cancel",
-    "openFailed": "Could not open {{path}}"
+    "openFailed": "Could not open {{path}}",
+    "newTerminal": "New project terminal",
+    "newTerminalWithShell": "New terminal with {{shell}}",
+    "terminalPicker": "Choose current project terminal",
+    "projectTerminals": "Project terminals",
+    "availableShells": "Open terminal in current project",
+    "noProjectTerminals": "No running terminals in current project",
+    "focusWorkspaceTerminal": "Jump to workspace terminal",
+    "openSiblingTerminal": "New floating terminal in same folder",
+    "resetBounds": "Reset window position & size",
+    "resizeAria": "Drag to resize floating window",
+    "dragHandleAria": "Drag to move floating window",
+    "terminalExited": "Terminal process exited",
+    "restartTerminal": "Restart",
+    "startingTerminal": "Starting terminal..."
   },
   "options": {
     "lineCount_one": "{{formattedCount}} line",

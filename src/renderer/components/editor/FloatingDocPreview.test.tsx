@@ -2,6 +2,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type EditorFileState, useEditorStore } from '@/stores/editor-store'
 import { resetFloatingDocStoreForTests, useFloatingDocStore } from '@/stores/floating-doc-store'
+import { useProjectStore } from '@/stores/project-store'
+import { useTerminalStore } from '@/stores/terminal-store'
 import { getAllLeafPanes, useWorkspaceStore } from '@/stores/workspace-store'
 import { FloatingDocPreview } from './FloatingDocPreview'
 
@@ -12,12 +14,65 @@ const mocks = vi.hoisted(() => ({
   clipboard: vi.fn(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
-  logError: vi.fn().mockResolvedValue(undefined)
+  logError: vi.fn().mockResolvedValue(undefined),
+  terminate: vi.fn().mockResolvedValue({ success: true }),
+  getAvailableShells: vi.fn().mockResolvedValue({
+    success: true,
+    data: {
+      default: { name: 'zsh', path: '/bin/zsh' },
+      available: [
+        { name: 'zsh', path: '/bin/zsh' },
+        { name: 'bash', path: '/bin/bash' }
+      ]
+    }
+  }),
+  terminalMountCount: 0,
+  terminalUnmountCount: 0
 }))
 
 vi.mock('@/lib/tauri-runtime', () => ({
   isTauriContext: () => mocks.desktop
 }))
+vi.mock('@/lib/terminal-api', () => ({
+  terminalApi: {
+    terminate: mocks.terminate
+  }
+}))
+vi.mock('@/lib/shell-api', () => ({
+  shellApi: {
+    getAvailableShells: mocks.getAvailableShells
+  }
+}))
+vi.mock('@/components/terminal/ConnectedTerminal', async () => {
+  const React = await import('react')
+  return {
+    ConnectedTerminal: ({
+      spawnOptions,
+      isVisible,
+      onSpawned
+    }: {
+      spawnOptions?: { cwd?: string; projectId?: string; shell?: string }
+      isVisible?: boolean
+      onSpawned?: (ptyId: string) => void
+    }) => {
+      React.useEffect(() => {
+        mocks.terminalMountCount += 1
+        onSpawned?.(`pty-${mocks.terminalMountCount}`)
+        return () => {
+          mocks.terminalUnmountCount += 1
+        }
+      }, [])
+      return (
+        <div
+          data-testid="mock-floating-terminal"
+          data-cwd={spawnOptions?.cwd ?? ''}
+          data-shell={spawnOptions?.shell ?? ''}
+          data-visible={String(Boolean(isVisible))}
+        />
+      )
+    }
+  }
+})
 vi.mock('@/lib/platform', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/platform')>()
   return {
@@ -103,6 +158,7 @@ function openInPreview(path: string, overrides: Partial<EditorFileState> = {}): 
   useFloatingDocStore.setState({
     docPaths: [...state.docPaths, path],
     activePath: path,
+    activeItem: { kind: 'doc', path },
     mode: 'floating'
   })
 }
@@ -117,6 +173,19 @@ beforeEach(() => {
   resetFloatingDocStoreForTests()
   useEditorStore.setState({ openFiles: new Map(), activeFilePath: null })
   useEditorStore.setState({ saveFile: vi.fn(async () => true) })
+  useProjectStore.setState({
+    projects: [
+      {
+        id: 'proj-1',
+        name: 'demo-app',
+        path: '/repo/demo-app',
+        color: 'blue',
+        createdAt: new Date(1)
+      }
+    ],
+    activeProjectId: 'proj-1'
+  })
+  useTerminalStore.setState({ terminals: [], activeTerminalId: null })
   mocks.desktop = false
   mocks.isMac = true
   mocks.reveal.mockReset().mockResolvedValue({ success: true })
@@ -124,18 +193,96 @@ beforeEach(() => {
   mocks.toastSuccess.mockReset()
   mocks.toastError.mockReset()
   mocks.logError.mockClear()
+  mocks.terminate.mockClear()
+  mocks.terminalMountCount = 0
+  mocks.terminalUnmountCount = 0
 })
 
 afterEach(() => {
   cleanup()
   useEditorStore.setState({ saveFile: originalSaveFile })
-  useFloatingDocStore.setState({ mode: 'floating' })
+  useFloatingDocStore.setState({ mode: 'collapsed' })
 })
 
 describe('FloatingDocPreview', () => {
-  it('renders nothing when no document is open', () => {
-    const { container } = render(<FloatingDocPreview />)
-    expect(container.firstChild).toBeNull()
+  it('renders an always-available floating ball even when no document is open, and opens a project terminal on click', async () => {
+    render(<FloatingDocPreview />)
+    const ball = screen.getByTestId('floating-doc-ball')
+    expect(ball).toBeInTheDocument()
+
+    fireEvent.click(ball)
+
+    expect(useFloatingDocStore.getState().mode).toBe('floating')
+    expect(useFloatingDocStore.getState().terminalTabs).toHaveLength(1)
+    expect(useFloatingDocStore.getState().terminalTabs[0]).toMatchObject({
+      cwd: '/repo/demo-app',
+      projectId: 'proj-1'
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId('mock-floating-terminal')).toHaveAttribute(
+        'data-cwd',
+        '/repo/demo-app'
+      )
+    })
+  })
+
+  it('allows dragging the floating window header freely and resizing from the corner grip', () => {
+    openInPreview('/repo/readme.md', { language: 'markdown' })
+    useFloatingDocStore.setState({
+      rect: { x: 100, y: 120, width: 640, height: 480 }
+    })
+
+    render(<FloatingDocPreview />)
+    const header = screen.getByTestId('floating-doc-header')
+
+    fireEvent.pointerDown(header, { button: 0, clientX: 150, clientY: 140 })
+    fireEvent.pointerMove(window, { clientX: 250, clientY: 210 })
+    fireEvent.pointerUp(window, { clientX: 250, clientY: 210 })
+
+    expect(useFloatingDocStore.getState().rect).toMatchObject({
+      x: 200,
+      y: 190,
+      width: 640,
+      height: 480
+    })
+
+    const grip = screen.getByTestId('floating-doc-resize-se')
+    fireEvent.pointerDown(grip, { button: 0, clientX: 840, clientY: 670 })
+    fireEvent.pointerMove(window, { clientX: 900, clientY: 720 })
+    fireEvent.pointerUp(window, { clientX: 900, clientY: 720 })
+
+    expect(useFloatingDocStore.getState().rect.width).toBe(700)
+    expect(useFloatingDocStore.getState().rect.height).toBe(530)
+  })
+
+  it('preserves live floating terminal sessions across collapse to ball and expand', async () => {
+    render(<FloatingDocPreview />)
+    fireEvent.click(screen.getByTestId('floating-doc-ball'))
+
+    await waitFor(() => {
+      expect(mocks.terminalMountCount).toBe(1)
+    })
+    expect(mocks.terminalUnmountCount).toBe(0)
+
+    // Collapse back to the floating ball — terminal must NOT unmount or terminate!
+    fireEvent.click(screen.getByLabelText('Collapse to floating ball'))
+    expect(useFloatingDocStore.getState().mode).toBe('collapsed')
+    expect(screen.getByTestId('floating-doc-ball')).toBeInTheDocument()
+    expect(mocks.terminalUnmountCount).toBe(0)
+    expect(mocks.terminate).not.toHaveBeenCalled()
+
+    // Expand again — exact same mounted terminal instance stays alive!
+    fireEvent.click(screen.getByTestId('floating-doc-ball'))
+    expect(useFloatingDocStore.getState().mode).toBe('floating')
+    expect(mocks.terminalMountCount).toBe(1)
+    expect(mocks.terminalUnmountCount).toBe(0)
+
+    // Explicitly closing the terminal tab terminates its PTY and returns to the ball.
+    const closeBtns = screen.getAllByLabelText('Close')
+    fireEvent.click(closeBtns[0])
+    expect(useFloatingDocStore.getState().terminalTabs).toHaveLength(0)
+    expect(useFloatingDocStore.getState().mode).toBe('collapsed')
+    expect(mocks.terminate).toHaveBeenCalledWith('pty-1')
   })
 
   it('collapses to a ball and expands on activation', () => {
