@@ -17,6 +17,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   buildPetNativeMenuItems,
   clampDockedPetPosition,
+  computePetExpandedOffsetX,
   computePetGazeTarget,
   computePetMenuPosition,
   createPetDragController,
@@ -25,6 +26,7 @@ import {
   isPetGazeConverged,
   isVectorPetStyle,
   normalizePetHitRects,
+  PET_FLOATING_COMPACT_BOUNDS,
   PET_FLOATING_MENU_FALLBACK_BOUNDS,
   PET_STYLES,
   petGifState,
@@ -46,6 +48,7 @@ const MAIN_MENU_HEIGHT = 156
 const STYLE_MENU_HEIGHT = 188
 const HOVER_ENTER_DELAY_MS = 220
 const HOVER_LEAVE_GRACE_MS = 120
+const RESIZE_HOVER_LEAVE_GRACE_MS = 260
 const POSITION_DRIFT_TOLERANCE_PX = 2
 const GAZE_POLL_INTERVAL_MS = 55
 const GAZE_LERP_ALPHA = 0.22
@@ -103,6 +106,7 @@ export function CommanderPetWidget({
   onClose
 }: CommanderPetWidgetProps) {
   const [hovered, setHovered] = useState(false)
+  const [petOffsetX, setPetOffsetX] = useState(0)
   const [gifFailed, setGifFailed] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [dockedPos, setDockedPos] = useState<{ left: number; top: number } | null>(null)
@@ -119,6 +123,8 @@ export function CommanderPetWidget({
   const dragOriginRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null)
   const hoverEnterTimerRef = useRef<number | null>(null)
   const hoverLeaveTimerRef = useRef<number | null>(null)
+  const resizeGraceUntilRef = useRef(0)
+  const petOffsetXRef = useRef(0)
   const nativeMenuPendingRef = useRef(false)
   const lastBoundsRef = useRef<{ width: number; height: number } | null>(null)
   const compactOriginRef = useRef<{ x: number; y: number } | null>(null)
@@ -168,10 +174,12 @@ export function CommanderPetWidget({
   const handleHoverLeave = useCallback(() => {
     cancelHoverEnter()
     cancelHoverLeave()
+    const remainingGrace = Math.max(0, resizeGraceUntilRef.current - Date.now())
+    const delayMs = Math.max(HOVER_LEAVE_GRACE_MS, remainingGrace)
     hoverLeaveTimerRef.current = window.setTimeout(() => {
       hoverLeaveTimerRef.current = null
       setHovered(false)
-    }, HOVER_LEAVE_GRACE_MS)
+    }, delayMs)
   }, [cancelHoverEnter, cancelHoverLeave])
 
   useEffect(() => {
@@ -260,7 +268,9 @@ export function CommanderPetWidget({
           .then((cursor) => {
             if (disposed || !cursor) return
             if (typeof cursor.dx === 'number' && typeof cursor.dy === 'number') {
-              updateGazeTarget(computePetGazeTarget({ dx: cursor.dx, dy: cursor.dy }))
+              updateGazeTarget(
+                computePetGazeTarget({ dx: cursor.dx - petOffsetXRef.current, dy: cursor.dy })
+              )
             }
           })
           .catch(() => {
@@ -424,6 +434,7 @@ export function CommanderPetWidget({
     const myEpoch = dragEpochRef.current
 
     const applyBounds = async () => {
+      resizeGraceUntilRef.current = Date.now() + RESIZE_HOVER_LEAVE_GRACE_MS
       const getPosition = window.se?.window?.getPosition
       if (expandingFromCompact && !compactOriginRef.current && typeof getPosition === 'function') {
         try {
@@ -450,6 +461,8 @@ export function CommanderPetWidget({
       if (shrinkingToCompact) {
         compactOriginRef.current = null
         expandedOriginRef.current = null
+        petOffsetXRef.current = 0
+        setPetOffsetX(0)
       }
 
       // Verify the user did not drag the expanded window elsewhere before restoring savedOrigin.
@@ -479,6 +492,7 @@ export function CommanderPetWidget({
       if (cancelled || dragEpochRef.current !== myEpoch) return
 
       try {
+        resizeGraceUntilRef.current = Date.now() + RESIZE_HOVER_LEAVE_GRACE_MS
         const applied = await Promise.resolve(
           savedOrigin
             ? setBounds({
@@ -495,6 +509,7 @@ export function CommanderPetWidget({
               })
         )
         if (!cancelled && dragEpochRef.current === myEpoch) {
+          resizeGraceUntilRef.current = Date.now() + RESIZE_HOVER_LEAVE_GRACE_MS
           if (
             expandingFromCompact &&
             applied &&
@@ -504,6 +519,23 @@ export function CommanderPetWidget({
             Number.isFinite(applied.y)
           ) {
             expandedOriginRef.current = { x: applied.x, y: applied.y }
+            const compactOrigin = compactOriginRef.current
+            const nextOffsetX = compactOrigin
+              ? computePetExpandedOffsetX({
+                  compactX: compactOrigin.x,
+                  expandedX: applied.x,
+                  compactWidth: PET_FLOATING_COMPACT_BOUNDS.width,
+                  expandedWidth:
+                    typeof applied.width === 'number' && Number.isFinite(applied.width)
+                      ? applied.width
+                      : target.width
+                })
+              : 0
+            petOffsetXRef.current = nextOffsetX
+            setPetOffsetX(nextOffsetX)
+          } else if (shrinkingToCompact) {
+            petOffsetXRef.current = 0
+            setPetOffsetX(0)
           }
           scheduleHitRectSync()
           window.setTimeout(() => {
@@ -544,7 +576,7 @@ export function CommanderPetWidget({
       window.removeEventListener('resize', scheduleHitRectSync)
       ro?.disconnect()
     }
-  }, [mode, visibleBubble, bubble, hasFallbackMenu, menu?.view, state, style, gifFailed, dragging, scheduleHitRectSync])
+  }, [mode, visibleBubble, bubble, hasFallbackMenu, menu?.view, state, style, gifFailed, dragging, petOffsetX, scheduleHitRectSync])
 
   // Close fallback DOM context menu on outside click, Escape, or window blur.
   useEffect(() => {
@@ -607,6 +639,8 @@ export function CommanderPetWidget({
         dragEpochRef.current += 1
         compactOriginRef.current = null
         expandedOriginRef.current = null
+        petOffsetXRef.current = 0
+        setPetOffsetX(0)
       }
       if (mode === 'floating') {
         if (dragCtrlRef.current.markNativeDragTriggered()) {
@@ -870,8 +904,15 @@ export function CommanderPetWidget({
       ) : null}
 
       <div
+        data-pet-anchor-wrap="true"
+        data-pet-offset-x={mode === 'floating' ? String(petOffsetX) : '0'}
         onMouseEnter={handleHoverEnter}
         onMouseLeave={handleHoverLeave}
+        style={
+          mode === 'floating' && petOffsetX !== 0
+            ? { transform: `translateX(${petOffsetX}px)` }
+            : undefined
+        }
         className="pointer-events-auto group relative flex flex-col items-center"
       >
         {mode === 'docked' && onClose ? (

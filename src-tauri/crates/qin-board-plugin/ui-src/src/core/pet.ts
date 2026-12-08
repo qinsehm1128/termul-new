@@ -465,6 +465,38 @@ export function resolveFloatingPetBounds(opts: {
   return { ...PET_FLOATING_COMPACT_BOUNDS, anchor: PET_FLOATING_ANCHOR }
 }
 
+/**
+ * Computes the horizontal pixel offset (`petOffsetX`) inside an expanded floating
+ * window (`236px` wide) needed to keep the `96px` pet sprite pinned at the exact
+ * same screen X coordinate when the host had to clamp the expanded window against
+ * the left or right monitor edge (e.g. `compactX = 1632` -> clamped `expandedX = 1492`
+ * => `+70px` so the pet stays visually stationary under the user's cursor).
+ */
+export function computePetExpandedOffsetX(params: {
+  compactX: number
+  expandedX: number
+  compactWidth?: number
+  expandedWidth?: number
+}): number {
+  const compactW = params.compactWidth ?? PET_FLOATING_COMPACT_BOUNDS.width
+  const expandedW = params.expandedWidth ?? PET_FLOATING_BUBBLE_BOUNDS.width
+  if (
+    !Number.isFinite(params.compactX) ||
+    !Number.isFinite(params.expandedX) ||
+    !Number.isFinite(compactW) ||
+    !Number.isFinite(expandedW) ||
+    expandedW <= compactW
+  ) {
+    return 0
+  }
+  const compactCenterX = params.compactX + compactW / 2
+  const defaultExpandedCenterX = params.expandedX + expandedW / 2
+  const maxOffset = Math.max(0, (expandedW - compactW) / 2)
+  const raw = Math.round(compactCenterX - defaultExpandedCenterX)
+  if (Math.abs(raw) <= 1) return 0
+  return Math.max(-maxOffset, Math.min(maxOffset, raw))
+}
+
 /** Builds the crisp Chinese native popup menu payload for `window.se.window.popupMenu`. */
 export function buildPetNativeMenuItems(opts: {
   style: PetStyleId

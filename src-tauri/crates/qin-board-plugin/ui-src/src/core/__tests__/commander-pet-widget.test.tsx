@@ -887,4 +887,87 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
       vi.useRealTimers()
     }
   })
+
+  it('compensates horizontal petOffsetX for right/left edge-clamped bubble expansion and holds 260ms resize hover-leave grace', async () => {
+    const { computePetExpandedOffsetX } = await import('@qb/core/pet')
+    expect(computePetExpandedOffsetX({ compactX: 1632, expandedX: 1492 })).toBe(70)
+    expect(computePetExpandedOffsetX({ compactX: 0, expandedX: 0 })).toBe(-70)
+    expect(computePetExpandedOffsetX({ compactX: 800, expandedX: 730 })).toBe(0)
+
+    vi.useFakeTimers()
+    try {
+      // Simulate right-edge compact pet at x=1632 (screen width 1728):
+      // expanding to 236px clamps window X to 1492, requiring +70px petOffsetX so the pet stays visually pinned at screen center 1680.
+      let currentPos = { x: 1632, y: 1012 }
+      const getPosition = vi.fn(async () => ({ ...currentPos }))
+      const setBounds = vi.fn(
+        async (bounds: { width: number; height: number; x?: number; y?: number }) => {
+          if (bounds.width === 236 && bounds.height === 184) {
+            currentPos = { x: 1492, y: 924 }
+          } else if (typeof bounds.x === 'number' && typeof bounds.y === 'number') {
+            currentPos = { x: bounds.x, y: bounds.y }
+          }
+          return { x: currentPos.x, y: currentPos.y, width: bounds.width, height: bounds.height }
+        }
+      )
+      installWindowBridge({ getPosition, setBounds })
+
+      const { container } = render(
+        React.createElement(CommanderPetWidget, {
+          mode: 'floating',
+          style: 'kungfu-panda',
+          state: 'idle',
+          bubble: '总控待命中，随时可以派活',
+          showBubble: true
+        })
+      )
+      await act(async () => {
+        await Promise.resolve()
+      })
+
+      const wrap = container.querySelector('[data-pet-anchor-wrap="true"]') as HTMLElement
+      expect(wrap.getAttribute('data-pet-offset-x')).toBe('0')
+
+      // Hover for 220ms -> bubble opens & host clamps expanded window to x=1492
+      fireEvent.mouseEnter(wrap)
+      await act(async () => {
+        vi.advanceTimersByTime(230)
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      // Pet sprite MUST be compensated by +70px so its screen X stays pinned at 1680 (0px jump!)
+      expect(wrap.getAttribute('data-pet-offset-x')).toBe('70')
+      expect(wrap.style.transform).toBe('translateX(70px)')
+      expect(container.querySelector('[data-pet-bubble="true"]')).not.toBeNull()
+
+      // Transient mouseleave right after resize MUST be debounced for 260ms (still open at 180ms!)
+      fireEvent.mouseLeave(wrap)
+      await act(async () => {
+        vi.advanceTimersByTime(180)
+        await Promise.resolve()
+      })
+      expect(container.querySelector('[data-pet-bubble="true"]')).not.toBeNull()
+
+      // Once full 260ms grace elapses without mouseenter, bubble shrinks back and resets petOffsetX to 0
+      await act(async () => {
+        vi.advanceTimersByTime(100)
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(container.querySelector('[data-pet-bubble="true"]')).toBeNull()
+      expect(wrap.getAttribute('data-pet-offset-x')).toBe('0')
+      expect(setBounds).toHaveBeenLastCalledWith({
+        width: 96,
+        height: 96,
+        x: 1632,
+        y: 1012,
+        anchor: 'bottom-center'
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
