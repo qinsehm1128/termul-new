@@ -897,6 +897,97 @@ fn clear_window_side_state(app: &tauri::AppHandle, label: &str) {
     }
 }
 
+/// macOS `NSStatusWindowLevel` (`kCGStatusWindowLevel = 25`): renders above
+/// macOS Dock (`kCGDockWindowLevel = 20`) while staying well below native
+/// `NSMenu` (`NSPopUpMenuWindowLevel = 101`).
+pub const MACOS_ALWAYS_ON_TOP_WINDOW_LEVEL: isize = 25;
+/// `NSWindowCollectionBehaviorCanJoinAllSpaces (1 << 0) |
+///  NSWindowCollectionBehaviorFullScreenAuxiliary (1 << 8)`.
+pub const MACOS_ALWAYS_ON_TOP_COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 8);
+/// Mutually exclusive AppKit collection behavior bits that must be cleared
+/// before ORing `CanJoinAllSpaces | FullScreenAuxiliary`:
+/// `MoveToActiveSpace (1 << 1)` and `FullScreenPrimary (1 << 7)`.
+const MACOS_COLLECTION_BEHAVIOR_CONFLICT_MASK: usize = (1 << 1) | (1 << 7);
+
+#[must_use]
+pub const fn merge_macos_floating_collection_behavior(current: usize) -> usize {
+    (current & !MACOS_COLLECTION_BEHAVIOR_CONFLICT_MASK) | MACOS_ALWAYS_ON_TOP_COLLECTION_BEHAVIOR
+}
+
+fn floating_window_plugin_prefix(plugin_id: &str) -> String {
+    format!("{FLOATING_LABEL}--{}--", plugin_hash_8(plugin_id))
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_floating_window_level(window: &tauri::WebviewWindow, always_on_top: bool) {
+    if !always_on_top {
+        return;
+    }
+    let win = window.clone();
+    let label = window.label().to_string();
+    let label_for_err = label.clone();
+    if let Err(error) = window.run_on_main_thread(move || {
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+
+        match win.ns_window() {
+            Ok(raw) if !raw.is_null() => {
+                let ns_win = raw.cast::<AnyObject>();
+                // SAFETY: Runs on the AppKit main thread for a live `tauri::WebviewWindow`;
+                // `ns_window()` yields a valid `NSWindow *` supporting `setLevel:` (`NSInteger`)
+                // and `collectionBehavior` / `setCollectionBehavior:` (`NSUInteger`).
+                let next_behavior = unsafe {
+                    let _: () = msg_send![ns_win, setLevel: MACOS_ALWAYS_ON_TOP_WINDOW_LEVEL];
+                    let current_behavior: usize = msg_send![ns_win, collectionBehavior];
+                    let next = merge_macos_floating_collection_behavior(current_behavior);
+                    let _: () = msg_send![ns_win, setCollectionBehavior: next];
+                    next
+                };
+                log::info!(
+                    target: "se_manager::core",
+                    "operation=plugin_floating_window_macos_level label={label} level={MACOS_ALWAYS_ON_TOP_WINDOW_LEVEL} collection_behavior=0x{next_behavior:x}"
+                );
+            }
+            Ok(_) => {
+                log::warn!(
+                    target: "se_manager::core",
+                    "operation=plugin_floating_window_macos_level label={label} result=NULL_NS_WINDOW"
+                );
+            }
+            Err(error) => {
+                log::warn!(
+                    target: "se_manager::core",
+                    "operation=plugin_floating_window_macos_level label={label} result=FAILED error={error}"
+                );
+            }
+        }
+    }) {
+        log::warn!(
+            target: "se_manager::core",
+            "operation=plugin_floating_window_macos_level label={label_for_err} phase=dispatch result=FAILED error={error}"
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_macos_floating_window_level(_window: &tauri::WebviewWindow, _always_on_top: bool) {}
+
+fn destroy_floating_window(window: &tauri::WebviewWindow) {
+    let label = window.label().to_string();
+    if let Err(error) = window.hide() {
+        log::debug!(
+            target: "se_manager::core",
+            "operation=plugin_floating_window_hide label={label} error={error}"
+        );
+    }
+    if let Err(error) = window.destroy() {
+        log::warn!(
+            target: "se_manager::core",
+            "operation=plugin_floating_window_destroy label={label} result=FAILED error={error}"
+        );
+    }
+}
+
 /// Closes a single floating window by label (optionally only when `owner` owns
 /// it), clears its tracking entry, hit-test rects, and pending popup menus.
 fn close_floating_label(
@@ -913,42 +1004,57 @@ fn close_floating_label(
     state.remove_label(label);
     clear_window_side_state(app, label);
     if let Some(window) = app.get_webview_window(label) {
-        let _ = window.destroy();
+        destroy_floating_window(&window);
         true
     } else {
         false
     }
 }
 
-/// Closes all floating windows owned by `plugin_id` and clears their side state.
+/// Closes all floating windows owned by `plugin_id` (including any orphaned
+/// webview windows sharing its plugin-scoped label prefix) and clears side state.
 fn close_floating_for_plugin(
     app: &tauri::AppHandle,
     state: &PluginFloatingWindowState,
     plugin_id: &str,
 ) -> usize {
-    let labels = state.remove_all_for_plugin(plugin_id);
+    let mut labels = state.remove_all_for_plugin(plugin_id);
+    let prefix = floating_window_plugin_prefix(plugin_id);
+    for existing_label in app.webview_windows().keys() {
+        if existing_label.starts_with(&prefix) && !labels.iter().any(|l| l == existing_label) {
+            labels.push(existing_label.clone());
+        }
+    }
     let mut closed = 0usize;
     for label in labels {
         clear_window_side_state(app, &label);
         if let Some(window) = app.get_webview_window(&label) {
-            let _ = window.destroy();
+            destroy_floating_window(&window);
             closed += 1;
         }
     }
     closed
 }
 
-/// Closes all tracked floating windows across all plugins.
+/// Closes all tracked floating windows across all plugins (plus any orphaned
+/// `plugin-floating--*` webview windows).
 fn close_all_floating(app: &tauri::AppHandle, state: &PluginFloatingWindowState) -> usize {
     let mut labels = state.remove_all();
     if !labels.iter().any(|l| l == FLOATING_LABEL) {
         labels.push(FLOATING_LABEL.to_string());
     }
+    for existing_label in app.webview_windows().keys() {
+        if existing_label.starts_with("plugin-floating--")
+            && !labels.iter().any(|l| l == existing_label)
+        {
+            labels.push(existing_label.clone());
+        }
+    }
     let mut closed = 0usize;
     for label in labels {
         clear_window_side_state(app, &label);
         if let Some(window) = app.get_webview_window(&label) {
-            let _ = window.destroy();
+            destroy_floating_window(&window);
             closed += 1;
         }
     }
@@ -1078,13 +1184,13 @@ pub fn plugin_window_open_floating(
                     request.height,
                     &full_bounds,
                 ) {
-                    let _ = existing.set_position(tauri::Position::Logical(
-                        tauri::LogicalPosition::new(x, y),
-                    ));
+                    let _ = existing
+                        .set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
                 }
             }
             let _ = existing.set_ignore_cursor_events(request.click_through);
             let _ = existing.show();
+            apply_macos_floating_window_level(&existing, request.always_on_top);
             return finish_floating_open(floating.inner(), target_label, request);
         }
     }
@@ -1114,6 +1220,7 @@ pub fn plugin_window_open_floating(
                     "operation=plugin_floating_window_ignore_cursor label={target_label} result=FAILED error={error}"
                 );
             }
+            apply_macos_floating_window_level(&created, request.always_on_top);
             finish_floating_open(floating.inner(), target_label, request)
         }
         // The previous window can still be tearing down; reuse it instead of failing.
@@ -1141,6 +1248,8 @@ pub fn plugin_window_open_floating(
                     .set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
             }
             let _ = existing.set_ignore_cursor_events(request.click_through);
+            let _ = existing.show();
+            apply_macos_floating_window_level(&existing, request.always_on_top);
             finish_floating_open(floating.inner(), target_label, request)
         }
         Err(error) => IpcResult::error(
@@ -1675,8 +1784,9 @@ pub fn plugin_window_set_bounds(
         ),
     };
     let areas = collect_monitor_full_bounds(&app);
-    let (x, y) = resolve_floating_bounds_position(desired_pos, request.width, request.height, &areas)
-        .unwrap_or((desired_pos.0.max(0.0), desired_pos.1.max(0.0)));
+    let (x, y) =
+        resolve_floating_bounds_position(desired_pos, request.width, request.height, &areas)
+            .unwrap_or((desired_pos.0.max(0.0), desired_pos.1.max(0.0)));
     // Resize before positioning so Cocoa's bottom-left resize anchoring never shifts our final top-left origin.
     if let Err(error) = target.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
         request.width,
@@ -3105,5 +3215,37 @@ mod tests {
             resolve_floating_bounds_position((800.0, 2000.0), 96.0, 96.0, &[full]),
             Some((800.0, 1069.0))
         );
+    }
+
+    #[test]
+    fn macos_floating_window_level_sits_above_dock_and_below_popup_menu() {
+        const MACOS_DOCK_LEVEL: isize = 20;
+        const MACOS_POPUP_MENU_LEVEL: isize = 101;
+        assert!(
+            MACOS_ALWAYS_ON_TOP_WINDOW_LEVEL > MACOS_DOCK_LEVEL,
+            "always_on_top plugin windows must sit above macOS Dock (layer 20)"
+        );
+        assert!(
+            MACOS_ALWAYS_ON_TOP_WINDOW_LEVEL < MACOS_POPUP_MENU_LEVEL,
+            "always_on_top plugin windows must stay below native NSMenu (layer 101)"
+        );
+        // Clearing mutually exclusive MoveToActiveSpace (1<<1) and FullScreenPrimary (1<<7)
+        // prevents AppKit NSInvalidArgumentException while preserving unrelated bits.
+        let initial = (1usize << 1) | (1usize << 7) | (1usize << 4);
+        let merged = merge_macos_floating_collection_behavior(initial);
+        assert_eq!(merged & (1 << 0), 1 << 0, "CanJoinAllSpaces must be set");
+        assert_eq!(merged & (1 << 8), 1 << 8, "FullScreenAuxiliary must be set");
+        assert_eq!(merged & (1 << 1), 0, "MoveToActiveSpace must be cleared");
+        assert_eq!(merged & (1 << 7), 0, "FullScreenPrimary must be cleared");
+        assert_eq!(merged & (1 << 4), 1 << 4, "unrelated bits preserved");
+    }
+
+    #[test]
+    fn floating_plugin_prefix_matches_all_scoped_labels_for_plugin() {
+        let prefix = floating_window_plugin_prefix("org.qincode.board");
+        let pet_label = floating_window_label("org.qincode.board", "commander-pet");
+        let other_label = floating_window_label("org.other.plugin", "commander-pet");
+        assert!(pet_label.starts_with(&prefix));
+        assert!(!other_label.starts_with(&prefix));
     }
 }
