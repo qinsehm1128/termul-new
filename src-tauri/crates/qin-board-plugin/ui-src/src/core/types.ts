@@ -111,8 +111,19 @@ export interface BoardPrefs {
   }
   pet: {
     enabled: boolean
-    style: 'pixel-cat' | 'mini-mecha' | 'shiba-butler' | 'neon-orb' | 'cyber-fox'
+    style:
+      | 'pixel-cat'
+      | 'mini-mecha'
+      | 'shiba-butler'
+      | 'neon-orb'
+      | 'cyber-fox'
+      | 'kungfu-panda'
+      | 'astro-bunny'
+      | 'baby-dragon'
+      | 'pixel-penguin'
+      | 'phantom-spirit'
     showBubble: boolean
+    gazeTracking: boolean
   }
   panelTab: PanelTab
   panelWidth: number
@@ -333,6 +344,28 @@ export interface FloatingPopupMenuItem {
   items?: FloatingPopupMenuItem[]
 }
 
+export interface FloatingWindowCursor {
+  /** Global logical cursor X. */
+  x: number
+  /** Global logical cursor Y. */
+  y: number
+  /** Floating window top-left logical X. */
+  windowX: number
+  /** Floating window top-left logical Y. */
+  windowY: number
+  windowWidth: number
+  windowHeight: number
+  /** Cursor X relative to floating window center (positive = right). */
+  dx: number
+  /** Cursor Y relative to floating window center (positive = down). */
+  dy: number
+  /** hypot(dx, dy). */
+  distance: number
+  /** atan2(dy, dx) in radians. */
+  angle: number
+  inside: boolean
+}
+
 export interface SeHostWindowBridge {
   openFloating?: (params?: {
     id?: string
@@ -370,6 +403,8 @@ export interface SeHostWindowBridge {
     items: FloatingPopupMenuItem[],
     options?: { x?: number; y?: number; id?: string }
   ) => Promise<{ selected: boolean; actionId?: string | null }>
+  /** Read-only global cursor geometry relative to the floating window (host v0.19.5+). */
+  getCursor?: (id?: string) => Promise<FloatingWindowCursor>
 }
 
 export interface SeHostBridge {

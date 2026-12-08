@@ -368,6 +368,11 @@
                 'window.getPosition',
                 typeof windowId === 'string' && windowId ? { id: windowId } : {}
               ),
+            getCursor: (windowId) =>
+              request(
+                'window.getCursor',
+                typeof windowId === 'string' && windowId ? { id: windowId } : {}
+              ),
             setPosition: (params = {}) => request('window.setPosition', params),
             setBounds: (params = {}) => request('window.setBounds', params),
             setHitRects: (rects, windowId) =>

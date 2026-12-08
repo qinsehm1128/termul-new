@@ -334,6 +334,42 @@ fn fallback_primary_monitor_height(app: &tauri::AppHandle) -> Option<f64> {
     Some(primary.size().height as f64 / scale)
 }
 
+/// Queries the global cursor location in logical top-left screen coordinates
+/// without requiring macOS Accessibility or Input Monitoring permissions.
+/// - macOS: uses Cocoa `NSEvent::mouseLocation()` flipped against primary screen height.
+/// - Windows/Linux: uses Tauri's `app.cursor_position()` scaled by the target monitor's scale factor.
+pub(crate) fn query_global_cursor_logical(
+    app: &tauri::AppHandle,
+    fallback_window: Option<&tauri::WebviewWindow>,
+) -> Option<(f64, f64)> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = fallback_window;
+        macos::query_global_cursor_logical(fallback_primary_monitor_height(app))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let scale = fallback_window
+            .and_then(|w| w.scale_factor().ok())
+            .or_else(|| {
+                app.primary_monitor()
+                    .ok()
+                    .flatten()
+                    .map(|m| m.scale_factor())
+            })
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
+        let pos = app
+            .cursor_position()
+            .ok()
+            .or_else(|| fallback_window.and_then(|w| w.cursor_position().ok()))?;
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return None;
+        }
+        Some((pos.x / scale, pos.y / scale))
+    }
+}
+
 fn logical_window_origin(window: &tauri::WebviewWindow) -> Option<(f64, f64)> {
     let scale = window
         .scale_factor()

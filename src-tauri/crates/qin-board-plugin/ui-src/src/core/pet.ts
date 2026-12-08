@@ -1,6 +1,13 @@
 import type { BoardSession, FloatingHitRect, FloatingPopupMenuItem, FloatingWindowAnchor } from './types'
 
-export type PetStyleId = 'pixel-cat' | 'mini-mecha' | 'shiba-butler' | 'neon-orb' | 'cyber-fox'
+export type GifPetStyleId = 'pixel-cat' | 'mini-mecha' | 'shiba-butler' | 'neon-orb' | 'cyber-fox'
+export type VectorPetStyleId =
+  | 'kungfu-panda'
+  | 'astro-bunny'
+  | 'baby-dragon'
+  | 'pixel-penguin'
+  | 'phantom-spirit'
+export type PetStyleId = GifPetStyleId | VectorPetStyleId
 export type PetState = 'idle' | 'thinking' | 'busy' | 'alert' | 'celebrate'
 export type PetDisplayState = PetState | 'unknown'
 
@@ -9,15 +16,21 @@ export interface PetStyleMeta {
   name: string
   englishName: string
   tagline: string
+  renderMode: 'gif' | 'vector'
   pixelated?: boolean
 }
 
 export const PET_STYLES: readonly PetStyleMeta[] = [
-  { id: 'pixel-cat', name: '像素橘猫', englishName: 'Pixel Tabby Cat', tagline: '复古像素 · 暖色治愈', pixelated: true },
-  { id: 'mini-mecha', name: '迷你机甲指挥官', englishName: 'Mini Mecha Commander', tagline: '硬核科幻 · 紫银装甲' },
-  { id: 'shiba-butler', name: '柴犬小管家', englishName: 'Shiba Butler', tagline: '贴心管家 · 领结西装' },
-  { id: 'neon-orb', name: '极简光球精灵', englishName: 'Minimalist Neon Orb', tagline: '极简几何 · 悬浮光环' },
-  { id: 'cyber-fox', name: '赛博小狐狸', englishName: 'Cyber Fox Assistant', tagline: '灵动赛博 · 护目镜尾' }
+  { id: 'pixel-cat', name: '像素橘猫', englishName: 'Pixel Tabby Cat', tagline: '复古像素 · 暖色治愈', renderMode: 'gif', pixelated: true },
+  { id: 'mini-mecha', name: '迷你机甲指挥官', englishName: 'Mini Mecha Commander', tagline: '硬核科幻 · 紫银装甲', renderMode: 'gif' },
+  { id: 'shiba-butler', name: '柴犬小管家', englishName: 'Shiba Butler', tagline: '贴心管家 · 领结西装', renderMode: 'gif' },
+  { id: 'neon-orb', name: '极简光球精灵', englishName: 'Minimalist Neon Orb', tagline: '极简几何 · 悬浮光环', renderMode: 'gif' },
+  { id: 'cyber-fox', name: '赛博小狐狸', englishName: 'Cyber Fox Assistant', tagline: '灵动赛博 · 护目镜尾', renderMode: 'gif' },
+  { id: 'kungfu-panda', name: '功夫小熊猫', englishName: 'Kungfu Panda', tagline: '国潮武萌 · 竹叶功夫', renderMode: 'vector' },
+  { id: 'astro-bunny', name: '宇航小兔', englishName: 'Astro Bunny', tagline: '太空漫游 · 玻璃头盔', renderMode: 'vector' },
+  { id: 'baby-dragon', name: '迷你小飞龙', englishName: 'Baby Dragon', tagline: '翡翠幼龙 · 振翅火花', renderMode: 'vector' },
+  { id: 'pixel-penguin', name: '像素企鹅码农', englishName: 'Pixel Penguin Coder', tagline: '8-bit 像素 · 咖啡敲码', renderMode: 'vector', pixelated: true },
+  { id: 'phantom-spirit', name: '萌系小幽灵', englishName: 'Phantom Spirit', tagline: '霓虹灵体 · 轻盈浮游', renderMode: 'vector' }
 ] as const
 
 export interface PetStateMeta {
@@ -38,15 +51,24 @@ export interface PetPrefs {
   enabled: boolean
   style: PetStyleId
   showBubble: boolean
+  gazeTracking: boolean
 }
 
 export const DEFAULT_PET_PREFS: PetPrefs = {
   enabled: false,
   style: 'pixel-cat',
-  showBubble: true
+  showBubble: true,
+  gazeTracking: true
 }
 
 const VALID_STYLES = new Set<PetStyleId>(PET_STYLES.map((s) => s.id))
+const VECTOR_STYLES = new Set<PetStyleId>(
+  PET_STYLES.filter((s) => s.renderMode === 'vector').map((s) => s.id)
+)
+
+export function isVectorPetStyle(style: PetStyleId): style is VectorPetStyleId {
+  return VECTOR_STYLES.has(style)
+}
 
 export function normalizePetPrefs(raw: unknown): PetPrefs {
   if (!raw || typeof raw !== 'object') return { ...DEFAULT_PET_PREFS }
@@ -58,7 +80,8 @@ export function normalizePetPrefs(raw: unknown): PetPrefs {
   return {
     enabled: typeof r.enabled === 'boolean' ? r.enabled : DEFAULT_PET_PREFS.enabled,
     style,
-    showBubble: typeof r.showBubble === 'boolean' ? r.showBubble : DEFAULT_PET_PREFS.showBubble
+    showBubble: typeof r.showBubble === 'boolean' ? r.showBubble : DEFAULT_PET_PREFS.showBubble,
+    gazeTracking: typeof r.gazeTracking === 'boolean' ? r.gazeTracking : DEFAULT_PET_PREFS.gazeTracking
   }
 }
 
@@ -446,8 +469,10 @@ export function resolveFloatingPetBounds(opts: {
 export function buildPetNativeMenuItems(opts: {
   style: PetStyleId
   showBubble: boolean
+  gazeTracking?: boolean
   canActivate?: boolean
   canToggleBubble?: boolean
+  canToggleGaze?: boolean
   canChangeStyle?: boolean
   canClose?: boolean
 }): FloatingPopupMenuItem[] {
@@ -461,6 +486,15 @@ export function buildPetNativeMenuItems(opts: {
       id: 'toggle-bubble',
       label: opts.showBubble ? '隐藏气泡' : '显示气泡',
       enabled: true
+    })
+  }
+  if (opts.canToggleGaze !== false) {
+    items.push({
+      kind: 'item',
+      id: 'toggle-gaze',
+      label: '视线追踪鼠标',
+      enabled: true,
+      checked: opts.gazeTracking ?? true
     })
   }
   if (opts.canChangeStyle !== false) {
@@ -491,8 +525,10 @@ export function dispatchPetMenuAction(
   actionId: string | null | undefined,
   handlers: {
     showBubble: boolean
+    gazeTracking?: boolean
     onActivate?: () => void
     onToggleBubble?: (showBubble: boolean) => void
+    onToggleGaze?: (enabled: boolean) => void
     onChangeStyle?: (style: PetStyleId) => void
     onClose?: () => void
   }
@@ -504,6 +540,10 @@ export function dispatchPetMenuAction(
   }
   if (actionId === 'toggle-bubble') {
     handlers.onToggleBubble?.(!handlers.showBubble)
+    return true
+  }
+  if (actionId === 'toggle-gaze') {
+    handlers.onToggleGaze?.(!(handlers.gazeTracking ?? true))
     return true
   }
   if (actionId === 'close-pet') {
@@ -518,6 +558,125 @@ export function dispatchPetMenuAction(
     }
   }
   return false
+}
+
+export interface PetGazePose {
+  /** Normalized pupil horizontal offset in [-1, 1] (+right). */
+  pupilX: number
+  /** Normalized pupil vertical offset in [-1, 1] (+down). */
+  pupilY: number
+  /** 3D pitch angle in degrees (`rotateX`; cursor above pet => positive tilt upward). */
+  tiltX: number
+  /** 3D yaw angle in degrees (`rotateY`; cursor right of pet => positive turn right). */
+  tiltY: number
+  /** Subtle horizontal body lean in logical px (+right). */
+  shiftX: number
+  /** Subtle vertical body lean in logical px (+down). */
+  shiftY: number
+}
+
+export const ZERO_PET_GAZE: PetGazePose = {
+  pupilX: 0,
+  pupilY: 0,
+  tiltX: 0,
+  tiltY: 0,
+  shiftX: 0,
+  shiftY: 0
+}
+
+export const PET_GAZE_DEFAULT_MAX_RADIUS = 380
+export const PET_GAZE_DEADZONE_PX = 8
+export const PET_GAZE_MAX_TILT_Y_DEG = 12
+export const PET_GAZE_MAX_TILT_X_DEG = 9
+export const PET_GAZE_MAX_SHIFT_X_PX = 2.6
+export const PET_GAZE_MAX_SHIFT_Y_PX = 2.0
+export const PET_GAZE_CONVERGENCE_EPSILON = 0.004
+
+const TANH_SCALE = 1.65
+const TANH_NORM = Math.tanh(TANH_SCALE)
+
+function clampNumber(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.max(min, Math.min(max, value))
+}
+
+/**
+ * Pure cursor-to-gaze target projection with deadzone jitter suppression and
+ * soft saturation clamping. Produces synchronized eye pupil coordinates (`[-1, 1]`),
+ * restrained 3D head-turn angles (`±12deg` yaw / `±9deg` pitch), and subtle body lean.
+ */
+export function computePetGazeTarget(opts: {
+  dx: number
+  dy: number
+  maxRadius?: number
+  deadzone?: number
+}): PetGazePose {
+  const { dx, dy } = opts
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+    return { ...ZERO_PET_GAZE }
+  }
+  const dist = Math.hypot(dx, dy)
+  const deadzone = Math.max(0, Number.isFinite(opts.deadzone) ? opts.deadzone! : PET_GAZE_DEADZONE_PX)
+  if (dist <= deadzone) {
+    return { ...ZERO_PET_GAZE }
+  }
+  const maxRadius = Math.max(
+    deadzone + 1,
+    Number.isFinite(opts.maxRadius) ? opts.maxRadius! : PET_GAZE_DEFAULT_MAX_RADIUS
+  )
+  const effective = clampNumber((dist - deadzone) / (maxRadius - deadzone), 0, 1)
+  const magnitude = Math.tanh(effective * TANH_SCALE) / TANH_NORM
+  const ux = dx / dist
+  const uy = dy / dist
+  const pupilX = clampNumber(ux * magnitude, -1, 1)
+  const pupilY = clampNumber(uy * magnitude, -1, 1)
+
+  return {
+    pupilX,
+    pupilY,
+    tiltX: clampNumber(-pupilY * PET_GAZE_MAX_TILT_X_DEG, -PET_GAZE_MAX_TILT_X_DEG, PET_GAZE_MAX_TILT_X_DEG),
+    tiltY: clampNumber(pupilX * PET_GAZE_MAX_TILT_Y_DEG, -PET_GAZE_MAX_TILT_Y_DEG, PET_GAZE_MAX_TILT_Y_DEG),
+    shiftX: clampNumber(pupilX * PET_GAZE_MAX_SHIFT_X_PX, -PET_GAZE_MAX_SHIFT_X_PX, PET_GAZE_MAX_SHIFT_X_PX),
+    shiftY: clampNumber(pupilY * PET_GAZE_MAX_SHIFT_Y_PX, -PET_GAZE_MAX_SHIFT_Y_PX, PET_GAZE_MAX_SHIFT_Y_PX)
+  }
+}
+
+/** True once every gaze axis is within `epsilon` (normalized) of the target pose, enabling zero-redraw sleep. */
+export function isPetGazeConverged(
+  current: PetGazePose,
+  target: PetGazePose,
+  epsilon: number = PET_GAZE_CONVERGENCE_EPSILON
+): boolean {
+  const eps = Math.max(1e-6, Number.isFinite(epsilon) ? epsilon : PET_GAZE_CONVERGENCE_EPSILON)
+  return (
+    Math.abs(current.pupilX - target.pupilX) < eps &&
+    Math.abs(current.pupilY - target.pupilY) < eps &&
+    Math.abs(current.tiltX - target.tiltX) < eps * PET_GAZE_MAX_TILT_X_DEG &&
+    Math.abs(current.tiltY - target.tiltY) < eps * PET_GAZE_MAX_TILT_Y_DEG &&
+    Math.abs(current.shiftX - target.shiftX) < eps * PET_GAZE_MAX_SHIFT_X_PX &&
+    Math.abs(current.shiftY - target.shiftY) < eps * PET_GAZE_MAX_SHIFT_Y_PX
+  )
+}
+
+/** Exponentially eases `current` toward `target` and snaps cleanly once converged. */
+export function stepPetGaze(
+  current: PetGazePose,
+  target: PetGazePose,
+  alpha: number = 0.2
+): PetGazePose {
+  const a = clampNumber(alpha, 0, 1)
+  const next: PetGazePose = {
+    pupilX: current.pupilX + (target.pupilX - current.pupilX) * a,
+    pupilY: current.pupilY + (target.pupilY - current.pupilY) * a,
+    tiltX: current.tiltX + (target.tiltX - current.tiltX) * a,
+    tiltY: current.tiltY + (target.tiltY - current.tiltY) * a,
+    shiftX: current.shiftX + (target.shiftX - current.shiftX) * a,
+    shiftY: current.shiftY + (target.shiftY - current.shiftY) * a
+  }
+  if (isPetGazeConverged(next, target)) {
+    return { ...target }
+  }
+  return next
 }
 
 export interface RawRectLike {

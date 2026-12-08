@@ -1945,6 +1945,18 @@ export function App() {
     [petOnlyMode, persistPetPrefsNow, handleSavePet]
   )
 
+  const handleTogglePetGaze = useCallback(
+    (nextGazeTracking: boolean) => {
+      const nextPet: PetPrefs = { ...prefsRef.current.pet, gazeTracking: nextGazeTracking }
+      if (petOnlyMode) {
+        void persistPetPrefsNow(nextPet)
+        return
+      }
+      handleSavePet(nextPet)
+    },
+    [petOnlyMode, persistPetPrefsNow, handleSavePet]
+  )
+
   const handleClosePet = useCallback(() => {
     handleSavePet({ ...prefsRef.current.pet, enabled: false })
   }, [handleSavePet])
@@ -2024,10 +2036,12 @@ export function App() {
           bubble={effectiveBubble}
           urgent={!standaloneError && petStatus.urgent}
           showBubble={prefs.pet.showBubble}
+          gazeTracking={prefs.pet.gazeTracking}
           onActivate={handleActivatePet}
           onDismissBubble={handleDismissPetBubble}
           onChangeStyle={handleChangePetStyle}
           onToggleBubble={handleTogglePetBubble}
+          onToggleGaze={handleTogglePetGaze}
           onClose={handleClosePet}
         />
       </React.Suspense>
@@ -2274,10 +2288,12 @@ export function App() {
             bubble={petBubbleDismissed ? null : petStatus.bubble}
             urgent={petStatus.urgent}
             showBubble={prefs.pet.showBubble}
+            gazeTracking={prefs.pet.gazeTracking}
             onActivate={handleActivatePet}
             onDismissBubble={handleDismissPetBubble}
             onChangeStyle={handleChangePetStyle}
             onToggleBubble={handleTogglePetBubble}
+            onToggleGaze={handleTogglePetGaze}
             onClose={handleClosePet}
           />
         </React.Suspense>

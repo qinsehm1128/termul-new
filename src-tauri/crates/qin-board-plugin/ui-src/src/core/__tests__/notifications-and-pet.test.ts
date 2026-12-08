@@ -4,6 +4,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { CommanderPetWidget } from '../../components/CommanderPetWidget'
+import { VectorPetSprite } from '../../components/VectorPetSprite'
 import { createApi } from '../api'
 import { buildModel } from '../board-model'
 import {
@@ -22,13 +23,16 @@ import {
   buildPetNativeMenuItems,
   CELEBRATE_WINDOW_MS,
   clampDockedPetPosition,
+  computePetGazeTarget,
   computePetMenuPosition,
   createPetDragController,
   createPetHitRectReporter,
   DEFAULT_PET_PREFS,
   dispatchPetMenuAction,
   exceededPetDragThreshold,
+  isPetGazeConverged,
   isPetViewMode,
+  isVectorPetStyle,
   normalizePetHitRects,
   normalizePetPrefs,
   PET_DRAG_THRESHOLD_PX,
@@ -37,6 +41,8 @@ import {
   PET_FLOATING_COMPACT_BOUNDS,
   PET_FLOATING_LEGACY_BOUNDS,
   PET_FLOATING_MENU_FALLBACK_BOUNDS,
+  PET_GAZE_MAX_TILT_X_DEG,
+  PET_GAZE_MAX_TILT_Y_DEG,
   PET_STATES,
   PET_STYLES,
   petGifState,
@@ -44,7 +50,10 @@ import {
   petStateMeta,
   resolveCommanderPetState,
   resolveFloatingPetBounds,
-  shouldShowDockedPetFallback
+  shouldShowDockedPetFallback,
+  stepPetGaze,
+  ZERO_PET_GAZE,
+  type VectorPetStyleId
 } from '../pet'
 import type { Transport } from '../transport'
 
@@ -230,12 +239,24 @@ describe('Hub Commander system notifications', () => {
 })
 
 describe('Hub Commander desktop pet state machine & bundled GIF assets', () => {
-  it('normalizes pet prefs and detects standalone ?view=pet / #view=pet entry mode', () => {
+  it('normalizes pet prefs (including gazeTracking default) and detects standalone ?view=pet / #view=pet entry mode', () => {
     expect(normalizePetPrefs(null)).toEqual(DEFAULT_PET_PREFS)
+    expect(DEFAULT_PET_PREFS.gazeTracking).toBe(true)
+    // Legacy stored prefs missing gazeTracking default cleanly to true
     expect(normalizePetPrefs({ enabled: true, style: 'cyber-fox', showBubble: false })).toEqual({
       enabled: true,
       style: 'cyber-fox',
-      showBubble: false
+      showBubble: false,
+      gazeTracking: true
+    })
+    // Explicit gazeTracking: false and new vector style IDs are preserved
+    expect(
+      normalizePetPrefs({ enabled: true, style: 'kungfu-panda', showBubble: true, gazeTracking: false })
+    ).toEqual({
+      enabled: true,
+      style: 'kungfu-panda',
+      showBubble: true,
+      gazeTracking: false
     })
     expect(normalizePetPrefs({ style: 'unknown-style' }).style).toBe('pixel-cat')
     expect(petGifUrl('mini-mecha', 'alert')).toBe('./pets/mini-mecha/alert.gif')
@@ -316,11 +337,30 @@ describe('Hub Commander desktop pet state machine & bundled GIF assets', () => {
     ).toEqual({ state: 'idle', bubble: null, urgent: false })
   })
 
-  it('ships valid transparent GIF89a assets for all 5 styles × 5 states', () => {
+  it('ships all 10 styles (5 transparent GIF89a + 5 animated vector SVG characters) across all 5 states', () => {
     const publicPetsDir = path.resolve(__dirname, '../../../public/pets')
-    expect(PET_STYLES).toHaveLength(5)
+    expect(PET_STYLES).toHaveLength(10)
     expect(PET_STATES).toHaveLength(5)
-    for (const style of PET_STYLES) {
+
+    const gifStyles = PET_STYLES.filter((s) => s.renderMode === 'gif')
+    const vectorStyles = PET_STYLES.filter((s) => s.renderMode === 'vector')
+    expect(gifStyles.map((s) => s.id)).toEqual([
+      'pixel-cat',
+      'mini-mecha',
+      'shiba-butler',
+      'neon-orb',
+      'cyber-fox'
+    ])
+    expect(vectorStyles.map((s) => s.id)).toEqual([
+      'kungfu-panda',
+      'astro-bunny',
+      'baby-dragon',
+      'pixel-penguin',
+      'phantom-spirit'
+    ])
+
+    for (const style of gifStyles) {
+      expect(isVectorPetStyle(style.id)).toBe(false)
       for (const state of PET_STATES) {
         const file = path.join(publicPetsDir, style.id, `${state.id}.gif`)
         expect(existsSync(file), `missing ${style.id}/${state.id}.gif`).toBe(true)
@@ -331,6 +371,80 @@ describe('Hub Commander desktop pet state machine & bundled GIF assets', () => {
         expect(header).toBe('GIF89a')
       }
     }
+
+    for (const style of vectorStyles) {
+      expect(isVectorPetStyle(style.id)).toBe(true)
+      expect(style.name.length).toBeGreaterThan(0)
+      expect(style.englishName.length).toBeGreaterThan(0)
+      expect(style.tagline.length).toBeGreaterThan(0)
+
+      for (const state of [...PET_STATES.map((s) => s.id), 'unknown' as const]) {
+        const html = renderToStaticMarkup(
+          React.createElement(VectorPetSprite, {
+            style: style.id as VectorPetStyleId,
+            state,
+            pupilX: 0.75,
+            pupilY: -0.5
+          })
+        )
+        expect(html).toContain(`data-vector-pet="${style.id}"`)
+        expect(html).toContain(`data-pet-state="${state}"`)
+        expect(html).toContain('viewBox="0 0 96 96"')
+        expect(html).toContain('data-pupil-x="0.750"')
+        expect(html).toContain('data-pupil-y="-0.500"')
+        expect(html).toContain('data-pet-pupil="left"')
+        expect(html).toContain('data-pet-pupil="right"')
+        if (style.id === 'pixel-penguin') {
+          expect(html).toContain('shape-rendering="crispEdges"')
+        }
+        if (state === 'unknown') {
+          expect(html).toContain('opacity-65')
+        }
+      }
+    }
+  })
+
+  it('computes deadzone, direction, clamping, smooth stepping, and convergence for mouse gaze math', () => {
+    // Inside deadzone or non-finite -> zero pose
+    expect(computePetGazeTarget({ dx: 0, dy: 0 })).toEqual(ZERO_PET_GAZE)
+    expect(computePetGazeTarget({ dx: 4, dy: -5 })).toEqual(ZERO_PET_GAZE)
+    expect(computePetGazeTarget({ dx: Number.NaN, dy: 20 })).toEqual(ZERO_PET_GAZE)
+
+    // Cursor to bottom-right -> positive pupilX/pupilY, positive yaw tiltY, negative pitch tiltX
+    const rightDown = computePetGazeTarget({ dx: 240, dy: 180, maxRadius: 380 })
+    expect(rightDown.pupilX).toBeGreaterThan(0)
+    expect(rightDown.pupilY).toBeGreaterThan(0)
+    expect(rightDown.pupilX).toBeLessThanOrEqual(1)
+    expect(rightDown.pupilY).toBeLessThanOrEqual(1)
+    expect(rightDown.tiltY).toBeGreaterThan(0)
+    expect(rightDown.tiltX).toBeLessThan(0)
+    expect(rightDown.shiftX).toBeGreaterThan(0)
+    expect(rightDown.shiftY).toBeGreaterThan(0)
+
+    // Cursor far to top-left -> strictly clamped within [-1, 1] and ±tilt bounds
+    const farLeftUp = computePetGazeTarget({ dx: -5000, dy: -3000, maxRadius: 380 })
+    expect(farLeftUp.pupilX).toBeLessThan(0)
+    expect(farLeftUp.pupilY).toBeLessThan(0)
+    expect(Math.abs(farLeftUp.pupilX)).toBeLessThanOrEqual(1)
+    expect(Math.abs(farLeftUp.pupilY)).toBeLessThanOrEqual(1)
+    expect(Math.hypot(farLeftUp.pupilX, farLeftUp.pupilY)).toBeCloseTo(1, 5)
+    expect(Math.abs(farLeftUp.tiltY)).toBeLessThanOrEqual(PET_GAZE_MAX_TILT_Y_DEG)
+    expect(Math.abs(farLeftUp.tiltX)).toBeLessThanOrEqual(PET_GAZE_MAX_TILT_X_DEG)
+    expect(farLeftUp.tiltY).toBeLessThan(0)
+    expect(farLeftUp.tiltX).toBeGreaterThan(0)
+
+    // Smooth interpolation converges monotonically to exact target in bounded steps
+    let pose = { ...ZERO_PET_GAZE }
+    expect(isPetGazeConverged(pose, rightDown)).toBe(false)
+    let steps = 0
+    while (!isPetGazeConverged(pose, rightDown) && steps < 60) {
+      pose = stepPetGaze(pose, rightDown, 0.25)
+      steps += 1
+    }
+    expect(steps).toBeGreaterThan(1)
+    expect(steps).toBeLessThan(40)
+    expect(isPetGazeConverged(pose, rightDown)).toBe(true)
+    expect(pose).toEqual(rightDown)
   })
 
   it('enables transparent ?view=pet canvas CSS, docked fallback on floating failure, and renders floating widget states', () => {
@@ -991,10 +1105,11 @@ describe('floating pet window primitives (96x96 compact bounds, native popupMenu
   })
 
   it('builds Chinese native popupMenu items and dispatches all action IDs safely', () => {
-    const itemsShow = buildPetNativeMenuItems({ style: 'shiba-butler', showBubble: true })
+    const itemsShow = buildPetNativeMenuItems({ style: 'shiba-butler', showBubble: true, gazeTracking: true })
     expect(itemsShow).toEqual([
       { kind: 'item', id: 'open-board', label: '打开总控看板', enabled: true },
       { kind: 'item', id: 'toggle-bubble', label: '隐藏气泡', enabled: true },
+      { kind: 'item', id: 'toggle-gaze', label: '视线追踪鼠标', enabled: true, checked: true },
       { kind: 'separator' },
       {
         kind: 'submenu',
@@ -1013,41 +1128,130 @@ describe('floating pet window primitives (96x96 compact bounds, native popupMenu
       { kind: 'item', id: 'close-pet', label: '关闭桌面宠物', enabled: true }
     ])
 
-    const itemsHidden = buildPetNativeMenuItems({ style: 'pixel-cat', showBubble: false })
+    const itemsHidden = buildPetNativeMenuItems({ style: 'kungfu-panda', showBubble: false, gazeTracking: false })
     expect(itemsHidden[1]).toMatchObject({ id: 'toggle-bubble', label: '显示气泡' })
+    expect(itemsHidden[2]).toMatchObject({ id: 'toggle-gaze', label: '视线追踪鼠标', checked: false })
 
     const onActivate = vi.fn()
     const onToggleBubble = vi.fn()
+    const onToggleGaze = vi.fn()
     const onChangeStyle = vi.fn()
     const onClose = vi.fn()
 
     expect(
-      dispatchPetMenuAction('open-board', { showBubble: true, onActivate, onToggleBubble, onChangeStyle, onClose })
+      dispatchPetMenuAction('open-board', {
+        showBubble: true,
+        gazeTracking: true,
+        onActivate,
+        onToggleBubble,
+        onToggleGaze,
+        onChangeStyle,
+        onClose
+      })
     ).toBe(true)
     expect(onActivate).toHaveBeenCalledTimes(1)
 
     expect(
-      dispatchPetMenuAction('toggle-bubble', { showBubble: true, onActivate, onToggleBubble, onChangeStyle, onClose })
+      dispatchPetMenuAction('toggle-bubble', {
+        showBubble: true,
+        gazeTracking: true,
+        onActivate,
+        onToggleBubble,
+        onToggleGaze,
+        onChangeStyle,
+        onClose
+      })
     ).toBe(true)
     expect(onToggleBubble).toHaveBeenLastCalledWith(false)
 
     expect(
-      dispatchPetMenuAction('toggle-bubble', { showBubble: false, onActivate, onToggleBubble, onChangeStyle, onClose })
+      dispatchPetMenuAction('toggle-bubble', {
+        showBubble: false,
+        gazeTracking: true,
+        onActivate,
+        onToggleBubble,
+        onToggleGaze,
+        onChangeStyle,
+        onClose
+      })
     ).toBe(true)
     expect(onToggleBubble).toHaveBeenLastCalledWith(true)
 
     expect(
-      dispatchPetMenuAction('style:neon-orb', { showBubble: true, onActivate, onToggleBubble, onChangeStyle, onClose })
+      dispatchPetMenuAction('toggle-gaze', {
+        showBubble: true,
+        gazeTracking: true,
+        onActivate,
+        onToggleBubble,
+        onToggleGaze,
+        onChangeStyle,
+        onClose
+      })
+    ).toBe(true)
+    expect(onToggleGaze).toHaveBeenLastCalledWith(false)
+
+    expect(
+      dispatchPetMenuAction('toggle-gaze', {
+        showBubble: true,
+        gazeTracking: false,
+        onActivate,
+        onToggleBubble,
+        onToggleGaze,
+        onChangeStyle,
+        onClose
+      })
+    ).toBe(true)
+    expect(onToggleGaze).toHaveBeenLastCalledWith(true)
+
+    expect(
+      dispatchPetMenuAction('style:neon-orb', {
+        showBubble: true,
+        gazeTracking: true,
+        onActivate,
+        onToggleBubble,
+        onToggleGaze,
+        onChangeStyle,
+        onClose
+      })
     ).toBe(true)
     expect(onChangeStyle).toHaveBeenCalledWith('neon-orb')
 
     expect(
-      dispatchPetMenuAction('style:invalid-id', { showBubble: true, onActivate, onToggleBubble, onChangeStyle, onClose })
-    ).toBe(false)
-    expect(onChangeStyle).toHaveBeenCalledTimes(1)
+      dispatchPetMenuAction('style:baby-dragon', {
+        showBubble: true,
+        gazeTracking: true,
+        onActivate,
+        onToggleBubble,
+        onToggleGaze,
+        onChangeStyle,
+        onClose
+      })
+    ).toBe(true)
+    expect(onChangeStyle).toHaveBeenCalledWith('baby-dragon')
 
     expect(
-      dispatchPetMenuAction('close-pet', { showBubble: true, onActivate, onToggleBubble, onChangeStyle, onClose })
+      dispatchPetMenuAction('style:invalid-id', {
+        showBubble: true,
+        gazeTracking: true,
+        onActivate,
+        onToggleBubble,
+        onToggleGaze,
+        onChangeStyle,
+        onClose
+      })
+    ).toBe(false)
+    expect(onChangeStyle).toHaveBeenCalledTimes(2)
+
+    expect(
+      dispatchPetMenuAction('close-pet', {
+        showBubble: true,
+        gazeTracking: true,
+        onActivate,
+        onToggleBubble,
+        onToggleGaze,
+        onChangeStyle,
+        onClose
+      })
     ).toBe(true)
     expect(onClose).toHaveBeenCalledTimes(1)
 

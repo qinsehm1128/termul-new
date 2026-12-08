@@ -183,7 +183,8 @@ export function createPetPrefsStore(
           value: {
             enabled: normalized.enabled,
             style: normalized.style,
-            showBubble: normalized.showBubble
+            showBubble: normalized.showBubble,
+            gazeTracking: normalized.gazeTracking
           },
           expectedRevision
         })

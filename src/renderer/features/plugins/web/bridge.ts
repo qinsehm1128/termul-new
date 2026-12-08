@@ -11,6 +11,7 @@ import {
 import {
   closePluginFloatingWindow,
   focusPluginMainWindow,
+  getPluginFloatingWindowCursor,
   getPluginFloatingWindowPosition,
   openPluginFloatingWindow,
   type PluginPopupMenuItem,
@@ -193,6 +194,13 @@ export function createWebBridge({
       case 'window.getPosition': {
         const id = windowString(input.id, 64)
         return getPluginFloatingWindowPosition({
+          pluginId: session.pluginId,
+          ...(id ? { id } : {})
+        })
+      }
+      case 'window.getCursor': {
+        const id = windowString(input.id, 64)
+        return getPluginFloatingWindowCursor({
           pluginId: session.pluginId,
           ...(id ? { id } : {})
         })

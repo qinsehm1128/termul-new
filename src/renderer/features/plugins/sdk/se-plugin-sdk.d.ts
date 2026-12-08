@@ -228,6 +228,20 @@ export interface SeWindowPosition {
   y: number
 }
 
+export interface SeWindowCursor {
+  x: number
+  y: number
+  windowX: number
+  windowY: number
+  windowWidth: number
+  windowHeight: number
+  dx: number
+  dy: number
+  distance: number
+  angle: number
+  inside: boolean
+}
+
 /**
  * Desktop-only native floating-window API.
  * Omitted on web, remote, and iOS runtimes so plugins can fall back cleanly.
@@ -245,7 +259,8 @@ export interface SeWindowApi {
   focusMain(params?: { sessionId?: string }): Promise<{ focused: boolean }>
   setIgnoreCursorEvents(ignore: boolean): Promise<{ ignored: boolean }>
   startDragging(): Promise<{ dragging: boolean }>
-  getPosition(): Promise<SeWindowPosition>
+  getPosition(windowId?: string): Promise<SeWindowPosition>
+  getCursor?(windowId?: string): Promise<SeWindowCursor>
   setPosition(params: SeWindowPosition): Promise<SeWindowPosition>
 }
 

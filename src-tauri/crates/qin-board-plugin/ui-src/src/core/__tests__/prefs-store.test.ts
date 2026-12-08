@@ -78,7 +78,7 @@ describe('pet & board prefs storage isolation, anti-rollback, and field-level co
     const bootBoard = await mainBoard.load()
     const bootMainPet = await mainPet.load({ legacyPet: bootBoard.legacyPet })
     expect(bootMainPet).toEqual({
-      prefs: { enabled: true, style: 'mini-mecha', showBubble: true },
+      prefs: { enabled: true, style: 'mini-mecha', showBubble: true, gazeTracking: true },
       applied: true,
       migrated: true
     })
@@ -86,10 +86,12 @@ describe('pet & board prefs storage isolation, anti-rollback, and field-level co
 
     const bootFloatPet = await floatPet.load()
     expect(bootFloatPet.prefs.style).toBe('mini-mecha')
+    expect(bootFloatPet.prefs.gazeTracking).toBe(true)
 
-    // User right-clicks floating pet and switches character to `cyber-fox`
-    await floatPet.save({ enabled: true, style: 'cyber-fox', showBubble: true })
+    // User right-clicks floating pet and switches character to `cyber-fox` and toggles gaze off
+    await floatPet.save({ enabled: true, style: 'cyber-fox', showBubble: true, gazeTracking: false })
     expect((mock.values[PET_PREFS_KEY] as any).style).toBe('cyber-fox')
+    expect((mock.values[PET_PREFS_KEY] as any).gazeTracking).toBe(false)
 
     // User switches directory/filter in main window BEFORE main window has refreshed pet prefs.
     // Main window still holds stale revision -> hits conflict -> retries ONLY `qin-board.prefs`!
@@ -97,18 +99,19 @@ describe('pet & board prefs storage isolation, anti-rollback, and field-level co
     expect(savedBoard?.dir).toBe('/Users/qs/project/other')
     expect(savedBoard?.filter).toBe('active')
 
-    // `qin-board.pet` MUST remain `cyber-fox` (never reverted to `mini-mecha`)
+    // `qin-board.pet` MUST remain `cyber-fox` + `gazeTracking: false` (never reverted to `mini-mecha`)
     expect(mock.values[PET_PREFS_KEY]).toEqual({
       enabled: true,
       style: 'cyber-fox',
-      showBubble: true
+      showBubble: true,
+      gazeTracking: false
     })
     expect('pet' in (mock.values[PREFS_KEY] as Record<string, unknown>)).toBe(false)
 
     // Floating window periodic poll still sees `cyber-fox`
     const polled = await floatPet.load()
     expect(polled).toEqual({
-      prefs: { enabled: true, style: 'cyber-fox', showBubble: true },
+      prefs: { enabled: true, style: 'cyber-fox', showBubble: true, gazeTracking: false },
       applied: true,
       migrated: false
     })
@@ -116,7 +119,7 @@ describe('pet & board prefs storage isolation, anti-rollback, and field-level co
     // Main window focus / opening CommanderSettingsDialog syncs latest `cyber-fox`
     const syncedMain = await mainPet.load()
     expect(syncedMain).toEqual({
-      prefs: { enabled: true, style: 'cyber-fox', showBubble: true },
+      prefs: { enabled: true, style: 'cyber-fox', showBubble: true, gazeTracking: false },
       applied: true,
       migrated: false
     })
@@ -137,7 +140,7 @@ describe('pet & board prefs storage isolation, anti-rollback, and field-level co
     const slowPollPromise = floatPet.load()
 
     // Before the slow poll resolves, user switches character to `shiba-butler`
-    const savePromise = floatPet.save({ enabled: true, style: 'shiba-butler', showBubble: true })
+    const savePromise = floatPet.save({ enabled: true, style: 'shiba-butler', showBubble: true, gazeTracking: true })
     expect(floatPet.current().style).toBe('shiba-butler')
 
     // Now the stale poll read returns `mini-mecha` -> MUST be discarded (`applied: false`)
@@ -151,18 +154,19 @@ describe('pet & board prefs storage isolation, anti-rollback, and field-level co
 
     // Rapid sequential style clicks serialize cleanly without out-of-order regression
     await Promise.all([
-      floatPet.save({ enabled: true, style: 'pixel-cat', showBubble: true }),
-      floatPet.save({ enabled: true, style: 'neon-orb', showBubble: false }),
-      floatPet.save({ enabled: true, style: 'cyber-fox', showBubble: true })
+      floatPet.save({ enabled: true, style: 'pixel-cat', showBubble: true, gazeTracking: true }),
+      floatPet.save({ enabled: true, style: 'neon-orb', showBubble: false, gazeTracking: false }),
+      floatPet.save({ enabled: true, style: 'cyber-fox', showBubble: true, gazeTracking: true })
     ])
     expect(mock.values[PET_PREFS_KEY]).toEqual({
       enabled: true,
       style: 'cyber-fox',
-      showBubble: true
+      showBubble: true,
+      gazeTracking: true
     })
     const after = await floatPet.load()
     expect(after).toEqual({
-      prefs: { enabled: true, style: 'cyber-fox', showBubble: true },
+      prefs: { enabled: true, style: 'cyber-fox', showBubble: true, gazeTracking: true },
       applied: true,
       migrated: false
     })
@@ -181,7 +185,7 @@ describe('pet & board prefs storage isolation, anti-rollback, and field-level co
     const floatPet = createPetPrefsStore(mock.se)
     const res = await floatPet.load()
     expect(res).toEqual({
-      prefs: { enabled: true, style: 'shiba-butler', showBubble: false },
+      prefs: { enabled: true, style: 'shiba-butler', showBubble: false, gazeTracking: true },
       applied: true,
       migrated: true
     })

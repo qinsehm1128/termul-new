@@ -3,6 +3,8 @@ import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  Eye,
+  EyeOff,
   HelpCircle,
   MessageSquare,
   MessageSquareOff,
@@ -15,10 +17,13 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   buildPetNativeMenuItems,
   clampDockedPetPosition,
+  computePetGazeTarget,
   computePetMenuPosition,
   createPetDragController,
   createPetHitRectReporter,
   dispatchPetMenuAction,
+  isPetGazeConverged,
+  isVectorPetStyle,
   normalizePetHitRects,
   PET_FLOATING_MENU_FALLBACK_BOUNDS,
   PET_STYLES,
@@ -27,17 +32,23 @@ import {
   petStateMeta,
   petStyleMeta,
   resolveFloatingPetBounds,
+  stepPetGaze,
+  ZERO_PET_GAZE,
   type PetDisplayState,
+  type PetGazePose,
   type PetStyleId
 } from '@qb/core/pet'
 import { cn } from '@qb/core/utils'
+import { VectorPetSprite } from './VectorPetSprite'
 
 const MENU_WIDTH = 152
-const MAIN_MENU_HEIGHT = 128
-const STYLE_MENU_HEIGHT = 184
+const MAIN_MENU_HEIGHT = 156
+const STYLE_MENU_HEIGHT = 188
 const HOVER_ENTER_DELAY_MS = 220
 const HOVER_LEAVE_GRACE_MS = 120
 const POSITION_DRIFT_TOLERANCE_PX = 2
+const GAZE_POLL_INTERVAL_MS = 55
+const GAZE_LERP_ALPHA = 0.22
 
 export interface CommanderPetWidgetProps {
   style: PetStyleId
@@ -45,6 +56,8 @@ export interface CommanderPetWidgetProps {
   bubble?: string | null
   urgent?: boolean
   showBubble?: boolean
+  /** Enables real-time mouse gaze tracking (eye pupils + subtle 3D head tilt). Defaults to true. */
+  gazeTracking?: boolean
   /**
    * `floating`: standalone transparent host window (`?view=pet`).
    * `docked`: compact in-plugin corner companion when host floating window is unavailable or failed.
@@ -56,6 +69,7 @@ export interface CommanderPetWidgetProps {
   onDismissBubble?: () => void
   onChangeStyle?: (style: PetStyleId) => void
   onToggleBubble?: (showBubble: boolean) => void
+  onToggleGaze?: (enabled: boolean) => void
   onClose?: () => void
 }
 
@@ -78,18 +92,21 @@ export function CommanderPetWidget({
   bubble,
   urgent = false,
   showBubble = true,
+  gazeTracking = true,
   mode = 'floating',
   initialMenuOpen = false,
   onActivate,
   onDismissBubble,
   onChangeStyle,
   onToggleBubble,
+  onToggleGaze,
   onClose
 }: CommanderPetWidgetProps) {
   const [hovered, setHovered] = useState(false)
   const [gifFailed, setGifFailed] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [dockedPos, setDockedPos] = useState<{ left: number; top: number } | null>(null)
+  const [gaze, setGaze] = useState<PetGazePose>(ZERO_PET_GAZE)
   const [menu, setMenu] = useState<{ x: number; y: number; view: 'main' | 'styles' } | null>(
     initialMenuOpen ? { x: 8, y: 8, view: 'main' } : null
   )
@@ -108,12 +125,16 @@ export function CommanderPetWidget({
   const expandedOriginRef = useRef<{ x: number; y: number } | null>(null)
   const dragEpochRef = useRef(0)
   const hitRectRafRef = useRef<{ id: number; isRaf: boolean } | null>(null)
+  const currentGazeRef = useRef<PetGazePose>(ZERO_PET_GAZE)
+  const targetGazeRef = useRef<PetGazePose>(ZERO_PET_GAZE)
+  const gazeRafRef = useRef<{ id: number; isRaf: boolean } | null>(null)
   const hitRectReporterRef = useRef(
     createPetHitRectReporter((rects) => window.se?.window?.setHitRects?.(rects))
   )
 
   const styleInfo = petStyleMeta(style)
   const stateInfo = petStateMeta(state)
+  const isVector = isVectorPetStyle(style)
   const isUnknown = state === 'unknown'
   const gifSrc = petGifUrl(style, petGifState(state))
   const visibleBubble = Boolean(!menu && showBubble && bubble && (urgent || state === 'celebrate' || isUnknown || hovered))
@@ -162,7 +183,160 @@ export function CommanderPetWidget({
 
   useEffect(() => {
     setGifFailed(false)
-  }, [gifSrc])
+  }, [gifSrc, isVector])
+
+  const stopGazeRaf = useCallback(() => {
+    const pending = gazeRafRef.current
+    if (!pending) return
+    gazeRafRef.current = null
+    if (typeof window === 'undefined') return
+    if (pending.isRaf && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(pending.id)
+    } else {
+      window.clearTimeout(pending.id)
+    }
+  }, [])
+
+  const scheduleGazeRaf = useCallback(() => {
+    if (typeof window === 'undefined' || gazeRafRef.current !== null) return
+    if (isPetGazeConverged(currentGazeRef.current, targetGazeRef.current)) return
+    const tick = () => {
+      gazeRafRef.current = null
+      const next = stepPetGaze(currentGazeRef.current, targetGazeRef.current, GAZE_LERP_ALPHA)
+      currentGazeRef.current = next
+      setGaze(next)
+      if (!isPetGazeConverged(next, targetGazeRef.current)) {
+        if (typeof window.requestAnimationFrame === 'function') {
+          gazeRafRef.current = { id: window.requestAnimationFrame(tick), isRaf: true }
+        } else {
+          gazeRafRef.current = { id: window.setTimeout(tick, 16), isRaf: false }
+        }
+      }
+    }
+    if (typeof window.requestAnimationFrame === 'function') {
+      gazeRafRef.current = { id: window.requestAnimationFrame(tick), isRaf: true }
+    } else {
+      gazeRafRef.current = { id: window.setTimeout(tick, 16), isRaf: false }
+    }
+  }, [])
+
+  const updateGazeTarget = useCallback(
+    (nextTarget: PetGazePose) => {
+      targetGazeRef.current = nextTarget
+      if (!isPetGazeConverged(currentGazeRef.current, nextTarget)) {
+        scheduleGazeRaf()
+      }
+    },
+    [scheduleGazeRaf]
+  )
+
+  useEffect(() => {
+    return () => {
+      stopGazeRaf()
+    }
+  }, [stopGazeRaf])
+
+  // Mouse gaze tracking: polls host `getCursor()` at ~18fps (non-overlapping) in floating mode on v0.19.5+,
+  // gracefully degrades to in-window `pointermove` / `pointerleave` on older hosts, docked mode, or web.
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    if (!gazeTracking || dragging) {
+      updateGazeTarget(ZERO_PET_GAZE)
+      return
+    }
+
+    let disposed = false
+    let inFlight = false
+    let pollTimer: number | null = null
+    const getCursor = mode === 'floating' ? window.se?.window?.getCursor : undefined
+    const useHostCursor = typeof getCursor === 'function'
+
+    const pollCursorOnce = () => {
+      if (disposed || !useHostCursor || inFlight) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      inFlight = true
+      try {
+        void Promise.resolve(getCursor())
+          .then((cursor) => {
+            if (disposed || !cursor) return
+            if (typeof cursor.dx === 'number' && typeof cursor.dy === 'number') {
+              updateGazeTarget(computePetGazeTarget({ dx: cursor.dx, dy: cursor.dy }))
+            }
+          })
+          .catch(() => {
+            // Silently ignore transient cursor IPC errors on older hosts.
+          })
+          .finally(() => {
+            inFlight = false
+          })
+      } catch {
+        inFlight = false
+      }
+    }
+
+    const stopPolling = () => {
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer)
+        pollTimer = null
+      }
+    }
+
+    const startPolling = () => {
+      if (!useHostCursor || pollTimer !== null) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      pollCursorOnce()
+      pollTimer = window.setInterval(pollCursorOnce, GAZE_POLL_INTERVAL_MS)
+    }
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (disposed || useHostCursor) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const btn = petButtonRef.current
+      if (!btn) return
+      const rect = btn.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) return
+      const cx = rect.left + rect.width / 2
+      const cy = rect.top + rect.height / 2
+      updateGazeTarget(computePetGazeTarget({ dx: e.clientX - cx, dy: e.clientY - cy }))
+    }
+
+    const onPointerReset = () => {
+      if (disposed || useHostCursor) return
+      updateGazeTarget(ZERO_PET_GAZE)
+    }
+
+    const onVisibilityChange = () => {
+      if (disposed) return
+      if (document.visibilityState === 'hidden') {
+        stopPolling()
+        stopGazeRaf()
+      } else if (useHostCursor) {
+        startPolling()
+      }
+    }
+
+    if (useHostCursor) {
+      startPolling()
+    } else {
+      window.addEventListener('pointermove', onPointerMove, { passive: true })
+      window.addEventListener('pointerleave', onPointerReset)
+      window.addEventListener('blur', onPointerReset)
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+
+    return () => {
+      disposed = true
+      stopPolling()
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerleave', onPointerReset)
+      window.removeEventListener('blur', onPointerReset)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+    }
+  }, [mode, gazeTracking, dragging, updateGazeTarget, stopGazeRaf])
 
   const cancelPendingHitRectSync = useCallback(() => {
     const pending = hitRectRafRef.current
@@ -544,8 +718,10 @@ export function CommanderPetWidget({
         const items = buildPetNativeMenuItems({
           style,
           showBubble,
+          gazeTracking,
           canActivate: true,
           canToggleBubble: Boolean(onToggleBubble),
+          canToggleGaze: Boolean(onToggleGaze),
           canChangeStyle: Boolean(onChangeStyle),
           canClose: Boolean(onClose)
         })
@@ -556,8 +732,10 @@ export function CommanderPetWidget({
             if (res && res.selected && res.actionId) {
               dispatchPetMenuAction(res.actionId, {
                 showBubble,
+                gazeTracking,
                 onActivate,
                 onToggleBubble,
+                onToggleGaze,
                 onChangeStyle,
                 onClose
               })
@@ -574,7 +752,19 @@ export function CommanderPetWidget({
 
       setMenu({ x: e.clientX, y: e.clientY, view: 'main' })
     },
-    [mode, style, showBubble, onActivate, onToggleBubble, onChangeStyle, onClose, cancelHoverLeave]
+    [
+      mode,
+      style,
+      showBubble,
+      gazeTracking,
+      onActivate,
+      onToggleBubble,
+      onToggleGaze,
+      onChangeStyle,
+      onClose,
+      cancelHoverEnter,
+      cancelHoverLeave
+    ]
   )
 
   const floatingCanExpand =
@@ -602,6 +792,15 @@ export function CommanderPetWidget({
         viewportHeight: fallbackViewportHeight
       })
     : null
+
+  const hasActiveGaze =
+    Math.abs(gaze.tiltX) > 0.01 ||
+    Math.abs(gaze.tiltY) > 0.01 ||
+    Math.abs(gaze.shiftX) > 0.01 ||
+    Math.abs(gaze.shiftY) > 0.01
+  const gazeTransform = hasActiveGaze
+    ? `perspective(280px) translate3d(${gaze.shiftX.toFixed(2)}px, ${gaze.shiftY.toFixed(2)}px, 0) rotateY(${gaze.tiltY.toFixed(2)}deg) rotateX(${gaze.tiltX.toFixed(2)}deg)`
+    : undefined
 
   return (
     <div
@@ -705,37 +904,56 @@ export function CommanderPetWidget({
             dragging ? 'cursor-grabbing' : 'cursor-grab'
           )}
         >
-          {gifFailed ? (
-            <span
-              data-pet-fallback="true"
-              className={cn(
-                'flex h-full w-full flex-col items-center justify-center gap-1 rounded-2xl border border-border/80 bg-popover/90 px-2 text-center text-[11px] font-medium text-foreground shadow-lg transition-transform',
-                dragging ? 'scale-[0.98]' : 'group-hover:scale-105 group-active:scale-95'
-              )}
-            >
-              <Sparkles className="size-5 text-primary" />
-              <span className="max-w-full truncate">{styleInfo.name}</span>
-              <span className="text-[10px] text-muted-foreground">{stateInfo.label}</span>
-            </span>
-          ) : (
-            <img
-              src={gifSrc}
-              alt={`${styleInfo.name} - ${stateInfo.label}`}
-              draggable={false}
-              onLoad={() => scheduleHitRectSync()}
-              onError={() => {
-                console.warn('qin-board: pet gif failed to load', gifSrc)
-                setGifFailed(true)
-                scheduleHitRectSync()
-              }}
-              className={cn(
-                'h-full w-full object-contain drop-shadow-[0_6px_12px_rgba(0,0,0,0.35)] transition-[opacity,transform]',
-                dragging ? 'scale-[0.98]' : 'group-hover:scale-105 group-active:scale-95',
-                isUnknown && 'opacity-65 grayscale-[45%]'
-              )}
-              style={styleInfo.pixelated ? { imageRendering: 'pixelated' } : undefined}
-            />
-          )}
+          <div
+            data-pet-gaze-layer="true"
+            data-gaze-pupil-x={gaze.pupilX.toFixed(3)}
+            data-gaze-pupil-y={gaze.pupilY.toFixed(3)}
+            className="flex h-full w-full items-center justify-center"
+            style={gazeTransform ? { transform: gazeTransform } : undefined}
+          >
+            {isVector ? (
+              <VectorPetSprite
+                style={style}
+                state={state}
+                pupilX={gaze.pupilX}
+                pupilY={gaze.pupilY}
+                className={cn(
+                  'transition-transform',
+                  dragging ? 'scale-[0.98]' : 'group-hover:scale-105 group-active:scale-95'
+                )}
+              />
+            ) : gifFailed ? (
+              <span
+                data-pet-fallback="true"
+                className={cn(
+                  'flex h-full w-full flex-col items-center justify-center gap-1 rounded-2xl border border-border/80 bg-popover/90 px-2 text-center text-[11px] font-medium text-foreground shadow-lg transition-transform',
+                  dragging ? 'scale-[0.98]' : 'group-hover:scale-105 group-active:scale-95'
+                )}
+              >
+                <Sparkles className="size-5 text-primary" />
+                <span className="max-w-full truncate">{styleInfo.name}</span>
+                <span className="text-[10px] text-muted-foreground">{stateInfo.label}</span>
+              </span>
+            ) : (
+              <img
+                src={gifSrc}
+                alt={`${styleInfo.name} - ${stateInfo.label}`}
+                draggable={false}
+                onLoad={() => scheduleHitRectSync()}
+                onError={() => {
+                  console.warn('qin-board: pet gif failed to load', gifSrc)
+                  setGifFailed(true)
+                  scheduleHitRectSync()
+                }}
+                className={cn(
+                  'h-full w-full object-contain drop-shadow-[0_6px_12px_rgba(0,0,0,0.35)] transition-[opacity,transform]',
+                  dragging ? 'scale-[0.98]' : 'group-hover:scale-105 group-active:scale-95',
+                  isUnknown && 'opacity-65 grayscale-[45%]'
+                )}
+                style={styleInfo.pixelated ? { imageRendering: 'pixelated' } : undefined}
+              />
+            )}
+          </div>
           {urgent ? (
             <span
               className="absolute right-1.5 top-1.5 flex size-2.5 animate-ping rounded-full bg-[var(--qb-wait)] ring-2 ring-background"
@@ -813,6 +1031,27 @@ export function CommanderPetWidget({
                 </button>
               ) : null}
 
+              {onToggleGaze ? (
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={gazeTracking}
+                  onClick={() => {
+                    setMenu(null)
+                    onToggleGaze(!gazeTracking)
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-foreground transition-colors hover:bg-secondary/80"
+                >
+                  {gazeTracking ? (
+                    <Eye className="size-3.5 shrink-0 text-primary" />
+                  ) : (
+                    <EyeOff className="size-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="flex-1 truncate">视线追踪鼠标</span>
+                  {gazeTracking ? <Check className="size-3 shrink-0 text-primary" /> : null}
+                </button>
+              ) : null}
+
               {onClose ? (
                 <>
                   <div className="my-0.5 h-px bg-border/60" role="separator" />
@@ -842,28 +1081,30 @@ export function CommanderPetWidget({
                 <ChevronLeft className="size-3 shrink-0" />
                 <span>切换形象</span>
               </button>
-              {PET_STYLES.map((item) => {
-                const active = item.id === style
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={active}
-                    onClick={() => {
-                      setMenu(null)
-                      onChangeStyle?.(item.id)
-                    }}
-                    className={cn(
-                      'flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-secondary/80',
-                      active ? 'bg-primary/12 font-medium text-primary' : 'text-foreground'
-                    )}
-                  >
-                    <span className="truncate">{item.name}</span>
-                    {active ? <Check className="size-3 shrink-0" /> : null}
-                  </button>
-                )
-              })}
+              <div className="max-h-[146px] space-y-0.5 overflow-y-auto pr-0.5">
+                {PET_STYLES.map((item) => {
+                  const active = item.id === style
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={active}
+                      onClick={() => {
+                        setMenu(null)
+                        onChangeStyle?.(item.id)
+                      }}
+                      className={cn(
+                        'flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-secondary/80',
+                        active ? 'bg-primary/12 font-medium text-primary' : 'text-foreground'
+                      )}
+                    >
+                      <span className="truncate">{item.name}</span>
+                      {active ? <Check className="size-3 shrink-0" /> : null}
+                    </button>
+                  )
+                })}
+              </div>
             </div>
           )}
         </div>

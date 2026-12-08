@@ -110,6 +110,7 @@ Conventions: `confirm=none` (read or harmless), `grant` (install-time grant is e
 | se.plugins.windowSetIgnoreCursorEvents | plugin_window_set_ignore_cursor_events `plugin_commands.rs` | W | pluginSelf | none | OPEN | in `{pluginId, ignore}`; out `{ignored}`; desktop-only; toggles mouse click-through on the plugin-owned floating window |
 | se.plugins.windowStartDragging | plugin_window_start_dragging `plugin_commands.rs` | W | pluginSelf | none | OPEN | in `{pluginId}`; out `{dragging}`; desktop-only; initiates native OS window drag on the plugin-owned `plugin-floating` window only without widening capability ACL |
 | se.plugins.windowGetPosition | plugin_window_get_position `plugin_commands.rs` | R | pluginSelf | none | OPEN | in `{pluginId}`; out `{x, y}`; desktop-only; reads logical outer position of the plugin-owned `plugin-floating` window only |
+| se.plugins.windowGetCursor | plugin_window_get_cursor `plugin_commands.rs` | R | pluginSelf | none | OPEN | in `{pluginId, id?}`; out `{x, y, windowX, windowY, windowWidth, windowHeight, dx, dy, distance, angle, inside}`; desktop-only; zero-permission global cursor query relative to floating window center |
 | se.plugins.windowSetPosition | plugin_window_set_position `plugin_commands.rs` | W | pluginSelf | none | OPEN | in `{pluginId, x, y}`; out `{x, y}`; desktop-only; moves the plugin-owned `plugin-floating` window clamped strictly inside a visible monitor work area |
 
 ---

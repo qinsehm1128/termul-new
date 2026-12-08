@@ -2,8 +2,8 @@
 
 | 元信息 | 当前值 |
 |---|---|
-| **文档版本** | **`v1.1.2`** |
-| **适用宿主版本** | `Se Manager v0.19.4+`（插件 ABI `v1`） |
+| **文档版本** | **`v1.2.0`** |
+| **适用宿主版本** | `Se Manager v0.19.5+`（插件 ABI `v1`） |
 | **能力目录修订** | `CAPABILITY_CATALOG_REVISION = "2026-12-07.phase2.v1"` |
 | **最后更新** | `2026-12-07` |
 
@@ -16,6 +16,7 @@
 
 | 文档版本 | 日期 | 对应宿主版本 | 变更摘要 |
 |---|---|---|---|
+| `v1.2.0` | 2026-12-08 | `v0.19.5` | 新增零权限全局光标查询原语 `se.window.getCursor(windowId?)`（`plugin_window_get_cursor` / `se.plugins.windowGetCursor`，返回全局坐标及相对浮窗中心的 `dx/dy/distance/angle/inside`，用于桌宠全屏视线追踪）；同步能力目录计数（547 项注册 / 510 项可调用）。 |
 | `v1.1.2` | 2026-12-08 | `v0.19.4` | 说明 macOS 上 `alwaysOnTop: true` 的插件悬浮窗层级已提升至 `NSStatusWindowLevel`（layer 25，高于程序坞 layer 20、低于原生右键菜单 layer 101）并默认启用 `canJoinAllSpaces \| fullScreenAuxiliary`。 |
 | `v1.1.1` | 2026-12-07 | `v0.19.3` | 补充 macOS `startDragging()` 吞 `pointerup` 防卡死避坑说明；同步宿主 `setBounds`/`setPosition` 全屏底部（含 Dock 区）防回弹钳制与 `openFloating` 原地复用保留动态尺寸行为。 |
 | `v1.1.0` | 2026-12-07 | `v0.19.2` | 新增规范文档版本号与持续维护契约；同步能力目录最新计数（546 项注册 / 509 项可调用），补充 `se.fs.previewFile`（`GET /fs/preview/{*path}`）与 `se.system.openFileInBrowser`（`open_file_in_browser`）。 |
@@ -909,7 +910,7 @@ async function openContextMenu(e: React.MouseEvent, openDomFallback: () => void)
 
 ## 6. 全量非密钥宿主能力网关（`se.host`）与安全红线
 
-Se Manager 对插件奉行 **“除凭据与密钥外全部开放”** 的政策。单一权威注册表位于 `src-tauri/src/plugin_capability_registry.rs`（当前目录修订号 `CAPABILITY_CATALOG_REVISION = "2026-12-07.phase2.v1"`，共登记 **546** 条能力描述符，其中 **509** 条插件可调用：`490 OPEN` + `19 OPEN-REDACTED`；另有 `17 SECRET-EXCLUDED` 与 `20 INTERNAL` 永久拒绝）。
+Se Manager 对插件奉行 **“除凭据与密钥外全部开放”** 的政策。单一权威注册表位于 `src-tauri/src/plugin_capability_registry.rs`（当前目录修订号 `CAPABILITY_CATALOG_REVISION = "2026-12-07.phase2.v1"`，共登记 **547** 条能力描述符，其中 **510** 条插件可调用：`491 OPEN` + `19 OPEN-REDACTED`；另有 `17 SECRET-EXCLUDED` 与 `20 INTERNAL` 永久拒绝）。
 
 ### 6.1 三大核心 API：动态发现、调用与事件订阅
 

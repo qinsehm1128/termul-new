@@ -185,8 +185,8 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
     })
   })
 
-  it('invokes native popupMenu in floating mode and dispatches open-board, toggle-bubble, style:*, and close-pet', async () => {
-    const actionsToReturn = ['open-board', 'toggle-bubble', 'style:cyber-fox', 'close-pet']
+  it('invokes native popupMenu in floating mode and dispatches open-board, toggle-bubble, toggle-gaze, style:*, and close-pet', async () => {
+    const actionsToReturn = ['open-board', 'toggle-bubble', 'toggle-gaze', 'style:kungfu-panda', 'close-pet']
     const popupMenu = vi.fn(
       async (_items: FloatingPopupMenuItem[], _options?: { x?: number; y?: number; id?: string }) => ({
         selected: true,
@@ -197,6 +197,7 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
 
     const onActivate = vi.fn()
     const onToggleBubble = vi.fn()
+    const onToggleGaze = vi.fn()
     const onChangeStyle = vi.fn()
     const onClose = vi.fn()
 
@@ -206,8 +207,10 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
         style: 'shiba-butler',
         state: 'idle',
         showBubble: true,
+        gazeTracking: true,
         onActivate,
         onToggleBubble,
+        onToggleGaze,
         onChangeStyle,
         onClose
       })
@@ -227,6 +230,7 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
     expect(menuItems.map((i) => i.id || i.kind)).toEqual([
       'open-board',
       'toggle-bubble',
+      'toggle-gaze',
       'separator',
       'pet-style',
       'separator',
@@ -234,11 +238,13 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
     ])
     expect(menuItems[0]).toMatchObject({ kind: 'item', id: 'open-board', label: '打开总控看板' })
     expect(menuItems[1]).toMatchObject({ kind: 'item', id: 'toggle-bubble', label: '隐藏气泡' })
-    expect(menuItems[3]).toMatchObject({ kind: 'submenu', label: '宠物风格' })
-    expect(menuItems[3].items).toHaveLength(PET_STYLES.length)
-    expect(menuItems[3].items?.find((i) => i.id === 'style:shiba-butler')?.checked).toBe(true)
-    expect(menuItems[3].items?.find((i) => i.id === 'style:pixel-cat')?.checked).toBe(false)
-    expect(menuItems[5]).toMatchObject({ kind: 'item', id: 'close-pet', label: '关闭桌面宠物' })
+    expect(menuItems[2]).toMatchObject({ kind: 'item', id: 'toggle-gaze', label: '视线追踪鼠标', checked: true })
+    expect(menuItems[4]).toMatchObject({ kind: 'submenu', label: '宠物风格' })
+    expect(menuItems[4].items).toHaveLength(PET_STYLES.length)
+    expect(menuItems[4].items?.find((i) => i.id === 'style:shiba-butler')?.checked).toBe(true)
+    expect(menuItems[4].items?.find((i) => i.id === 'style:pixel-cat')?.checked).toBe(false)
+    expect(menuItems[4].items?.find((i) => i.id === 'style:kungfu-panda')?.label).toBe('功夫小熊猫')
+    expect(menuItems[6]).toMatchObject({ kind: 'item', id: 'close-pet', label: '关闭桌面宠物' })
     // Native menu must NOT render DOM fallback menu
     expect(container.querySelector('[role="menu"]')).toBeNull()
     expect(onActivate).toHaveBeenCalledTimes(1)
@@ -250,14 +256,21 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
     })
     expect(onToggleBubble).toHaveBeenCalledWith(false)
 
-    // 3. style:cyber-fox
+    // 3. toggle-gaze
+    fireEvent.contextMenu(sprite, { clientX: 43, clientY: 47 })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(onToggleGaze).toHaveBeenCalledWith(false)
+
+    // 4. style:kungfu-panda
     fireEvent.contextMenu(sprite, { clientX: 44, clientY: 46 })
     await act(async () => {
       await Promise.resolve()
     })
-    expect(onChangeStyle).toHaveBeenCalledWith('cyber-fox')
+    expect(onChangeStyle).toHaveBeenCalledWith('kungfu-panda')
 
-    // 4. close-pet
+    // 5. close-pet
     fireEvent.contextMenu(sprite, { clientX: 46, clientY: 44 })
     await act(async () => {
       await Promise.resolve()
@@ -669,6 +682,209 @@ describe('CommanderPetWidget floating primitives (setBounds, popupMenu, setHitRe
     } finally {
       window.history.replaceState(null, '', '/')
       Object.defineProperty(window, 'visualViewport', { value: origVv, configurable: true })
+    }
+  })
+
+  it('polls window.se.window.getCursor in floating mode to drive vector pupils + 3D tilt, stops rAF on convergence, and resets when disabled', async () => {
+    const getCursor = vi.fn(async () => ({
+      x: 500,
+      y: 200,
+      windowX: 200,
+      windowY: 300,
+      windowWidth: 96,
+      windowHeight: 96,
+      dx: 260,
+      dy: -140,
+      distance: Math.hypot(260, -140),
+      angle: Math.atan2(-140, 260),
+      inside: false
+    }))
+    installWindowBridge({ getCursor })
+
+    const { container, rerender } = render(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'astro-bunny',
+        state: 'idle',
+        gazeTracking: true
+      })
+    )
+
+    // Wait for initial getCursor() poll promise to resolve
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(getCursor).toHaveBeenCalledTimes(1)
+
+    // Step rAF until convergence
+    await act(async () => {
+      for (let i = 0; i < 40 && rafQueue.length > 0; i += 1) {
+        flushRaf()
+      }
+    })
+
+    // Zero idle spin once converged
+    expect(rafQueue).toHaveLength(0)
+
+    const svg = container.querySelector('[data-vector-pet="astro-bunny"]') as SVGElement
+    expect(svg).not.toBeNull()
+    expect(Number(svg.getAttribute('data-pupil-x'))).toBeGreaterThan(0.5)
+    expect(Number(svg.getAttribute('data-pupil-y'))).toBeLessThan(-0.25)
+
+    const gazeLayer = container.querySelector('[data-pet-gaze-layer="true"]') as HTMLElement
+    expect(gazeLayer.style.transform).toContain('perspective(280px)')
+    expect(gazeLayer.style.transform).toContain('rotateY(')
+    expect(gazeLayer.style.transform).toContain('rotateX(')
+
+    // Turning gazeTracking off smoothly resets back to zero and stops rAF
+    rerender(
+      React.createElement(CommanderPetWidget, {
+        mode: 'floating',
+        style: 'astro-bunny',
+        state: 'idle',
+        gazeTracking: false
+      })
+    )
+    await act(async () => {
+      for (let i = 0; i < 40 && rafQueue.length > 0; i += 1) {
+        flushRaf()
+      }
+    })
+    expect(rafQueue).toHaveLength(0)
+    expect(Number(svg.getAttribute('data-pupil-x'))).toBe(0)
+    expect(Number(svg.getAttribute('data-pupil-y'))).toBe(0)
+    expect(gazeLayer.style.transform).toBe('')
+  })
+
+  it('gracefully degrades to pointermove/pointerleave on legacy hosts without getCursor (zero console errors) and tilts classic GIFs too', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      // Legacy host: bridge exists without getCursor
+      installWindowBridge({})
+      rectMap.set('sprite', makeRect(100, 100, 88, 88))
+
+      const { container } = render(
+        React.createElement(CommanderPetWidget, {
+          mode: 'floating',
+          style: 'shiba-butler',
+          state: 'idle',
+          gazeTracking: true
+        })
+      )
+
+      // Move pointer to the left and below pet center (center = 144, 144)
+      fireEvent(
+        window,
+        new MouseEvent('pointermove', {
+          clientX: 20,
+          clientY: 260
+        })
+      )
+
+      await act(async () => {
+        for (let i = 0; i < 40 && rafQueue.length > 0; i += 1) {
+          flushRaf()
+        }
+      })
+
+      const gazeLayer = container.querySelector('[data-pet-gaze-layer="true"]') as HTMLElement
+      expect(Number(gazeLayer.getAttribute('data-gaze-pupil-x'))).toBeLessThan(-0.2)
+      expect(Number(gazeLayer.getAttribute('data-gaze-pupil-y'))).toBeGreaterThan(0.2)
+      expect(gazeLayer.style.transform).toContain('perspective(280px)')
+      expect(gazeLayer.style.transform).toContain('rotateY(-')
+      expect(gazeLayer.style.transform).toContain('rotateX(-')
+
+      // pointerleave resets smoothly back to center
+      fireEvent(window, new Event('pointerleave'))
+      await act(async () => {
+        for (let i = 0; i < 40 && rafQueue.length > 0; i += 1) {
+          flushRaf()
+        }
+      })
+      expect(Number(gazeLayer.getAttribute('data-gaze-pupil-x'))).toBe(0)
+      expect(Number(gazeLayer.getAttribute('data-gaze-pupil-y'))).toBe(0)
+      expect(gazeLayer.style.transform).toBe('')
+      expect(errorSpy).not.toHaveBeenCalled()
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  it('never piles up concurrent getCursor IPC calls while inFlight and renders gaze toggle + all 10 styles in DOM fallback menu', async () => {
+    vi.useFakeTimers()
+    try {
+      let resolveCursor!: (v: any) => void
+      const getCursor = vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveCursor = resolve
+          })
+      )
+      installWindowBridge({ getCursor })
+
+      const onToggleGaze = vi.fn()
+      const onChangeStyle = vi.fn()
+      const { container } = render(
+        React.createElement(CommanderPetWidget, {
+          mode: 'floating',
+          style: 'pixel-penguin',
+          state: 'busy',
+          gazeTracking: true,
+          onToggleGaze,
+          onChangeStyle
+        })
+      )
+
+      // Initial call sent immediately; advancing 250ms (~4 intervals) while unresolved MUST NOT pile up IPC calls
+      expect(getCursor).toHaveBeenCalledTimes(1)
+      vi.advanceTimersByTime(250)
+      expect(getCursor).toHaveBeenCalledTimes(1)
+
+      // Once resolved, next 55ms tick can poll again
+      await act(async () => {
+        resolveCursor({
+          x: 300,
+          y: 300,
+          windowX: 100,
+          windowY: 100,
+          windowWidth: 96,
+          windowHeight: 96,
+          dx: 152,
+          dy: 152,
+          distance: Math.hypot(152, 152),
+          angle: Math.atan2(152, 152),
+          inside: false
+        })
+        await Promise.resolve()
+      })
+      vi.advanceTimersByTime(60)
+      expect(getCursor).toHaveBeenCalledTimes(2)
+
+      // Open DOM fallback menu (no popupMenu on bridge) and check gaze toggle + all 10 styles
+      fireEvent.contextMenu(container.querySelector('[data-pet-sprite="true"]')!, {
+        clientX: 40,
+        clientY: 40
+      })
+      const gazeMenuItem = container.querySelector('[role="menuitemcheckbox"]')!
+      expect(gazeMenuItem).not.toBeNull()
+      expect(gazeMenuItem.textContent).toContain('视线追踪鼠标')
+      expect(gazeMenuItem.getAttribute('aria-checked')).toBe('true')
+      fireEvent.click(gazeMenuItem)
+      expect(onToggleGaze).toHaveBeenCalledWith(false)
+
+      // Reopen menu -> switch to style submenu -> verify all 10 styles present
+      fireEvent.contextMenu(container.querySelector('[data-pet-sprite="true"]')!, {
+        clientX: 40,
+        clientY: 40
+      })
+      const switchStyleBtn = Array.from(container.querySelectorAll('[role="menuitem"]')).find((el) =>
+        el.textContent?.includes('切换形象')
+      )!
+      fireEvent.click(switchStyleBtn)
+      const styleRadios = container.querySelectorAll('[role="menuitemradio"]')
+      expect(styleRadios).toHaveLength(10)
+    } finally {
+      vi.useRealTimers()
     }
   })
 })

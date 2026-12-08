@@ -391,6 +391,15 @@ pub const CAPABILITY_CATALOG: &[CapabilityDescriptor] = &[
         CapabilityBackend::Rust,
     ),
     cap(
+        "se.plugins.windowGetCursor",
+        CapabilityGroup::A,
+        CapabilityClass::Read,
+        "pluginSelf",
+        ConfirmLevel::None,
+        CapabilityExposure::Open,
+        CapabilityBackend::Rust,
+    ),
+    cap(
         "se.plugins.windowSetPosition",
         CapabilityGroup::A,
         CapabilityClass::Write,

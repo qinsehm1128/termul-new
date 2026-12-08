@@ -794,6 +794,57 @@ pub struct FloatingPositionReply {
     pub y: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatingCursorReply {
+    pub x: f64,
+    pub y: f64,
+    pub window_x: f64,
+    pub window_y: f64,
+    pub window_width: f64,
+    pub window_height: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub distance: f64,
+    pub angle: f64,
+    pub inside: bool,
+}
+
+#[must_use]
+pub fn compute_floating_cursor_reply(
+    cursor: (f64, f64),
+    win_pos: (f64, f64),
+    win_size: (f64, f64),
+) -> FloatingCursorReply {
+    let (x, y) = cursor;
+    let (window_x, window_y) = win_pos;
+    let window_width = win_size.0.max(0.0);
+    let window_height = win_size.1.max(0.0);
+    let center_x = window_x + window_width / 2.0;
+    let center_y = window_y + window_height / 2.0;
+    let dx = x - center_x;
+    let dy = y - center_y;
+    let distance = dx.hypot(dy);
+    let angle = dy.atan2(dx);
+    let inside = x >= window_x
+        && x <= window_x + window_width
+        && y >= window_y
+        && y <= window_y + window_height;
+    FloatingCursorReply {
+        x,
+        y,
+        window_x,
+        window_y,
+        window_width,
+        window_height,
+        dx,
+        dy,
+        distance,
+        angle,
+        inside,
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FloatingBoundsReply {
@@ -1559,6 +1610,66 @@ pub fn plugin_window_get_position(
             )
         }
     }
+}
+
+#[tauri::command]
+pub fn plugin_window_get_cursor(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    floating: tauri::State<'_, PluginFloatingWindowState>,
+    payload: serde_json::Value,
+) -> IpcResult<FloatingCursorReply> {
+    let (plugin_id, id) = match parse_floating_owner_only(payload) {
+        Ok(parsed) => parsed,
+        Err(error) => return IpcResult::error(error.message, error.code),
+    };
+    let target_label = resolve_target_label(window.label(), &plugin_id, id.as_deref());
+    if let Err(error) =
+        verify_owned_floating_action(window.label(), &target_label, floating.inner(), &plugin_id)
+    {
+        return IpcResult::error(error.message, error.code);
+    }
+    let Some(target) = app.get_webview_window(&target_label) else {
+        return IpcResult::error("Plugin window is not open", PLUGIN_INVALID_REQUEST);
+    };
+    let scale = target
+        .scale_factor()
+        .ok()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(1.0);
+    let win_pos = match target.outer_position() {
+        Ok(pos) => (pos.x as f64 / scale, pos.y as f64 / scale),
+        Err(error) => {
+            log::warn!(
+                target: "se_manager::core",
+                "operation=plugin_window_get_cursor plugin_id={plugin_id} label={target_label} phase=position result=FAILED error={error}"
+            );
+            return IpcResult::error(
+                format!("Unable to read plugin window position: {error}"),
+                PLUGIN_INVALID_REQUEST,
+            );
+        }
+    };
+    let win_size = match target.outer_size() {
+        Ok(size) => (size.width as f64 / scale, size.height as f64 / scale),
+        Err(error) => {
+            log::warn!(
+                target: "se_manager::core",
+                "operation=plugin_window_get_cursor plugin_id={plugin_id} label={target_label} phase=size result=FAILED error={error}"
+            );
+            return IpcResult::error(
+                format!("Unable to read plugin window size: {error}"),
+                PLUGIN_INVALID_REQUEST,
+            );
+        }
+    };
+    let Some(cursor) = hit_test::query_global_cursor_logical(&app, Some(&target)) else {
+        return IpcResult::error(
+            "Unable to query global cursor position",
+            PLUGIN_INVALID_REQUEST,
+        );
+    };
+    IpcResult::success(compute_floating_cursor_reply(cursor, win_pos, win_size))
 }
 
 #[tauri::command]
@@ -3247,5 +3358,25 @@ mod tests {
         let other_label = floating_window_label("org.other.plugin", "commander-pet");
         assert!(pet_label.starts_with(&prefix));
         assert!(!other_label.starts_with(&prefix));
+    }
+
+    #[test]
+    fn floating_cursor_reply_computes_center_relative_delta_angle_and_inside() {
+        // Window at (1000, 500) size 96x96 -> center at (1048, 548).
+        let outside = compute_floating_cursor_reply(
+            (1048.0 + 300.0, 548.0 - 400.0),
+            (1000.0, 500.0),
+            (96.0, 96.0),
+        );
+        assert_eq!(outside.dx, 300.0);
+        assert_eq!(outside.dy, -400.0);
+        assert!((outside.distance - 500.0).abs() < 1e-6);
+        assert!(!outside.inside);
+
+        let inside = compute_floating_cursor_reply((1048.0, 548.0), (1000.0, 500.0), (96.0, 96.0));
+        assert_eq!(inside.dx, 0.0);
+        assert_eq!(inside.dy, 0.0);
+        assert_eq!(inside.distance, 0.0);
+        assert!(inside.inside);
     }
 }

@@ -63,6 +63,20 @@ export interface PluginWindowPositionRequest {
   id?: string
 }
 
+export interface PluginWindowCursorReply {
+  x: number
+  y: number
+  windowX: number
+  windowY: number
+  windowWidth: number
+  windowHeight: number
+  dx: number
+  dy: number
+  distance: number
+  angle: number
+  inside: boolean
+}
+
 export interface PluginSetWindowPositionRequest {
   pluginId: string
   id?: string
@@ -196,6 +210,12 @@ export function getPluginFloatingWindowPosition(
   request: PluginWindowPositionRequest
 ): Promise<PluginFloatingWindowResult> {
   return invokeWindowCommand('plugin_window_get_position', request)
+}
+
+export function getPluginFloatingWindowCursor(
+  request: PluginWindowPositionRequest
+): Promise<PluginFloatingWindowResult<PluginWindowCursorReply>> {
+  return invokeWindowCommand<PluginWindowCursorReply>('plugin_window_get_cursor', request)
 }
 
 export function setPluginFloatingWindowPosition(

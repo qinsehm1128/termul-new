@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   closePluginFloatingWindow,
   focusPluginMainWindow,
+  getPluginFloatingWindowCursor,
   getPluginFloatingWindowPosition,
   listenPluginFocusMain,
   openPluginFloatingWindow,
@@ -48,6 +49,9 @@ describe('plugin window facade', () => {
       unsupported
     )
     await expect(getPluginFloatingWindowPosition({ pluginId: 'org.test' })).resolves.toEqual(
+      unsupported
+    )
+    await expect(getPluginFloatingWindowCursor({ pluginId: 'org.test' })).resolves.toEqual(
       unsupported
     )
     await expect(
@@ -197,6 +201,15 @@ describe('plugin window facade', () => {
       'plugin_window_popup_menu',
       expect.any(Function),
       { payload: popupMenu }
+    )
+
+    const getCursor = { pluginId: 'org.test', id: 'hud' }
+    await getPluginFloatingWindowCursor(getCursor)
+    expect(ipc.invokeDecodedIpcResult).toHaveBeenNthCalledWith(
+      11,
+      'plugin_window_get_cursor',
+      expect.any(Function),
+      { payload: getCursor }
     )
   })
 

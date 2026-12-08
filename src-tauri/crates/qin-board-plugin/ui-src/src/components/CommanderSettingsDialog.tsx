@@ -1,19 +1,24 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import { Bell, FolderOpen, Send, Settings2, ShieldAlert, Sparkles, X, Zap } from 'lucide-react'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import type { NotificationPrefs } from '@qb/core/notifications'
 import {
+  computePetGazeTarget,
+  isVectorPetStyle,
   PET_STATES,
   PET_STYLES,
   petGifUrl,
   petStateMeta,
   petStyleMeta,
+  ZERO_PET_GAZE,
+  type PetGazePose,
   type PetPrefs,
   type PetState
 } from '@qb/core/pet'
 import type { CommanderConfig, ModelRouteInfo, ReasoningEffort } from '@qb/core/types'
 import { cn } from '@qb/core/utils'
 import { EffortPicker, ModelPicker } from './ai/ModelEffortControls'
+import { VectorPetSprite } from './VectorPetSprite'
 
 type SettingsTab = 'general' | 'notifications' | 'pet'
 
@@ -92,8 +97,10 @@ export function CommanderSettingsDialog({
   const [notifDraft, setNotifDraft] = useState<NotificationPrefs>(notifications)
   const [petDraft, setPetDraft] = useState<PetPrefs>(pet)
   const [previewState, setPreviewState] = useState<PetState>('idle')
+  const [previewGaze, setPreviewGaze] = useState<PetGazePose>(ZERO_PET_GAZE)
   const [saving, setSaving] = useState(false)
   const [testingNotif, setTestingNotif] = useState(false)
+  const previewPetRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (open) {
@@ -101,8 +108,15 @@ export function CommanderSettingsDialog({
       setNotifDraft(notifications)
       setPetDraft(pet)
       setPreviewState('idle')
+      setPreviewGaze(ZERO_PET_GAZE)
     }
   }, [open, config, notifications, pet])
+
+  useEffect(() => {
+    if (!petDraft.gazeTracking) {
+      setPreviewGaze(ZERO_PET_GAZE)
+    }
+  }, [petDraft.gazeTracking])
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -348,9 +362,32 @@ export function CommanderSettingsDialog({
                       onChange={(showBubble) => setPetDraft((d) => ({ ...d, showBubble }))}
                     />
                   </div>
+                  <ToggleRow
+                    label="视线追踪鼠标"
+                    checked={petDraft.gazeTracking}
+                    disabled={!petDraft.enabled}
+                    onChange={(gazeTracking) => setPetDraft((d) => ({ ...d, gazeTracking }))}
+                  />
 
-                  {/* Live Animated Preview Stage */}
-                  <div className="flex flex-col items-center gap-2 rounded-2xl border border-border/70 bg-background/55 px-3 py-3.5">
+                  {/* Live Animated Preview Stage (hover anywhere on stage to preview gaze tracking) */}
+                  <div
+                    onPointerMove={(e) => {
+                      if (!petDraft.gazeTracking || !previewPetRef.current) return
+                      const rect = previewPetRef.current.getBoundingClientRect()
+                      const cx = rect.left + rect.width / 2
+                      const cy = rect.top + rect.height / 2
+                      setPreviewGaze(
+                        computePetGazeTarget({
+                          dx: e.clientX - cx,
+                          dy: e.clientY - cy,
+                          maxRadius: 160,
+                          deadzone: 4
+                        })
+                      )
+                    }}
+                    onPointerLeave={() => setPreviewGaze(ZERO_PET_GAZE)}
+                    className="flex flex-col items-center gap-2 rounded-2xl border border-border/70 bg-background/55 px-3 py-3.5"
+                  >
                     {petDraft.showBubble ? (
                       <div
                         className={cn(
@@ -363,14 +400,36 @@ export function CommanderSettingsDialog({
                         {activeStateInfo.bubbleHint}
                       </div>
                     ) : null}
-                    <div className="flex size-[104px] items-center justify-center">
-                      <img
-                        key={`${petDraft.style}-${previewState}`}
-                        src={petGifUrl(petDraft.style, previewState)}
-                        alt={`${activeStyle.name} - ${activeStateInfo.label}`}
-                        className="h-full w-full object-contain drop-shadow-[0_6px_12px_rgba(0,0,0,0.35)]"
-                        style={activeStyle.pixelated ? { imageRendering: 'pixelated' } : undefined}
-                      />
+                    <div
+                      ref={previewPetRef}
+                      className="flex size-[104px] items-center justify-center transition-transform duration-75"
+                      style={
+                        petDraft.gazeTracking &&
+                        (Math.abs(previewGaze.tiltX) > 0.01 || Math.abs(previewGaze.tiltY) > 0.01)
+                          ? {
+                              transform: `perspective(280px) translate3d(${previewGaze.shiftX.toFixed(2)}px, ${previewGaze.shiftY.toFixed(2)}px, 0) rotateY(${previewGaze.tiltY.toFixed(2)}deg) rotateX(${previewGaze.tiltX.toFixed(2)}deg)`
+                            }
+                          : undefined
+                      }
+                    >
+                      {isVectorPetStyle(petDraft.style) ? (
+                        <VectorPetSprite
+                          key={`${petDraft.style}-${previewState}`}
+                          style={petDraft.style}
+                          state={previewState}
+                          pupilX={petDraft.gazeTracking ? previewGaze.pupilX : 0}
+                          pupilY={petDraft.gazeTracking ? previewGaze.pupilY : 0}
+                          className="h-full w-full"
+                        />
+                      ) : (
+                        <img
+                          key={`${petDraft.style}-${previewState}`}
+                          src={petGifUrl(petDraft.style, previewState)}
+                          alt={`${activeStyle.name} - ${activeStateInfo.label}`}
+                          className="h-full w-full object-contain drop-shadow-[0_6px_12px_rgba(0,0,0,0.35)]"
+                          style={activeStyle.pixelated ? { imageRendering: 'pixelated' } : undefined}
+                        />
+                      )}
                     </div>
                     {/* 5-State Interactive Test Bar */}
                     <div className="flex flex-wrap justify-center gap-1" role="group" aria-label="测试桌宠状态">
@@ -393,7 +452,7 @@ export function CommanderSettingsDialog({
                     </div>
                   </div>
 
-                  {/* 5 Styles Switcher */}
+                  {/* 10 Styles Switcher (5 GIF + 5 HD Vector Animated) */}
                   <div className="grid grid-cols-5 gap-1.5" role="radiogroup" aria-label="选择桌宠风格">
                     {PET_STYLES.map((st) => {
                       const selected = petDraft.style === st.id
@@ -412,12 +471,23 @@ export function CommanderSettingsDialog({
                               : 'border-border/60 bg-background/40 text-muted-foreground hover:bg-secondary/50 hover:text-foreground'
                           )}
                         >
-                          <img
-                            src={petGifUrl(st.id, 'idle')}
-                            alt={st.name}
-                            className="size-11 object-contain"
-                            style={st.pixelated ? { imageRendering: 'pixelated' } : undefined}
-                          />
+                          {isVectorPetStyle(st.id) ? (
+                            <span className="size-11 shrink-0">
+                              <VectorPetSprite
+                                style={st.id}
+                                state="idle"
+                                pupilX={petDraft.gazeTracking ? previewGaze.pupilX : 0}
+                                pupilY={petDraft.gazeTracking ? previewGaze.pupilY : 0}
+                              />
+                            </span>
+                          ) : (
+                            <img
+                              src={petGifUrl(st.id, 'idle')}
+                              alt={st.name}
+                              className="size-11 object-contain"
+                              style={st.pixelated ? { imageRendering: 'pixelated' } : undefined}
+                            />
+                          )}
                           <span className="w-full truncate text-[10.5px] font-medium">{st.name}</span>
                         </button>
                       )

@@ -4279,6 +4279,7 @@ pub fn run() {
             plugin_commands::plugin_window_set_ignore_cursor_events,
             plugin_commands::plugin_window_start_dragging,
             plugin_commands::plugin_window_get_position,
+            plugin_commands::plugin_window_get_cursor,
             plugin_commands::plugin_window_set_position,
             plugin_commands::plugin_window_set_bounds,
             plugin_commands::plugin_window_set_hit_rects,
