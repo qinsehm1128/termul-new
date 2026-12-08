@@ -234,8 +234,10 @@ final class DesktopTrackpadUIView: UIView {
 
     private var lastLocations: [Int: CGPoint] = [:]
     private var lastCentroid: CGPoint?
+    private var downLocation: CGPoint?
     private var downAt: TimeInterval = 0
     private var moved: CGFloat = 0
+    private var maxDisplacement: CGFloat = 0
     private var peakFingers = 0
     private var longPressFired = false
     private var longPressTimer: Task<Void, Never>?
@@ -257,6 +259,9 @@ final class DesktopTrackpadUIView: UIView {
         cancelTimers()
         lastLocations.removeAll()
         lastCentroid = nil
+        downLocation = nil
+        moved = 0
+        maxDisplacement = 0
         peakFingers = 0
         longPressFired = false
         lockEngagedThisTouch = false
@@ -280,8 +285,10 @@ final class DesktopTrackpadUIView: UIView {
         let current = centroid()
         if wasEmpty {
             lastCentroid = current
+            downLocation = current
             downAt = now
             moved = 0
+            maxDisplacement = 0
             peakFingers = touchesCount
             longPressFired = false
             lockEngagedThisTouch = false
@@ -297,6 +304,8 @@ final class DesktopTrackpadUIView: UIView {
             // Re-anchor centroid immediately when finger 2 or 3 arrives so the
             // next touchesMoved never injects a bogus jump delta.
             lastCentroid = current
+            downLocation = current
+            maxDisplacement = 0
             peakFingers = max(peakFingers, touchesCount)
             onEvent?(.began(fingers: touchesCount, location: current, at: now))
         }
@@ -311,13 +320,18 @@ final class DesktopTrackpadUIView: UIView {
         let delta = CGSize(width: now.x - before.x, height: now.y - before.y)
         lastCentroid = now
         moved += hypot(delta.width, delta.height)
+        if let origin = downLocation {
+            maxDisplacement = max(maxDisplacement, hypot(now.x - origin.x, now.y - origin.y))
+        } else {
+            maxDisplacement = moved
+        }
         // A single finger that moved before the long press fired is a plain
         // pointer move; cancel the timer so a late press cannot lock mid-drag.
-        if touchesCount == 1, !longPressFired, moved > 12 {
+        if touchesCount == 1, !longPressFired, maxDisplacement > 12 {
             longPressTimer?.cancel()
             longPressTimer = nil
         }
-        if moved >= DesktopTrackpadSequencer.doubleTapDragMoveThreshold {
+        if maxDisplacement >= DesktopTrackpadSequencer.doubleTapDragMoveThreshold {
             doubleTapHoldTimer?.cancel()
             doubleTapHoldTimer = nil
         }
@@ -340,7 +354,12 @@ final class DesktopTrackpadUIView: UIView {
             let wasLongPress = longPressFired
             let wasActiveDrag = isActiveDrag?() == true
             let maxFingers = peakFingers
+            let tapOrigin = downLocation ?? lastCentroid ?? .zero
+            let maxExcursion = maxDisplacement
             lastCentroid = nil
+            downLocation = nil
+            moved = 0
+            maxDisplacement = 0
             peakFingers = 0
             lockEngagedThisTouch = false
             longPressFired = false
@@ -349,12 +368,14 @@ final class DesktopTrackpadUIView: UIView {
                 // Lifting after engaging long-press lock keeps the lock active
                 // ("lift and continue"); lifting after double-tap drag emits leftUp.
                 onEvent?(.lifted)
-            } else if maxFingers == 2, moved < 16, duration < 0.4 {
+            } else if maxFingers == 2, maxExcursion < 18, duration < 0.45 {
                 // Crisp two-finger tap -> right click.
-                onEvent?(.rightTapped(location: .zero))
-            } else if maxFingers == 1, moved < 10, duration < 0.4 {
+                onEvent?(.rightTapped(location: tapOrigin))
+            } else if maxFingers == 1, maxExcursion < 12, duration < 0.45 {
                 // Single tap -> click (or drops an already-engaged drag lock).
-                onEvent?(.tappedAt(location: .zero, at: now))
+                // Uses radial excursion from touch-down rather than cumulative
+                // 120 Hz path length so stationary thumb jitter never eats taps.
+                onEvent?(.tappedAt(location: tapOrigin, at: now))
             } else {
                 onEvent?(.lifted)
             }
@@ -368,6 +389,9 @@ final class DesktopTrackpadUIView: UIView {
         cancelTimers()
         if lastLocations.isEmpty {
             lastCentroid = nil
+            downLocation = nil
+            moved = 0
+            maxDisplacement = 0
             peakFingers = 0
             lockEngagedThisTouch = false
             longPressFired = false
@@ -382,7 +406,7 @@ final class DesktopTrackpadUIView: UIView {
         guard fingers == 1 else { return }
         longPressTimer = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(DesktopTrackpadSequencer.longPressDuration))
-            guard let self, !Task.isCancelled, self.touchesCount == 1, self.moved < 12 else { return }
+            guard let self, !Task.isCancelled, self.touchesCount == 1, self.maxDisplacement < 12 else { return }
             self.longPressFired = true
             self.lockEngagedThisTouch = true
             self.onEvent?(.longPressCompleted(fingers: 1, location: self.lastCentroid ?? location))

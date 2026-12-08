@@ -164,7 +164,8 @@ vi.mock('@/stores/terminal-store', () => ({
           mockUseTerminals().find((terminal) => terminal.ptyId === ptyId),
         selectTerminal: vi.fn(),
         isTerminalLimitReached: vi.fn(() => false)
-      })
+      }),
+      subscribe: vi.fn(() => () => {})
     }
   ),
   useTerminals: () => mockUseTerminals(),
@@ -2033,5 +2034,43 @@ describe('WorkspaceLayout panel fade structure', () => {
       expect(screen.queryByTestId('sidebar-panel-fade')).not.toBeInTheDocument()
       expect(screen.queryByTestId('file-explorer-panel-fade')).not.toBeInTheDocument()
     })
+  })
+
+  it('preserves hidden file explorer state when selecting another project instead of forcing it open', async () => {
+    const projectA = createProject('a', '/workspace/a', 'blue')
+    const projectB = createProject('b', '/workspace/b', 'green')
+    const selectProject = vi.fn()
+    mockUseProjectActions.mockReturnValue({
+      selectProject,
+      addProject: vi.fn(),
+      updateProject: vi.fn(),
+      deleteProject: vi.fn(),
+      archiveProject: vi.fn(),
+      restoreProject: vi.fn(),
+      reorderProjects: vi.fn()
+    })
+    mockUseProjects.mockReturnValue([projectA, projectB])
+    mockUseActiveProject.mockReturnValue(projectA)
+    mockUseActiveProjectId.mockReturnValue('a')
+    useFileExplorerStore.setState({ isVisible: false })
+
+    render(
+      <TooltipProvider>
+        <MemoryRouter initialEntries={['/']}>
+          <WorkspaceLayout />
+        </MemoryRouter>
+      </TooltipProvider>
+    )
+
+    expect(screen.queryByTestId('file-explorer-panel-fade')).not.toBeInTheDocument()
+
+    // Select project B in the sidebar -> must NOT forcibly open the hidden file explorer.
+    fireEvent.click(screen.getByText(projectB.name))
+
+    await waitFor(() => {
+      expect(selectProject).toHaveBeenCalledWith('b')
+    })
+    expect(useFileExplorerStore.getState().isVisible).toBe(false)
+    expect(screen.queryByTestId('file-explorer-panel-fade')).not.toBeInTheDocument()
   })
 })

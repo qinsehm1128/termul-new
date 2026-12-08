@@ -293,11 +293,36 @@ struct DesktopTrackpadSequenceTests {
         _ = sequencer.handle(.began(fingers: 1, location: center, at: 1.00))
         #expect(sequencer.handle(.tappedAt(location: center, at: 1.06)) == [.click])
         _ = sequencer.handle(.began(fingers: 1, location: center, at: 1.18))
-        // Tiny 1.5 pt jitter during fast double-click must not engage drag.
-        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 101.5, y: 100), delta: CGSize(width: 1.5, height: 0))).isEmpty)
+        // Thumb roll jitter (< 6 pt) during fast double-click must not engage drag.
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 104.5, y: 100), delta: CGSize(width: 4.5, height: 0))).isEmpty)
         #expect(!sequencer.activeDrag)
         #expect(sequencer.handle(.tappedAt(location: center, at: 1.23)) == [.click])
         #expect(!sequencer.isButtonHeld)
+    }
+
+    @Test func tapFollowedByTouchElsewhereMovesPointerInsteadOfDragging() {
+        var sequencer = DesktopTrackpadSequencer()
+        _ = sequencer.handle(.began(fingers: 1, location: center, at: 1.00))
+        #expect(sequencer.handle(.tappedAt(location: center, at: 1.05)) == [.click])
+        // Landing 80 pt away within the time window (> 36 pt radius) must NOT arm double-tap drag.
+        let elsewhere = CGPoint(x: 180, y: 100)
+        _ = sequencer.handle(.began(fingers: 1, location: elsewhere, at: 1.15))
+        #expect(!sequencer.doubleTapDragPending)
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 192, y: 100), delta: CGSize(width: 12, height: 0))) == [.pointerDelta(CGSize(width: 12, height: 0))])
+        #expect(!sequencer.activeDrag)
+    }
+
+    @Test func completingDoubleClickClearsWindowSoImmediateMoveNeverDrags() {
+        var sequencer = DesktopTrackpadSequencer()
+        _ = sequencer.handle(.began(fingers: 1, location: center, at: 1.00))
+        #expect(sequencer.handle(.tappedAt(location: center, at: 1.05)) == [.click])
+        _ = sequencer.handle(.began(fingers: 1, location: center, at: 1.15))
+        #expect(sequencer.handle(.tappedAt(location: center, at: 1.20)) == [.click])
+        // A 3rd touch immediately after a double-click must move the pointer, not drag.
+        _ = sequencer.handle(.began(fingers: 1, location: center, at: 1.30))
+        #expect(!sequencer.doubleTapDragPending)
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 112, y: 100), delta: CGSize(width: 12, height: 0))) == [.pointerDelta(CGSize(width: 12, height: 0))])
+        #expect(!sequencer.activeDrag)
     }
 
     @Test func secondTouchOutsideDoubleTapWindowMovesPointerNormally() {

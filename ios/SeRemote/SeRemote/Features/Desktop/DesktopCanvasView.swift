@@ -117,7 +117,12 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         set { if let displayID { viewports[displayID] = newValue } }
     }
     private var pointer: CGPoint {
-        get { displayID.flatMap { pointers[$0] } ?? pointerController?.pointer(for: displayID) ?? CGPoint(x: 0.5, y: 0.5) }
+        get {
+            if let shared = pointerController {
+                return shared.pointer(for: displayID)
+            }
+            return displayID.flatMap { pointers[$0] } ?? CGPoint(x: 0.5, y: 0.5)
+        }
         set {
             if let displayID { pointers[displayID] = newValue }
             pointerController?.set(newValue, for: displayID)
@@ -195,7 +200,6 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         let drag = UILongPressGestureRecognizer(target: self, action: #selector(drag(_:)))
         drag.numberOfTapsRequired = 1 // tap, then hold the second contact and move
         drag.minimumPressDuration = 0.15
-        pan.require(toFail: drag)
         long.require(toFail: drag)
         for recognizer in [single, double, right, keyboard, quickZoom, pan, scroll, pinch, long, drag] {
             recognizer.delegate = self
@@ -599,7 +603,7 @@ final class DesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     @objc private func pan(_ gesture: UIPanGestureRecognizer) {
         let delta = gesture.translation(in: self)
         gesture.setTranslation(.zero, in: self)
-        guard gesture.state == .changed, !pinching else { return }
+        guard gesture.state == .changed, !pinching, !dragging else { return }
         // Whenever the canvas is zoomed or cropped, dragging directly on the
         // screen pans the viewport so the user can inspect any corner; the
         // dedicated trackpad below continues to drive the host pointer.

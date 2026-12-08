@@ -820,13 +820,17 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
     /// reacts to the completion event so the timing stays in one place.
     static let longPressDuration: TimeInterval = 0.5
     /// Max gap between tap-up and second touch-down to arm double-tap-and-hold drag.
-    static let doubleTapDragWindow: TimeInterval = 0.28
+    static let doubleTapDragWindow: TimeInterval = 0.25
+    /// Max spatial distance in points between tap 1 and touch 2 to arm
+    /// double-tap-and-hold drag; tapping then landing elsewhere moves the pointer.
+    static let doubleTapDragMaxRadius: CGFloat = 36
     /// Brief hold duration on the second touch to confirm double-tap-and-hold drag
-    /// even before the finger starts moving.
-    static let doubleTapHoldDuration: TimeInterval = 0.12
+    /// even before the finger starts moving (long enough that a thumb double-click
+    /// does not accidentally trigger a drag).
+    static let doubleTapHoldDuration: TimeInterval = 0.18
     /// Minimum movement in points to promote a pending double-tap touch into an
-    /// active drag (filters 1-3 pt jitter during a crisp double-click).
-    static let doubleTapDragMoveThreshold: CGFloat = 4
+    /// active drag (filters 1-5 pt thumb roll jitter during a crisp double-click).
+    static let doubleTapDragMoveThreshold: CGFloat = 6
     /// Three-finger swipe threshold in points and the dominant-axis ratio.
     static let swipeThreshold: CGFloat = 24
     static let swipeDominance: CGFloat = 1.5
@@ -849,6 +853,7 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
     private var moved: CGFloat = 0
     private var tapStart: CGPoint?
     private var lastSingleTapAt: TimeInterval?
+    private var lastSingleTapLocation: CGPoint?
     private var pendingDragDelta: CGSize = .zero
 
     /// True whenever the remote left mouse button is currently held down.
@@ -863,6 +868,7 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
     mutating func revoke() -> [DesktopInputMessage] {
         let release = releaseLock()
         lastSingleTapAt = nil
+        lastSingleTapLocation = nil
         resetSequence()
         return release
     }
@@ -907,6 +913,7 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
             doubleTapDragPending = false
             pendingDragDelta = .zero
             lastSingleTapAt = nil
+            lastSingleTapLocation = nil
             longPressArmed = true
             fingers = max(fingers, 1)
             tapStart = location
@@ -934,6 +941,7 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
                 doubleTapDragPending = false
                 pendingDragDelta = .zero
                 lastSingleTapAt = nil
+                lastSingleTapLocation = nil
                 locked = true
                 return [.lockEngaged]
             } else {
@@ -961,6 +969,7 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
             return handleTap(location: location, at: at)
         case .rightTapped:
             lastSingleTapAt = nil
+            lastSingleTapLocation = nil
             if locked {
                 locked = false
                 resetSequence()
@@ -990,18 +999,24 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
             if count == 1, !isButtonHeld,
                let lastTap = lastSingleTapAt,
                at >= lastTap,
-               at - lastTap <= Self.doubleTapDragWindow {
+               at - lastTap <= Self.doubleTapDragWindow,
+               (lastSingleTapLocation.map { hypot(location.x - $0.x, location.y - $0.y) <= Self.doubleTapDragMaxRadius } ?? true) {
                 doubleTapDragPending = true
                 lastSingleTapAt = nil
+                lastSingleTapLocation = nil
             } else {
                 doubleTapDragPending = false
-                if count != 1 { lastSingleTapAt = nil }
+                if count != 1 {
+                    lastSingleTapAt = nil
+                    lastSingleTapLocation = nil
+                }
             }
         } else if !isButtonHeld {
             if count >= 2 {
                 doubleTapDragPending = false
                 pendingDragDelta = .zero
                 lastSingleTapAt = nil
+                lastSingleTapLocation = nil
             }
             if count >= 3 {
                 threeFingerActive = true
@@ -1017,21 +1032,31 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
     }
 
     private mutating func handleTap(location: CGPoint, at: TimeInterval?) -> [Output] {
-        _ = location
         if locked {
             locked = false
             lastSingleTapAt = nil
+            lastSingleTapLocation = nil
             resetSequence()
             return [.lockReleased]
         }
         if activeDrag {
             activeDrag = false
             lastSingleTapAt = nil
+            lastSingleTapLocation = nil
             resetSequence()
             return [.dragEnded]
         }
+        let completedDoubleTap = doubleTapDragPending
         resetSequence()
-        lastSingleTapAt = at
+        if completedDoubleTap {
+            // Finishing the second tap of a double-click must not re-arm
+            // double-tap-drag for an immediate cursor move afterwards.
+            lastSingleTapAt = nil
+            lastSingleTapLocation = nil
+        } else {
+            lastSingleTapAt = at
+            lastSingleTapLocation = at == nil ? nil : location
+        }
         return [.click]
     }
 

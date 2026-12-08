@@ -764,13 +764,10 @@ export default function WorkspaceLayout(): React.JSX.Element {
       useWorkspaceStore.getState().hideAgentLauncher()
       selectProject(id)
       selectSSHProfile(null) // Deselect SSH when switching to project
-      // Selecting a project is a request to see that project's folder. The
-      // explorer root already follows `activeProjectId`; showing the panel is
-      // what turns the click into something visible. A project without a path
-      // has no folder to show, so it leaves the panel as it found it.
-      if (useProjectStore.getState().projects.find((project) => project.id === id)?.path) {
-        useFileExplorerStore.getState().setVisible(true)
-      }
+      // Keep file explorer visibility strictly aligned with the user's global
+      // preference (`fileExplorerVisible`): switching projects or opening a new
+      // project terminal updates the explorer root without forcibly reopening
+      // a panel the user chose to keep closed.
       projectTerminalDismissedRef.current = false
       if (location.pathname !== '/') {
         navigate('/')
