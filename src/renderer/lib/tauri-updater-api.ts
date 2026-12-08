@@ -211,12 +211,28 @@ export function isUpdateAvailable(update: Update | null): update is Update {
   return Boolean(update)
 }
 
+function extractComponentPolicyFromRawJson(
+  update: Update
+): UpdateInfo['componentPolicy'] | undefined {
+  const rawManifest = update.rawJson as ChannelManifest | undefined
+  const rawPolicy = rawManifest?.termul?.componentPolicy
+  if (rawPolicy === undefined) return undefined
+  return parseUpdateComponentPolicy(rawPolicy, update.version)
+}
+
 export function mapTauriUpdateToInfo(update: Update): UpdateInfo {
+  let componentPolicy: UpdateInfo['componentPolicy']
+  try {
+    componentPolicy =
+      extractComponentPolicyFromRawJson(update) ?? legacyUpdateComponentPolicy(update.version)
+  } catch {
+    componentPolicy = legacyUpdateComponentPolicy(update.version)
+  }
   return {
     version: update.version,
     releaseDate: update.date ?? new Date().toISOString(),
     releaseNotes: update.body ?? undefined,
-    componentPolicy: legacyUpdateComponentPolicy(update.version),
+    componentPolicy,
     isSecurityUpdate: false
   }
 }
@@ -427,19 +443,38 @@ async function fetchChannelManifest(channel: UpdateChannel): Promise<ChannelMani
   return manifest
 }
 
-async function getStableComponentPolicy(version: string): Promise<UpdateInfo['componentPolicy']> {
+async function getStableComponentPolicy(update: Update): Promise<UpdateInfo['componentPolicy']> {
+  // Prefer the signed manifest already fetched by `@tauri-apps/plugin-updater`
+  // `check()` instead of issuing a second GitHub HTTP request that can fail
+  // transiently and silently degrade `pluginCore` to `legacy` / `unsupported`.
+  const inlinePolicy = extractComponentPolicyFromRawJson(update)
+  if (inlinePolicy) {
+    return inlinePolicy
+  }
+
   let manifest: ChannelManifest
   try {
     manifest = await fetchChannelManifest('stable')
-  } catch {
-    return legacyUpdateComponentPolicy(version)
+  } catch (error) {
+    void logFrontendError({
+      level: 'warn',
+      source: 'updater.componentPolicy',
+      message: `code=LEGACY_POLICY_FALLBACK reason=channel_manifest_fetch_failed version=${update.version} detail=${getErrorMessage(error, 'unknown')}`
+    })
+    return legacyUpdateComponentPolicy(update.version)
   }
 
-  if (normalizeVersion(manifest.version ?? '') !== version) {
-    return legacyUpdateComponentPolicy(version)
+  const manifestVersion = normalizeVersion(manifest.version ?? '')
+  if (manifestVersion !== update.version) {
+    void logFrontendError({
+      level: 'warn',
+      source: 'updater.componentPolicy',
+      message: `code=LEGACY_POLICY_FALLBACK reason=version_mismatch expected=${update.version} actual=${manifestVersion || 'empty'}`
+    })
+    return legacyUpdateComponentPolicy(update.version)
   }
 
-  return parseUpdateComponentPolicy(manifest.termul?.componentPolicy, version)
+  return parseUpdateComponentPolicy(manifest.termul?.componentPolicy, update.version)
 }
 
 /**
@@ -524,7 +559,7 @@ export async function checkForUpdates(
   try {
     const update = await check()
     pendingTauriUpdate = update
-    pendingComponentPolicy = update ? await getStableComponentPolicy(update.version) : undefined
+    pendingComponentPolicy = update ? await getStableComponentPolicy(update) : undefined
     isManualUpdateMode = false
     manualUpdateInfo = null
     downloadedVersion = update && downloadedVersion === update.version ? downloadedVersion : null

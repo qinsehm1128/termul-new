@@ -489,6 +489,36 @@ describe('tauri-updater-api', () => {
       expect(Object.keys(info?.componentPolicy?.components ?? {})).toHaveLength(5)
     })
 
+    it('uses declared componentPolicy from update.rawJson without a redundant channel manifest fetch', async () => {
+      const legacy = legacyUpdateComponentPolicy('3.0.1')
+      const { pluginCore: _unsupported, ...components } = legacy.components
+      const pluginCore = {
+        buildId: `termul-pluginCore-v1-sha256:${'c'.repeat(64)}`,
+        action: 'defer-if-active' as const
+      }
+      const update = {
+        ...createMockUpdate('3.0.1'),
+        rawJson: {
+          version: '3.0.1',
+          termul: {
+            componentPolicy: {
+              ...legacy,
+              metadataState: 'declared',
+              components,
+              pluginCore
+            }
+          }
+        }
+      }
+      vi.mocked(check).mockResolvedValue(update as never)
+      vi.mocked(invoke).mockRejectedValue(new Error('network error'))
+
+      const info = await checkForUpdates()
+      expect(info?.componentPolicy?.metadataState).toBe('declared')
+      expect(info?.componentPolicy?.components.pluginCore).toEqual(pluginCore)
+      expect(invokeCalls('updater_fetch_channel_manifest')).toHaveLength(0)
+    })
+
     it('isUpdateAvailable returns boolean guard semantics', () => {
       expect(isUpdateAvailable(null)).toBe(false)
       expect(isUpdateAvailable(createMockUpdate('1.0.0') as never)).toBe(true)

@@ -70,12 +70,30 @@ pub async fn fetch_channel_manifest(channel: &str) -> Result<serde_json::Value, 
         url
     );
 
-    let response = http_client()?
+    let client = http_client().map_err(|e| {
+        log::warn!(
+            "[updater] channel manifest client error channel={} url={} error={}",
+            channel,
+            url,
+            e
+        );
+        e
+    })?;
+
+    let response = client
         .get(url)
         .header("Accept", "application/json")
         .send()
         .await
-        .map_err(|e| format!("network error fetching channel manifest from {url}: {e}"))?;
+        .map_err(|e| {
+            log::warn!(
+                "[updater] channel manifest network error channel={} url={} error={}",
+                channel,
+                url,
+                e
+            );
+            format!("network error fetching channel manifest from {url}: {e}")
+        })?;
 
     let status = response.status();
     if !status.is_success() {
@@ -88,10 +106,15 @@ pub async fn fetch_channel_manifest(channel: &str) -> Result<serde_json::Value, 
         return Err(format!("channel manifest {url} returned HTTP {status}"));
     }
 
-    let body: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("failed to decode channel manifest from {url}: {e}"))?;
+    let body: serde_json::Value = response.json().await.map_err(|e| {
+        log::warn!(
+            "[updater] channel manifest decode error channel={} url={} error={}",
+            channel,
+            url,
+            e
+        );
+        format!("failed to decode channel manifest from {url}: {e}")
+    })?;
 
     if !body.is_object() {
         log::warn!(

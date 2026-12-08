@@ -91,11 +91,11 @@ mod updater_api;
 pub mod usage;
 pub mod web;
 pub use web::file_preview;
-pub mod webview_storage_handoff;
 /// Local memory timeline for the GUI and the WebKit helpers it owns. macOS
 /// only: it relies on Darwin `libproc` (`proc_pid_rusage`, `proc_pidinfo`).
 #[cfg(target_os = "macos")]
 mod webview_memory;
+pub mod webview_storage_handoff;
 pub mod worktree;
 mod worktree_ops_commands;
 
@@ -513,12 +513,16 @@ pub async fn mcp_open_project_terminal(
 ) -> Result<String, crate::mcp_core::host_capabilities::HostCapabilityError> {
     let options =
         crate::commands::project_spawn_options_from_intent(project_id, cwd, 120, 32, engine);
-    terminal.runtime().spawn_trusted(options).await.map_err(|_| {
-        crate::mcp_core::host_capabilities::HostCapabilityError::new(
-            "TERMINAL_SPAWN_FAILED",
-            "Terminal could not be opened",
-        )
-    })
+    terminal
+        .runtime()
+        .spawn_trusted(options)
+        .await
+        .map_err(|_| {
+            crate::mcp_core::host_capabilities::HostCapabilityError::new(
+                "TERMINAL_SPAWN_FAILED",
+                "Terminal could not be opened",
+            )
+        })
 }
 
 /// Create and open a quick terminal for the workspace MCP provider. Returns
@@ -534,30 +538,32 @@ pub async fn mcp_open_quick_terminal(
             "Quick terminal could not be opened",
         )
     };
-    let created = crate::quick_terminal_commands::request::<_, crate::quick_terminal::QuickTerminalRecord>(
-        terminal,
-        crate::quick_terminal::METHOD_CREATE,
-        &crate::quick_terminal::CreateQuickTerminal {
-            target: se_quick_terminal::QuickTerminalTarget::ProjectRoot {
-                project_id: MCP_UNREGISTERED_PROJECT_ID.to_string(),
-                project_root: cwd,
+    let created =
+        crate::quick_terminal_commands::request::<_, crate::quick_terminal::QuickTerminalRecord>(
+            terminal,
+            crate::quick_terminal::METHOD_CREATE,
+            &crate::quick_terminal::CreateQuickTerminal {
+                target: se_quick_terminal::QuickTerminalTarget::ProjectRoot {
+                    project_id: MCP_UNREGISTERED_PROJECT_ID.to_string(),
+                    project_root: cwd,
+                },
+                title,
             },
-            title,
-        },
-    )
-    .await;
+        )
+        .await;
     let record = created.data.ok_or_else(unavailable)?;
-    let opened = crate::quick_terminal_commands::request::<_, crate::quick_terminal::QuickTerminalOpened>(
-        terminal,
-        crate::quick_terminal::METHOD_OPEN,
-        &crate::quick_terminal::OpenQuickTerminal {
-            id: record.id,
-            cols: 120,
-            rows: 32,
-            terminal_id: None,
-        },
-    )
-    .await;
+    let opened =
+        crate::quick_terminal_commands::request::<_, crate::quick_terminal::QuickTerminalOpened>(
+            terminal,
+            crate::quick_terminal::METHOD_OPEN,
+            &crate::quick_terminal::OpenQuickTerminal {
+                id: record.id,
+                cols: 120,
+                rows: 32,
+                terminal_id: None,
+            },
+        )
+        .await;
     let opened = opened.data.ok_or_else(unavailable)?;
     Ok((
         opened.terminal_id,
@@ -594,10 +600,12 @@ pub async fn mcp_dispatch_initial_command(
                 terminal_id,
                 command.len()
             );
-            Err(crate::mcp_core::host_capabilities::HostCapabilityError::new(
-                "TERMINAL_WRITE_FAILED",
-                "Initial command could not be dispatched",
-            ))
+            Err(
+                crate::mcp_core::host_capabilities::HostCapabilityError::new(
+                    "TERMINAL_WRITE_FAILED",
+                    "Initial command could not be dispatched",
+                ),
+            )
         }
     }
 }
@@ -2726,8 +2734,7 @@ fn desktop_acp_service(
                 // coalescing emitter the in-process dispatcher uses: text
                 // deltas merge, lossy updates coalesce, and everything targets
                 // the main window only — never broadcast into browser tabs.
-                let emitter =
-                    crate::web::sink::CoalescingTauriEmitter::new(app_handle.clone());
+                let emitter = crate::web::sink::CoalescingTauriEmitter::new(app_handle.clone());
                 tauri::async_runtime::spawn(async move {
                     loop {
                         match events.recv().await {
@@ -3083,6 +3090,166 @@ async fn announce_core_restarted(app_handle: &tauri::AppHandle, role: crate::cor
     }
 }
 
+/// Heals a pending update plan entry after an explicit user-requested manual
+/// Core restart brings the current binary up cleanly. In particular, if a
+/// degraded `legacy` plan marked a component (such as `pluginCore`) as
+/// `unsupported`, automatic reconciliation stays fail-closed while manual
+/// restart replaces that stuck entry with the live Core's build identity so
+/// subsequent startups and plan finalization do not deadlock forever.
+fn reconcile_manual_restart_plan_value(
+    plan: &mut serde_json::Value,
+    component: &str,
+    live_build_id: Option<&str>,
+) -> bool {
+    let Some(object) = plan.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+
+    let valid_live_build_id = live_build_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.starts_with("legacy:"));
+
+    if let Some(build_id) = valid_live_build_id {
+        if let Some(policy) = object
+            .get_mut("componentPolicy")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            let replacement = serde_json::json!({
+                "buildId": build_id,
+                "action": "preserve",
+            });
+            let mut healed_unsupported = false;
+            if let Some(entry) = policy
+                .get_mut("components")
+                .and_then(serde_json::Value::as_object_mut)
+                .and_then(|components| components.get_mut(component))
+            {
+                let is_unsupported =
+                    entry.get("action").and_then(serde_json::Value::as_str) == Some("unsupported");
+                let has_legacy_build_id = entry
+                    .get("buildId")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|value| value.starts_with("legacy:"));
+                if is_unsupported || (component == "pluginCore" && has_legacy_build_id) {
+                    *entry = replacement.clone();
+                    healed_unsupported = true;
+                    changed = true;
+                }
+            }
+            // Keep the optional top-level `pluginCore` extension aligned so
+            // neither TypeScript nor Rust rejects the plan for conflicting duplicates.
+            if component == "pluginCore" && healed_unsupported && policy.contains_key("pluginCore")
+            {
+                policy.insert("pluginCore".to_string(), replacement);
+            }
+        }
+
+        if let Some(current) = object
+            .get_mut("currentComponentBuildIds")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if current.get(component).and_then(serde_json::Value::as_str) != Some(build_id) {
+                current.insert(
+                    component.to_string(),
+                    serde_json::Value::String(build_id.to_string()),
+                );
+                changed = true;
+            }
+        }
+    }
+
+    let prefix = format!("{component}: ");
+    if object
+        .get("lastError")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|error| error.starts_with(&prefix))
+    {
+        object.remove("lastError");
+        changed = true;
+    }
+
+    if let Some(deferred) = object
+        .get_mut("deferredComponents")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        let before = deferred.len();
+        deferred.retain(|value| value.as_str() != Some(component));
+        if deferred.len() != before {
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return false;
+    }
+
+    let still_deferred = object
+        .get("deferredComponents")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    if object.get("lastError").is_none() {
+        object.insert(
+            "status".to_string(),
+            serde_json::Value::String(
+                if still_deferred {
+                    "deferred"
+                } else {
+                    "reconciling"
+                }
+                .to_string(),
+            ),
+        );
+    }
+    object.insert(
+        "updatedAt".to_string(),
+        serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
+    );
+    true
+}
+
+#[cfg(any(unix, windows))]
+async fn note_manual_core_restart_in_update_plan(
+    app_handle: &tauri::AppHandle,
+    profile_root: &Path,
+    role: crate::core::CoreRole,
+) {
+    let Some(mut plan) = pending_update_plan(app_handle) else {
+        return;
+    };
+    let component = core_update_component_name(role);
+    let endpoint = crate::core::CoreEndpoint::for_profile(profile_root, role);
+    let live_build_id = crate::core::launcher::probe_endpoint(&endpoint, role)
+        .await
+        .ok()
+        .and_then(|ack| ack.component_build_id)
+        .or_else(|| Some(crate::core::component_build_id(role)));
+    if reconcile_manual_restart_plan_value(&mut plan, component, live_build_id.as_deref()) {
+        match app_handle.store("update-plan.json") {
+            Ok(store) => {
+                store.set("pending_update_plan", plan);
+                if let Err(error) = store.save() {
+                    log::warn!(
+                        target: "se_manager::core",
+                        "operation=core_restart role={} stable_code=UPDATE_PLAN_SAVE_FAILED detail={}",
+                        role.endpoint_name(),
+                        error
+                    );
+                }
+            }
+            Err(error) => {
+                log::warn!(
+                    target: "se_manager::core",
+                    "operation=core_restart role={} stable_code=UPDATE_PLAN_STORE_OPEN_FAILED detail={}",
+                    role.endpoint_name(),
+                    error
+                );
+            }
+        }
+    }
+    finalize_pending_core_update_plan_async(app_handle, profile_root).await;
+}
+
 #[cfg(any(unix, windows))]
 async fn restart_core_on_request(
     app_handle: &tauri::AppHandle,
@@ -3127,12 +3294,38 @@ async fn restart_core_on_request(
     let endpoint = crate::core::CoreEndpoint::for_profile(profile_root, role);
     let result = if !crate::core::launcher::stop_core(&endpoint, role).await {
         Err("the Core did not stop in time".to_string())
-    } else if restart_and_reconnect(app_handle, profile_root, role).await {
-        announce_core_restarted(app_handle, role).await;
-        Ok(())
     } else {
-        // The supervisor picks it up again once the flag is cleared.
-        Err("the Core stopped but did not start again".to_string())
+        // The Core is now confirmed stopped at the user's explicit request.
+        // Clear any pending update directive for this role (such as a degraded
+        // legacy `UNSUPPORTED_COMPONENT` lock) so spawning the current installed
+        // binary is never deadlocked by a stale update plan.
+        if crate::core::launcher::update_reconciliation_pending(role) {
+            crate::core::launcher::clear_update_directive(role);
+            log::info!(
+                target: "se_manager::core",
+                "operation=core_restart role={} stable_code=CLEARED_UPDATE_DIRECTIVE reason=user_request",
+                role.endpoint_name()
+            );
+        }
+        match restart_and_reconnect_with_reason(app_handle, profile_root, role).await {
+            Ok(()) => {
+                note_manual_core_restart_in_update_plan(app_handle, profile_root, role).await;
+                announce_core_restarted(app_handle, role).await;
+                Ok(())
+            }
+            Err(reason) => {
+                log::warn!(
+                    target: "se_manager::core",
+                    "operation=core_restart role={} stable_code=START_FAILED detail={}",
+                    role.endpoint_name(),
+                    reason
+                );
+                // The supervisor picks it up again once the flag is cleared.
+                Err(format!(
+                    "the Core stopped but did not start again ({reason})"
+                ))
+            }
+        }
     };
     flag.store(false, std::sync::atomic::Ordering::SeqCst);
     result
@@ -3257,13 +3450,27 @@ async fn restart_and_reconnect(
     profile_root: &Path,
     role: crate::core::CoreRole,
 ) -> bool {
-    let Ok(config) = crate::core::CoreLaunchConfig::for_current_executable(profile_root) else {
-        return false;
-    };
-    let Ok(process) = crate::core::ensure_core(role, &config).await else {
-        return false;
-    };
-    reconnect_supervised_core(app_handle, &process.endpoint, role).await
+    restart_and_reconnect_with_reason(app_handle, profile_root, role)
+        .await
+        .is_ok()
+}
+
+#[cfg(any(unix, windows))]
+async fn restart_and_reconnect_with_reason(
+    app_handle: &tauri::AppHandle,
+    profile_root: &Path,
+    role: crate::core::CoreRole,
+) -> Result<(), String> {
+    let config = crate::core::CoreLaunchConfig::for_current_executable(profile_root)
+        .map_err(|error| error.to_string())?;
+    let process = crate::core::ensure_core(role, &config)
+        .await
+        .map_err(|error| error.to_string())?;
+    if reconnect_supervised_core(app_handle, &process.endpoint, role).await {
+        Ok(())
+    } else {
+        Err("failed to reconnect GUI client".to_string())
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -3298,14 +3505,15 @@ pub fn run() {
         })
         .register_asynchronous_uri_scheme_protocol("se-preview", |_context, request, responder| {
             tauri::async_runtime::spawn(async move {
-                let response = tokio::task::spawn_blocking(move || preview_protocol::respond(request))
-                    .await
-                    .unwrap_or_else(|_| {
-                        tauri::http::Response::builder()
-                            .status(tauri::http::StatusCode::INTERNAL_SERVER_ERROR)
-                            .body(b"preview task failed".to_vec())
-                            .unwrap()
-                    });
+                let response =
+                    tokio::task::spawn_blocking(move || preview_protocol::respond(request))
+                        .await
+                        .unwrap_or_else(|_| {
+                            tauri::http::Response::builder()
+                                .status(tauri::http::StatusCode::INTERNAL_SERVER_ERROR)
+                                .body(b"preview task failed".to_vec())
+                                .unwrap()
+                        });
                 responder.respond(response);
             });
         });
@@ -5908,5 +6116,99 @@ mod tests {
     fn test_git_bash_shell_display_name() {
         let display_name = shell_display_name("git-bash");
         assert_eq!(display_name, "Git Bash");
+    }
+
+    #[test]
+    fn manual_restart_heals_degraded_legacy_plugin_core_update_plan_without_dropping_other_deferrals(
+    ) {
+        let live_plugin_build =
+            "termul-pluginCore-v1-sha256:2a840b7dc9960d40c9b4ca914665f74ddc818dd631769f9ffbe90a5cb3afcba3";
+        let mut plan = serde_json::json!({
+            "schemaVersion": 1,
+            "targetVersion": "0.19.6",
+            "componentPolicy": {
+                "schemaVersion": 1,
+                "targetVersion": "0.19.6",
+                "metadataState": "legacy",
+                "components": {
+                    "renderer": { "buildId": "legacy:0.19.6:renderer", "action": "restart" },
+                    "guiNative": { "buildId": "legacy:0.19.6:guiNative", "action": "restart" },
+                    "acpCore": { "buildId": "legacy:0.19.6:acpCore", "action": "restart" },
+                    "terminalCore": { "buildId": "legacy:0.19.6:terminalCore", "action": "defer-if-active" },
+                    "pluginCore": { "buildId": "legacy:0.19.6:pluginCore", "action": "unsupported" }
+                }
+            },
+            "status": "failed",
+            "currentComponentBuildIds": {
+                "terminalCore": "termul-terminalCore-v1-sha256:old",
+                "acpCore": "termul-acpCore-v1-sha256:current",
+                "pluginCore": live_plugin_build
+            },
+            "requiredActions": ["renderer", "guiNative", "acpCore", "terminalCore", "pluginCore"],
+            "deferredComponents": ["terminalCore"],
+            "lastError": "pluginCore: UNSUPPORTED_COMPONENT"
+        });
+
+        assert!(reconcile_manual_restart_plan_value(
+            &mut plan,
+            "pluginCore",
+            Some(live_plugin_build),
+        ));
+        assert_eq!(
+            plan["componentPolicy"]["components"]["pluginCore"],
+            serde_json::json!({
+                "buildId": live_plugin_build,
+                "action": "preserve",
+            })
+        );
+        assert!(
+            plan.get("lastError").is_none(),
+            "pluginCore error must be cleared after manual restart"
+        );
+        assert_eq!(
+            plan["deferredComponents"],
+            serde_json::json!(["terminalCore"]),
+            "terminalCore deferral must remain intact"
+        );
+        assert_eq!(plan["status"], "deferred");
+
+        // The healed entry has an explicit non-legacy buildId + `preserve` action
+        // so both `configure_update_policy` and `finalize_pending_core_update_plan_async`
+        // treat Plugin Core as valid and satisfiable on the next startup.
+        let healed_entry = &plan["componentPolicy"]["components"]["pluginCore"];
+        let check_action = healed_entry["action"].as_str().unwrap();
+        let check_build_id = healed_entry["buildId"].as_str().unwrap();
+        assert!(!check_build_id.starts_with("legacy:"));
+        assert_eq!(
+            crate::core::launcher::assess_required_core_identity(check_action, true, 0),
+            crate::core::launcher::RequiredCoreIdentityAssessment::Satisfied
+        );
+    }
+
+    #[test]
+    fn manual_restart_clears_update_directive_after_stop_and_surfaces_failure_reason() {
+        let source = include_str!("lib.rs");
+        let start = source
+            .find("async fn restart_core_on_request(")
+            .expect("restart_core_on_request");
+        let end = source[start..]
+            .find("async fn emit_terminal_core_restarted")
+            .map(|offset| start + offset)
+            .expect("emit_terminal_core_restarted boundary");
+        let body = &source[start..end];
+        let stop_pos = body.find("stop_core(&endpoint, role)").expect("stop_core");
+        let clear_pos = body
+            .find("clear_update_directive(role)")
+            .expect("clear_update_directive");
+        let spawn_pos = body
+            .find("restart_and_reconnect_with_reason")
+            .expect("restart_and_reconnect_with_reason");
+        let heal_pos = body
+            .find("note_manual_core_restart_in_update_plan")
+            .expect("note_manual_core_restart_in_update_plan");
+        assert!(
+            stop_pos < clear_pos && clear_pos < spawn_pos && spawn_pos < heal_pos,
+            "manual restart must stop -> clear blocking directive -> spawn -> heal/finalize plan"
+        );
     }
 }
