@@ -225,6 +225,8 @@ export function ChatView({
   onSend,
   onStop,
   onCancelSoftInterrupts,
+  onSendPendingSoft,
+  onWithdrawPendingSoft,
   onRewind,
   onUndoRewind,
   onNotice,
@@ -274,6 +276,8 @@ export function ChatView({
   onSend: (payload: SendPayload) => void
   onStop: () => void
   onCancelSoftInterrupts: () => void
+  onSendPendingSoft?: (itemId: number) => void
+  onWithdrawPendingSoft?: (itemId: number) => void
   onRewind: (historyIndex: number, text: string) => void
   onUndoRewind: () => void
   onNotice: (message: string) => void
@@ -286,7 +290,7 @@ export function ChatView({
   onClear: () => void
   onRename: () => void
   canUndoRewind?: boolean
-  externalDraft?: { seq: number; text: string; append?: boolean } | null
+  externalDraft?: import('@qb/core/types').ExternalDraft | null
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const transcriptRef = useRef<HTMLDivElement | null>(null)
@@ -429,7 +433,10 @@ export function ChatView({
   }, [searchCursor, searchMatches.length])
 
   const pendingSoftCount = useMemo(
-    () => chatState.items.filter((it) => it.kind === 'user' && it.soft && it.pending).length,
+    () =>
+      chatState.items.filter(
+        (it) => it.kind === 'user' && it.soft && it.pending && it.softState !== 'stopped'
+      ).length,
     [chatState.items]
   )
   const info = useMemo(() => {
@@ -1312,6 +1319,8 @@ export function ChatView({
                   onToggleBookmark={toggleMark}
                   onRewind={onRewind}
                   onCancelSoft={onCancelSoftInterrupts}
+                  onSendPendingSoft={onSendPendingSoft}
+                  onWithdrawPendingSoft={onWithdrawPendingSoft}
                 />
               )
             })}

@@ -134,8 +134,13 @@ export interface AddUserOptions {
   soft?: boolean
   urgent?: boolean
   images?: ChatImageRef[]
+  wireImages?: Array<[string, string]>
   files?: Array<{ name: string; size?: number }>
 }
+
+export type EndTurnReason = 'done' | 'interrupted' | 'error' | 'reconcile'
+
+export type UserChatItem = Extract<ChatItem, { kind: 'user' }>
 
 export interface ChatModel {
   readonly state: ChatState
@@ -145,11 +150,17 @@ export interface ChatModel {
   clearItems: () => void
   addUser: (text: string, opts?: AddUserOptions) => number
   removePendingUser: (itemId: number) => void
+  takePendingUser: (itemId: number) => UserChatItem | null
+  getPendingSoftUsers: () => UserChatItem[]
+  markPendingSoftStopped: () => number
+  markSoftInjectedById: (itemId: number) => boolean
+  promotePendingSoftToSend: (itemId: number) => UserChatItem | null
+  revertPendingSendToStoppedSoft: (itemId: number) => boolean
   clearPendingSoft: () => number
   notice: (text: string, tone?: 'info' | 'muted' | 'error') => void
   resolvePermission: (requestId: string) => void
   resolveAsk: (requestId: string) => void
-  endTurn: () => void
+  endTurn: (opts?: { reason?: EndTurnReason }) => void
 }
 
 export function createChatModel(): ChatModel {
@@ -232,7 +243,16 @@ export function createChatModel(): ChatModel {
     curReason = null
   }
 
-  function endTurn() {
+  function countDeliveredUserMessages(): number {
+    let count = 0
+    for (const it of s.items) {
+      if (it.kind === 'user' && !it.pending) count += 1
+    }
+    return count
+  }
+
+  function endTurn(opts?: { reason?: EndTurnReason }) {
+    const reason: EndTurnReason = opts?.reason ?? 'done'
     endText()
     endReason()
     tools.forEach((t) => {
@@ -242,7 +262,18 @@ export function createChatModel(): ChatModel {
       }
     })
     s.items.forEach((it) => {
-      if (it.kind === 'user' && it.pending) {
+      if (it.kind !== 'user' || !it.pending) return
+      if (it.soft) {
+        // NEVER falsely clear `pending` on an uninjected soft-interrupt message.
+        // When stopped/interrupted, freeze it into `stopped` so the user gets
+        // explicit [立即发送] and [撤回编辑] actions.
+        if (reason === 'interrupted' && it.softState !== 'stopped') {
+          it.softState = 'stopped'
+          touch(it)
+        }
+        return
+      }
+      if (reason !== 'interrupted') {
         it.pending = false
         touch(it)
       }
@@ -389,6 +420,9 @@ export function createChatModel(): ChatModel {
 
   function loadHistory(messages: any[], opts?: { keepLive?: boolean; images?: any[] }) {
     const keep = opts?.keepLive && s.busy ? liveTail.slice() : []
+    const prevPendingSoft = s.items.filter(
+      (it): it is UserChatItem => it.kind === 'user' && !!it.soft && !!it.pending
+    )
     const list = Array.isArray(messages) ? messages : []
     const toolMsgIds = new Set<string>()
     let lastToolIdx = -1
@@ -512,15 +546,26 @@ export function createChatModel(): ChatModel {
     })
 
     liveTail = []
+    const keptIds = new Set<number>()
     keep.forEach((item) => {
       if (item.kind === 'tool' && item.callId && tools.has(item.callId)) return
+      if (item.kind === 'user' && item.soft && item.pending) return
       s.items.push(item)
       liveTail.push(item)
+      keptIds.add(item.id)
       if (item.kind === 'tool' && item.callId) tools.set(item.callId, item)
       if (item.kind === 'tool' && (item.status === 'pending' || item.status === 'running')) lastLiveTool = item
       if (item.kind === 'assistant' && item.streaming) curText = item
       if (item.kind === 'reasoning' && !item.done) curReason = item
     })
+    if (prevPendingSoft.length) {
+      const stillPending = filterUninjectedPendingSoft(prevPendingSoft, s.items)
+      for (const item of stillPending) {
+        if (keptIds.has(item.id)) continue
+        s.items.push(item)
+        liveTail.push(item)
+      }
+    }
     s.rev += 1
   }
 
@@ -547,6 +592,7 @@ export function createChatModel(): ChatModel {
       lastLiveTool = null
       pendingInputDelta = ''
     }
+    const enqueuedHistoryUsers = countDeliveredUserMessages()
     const nextHistoryIdx = ++historyMsgCount
     s.busy = true
     const item = add(
@@ -556,31 +602,100 @@ export function createChatModel(): ChatModel {
         timestamp: new Date().toISOString(),
         pending: true,
         soft,
+        ...(soft ? { softState: 'queued' as const, enqueuedHistoryUsers } : {}),
         urgent,
         historyIndex: nextHistoryIdx,
         ...(opts?.images?.length ? { images: opts.images } : {}),
+        ...(opts?.wireImages?.length ? { wireImages: opts.wireImages } : {}),
         ...(opts?.files?.length ? { files: opts.files } : {})
       },
       true
-    ) as Extract<ChatItem, { kind: 'user' }>
+    ) as UserChatItem
     userPromptByOrdinal.set(nextUserOrdinal++, item)
     opts?.images?.forEach((img) => recordImageSeen(img))
     return item.id
   }
 
   function removePendingUser(itemId: number) {
+    takePendingUser(itemId)
+  }
+
+  function takePendingUser(itemId: number): UserChatItem | null {
     const idx = s.items.findIndex((it) => it.id === itemId && it.kind === 'user' && it.pending)
-    if (idx === -1) return
-    const removed = s.items[idx]
+    if (idx === -1) return null
+    const removed = s.items[idx] as UserChatItem
     s.items.splice(idx, 1)
     liveTail = liveTail.filter((it) => it.id !== itemId)
-    if (removed.kind === 'user' && removed.historyIndex === historyMsgCount && historyMsgCount > 0) {
+    if (removed.historyIndex === historyMsgCount && historyMsgCount > 0) {
       historyMsgCount -= 1
     }
     if (!removed.soft && !curText && !curReason && !lastLiveTool) {
       s.busy = false
     }
     s.rev += 1
+    return removed
+  }
+
+  function getPendingSoftUsers(): UserChatItem[] {
+    return s.items.filter((it): it is UserChatItem => it.kind === 'user' && !!it.soft && !!it.pending)
+  }
+
+  function markPendingSoftStopped(): number {
+    let count = 0
+    s.items.forEach((it) => {
+      if (it.kind === 'user' && it.soft && it.pending) {
+        if (it.softState !== 'stopped') {
+          it.softState = 'stopped'
+          touch(it)
+        }
+        count += 1
+      }
+    })
+    return count
+  }
+
+  function markSoftInjectedById(itemId: number): boolean {
+    const target = s.items.find(
+      (it): it is UserChatItem => it.id === itemId && it.kind === 'user' && !!it.soft && !!it.pending
+    )
+    if (!target) return false
+    target.pending = false
+    target.softState = 'injected'
+    target.wireImages = undefined
+    touch(target)
+    return true
+  }
+
+  function promotePendingSoftToSend(itemId: number): UserChatItem | null {
+    const target = s.items.find(
+      (it): it is UserChatItem => it.id === itemId && it.kind === 'user' && !!it.pending
+    )
+    if (!target) return null
+    endText()
+    endReason()
+    lastLiveTool = null
+    pendingInputDelta = ''
+    target.soft = false
+    target.urgent = false
+    target.softState = undefined
+    target.pending = true
+    target.timestamp = new Date().toISOString()
+    s.busy = true
+    touch(target)
+    return target
+  }
+
+  function revertPendingSendToStoppedSoft(itemId: number): boolean {
+    const target = s.items.find((it): it is UserChatItem => it.id === itemId && it.kind === 'user')
+    if (!target) return false
+    target.soft = true
+    target.pending = true
+    target.softState = 'stopped'
+    if (!curText && !curReason && !lastLiveTool) {
+      s.busy = false
+    }
+    touch(target)
+    return true
   }
 
   function clearPendingSoft(): number {
@@ -797,34 +912,47 @@ export function createChatModel(): ChatModel {
         return true
       }
       case 'turn_done':
-        endTurn()
+      case 'nothing_to_do':
+      case 'silent_turn':
+        endTurn({ reason: 'done' })
         return true
       case 'interrupted':
-        endTurn()
+      case 'turn_cancelled':
+      case 'turn_aborted':
+        endTurn({ reason: 'interrupted' })
         notice('已停止', 'muted')
         return true
       case 'message_accepted':
         s.items.forEach((it) => {
           if (it.kind === 'user' && it.pending && !it.soft) {
             it.pending = false
+            it.wireImages = undefined
             touch(it)
           }
         })
         return true
       case 'soft_interrupt_injected': {
         const content = typeof ev.content === 'string' ? ev.content : ''
-        const mine = s.items.find((it) => it.kind === 'user' && it.soft && it.pending && it.text === content)
+        const trimmed = content.trim()
+        const mine =
+          s.items.find((it) => it.kind === 'user' && it.soft && it.pending && it.text === content) ||
+          (trimmed
+            ? s.items.find((it) => it.kind === 'user' && it.soft && it.pending && it.text.trim() === trimmed)
+            : undefined)
         if (mine && mine.kind === 'user') {
           mine.pending = false
+          mine.softState = 'injected'
+          mine.wireImages = undefined
           touch(mine)
           return true
         }
-        if (content.trim()) {
+        if (trimmed) {
           endText()
           const blocks = extractMessageBlocks('user', content)
           blocks.forEach((blk) => {
             if (blk.kind === 'user') {
               blk.soft = true
+              blk.softState = 'injected'
               blk.role = ev.display_role || null
             }
             add(blk, true)
@@ -948,7 +1076,7 @@ export function createChatModel(): ChatModel {
         notice((ev.from_name ? `${ev.from_name}：` : '') + (ev.message || ''), 'info')
         return true
       case 'error':
-        if (s.busy) endTurn()
+        if (s.busy) endTurn({ reason: 'error' })
         notice(ev.message || '出错了', 'error')
         return true
       case 'reloading':
@@ -1009,11 +1137,187 @@ export function createChatModel(): ChatModel {
     clearItems,
     addUser,
     removePendingUser,
+    takePendingUser,
+    getPendingSoftUsers,
+    markPendingSoftStopped,
+    markSoftInjectedById,
+    promotePendingSoftToSend,
+    revertPendingSendToStoppedSoft,
     clearPendingSoft,
     notice,
     resolvePermission,
     resolveAsk,
     endTurn
+  }
+}
+
+function normalizeUserTextForDedupe(text: string): string {
+  return String(text || '').trim()
+}
+
+/**
+ * Given pending uninjected soft-interrupt user items and delivered `ChatItem[]`
+ * from `loadHistory`, returns only those pending items NOT already represented
+ * in delivered user messages after each item's `enqueuedHistoryUsers` baseline.
+ */
+export function filterUninjectedPendingSoft(
+  pendingSoft: UserChatItem[],
+  deliveredItems: ChatItem[]
+): UserChatItem[] {
+  if (!pendingSoft.length) return []
+  const deliveredUsers = deliveredItems.filter(
+    (it): it is UserChatItem => it.kind === 'user' && !it.pending
+  )
+  const consumedIndices = new Set<number>()
+  const remaining: UserChatItem[] = []
+  for (const item of pendingSoft) {
+    const needle = normalizeUserTextForDedupe(item.text)
+    const startIdx = Math.max(0, item.enqueuedHistoryUsers ?? 0)
+    let matchedIdx = -1
+    for (let i = startIdx; i < deliveredUsers.length; i += 1) {
+      if (consumedIndices.has(i)) continue
+      if (normalizeUserTextForDedupe(deliveredUsers[i].text) === needle) {
+        matchedIdx = i
+        break
+      }
+    }
+    if (matchedIdx !== -1) {
+      consumedIndices.add(matchedIdx)
+    } else {
+      remaining.push(item)
+    }
+  }
+  return remaining
+}
+
+function extractHistoryUserTexts(messages: any[]): string[] {
+  const texts: string[] = []
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!m || typeof m !== 'object' || m.role !== 'user') continue
+    const raw = typeof m.content === 'string' ? m.content : ''
+    const blocks = extractMessageBlocks('user', raw)
+    let pushed = false
+    for (const blk of blocks) {
+      if (blk.kind === 'user') {
+        texts.push(normalizeUserTextForDedupe(blk.text))
+        pushed = true
+      }
+    }
+    if (!pushed && Array.isArray(m.images) && m.images.length) {
+      texts.push('')
+    }
+  }
+  return texts
+}
+
+export interface SoftInterruptRecoveryApi {
+  history: (sessionId: string) => Promise<{ messages: any[]; images?: any[] }>
+  cancelSoftInterrupts: (sessionId: string) => Promise<void>
+  send: (
+    sessionId: string,
+    content: string,
+    opts?: { images?: Array<[string, string]> }
+  ) => Promise<unknown>
+}
+
+export type SoftInterruptRecoveryResult =
+  | { action: 'noop' }
+  | { action: 'stopped'; count: number }
+  | { action: 'deduped'; deliveredIds: number[] }
+  | { action: 'resent'; itemId: number; deliveredIds: number[] }
+  | { action: 'failed'; itemId: number; error: unknown }
+
+/**
+ * Reconciles uninjected soft-interrupt user messages after a turn ends.
+ * - If the user explicitly clicked Stop (`manualStopped`), freezes queued items
+ *   into `stopped` so they stay visible with `[立即发送]` / `[撤回编辑]`.
+ * - Otherwise checks daemon history first to avoid duplicate sends if the server
+ *   actually injected the message and only the live event was missed.
+ * - For genuinely dropped/uninjected queued messages, clears any stale server
+ *   soft-interrupt slot idempotently and resends the oldest item via normal `send()`.
+ */
+export async function recoverUninjectedSoftInterrupts(params: {
+  model: ChatModel
+  api: SoftInterruptRecoveryApi
+  sessionId: string
+  manualStopped: boolean
+  isStale?: () => boolean
+  onSync?: () => void
+}): Promise<SoftInterruptRecoveryResult> {
+  const { model, api, sessionId, manualStopped, isStale, onSync } = params
+  const queued = model.getPendingSoftUsers().filter((it) => it.softState !== 'stopped')
+  if (!queued.length || model.state.busy) {
+    return { action: 'noop' }
+  }
+  if (manualStopped) {
+    const count = model.markPendingSoftStopped()
+    onSync?.()
+    return { action: 'stopped', count }
+  }
+
+  const deliveredIds: number[] = []
+  try {
+    const hist = await api.history(sessionId)
+    if (isStale?.() || model.state.busy) return { action: 'noop' }
+    const historyUsers = extractHistoryUserTexts(hist?.messages || [])
+    const consumed = new Set<number>()
+    for (const item of queued) {
+      const needle = normalizeUserTextForDedupe(item.text)
+      const startIdx = Math.max(0, item.enqueuedHistoryUsers ?? 0)
+      for (let i = startIdx; i < historyUsers.length; i += 1) {
+        if (consumed.has(i)) continue
+        if (historyUsers[i] === needle) {
+          consumed.add(i)
+          if (model.markSoftInjectedById(item.id)) {
+            deliveredIds.push(item.id)
+          }
+          break
+        }
+      }
+    }
+    if (deliveredIds.length) {
+      onSync?.()
+    }
+  } catch {
+    // History probe failed transiently; proceed with best-effort recovery below.
+  }
+
+  if (isStale?.() || model.state.busy) {
+    return deliveredIds.length ? { action: 'deduped', deliveredIds } : { action: 'noop' }
+  }
+
+  const remaining = model.getPendingSoftUsers().filter((it) => it.softState !== 'stopped')
+  if (!remaining.length) {
+    return deliveredIds.length ? { action: 'deduped', deliveredIds } : { action: 'noop' }
+  }
+
+  const head = remaining[0]
+  try {
+    await api.cancelSoftInterrupts(sessionId)
+  } catch {
+    // Idempotent cleanup: ignore if queue is already empty on server.
+  }
+  if (isStale?.() || model.state.busy) {
+    return deliveredIds.length ? { action: 'deduped', deliveredIds } : { action: 'noop' }
+  }
+
+  const promoted = model.promotePendingSoftToSend(head.id)
+  if (!promoted) {
+    return deliveredIds.length ? { action: 'deduped', deliveredIds } : { action: 'noop' }
+  }
+  onSync?.()
+
+  try {
+    await api.send(
+      sessionId,
+      promoted.text,
+      promoted.wireImages?.length ? { images: promoted.wireImages } : undefined
+    )
+    return { action: 'resent', itemId: promoted.id, deliveredIds }
+  } catch (error) {
+    model.revertPendingSendToStoppedSoft(promoted.id)
+    onSync?.()
+    return { action: 'failed', itemId: promoted.id, error }
   }
 }
 

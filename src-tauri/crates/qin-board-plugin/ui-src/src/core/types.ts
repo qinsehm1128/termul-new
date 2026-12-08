@@ -222,6 +222,13 @@ export interface SendPayload {
   mode?: 'send' | 'queue' | 'urgent'
 }
 
+export interface ExternalDraft {
+  seq: number
+  text: string
+  append?: boolean
+  images?: ImageAttachment[]
+}
+
 export interface ChatImageRef {
   name?: string
   mediaType: string
@@ -237,10 +244,13 @@ export type ChatItem =
       timestamp?: string | null
       pending?: boolean
       soft?: boolean
+      softState?: 'queued' | 'injected' | 'stopped'
       urgent?: boolean
       role?: string | null
       historyIndex?: number | null
+      enqueuedHistoryUsers?: number
       images?: ChatImageRef[]
+      wireImages?: Array<[string, string]>
       files?: Array<{ name: string; size?: number }>
     }
   | {

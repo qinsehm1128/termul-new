@@ -17,6 +17,7 @@ import {
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { buildSlashSections } from '@qb/core/slash'
 import type {
+  ExternalDraft,
   FileAttachment,
   ImageAttachment,
   ModelRouteInfo,
@@ -88,7 +89,7 @@ export interface PromptComposerProps {
   skills: SlashCatalogItem[]
   commands: SlashCatalogItem[]
   pendingSoftCount?: number
-  externalDraft?: { seq: number; text: string; append?: boolean } | null
+  externalDraft?: ExternalDraft | null
   /** Tailwind max-width class for the composer column, matching the transcript. */
   columnClass?: string
   onSend: (payload: SendPayload) => void
@@ -151,6 +152,9 @@ export function PromptComposer({
       setText((prev) => (prev && !/\s$/.test(prev) ? `${prev} ${externalDraft.text}` : `${prev}${externalDraft.text}`))
     } else {
       setText(externalDraft.text)
+    }
+    if (externalDraft.images && externalDraft.images.length > 0) {
+      setImages((prev) => [...prev, ...externalDraft.images!].slice(0, MAX_IMAGES))
     }
     setSlashDismissed(true)
     textareaRef.current?.focus()

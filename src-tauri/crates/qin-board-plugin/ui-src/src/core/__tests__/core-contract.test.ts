@@ -15,7 +15,12 @@ import {
   sessionPresence,
   shouldKeepHeadlessOnDetach
 } from '../board-model'
-import { createChatModel, groupChatItems, translatePhase } from '../chat-model'
+import {
+  createChatModel,
+  groupChatItems,
+  recoverUninjectedSoftInterrupts,
+  translatePhase
+} from '../chat-model'
 import { buildSlashSections, extractMessageBlocks, unfenceUntrusted } from '../slash'
 import { backoffDelay, createTransport, resolveSocketUrl, type Transport } from '../transport'
 import { stateInfo } from '../utils'
@@ -1070,5 +1075,145 @@ describe('daemon runtime notices', () => {
   it('strips <skills_delta> blocks from user bubbles', () => {
     const blocks = extractMessageBlocks('user', 'hi\n<skills_delta>\n- new skill\n</skills_delta>')
     expect(blocks).toEqual([{ kind: 'user', text: 'hi', pending: false }])
+  })
+})
+
+describe('soft_interrupt anti-drop recovery & stop handling', () => {
+  it('preserves uninjected pending soft messages on normal turn_done / silent_turn and auto-resends once without loss', async () => {
+    const model = createChatModel()
+    model.loadHistory([
+      { role: 'user', content: 'old question' },
+      { role: 'assistant', content: 'old working...' }
+    ])
+    model.apply({ ev: 'text_delta', text: 'still streaming' })
+    expect(model.state.busy).toBe(true)
+
+    // User sends a message while busy (routed as soft_interrupt) with an attached image
+    const queuedId = model.addUser('第一条关键指令', {
+      soft: true,
+      wireImages: [['image/png', 'QUJDRA==']]
+    })
+    const beforeEnd = model.getPendingSoftUsers()
+    expect(beforeEnd).toHaveLength(1)
+    expect(beforeEnd[0]).toMatchObject({ id: queuedId, pending: true, soft: true, softState: 'queued' })
+
+    // Old turn finishes via turn_done WITHOUT emitting soft_interrupt_injected
+    model.apply({ ev: 'turn_done' })
+    expect(model.state.busy).toBe(false)
+    // CRITICAL: endTurn() must NOT falsely clear pending=false on uninjected soft message
+    expect(model.getPendingSoftUsers()).toHaveLength(1)
+    expect(model.getPendingSoftUsers()[0]).toMatchObject({ id: queuedId, pending: true, softState: 'queued' })
+
+    // Recovery coordinator sees history does NOT contain '第一条关键指令' -> cancels stale queue + resends via api.send
+    const cancelSoftInterrupts = vi.fn(async () => {})
+    const send = vi.fn(async () => ({ message_id: 2 }))
+    const history = vi.fn(async () => ({
+      messages: [
+        { role: 'user', content: 'old question' },
+        { role: 'assistant', content: 'old working...still streaming' }
+      ]
+    }))
+
+    const res = await recoverUninjectedSoftInterrupts({
+      model,
+      api: { history, cancelSoftInterrupts, send },
+      sessionId: 'sess-1',
+      manualStopped: false
+    })
+
+    expect(res).toEqual({ action: 'resent', itemId: queuedId, deliveredIds: [] })
+    expect(cancelSoftInterrupts).toHaveBeenCalledTimes(1)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(send).toHaveBeenCalledWith('sess-1', '第一条关键指令', { images: [['image/png', 'QUJDRA==']] })
+    expect(model.state.busy).toBe(true)
+
+    // Silent turn (nothing_to_do) on a second queued message also preserves pending for auto-resend
+    model.apply({ ev: 'message_accepted' })
+    const secondId = model.addUser('静默回合后的消息', { soft: true })
+    model.apply({ ev: 'nothing_to_do' })
+    expect(model.state.busy).toBe(false)
+    expect(model.getPendingSoftUsers().map((u) => u.id)).toEqual([secondId])
+  })
+
+  it('deduplicates against daemon history and never double-sends when soft_interrupt was already injected', async () => {
+    const model = createChatModel()
+    model.loadHistory([{ role: 'user', content: 'turn 1' }])
+    model.apply({ ev: 'text_delta', text: 'working' })
+
+    const queuedId = model.addUser('已由服务端注入但漏收事件的消息', { soft: true })
+    model.apply({ ev: 'turn_done' })
+    expect(model.getPendingSoftUsers()).toHaveLength(1)
+
+    const cancelSoftInterrupts = vi.fn(async () => {})
+    const send = vi.fn(async () => ({}))
+    const history = vi.fn(async () => ({
+      messages: [
+        { role: 'user', content: 'turn 1' },
+        { role: 'user', content: '已由服务端注入但漏收事件的消息' },
+        { role: 'assistant', content: 'handled' }
+      ]
+    }))
+
+    const res = await recoverUninjectedSoftInterrupts({
+      model,
+      api: { history, cancelSoftInterrupts, send },
+      sessionId: 'sess-1',
+      manualStopped: false
+    })
+
+    expect(res).toEqual({ action: 'deduped', deliveredIds: [queuedId] })
+    expect(send).not.toHaveBeenCalled()
+    expect(cancelSoftInterrupts).not.toHaveBeenCalled()
+    expect(model.getPendingSoftUsers()).toHaveLength(0)
+    const userItem = model.state.items.find((it) => it.id === queuedId && it.kind === 'user')
+    expect(userItem).toMatchObject({ pending: false, softState: 'injected' })
+  })
+
+  it('freezes pending soft messages on Stop / interrupted so user can withdraw to draft or send immediately', async () => {
+    const model = createChatModel()
+    model.apply({ ev: 'text_delta', text: 'busy reply' })
+
+    const firstId = model.addUser('先停下来再说', {
+      soft: true,
+      wireImages: [['image/jpeg', 'RkFLRQ==']]
+    })
+    const secondId = model.addUser('第二条待发消息', { soft: true })
+
+    // User clicks Stop -> interrupted arrives
+    model.apply({ ev: 'interrupted' })
+    expect(model.state.busy).toBe(false)
+    const stopped = model.getPendingSoftUsers()
+    expect(stopped).toHaveLength(2)
+    expect(stopped.every((it) => it.pending && it.softState === 'stopped')).toBe(true)
+
+    // Auto-recovery MUST NOT auto-resend when manualStopped=true or items are stopped
+    const send = vi.fn(async () => ({}))
+    const res = await recoverUninjectedSoftInterrupts({
+      model,
+      api: {
+        history: async () => ({ messages: [] }),
+        cancelSoftInterrupts: async () => {},
+        send
+      },
+      sessionId: 'sess-1',
+      manualStopped: true
+    })
+    expect(res).toEqual({ action: 'noop' })
+    expect(send).not.toHaveBeenCalled()
+
+    // Action 1: Withdraw first message back to composer (preserves text + wireImages)
+    const withdrawn = model.takePendingUser(firstId)
+    expect(withdrawn).toMatchObject({
+      id: firstId,
+      text: '先停下来再说',
+      wireImages: [['image/jpeg', 'RkFLRQ==']]
+    })
+    expect(model.getPendingSoftUsers().map((u) => u.id)).toEqual([secondId])
+
+    // Action 2: Promote second message to immediate normal send
+    const promoted = model.promotePendingSoftToSend(secondId)
+    expect(promoted).toMatchObject({ id: secondId, text: '第二条待发消息', soft: false, pending: true })
+    expect(model.state.busy).toBe(true)
+    expect(model.getPendingSoftUsers()).toHaveLength(0)
   })
 })

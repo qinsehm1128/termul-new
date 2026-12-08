@@ -1,6 +1,7 @@
 import * as Collapsible from '@radix-ui/react-collapsible'
 import {
   Activity,
+  ArrowUp,
   Bookmark,
   Bot,
   Check,
@@ -190,7 +191,9 @@ export const MessageItem = memo(function MessageItem({
   activeSearchHit,
   onToggleBookmark,
   onRewind,
-  onCancelSoft
+  onCancelSoft,
+  onSendPendingSoft,
+  onWithdrawPendingSoft
 }: {
   item: ChatItem
   msgKey?: string
@@ -202,6 +205,8 @@ export const MessageItem = memo(function MessageItem({
   onToggleBookmark?: () => void
   onRewind?: (historyIndex: number, text: string) => void
   onCancelSoft?: () => void
+  onSendPendingSoft?: (itemId: number) => void
+  onWithdrawPendingSoft?: (itemId: number) => void
 }) {
   const openLightbox = useContext(MediaLightboxContext)
   const openFile = useContext(FileLinkContext)
@@ -286,22 +291,47 @@ export const MessageItem = memo(function MessageItem({
             <span
               className={cn(
                 'inline-flex items-center gap-0.5 text-[11px]',
-                item.urgent ? 'text-[var(--qb-wait)]' : 'text-primary'
+                item.pending && item.softState === 'stopped'
+                  ? 'text-[var(--qb-wait)]'
+                  : item.urgent
+                    ? 'text-[var(--qb-wait)]'
+                    : 'text-primary'
               )}
             >
               {item.urgent ? <Zap className="size-3" /> : null}
-              <span>{item.pending ? (item.urgent ? '打断中…' : '排队插队中…') : item.urgent ? '已打断注入' : '已插队'}</span>
+              <span>
+                {item.pending
+                  ? item.softState === 'stopped'
+                    ? '已停止，未发送'
+                    : item.urgent
+                      ? '打断中…'
+                      : '排队插队中…'
+                  : item.urgent
+                    ? '已打断注入'
+                    : '已插队'}
+              </span>
             </span>
           ) : null}
-          {item.soft && item.pending && onCancelSoft ? (
+          {item.soft && item.pending && (item.softState === 'stopped' || !busy) && onSendPendingSoft ? (
             <button
               type="button"
-              onClick={onCancelSoft}
-              className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] text-destructive hover:bg-destructive/10"
-              title="撤回未送达的插队消息"
+              onClick={() => onSendPendingSoft(item.id)}
+              className="inline-flex items-center gap-0.5 rounded-md bg-primary/15 px-1.5 py-0.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/25"
+              title="立即发送此消息"
             >
-              <X className="size-3" />
-              <span>撤回插队</span>
+              <ArrowUp className="size-3" />
+              <span>立即发送</span>
+            </button>
+          ) : null}
+          {item.soft && item.pending && (onWithdrawPendingSoft || onCancelSoft) ? (
+            <button
+              type="button"
+              onClick={() => (onWithdrawPendingSoft ? onWithdrawPendingSoft(item.id) : onCancelSoft?.())}
+              className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] text-destructive transition-colors hover:bg-destructive/10"
+              title="撤回并回填到输入框编辑"
+            >
+              <Undo2 className="size-3" />
+              <span>撤回编辑</span>
             </button>
           ) : null}
           {!item.pending && onToggleBookmark ? (

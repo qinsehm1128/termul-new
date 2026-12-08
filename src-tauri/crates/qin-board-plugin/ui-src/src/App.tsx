@@ -10,7 +10,12 @@ import {
   shouldKeepHeadlessOnDetach
 } from '@qb/core/board-model'
 import { createBookmarksPersistence, type BookmarksPersistence } from '@qb/core/bookmarks-store'
-import { createChatModel, type ChatModel, type ChatState } from '@qb/core/chat-model'
+import {
+  createChatModel,
+  recoverUninjectedSoftInterrupts,
+  type ChatModel,
+  type ChatState
+} from '@qb/core/chat-model'
 import { removeSessionBookmark, toggleSessionBookmark } from '@qb/core/chat-nav'
 import { createCommanderMonitor, type CommanderMonitorSignal } from '@qb/core/commander-monitor'
 import { createFilesApi, type FilesApi } from '@qb/core/files'
@@ -170,7 +175,7 @@ export function App() {
   const [todos, setTodos] = useState<TodoItem[] | null>(null)
   const [todoError, setTodoError] = useState<string | null>(null)
   const [canUndoRewind, setCanUndoRewind] = useState(false)
-  const [composerDraft, setComposerDraft] = useState<{ seq: number; text: string; append?: boolean } | null>(null)
+  const [composerDraft, setComposerDraft] = useState<import('@qb/core/types').ExternalDraft | null>(null)
   const [filesApi, setFilesApi] = useState<FilesApi | null>(null)
   // Bumped after every finished turn so the file tree and git changes refresh.
   const [fsRev, setFsRev] = useState(0)
@@ -202,6 +207,8 @@ export function App() {
   const lastStreamEventAtRef = useRef<number>(0)
   const reconcileTimerRef = useRef<number | null>(null)
   const reconcileBusyInFlightRef = useRef(false)
+  const manualStopRef = useRef(false)
+  const softRecoveryInFlightRef = useRef(false)
   const notifGateRef = useRef(createNotificationGate())
   const notifDispatcherRef = useRef<NotificationDispatcher | null>(null)
   const commanderMonitorRef = useRef(createCommanderMonitor())
@@ -691,6 +698,35 @@ export function App() {
     }
   }, [savePrefs, petOnlyMode, handleMonitorSignals, acknowledgeCommanderP0, syncCommanderObserver])
 
+  const triggerSoftInterruptRecovery = useCallback(async () => {
+    const api = apiRef.current
+    const cur = activeSessionRef.current
+    if (!api || !cur || disposedRef.current || softRecoveryInFlightRef.current) return
+    const sid = cur.session_id
+    const myGen = chatGenRef.current
+    softRecoveryInFlightRef.current = true
+    try {
+      const result = await recoverUninjectedSoftInterrupts({
+        model: chatModelRef.current,
+        api,
+        sessionId: sid,
+        manualStopped: manualStopRef.current,
+        isStale: () =>
+          disposedRef.current ||
+          myGen !== chatGenRef.current ||
+          activeSessionRef.current?.session_id !== sid,
+        onSync: syncChatSnapshot
+      })
+      if (result.action === 'resent') {
+        lastStreamEventAtRef.current = Date.now()
+      } else if (result.action === 'failed') {
+        notify(`补发排队消息失败：${errorMessage(result.error)}`)
+      }
+    } finally {
+      softRecoveryInFlightRef.current = false
+    }
+  }, [syncChatSnapshot, notify])
+
   const reconcileActiveSessionState = useCallback(async () => {
     const api = apiRef.current
     const cur = activeSessionRef.current
@@ -706,15 +742,16 @@ export function App() {
       setActiveSession(fresh)
       const quietMs = Date.now() - lastStreamEventAtRef.current
       if (chatModelRef.current.state.busy && !isActive(fresh) && quietMs >= 450) {
-        chatModelRef.current.endTurn()
+        chatModelRef.current.endTurn({ reason: manualStopRef.current ? 'interrupted' : 'reconcile' })
         syncChatSnapshot()
+        void triggerSoftInterruptRecovery()
       }
     } catch {
       // Transient board probe error; keep current chat view untouched.
     } finally {
       reconcileBusyInFlightRef.current = false
     }
-  }, [syncChatSnapshot])
+  }, [syncChatSnapshot, triggerSoftInterruptRecovery])
 
   const scheduleReconcile = useCallback(
     (delayMs = 600) => {
@@ -802,6 +839,8 @@ export function App() {
         }
       }
       chatModelRef.current = createChatModel()
+      manualStopRef.current = false
+      softRecoveryInFlightRef.current = false
       if (session.model) chatModelRef.current.state.model = session.model
       if (session.permission_mode === 'auto' || session.permission_mode === 'ask') {
         chatModelRef.current.state.permissionMode = session.permission_mode
@@ -832,6 +871,7 @@ export function App() {
         ) {
           lastStreamEventAtRef.current = Date.now()
         }
+        const wasBusyBeforeFrame = chatModelRef.current.state.busy
         if (chatModelRef.current.apply(frame)) {
           syncChatSnapshot()
         }
@@ -840,6 +880,16 @@ export function App() {
           // window (TUI/teammate) or via `soft_interrupt`, and some providers omit
           // `stop_reason` on `message_end`. Reconcile with the daemon shortly after.
           scheduleReconcile(700)
+        }
+        const turnJustEndedNormally =
+          frame &&
+          !chatModelRef.current.state.busy &&
+          (frame.ev === 'turn_done' ||
+            frame.ev === 'nothing_to_do' ||
+            frame.ev === 'silent_turn' ||
+            (wasBusyBeforeFrame && (frame.ev === 'message_end' || frame.ev === 'session_status')))
+        if (turnJustEndedNormally) {
+          void triggerSoftInterruptRecovery()
         }
         if (frame && (frame.ev === 'turn_done' || frame.ev === 'interrupted')) {
           void todoRefresherRef.current?.trigger('turn')
@@ -1357,10 +1407,17 @@ export function App() {
   )
 
   // Chat actions
-  const restoreDraft = useCallback((text: string) => {
-    draftSeqRef.current += 1
-    setComposerDraft({ seq: draftSeqRef.current, text })
-  }, [])
+  const restoreDraft = useCallback(
+    (text: string, images?: import('@qb/core/types').ImageAttachment[]) => {
+      draftSeqRef.current += 1
+      setComposerDraft({
+        seq: draftSeqRef.current,
+        text,
+        ...(images && images.length ? { images } : {})
+      })
+    },
+    []
+  )
 
   const appendDraft = useCallback((text: string) => {
     draftSeqRef.current += 1
@@ -1427,6 +1484,7 @@ export function App() {
         .map((a) => ({ name: a.name, size: a.size }))
 
       setCanUndoRewind(false)
+      manualStopRef.current = false
       if (isCommander(s)) {
         acknowledgeCommanderP0(s.session_id)
       }
@@ -1434,6 +1492,7 @@ export function App() {
         soft: isSoft,
         urgent: isUrgent,
         images: imageRefs,
+        wireImages: payload.images,
         files: fileRefs
       })
       syncChatSnapshot()
@@ -1512,16 +1571,85 @@ export function App() {
     }
   }, [syncChatSnapshot, notify])
 
+  const handleSendPendingSoft = useCallback(
+    async (itemId: number) => {
+      const api = apiRef.current
+      const s = activeSessionRef.current
+      if (!api || !s) return
+      if (chatModelRef.current.state.busy) {
+        notify('当前正在生成回复，请等待本轮结束或先停止')
+        return
+      }
+      manualStopRef.current = false
+      try {
+        await api.cancelSoftInterrupts(s.session_id)
+      } catch {
+        // Ignore if server queue is already empty.
+      }
+      const promoted = chatModelRef.current.promotePendingSoftToSend(itemId)
+      if (!promoted) return
+      lastStreamEventAtRef.current = Date.now()
+      syncChatSnapshot()
+      try {
+        await api.send(
+          s.session_id,
+          promoted.text,
+          promoted.wireImages?.length ? { images: promoted.wireImages } : undefined
+        )
+      } catch (error) {
+        chatModelRef.current.revertPendingSendToStoppedSoft(itemId)
+        syncChatSnapshot()
+        notify(`发送失败：${errorMessage(error)}`)
+      }
+    },
+    [syncChatSnapshot, notify]
+  )
+
+  const handleWithdrawPendingSoft = useCallback(
+    async (itemId: number) => {
+      const api = apiRef.current
+      const s = activeSessionRef.current
+      if (!api || !s) return
+      try {
+        await api.cancelSoftInterrupts(s.session_id)
+      } catch {
+        // Ignore if server queue is already empty or cleared on stop.
+      }
+      const removed = chatModelRef.current.takePendingUser(itemId)
+      syncChatSnapshot()
+      if (!removed) return
+      const restoredImages: import('@qb/core/types').ImageAttachment[] = (removed.wireImages || []).map(
+        ([mediaType, data], idx) => ({
+          id: `restored-${itemId}-${idx}-${Date.now()}`,
+          name: removed.images?.[idx]?.name || `图片 ${idx + 1}`,
+          mediaType,
+          data,
+          previewUrl: removed.images?.[idx]?.dataUrl || `data:${mediaType};base64,${data}`,
+          size: Math.round((data.length * 3) / 4)
+        })
+      )
+      restoreDraft(removed.text, restoredImages)
+      notify('已撤回到输入框，可修改后重新发送')
+    },
+    [syncChatSnapshot, restoreDraft, notify]
+  )
+
   const handleStop = useCallback(async () => {
     const api = apiRef.current
     const s = activeSessionRef.current
     if (!api || !s) return
+    manualStopRef.current = true
+    const stoppedSoft = chatModelRef.current.markPendingSoftStopped()
+    if (stoppedSoft > 0) {
+      syncChatSnapshot()
+    }
     try {
+      await api.cancelSoftInterrupts(s.session_id).catch(() => {})
       await api.cancel(s.session_id)
     } catch (error) {
       notify(`停止失败：${errorMessage(error)}`)
     }
-  }, [notify])
+  }, [syncChatSnapshot, notify])
 
   const handleRespondPermission = useCallback(
     async (requestId: string, decision: 'allow_once' | 'allow_always' | 'deny') => {
@@ -2089,6 +2217,8 @@ export function App() {
             onSend={(payload) => void handleSend(payload)}
             onStop={() => void handleStop()}
             onCancelSoftInterrupts={() => void handleCancelSoftInterrupts()}
+            onSendPendingSoft={(itemId) => void handleSendPendingSoft(itemId)}
+            onWithdrawPendingSoft={(itemId) => void handleWithdrawPendingSoft(itemId)}
             onRewind={(idx, txt) => void handleRewind(idx, txt)}
             onUndoRewind={() => void handleUndoRewind()}
             onNotice={notify}
