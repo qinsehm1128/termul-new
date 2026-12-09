@@ -19,9 +19,9 @@ use axum::{
     Json,
 };
 use futures_util::{Sink, SinkExt, StreamExt};
-use std::{pin::Pin, task::Poll};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::{pin::Pin, task::Poll};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -38,9 +38,10 @@ use crate::{
         wake_target::discover_wake_target,
     },
     screen::{
-        self, AudioStatus, host_state, image_clipboard, macos_actions::{self, SystemKey},
-        CaptureOptions, ImageFormat, InputController, Modifiers, MouseButton, StreamCodec,
-        StreamConfig, StreamEvent, StreamReceiver, StreamSession,
+        self, host_state, image_clipboard,
+        macos_actions::{self, SystemKey},
+        AudioStatus, CaptureOptions, ImageFormat, InputController, Modifiers, MouseButton,
+        StreamCodec, StreamConfig, StreamEvent, StreamReceiver, StreamSession,
     },
 };
 
@@ -50,8 +51,7 @@ static NEXT_VIEWER: AtomicU64 = AtomicU64::new(1);
 /// Live desktop loss rate in permille (0..=1000), updated from client `stats`
 /// reports and host queue drops. The QUIC transport reads it to toggle FEC
 /// without depending on any streaming internals.
-static DESKTOP_LOSS_PERMILLE: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
+static DESKTOP_LOSS_PERMILLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Live loss rate for transport FEC. Reset to 0 when a stream starts/stops.
 pub(crate) fn current_loss_permille() -> u32 {
@@ -239,10 +239,15 @@ pub(crate) async fn info(
         "desktopCapsVersion":desktop_caps::VERSION,
         "hostState":host,
     });
-    if service.view_enabled() && !principal.is_legacy() && service.opt_ins().allow_wake_on_lan
-        && desktop_carrier_context(carrier, None, &headers).is_some_and(|carrier| !carrier.is_relayed())
+    if service.view_enabled()
+        && !principal.is_legacy()
+        && service.opt_ins().allow_wake_on_lan
+        && desktop_carrier_context(carrier, None, &headers)
+            .is_some_and(|carrier| !carrier.is_relayed())
     {
-        if let Some(target) = discover_wake_target() { value["wakeTarget"] = json!(target); }
+        if let Some(target) = discover_wake_target() {
+            value["wakeTarget"] = json!(target);
+        }
     }
     let displays = if screen::supported() {
         match screen::list_displays_async().await {
@@ -266,7 +271,10 @@ pub(crate) async fn info(
     // per-stream answer.
     value["streamFeatures"] = json!(host_stream_features());
     let mut response = Json(value).into_response();
-    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
     response
 }
 
@@ -300,7 +308,9 @@ pub async fn screenshot(
         return access_error(failure);
     }
     if host_blocks_capture(host_state::snapshot()) {
-        log::info!("operation=desktop_screenshot stable_code=SCREEN_UNSUPPORTED reason=host_unavailable");
+        log::info!(
+            "operation=desktop_screenshot stable_code=SCREEN_UNSUPPORTED reason=host_unavailable"
+        );
         return access_error(AccessFailure::new("SCREEN_UNSUPPORTED", "screen.view"));
     }
     let format = match query.format.as_deref().unwrap_or("jpeg") {
@@ -320,11 +330,12 @@ pub async fn screenshot(
     };
     service.viewer_stopped(id);
     // Do not deliver a capture that raced desktop consent or device revocation.
-    let result = authorize(&authority, &principal, &service, false)
-        .and_then(|_| {
-            if host_blocks_capture(host_state::snapshot()) { return Err(AccessFailure::new("SCREEN_UNSUPPORTED", "screen.view")); }
-            result.map_err(|e| AccessFailure::new(e.code(), "screen.view"))
-        });
+    let result = authorize(&authority, &principal, &service, false).and_then(|_| {
+        if host_blocks_capture(host_state::snapshot()) {
+            return Err(AccessFailure::new("SCREEN_UNSUPPORTED", "screen.view"));
+        }
+        result.map_err(|e| AccessFailure::new(e.code(), "screen.view"))
+    });
     let code = result.as_ref().map(|_| "OK").unwrap_or_else(|e| e.code);
     log::info!("operation=desktop_screenshot stable_code={code}");
     match result {
@@ -427,7 +438,17 @@ pub(crate) async fn stream(
                 None => registry.admit(UpgradedConnectionKind::Desktop),
             };
             if let Some(ticket) = ticket {
-                run_with_input(socket, authority, principal, peer.ip(), ticket, service, None, carrier).await;
+                run_with_input(
+                    socket,
+                    authority,
+                    principal,
+                    peer.ip(),
+                    ticket,
+                    service,
+                    None,
+                    carrier,
+                )
+                .await;
             }
         })
         .into_response()
@@ -467,10 +488,24 @@ enum ClientMessage {
         version: u32,
         capabilities: Capabilities,
     },
-    SetVisibility { visible: bool },
-    SystemKey { #[serde(rename = "requestId")] request_id: String, key: SystemKey },
-    DictationText { #[serde(rename = "requestId")] request_id: String, text: String },
-    SetDisconnectPolicy { #[serde(rename = "requestId")] request_id: String, mode: String },
+    SetVisibility {
+        visible: bool,
+    },
+    SystemKey {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        key: SystemKey,
+    },
+    DictationText {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        text: String,
+    },
+    SetDisconnectPolicy {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        mode: String,
+    },
     DesktopUnlock {
         #[serde(rename = "requestId")]
         request_id: String,
@@ -479,7 +514,12 @@ enum ClientMessage {
         #[serde(rename = "password", deserialize_with = "discard_password")]
         _password: (),
     },
-    CopyImageToClipboard { #[serde(rename = "requestId")] request_id: String, #[serde(rename = "pngBase64")] png_base64: String },
+    CopyImageToClipboard {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        #[serde(rename = "pngBase64")]
+        png_base64: String,
+    },
     /// T14: start/stop system audio. Only honoured when `audioCodecs` was
     /// negotiated (datagram carrier) and the local `allowAudio` opt-in is on.
     SetAudio {
@@ -598,7 +638,9 @@ fn discard_password<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("a password string")
         }
-        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> { Ok(()) }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
     }
     deserializer.deserialize_str(Password)
 }
@@ -616,9 +658,17 @@ struct AuthPayload {
 }
 impl ClientMessage {
     fn versioned_action(&self) -> bool {
-        matches!(self, Self::SetVisibility { .. } | Self::SystemKey { .. } | Self::DictationText { .. }
-            | Self::SetDisconnectPolicy { .. } | Self::DesktopUnlock { .. } | Self::CopyImageToClipboard { .. }
-            | Self::SetAudio { .. } | Self::SetVirtualDisplay { .. })
+        matches!(
+            self,
+            Self::SetVisibility { .. }
+                | Self::SystemKey { .. }
+                | Self::DictationText { .. }
+                | Self::SetDisconnectPolicy { .. }
+                | Self::DesktopUnlock { .. }
+                | Self::CopyImageToClipboard { .. }
+                | Self::SetAudio { .. }
+                | Self::SetVirtualDisplay { .. }
+        )
     }
 
     fn input(&self) -> bool {
@@ -672,7 +722,9 @@ fn stream_meta(live: &LiveStream, caps: &Capabilities) -> Value {
     let mut meta = live.meta.clone();
     // Both cursor modes key on the same epoch so a client switching between the
     // reliable sample and the 0x17 datagram can drop stale updates.
-    if caps.reliable_cursor() || caps.separate_cursor() { meta["cursorEpoch"] = json!(live.cursor_epoch); }
+    if caps.reliable_cursor() || caps.separate_cursor() {
+        meta["cursorEpoch"] = json!(live.cursor_epoch);
+    }
     meta
 }
 
@@ -697,7 +749,12 @@ fn audio_state(request_id: Option<&str>, enabled: bool, epoch: u32, code: Option
 }
 
 /// Builds the `virtual_display_state` event of the frozen contract.
-fn virtual_display_state(request_id: Option<&str>, status: &str, code: Option<&str>, lease: Option<(u32, u32, u32)>) -> Value {
+fn virtual_display_state(
+    request_id: Option<&str>,
+    status: &str,
+    code: Option<&str>,
+    lease: Option<(u32, u32, u32)>,
+) -> Value {
     let mut event = json!({"type": "virtual_display_state", "status": status});
     if let Some(request_id) = request_id {
         event["requestId"] = json!(request_id);
@@ -754,7 +811,10 @@ async fn switch_live_display(
     live.display = target.to_owned();
     service.set_viewer_display(id, target.to_owned());
     let settings = live.session.settings();
-    if !send_json(tx, json!({"type":"control_state","enabled":service.control_enabled() && authority.require_scope(principal,"screen.control").is_ok(),"active":control_active && input.is_some()})) {
+    if !send_json(
+        tx,
+        json!({"type":"control_state","enabled":service.control_enabled() && authority.require_scope(principal,"screen.control").is_ok(),"active":control_active && input.is_some()}),
+    ) {
         return SwitchOutcome::Closed;
     }
     live.reset_cursor();
@@ -818,35 +878,67 @@ impl Drop for VirtualDisplayOwner {
         // The blocking acquire also holds this owner. If the session future
         // was dropped mid-create, the worker still cleans up on its way out.
         if self.attempted.load(Ordering::Acquire)
-            && screen::virtual_display::registry().release(self.id).is_some()
+            && screen::virtual_display::registry()
+                .release(self.id)
+                .is_some()
         {
-            log::info!("operation=desktop_virtual_display_release stable_code=OK reason=owner_drop");
+            log::info!(
+                "operation=desktop_virtual_display_release stable_code=OK reason=owner_drop"
+            );
         }
     }
 }
 
-fn virtual_display_access(authority: &RemoteAccessAuthority, principal: &RemotePrincipal) -> DesktopResult<()> {
-    authority.require_scope(principal, "screen.view").map_err(|error| error.code())?;
-    authority.require_scope(principal, "screen.control").map_err(|error| error.code())?;
+fn virtual_display_access(
+    authority: &RemoteAccessAuthority,
+    principal: &RemotePrincipal,
+) -> DesktopResult<()> {
+    authority
+        .require_scope(principal, "screen.view")
+        .map_err(|error| error.code())?;
+    authority
+        .require_scope(principal, "screen.control")
+        .map_err(|error| error.code())?;
     Ok(())
 }
 
 fn virtual_display_admission(
-    authority: &RemoteAccessAuthority, principal: &RemotePrincipal, grant: &MediaConsent,
+    authority: &RemoteAccessAuthority,
+    principal: &RemotePrincipal,
+    grant: &MediaConsent,
 ) -> DesktopResult<()> {
     virtual_display_access(authority, principal)?;
-    if !grant.is_current() { return Err(screen::virtual_display::CODE_DISABLED); }
-    if host_state::snapshot().state != host_state::State::Ready { return Err(screen::virtual_display::CODE_UNAVAILABLE); }
+    if !grant.is_current() {
+        return Err(screen::virtual_display::CODE_DISABLED);
+    }
+    if host_state::snapshot().state != host_state::State::Ready {
+        return Err(screen::virtual_display::CODE_UNAVAILABLE);
+    }
     Ok(())
 }
 
 async fn restore_physical_display(context: &mut VirtualDisplayContext<'_>) -> DesktopResult<()> {
-    let Some(back) = context.restore.as_deref() else { return Ok(()); };
-    let Some(live) = context.stream.as_mut() else { return Ok(()); };
+    let Some(back) = context.restore.as_deref() else {
+        return Ok(());
+    };
+    let Some(live) = context.stream.as_mut() else {
+        return Ok(());
+    };
     if live.display != back {
-        match switch_live_display(live, back, context.input, context.tx, context.authority,
-            context.principal, context.service, context.id, context.control_active, context.caps,
-            context.frame_fence).await
+        match switch_live_display(
+            live,
+            back,
+            context.input,
+            context.tx,
+            context.authority,
+            context.principal,
+            context.service,
+            context.id,
+            context.control_active,
+            context.caps,
+            context.frame_fence,
+        )
+        .await
         {
             SwitchOutcome::Switched => {}
             SwitchOutcome::Failed(code) => return Err(code),
@@ -858,14 +950,21 @@ async fn restore_physical_display(context: &mut VirtualDisplayContext<'_>) -> De
 }
 
 async fn handle_set_virtual_display(
-    request: SetVirtualDisplayRequest<'_>, context: &mut VirtualDisplayContext<'_>,
+    request: SetVirtualDisplayRequest<'_>,
+    context: &mut VirtualDisplayContext<'_>,
 ) -> DesktopResult<()> {
     use screen::virtual_display::{self as vd, CreateOutcome, CODE_UNAVAILABLE};
     let lease = vd::registry();
     let tx = context.tx;
     let send_state = |status: &str, code: Option<&str>, view| {
-        log::info!("operation=desktop_set_virtual_display status={status} stable_code={}", code.unwrap_or("OK"));
-        send_json(tx, virtual_display_state(Some(request.request_id), status, code, view));
+        log::info!(
+            "operation=desktop_set_virtual_display status={status} stable_code={}",
+            code.unwrap_or("OK")
+        );
+        send_json(
+            tx,
+            virtual_display_state(Some(request.request_id), status, code, view),
+        );
     };
     if request.mode == "off" {
         if context.caps.virtual_display_modes.is_empty() && !lease.owned_by(context.id) {
@@ -874,18 +973,33 @@ async fn handle_set_virtual_display(
         let id = context.id;
         if lease.owned_by(id) {
             context.frame_fence.update(true, false);
-            if let Some(live) = context.stream.as_ref() { live.session.set_paused(true); }
+            if let Some(live) = context.stream.as_ref() {
+                live.session.set_paused(true);
+            }
         }
-        match tokio::task::spawn_blocking(move || lease.off(id)).await.unwrap_or(Err(CODE_UNAVAILABLE)) {
+        match tokio::task::spawn_blocking(move || lease.off(id))
+            .await
+            .unwrap_or(Err(CODE_UNAVAILABLE))
+        {
             Ok(back) => {
                 *context.display_grant = None;
-                if back.is_some() { *context.restore = back; }
+                if back.is_some() {
+                    *context.restore = back;
+                }
                 let tx = context.tx;
                 let code = if host_state::snapshot().state == host_state::State::Ready {
                     restore_physical_display(context).await.err()
-                } else { None };
-                log::info!("operation=desktop_set_virtual_display status=off stable_code={}", code.unwrap_or("OK"));
-                send_json(tx, virtual_display_state(Some(request.request_id), "off", code, None));
+                } else {
+                    None
+                };
+                log::info!(
+                    "operation=desktop_set_virtual_display status=off stable_code={}",
+                    code.unwrap_or("OK")
+                );
+                send_json(
+                    tx,
+                    virtual_display_state(Some(request.request_id), "off", code, None),
+                );
             }
             Err(code) => send_state("unavailable", Some(code), None),
         }
@@ -902,10 +1016,15 @@ async fn handle_set_virtual_display(
         return Ok(());
     }
     let grant = context.service.virtual_display_consent();
-    if let Err(code) = vd::set_virtual_display_gate(&context.caps.virtual_display_modes,
-        request.mode, grant.is_some(), lease.classes_available())
-    {
-        if code == vd::CODE_INVALID { return Err(code); }
+    if let Err(code) = vd::set_virtual_display_gate(
+        &context.caps.virtual_display_modes,
+        request.mode,
+        grant.is_some(),
+        lease.classes_available(),
+    ) {
+        if code == vd::CODE_INVALID {
+            return Err(code);
+        }
         send_state("unavailable", Some(code), None);
         return Ok(());
     }
@@ -917,49 +1036,112 @@ async fn handle_set_virtual_display(
     }
     let owner = Arc::clone(context.owner);
     owner.attempted.store(true, Ordering::Release);
-    let (mode, vw, vh, move_windows) = (request.mode.to_owned(), request.viewport_width_pt,
-        request.viewport_height_pt, request.move_windows);
-    let source = context.restore.clone().or_else(|| context.stream.as_ref().map(|live| live.display.clone()));
-    let (worker_grant, admission_cancel, ticket_cancel) = (grant.clone(), context.admission_cancel.clone(), context.ticket_cancel.clone());
+    let (mode, vw, vh, move_windows) = (
+        request.mode.to_owned(),
+        request.viewport_width_pt,
+        request.viewport_height_pt,
+        request.move_windows,
+    );
+    let source = context
+        .restore
+        .clone()
+        .or_else(|| context.stream.as_ref().map(|live| live.display.clone()));
+    let (worker_grant, admission_cancel, ticket_cancel) = (
+        grant.clone(),
+        context.admission_cancel.clone(),
+        context.ticket_cancel.clone(),
+    );
     let (outcome, back) = tokio::task::spawn_blocking(move || {
         let admit = || {
-            if admission_cancel.is_cancelled() || ticket_cancel.is_cancelled() { return Err("DESKTOP_STOPPED"); }
+            if admission_cancel.is_cancelled() || ticket_cancel.is_cancelled() {
+                return Err("DESKTOP_STOPPED");
+            }
             virtual_display_admission(&authority, &principal, &worker_grant)
         };
-        if let Err(code) = admit() { return (CreateOutcome::Unavailable(code), None); }
+        if let Err(code) = admit() {
+            return (CreateOutcome::Unavailable(code), None);
+        }
         let displays = screen::list_displays().unwrap_or_default();
-        let Some(source) = displays.iter().find(|display| Some(&display.id) == source.as_ref())
-            .or_else(|| displays.iter().find(|display| display.is_primary)) else {
+        let Some(source) = displays
+            .iter()
+            .find(|display| Some(&display.id) == source.as_ref())
+            .or_else(|| displays.iter().find(|display| display.is_primary))
+        else {
             return (CreateOutcome::Unavailable(CODE_UNAVAILABLE), None);
         };
         let hidpi = if source.scale >= 1.5 { 2 } else { 1 };
-        lease.acquire_with_fallback(owner.id, &mode, vw, vh, move_windows, &source.id, hidpi, admit)
-    }).await.unwrap_or((CreateOutcome::Unavailable(CODE_UNAVAILABLE), None));
+        lease.acquire_with_fallback(
+            owner.id,
+            &mode,
+            vw,
+            vh,
+            move_windows,
+            &source.id,
+            hidpi,
+            admit,
+        )
+    })
+    .await
+    .unwrap_or((CreateOutcome::Unavailable(CODE_UNAVAILABLE), None));
     let (display_id, width, height, code) = match outcome {
-        CreateOutcome::Active { display_id, width, height } => (display_id, width, height, None),
-        CreateOutcome::ActiveWithoutMove { display_id, width, height, code } => (display_id, width, height, Some(code)),
+        CreateOutcome::Active {
+            display_id,
+            width,
+            height,
+        } => (display_id, width, height, None),
+        CreateOutcome::ActiveWithoutMove {
+            display_id,
+            width,
+            height,
+            code,
+        } => (display_id, width, height, Some(code)),
         CreateOutcome::Unavailable(code) => {
             if back.is_some() {
                 *context.restore = back;
                 *context.display_grant = None;
-                if host_state::snapshot().state == host_state::State::Ready { let _ = restore_physical_display(context).await; }
+                if host_state::snapshot().state == host_state::State::Ready {
+                    let _ = restore_physical_display(context).await;
+                }
             }
-            log::info!("operation=desktop_set_virtual_display status=unavailable stable_code={code}");
-            send_json(context.tx, virtual_display_state(Some(request.request_id), "unavailable", Some(code), None));
+            log::info!(
+                "operation=desktop_set_virtual_display status=unavailable stable_code={code}"
+            );
+            send_json(
+                context.tx,
+                virtual_display_state(Some(request.request_id), "unavailable", Some(code), None),
+            );
             return Ok(());
         }
     };
     let target = format!("macos:{display_id}");
-    let mut failure = if !wait_for_display(&target, Duration::from_secs(3)).await { Some(CODE_UNAVAILABLE) }
-        else { virtual_display_admission(context.authority, context.principal, &grant).err() };
-    if context.ticket_cancel.is_cancelled() { failure = Some("DESKTOP_STOPPED"); }
+    let mut failure = if !wait_for_display(&target, Duration::from_secs(3)).await {
+        Some(CODE_UNAVAILABLE)
+    } else {
+        virtual_display_admission(context.authority, context.principal, &grant).err()
+    };
+    if context.ticket_cancel.is_cancelled() {
+        failure = Some("DESKTOP_STOPPED");
+    }
     if failure.is_none() {
         if let Some(live) = context.stream.as_mut() {
-            failure = match switch_live_display(live, &target, context.input, context.tx, context.authority,
-                context.principal, context.service, context.id, context.control_active, context.caps,
-                context.frame_fence).await
+            failure = match switch_live_display(
+                live,
+                &target,
+                context.input,
+                context.tx,
+                context.authority,
+                context.principal,
+                context.service,
+                context.id,
+                context.control_active,
+                context.caps,
+                context.frame_fence,
+            )
+            .await
             {
-                SwitchOutcome::Switched => virtual_display_admission(context.authority, context.principal, &grant).err(),
+                SwitchOutcome::Switched => {
+                    virtual_display_admission(context.authority, context.principal, &grant).err()
+                }
                 SwitchOutcome::Failed(code) => Some(code),
                 SwitchOutcome::Closed => Some("DESKTOP_STOPPED"),
             };
@@ -967,11 +1149,21 @@ async fn handle_set_virtual_display(
     }
     if let Some(failure) = failure {
         let id = context.id;
-        *context.restore = tokio::task::spawn_blocking(move || lease.release(id)).await.ok().flatten();
+        *context.restore = tokio::task::spawn_blocking(move || lease.release(id))
+            .await
+            .ok()
+            .flatten();
         *context.display_grant = None;
-        if host_state::snapshot().state == host_state::State::Ready { let _ = restore_physical_display(context).await; }
-        log::info!("operation=desktop_set_virtual_display status=unavailable stable_code={failure}");
-        send_json(context.tx, virtual_display_state(Some(request.request_id), "unavailable", Some(failure), None));
+        if host_state::snapshot().state == host_state::State::Ready {
+            let _ = restore_physical_display(context).await;
+        }
+        log::info!(
+            "operation=desktop_set_virtual_display status=unavailable stable_code={failure}"
+        );
+        send_json(
+            context.tx,
+            virtual_display_state(Some(request.request_id), "unavailable", Some(failure), None),
+        );
     } else {
         *context.display_grant = Some(grant);
         *context.restore = None;
@@ -987,14 +1179,17 @@ fn offered_caps(
     carrier: Option<&DesktopCarrierContext>,
 ) -> Capabilities {
     let mac = cfg!(target_os = "macos");
-    let control = mac && service.control_enabled() && authority.require_scope(principal, "screen.control").is_ok();
+    let control = mac
+        && service.control_enabled()
+        && authority.require_scope(principal, "screen.control").is_ok();
     let opt_ins = service.opt_ins();
     // Media capabilities are datagram-only (the intersection removes them
     // without a trusted carrier) and require the local opt-in plus a working
     // native path. An encoder or private class that does not initialise here
     // is never advertised; the client sees an honest `unavailable` instead.
     let opus_ready = mac && opt_ins.allow_audio && screen::audio::encoder_available();
-    let virtual_display_ready = control && opt_ins.allow_virtual_display
+    let virtual_display_ready = control
+        && opt_ins.allow_virtual_display
         && screen::virtual_display::registry().classes_available();
     Capabilities {
         cursor_modes: if mac {
@@ -1002,20 +1197,39 @@ fn offered_caps(
         } else {
             Vec::new()
         },
-        system_keys: if control { SystemKey::ALL.into_iter().map(|key| key.wire().into()).collect() } else { Vec::new() },
-        audio_codecs: if opus_ready { vec![screen::audio::CODEC.into()] } else { Vec::new() },
+        system_keys: if control {
+            SystemKey::ALL
+                .into_iter()
+                .map(|key| key.wire().into())
+                .collect()
+        } else {
+            Vec::new()
+        },
+        audio_codecs: if opus_ready {
+            vec![screen::audio::CODEC.into()]
+        } else {
+            Vec::new()
+        },
         virtual_display_modes: if virtual_display_ready {
-            vec![screen::virtual_display::MODE_FIT_PHONE.into(), screen::virtual_display::MODE_FIXED.into()]
+            vec![
+                screen::virtual_display::MODE_FIT_PHONE.into(),
+                screen::virtual_display::MODE_FIXED.into(),
+            ]
         } else {
             Vec::new()
         },
         host_state: true,
         dictation: control,
         clipboard_image: control,
-        disconnect_lock: control && !principal.is_legacy() && opt_ins.disconnect_lock_allowed
+        disconnect_lock: control
+            && !principal.is_legacy()
+            && opt_ins.disconnect_lock_allowed
             && desktop_disconnect_policy::available(),
-        wake_on_lan: mac && !principal.is_legacy() && opt_ins.allow_wake_on_lan
-            && carrier.is_some_and(|carrier| !carrier.is_relayed()) && discover_wake_target().is_some(),
+        wake_on_lan: mac
+            && !principal.is_legacy()
+            && opt_ins.allow_wake_on_lan
+            && carrier.is_some_and(|carrier| !carrier.is_relayed())
+            && discover_wake_target().is_some(),
         path_stats: true,
         visibility_pause: true,
         ..Default::default()
@@ -1023,13 +1237,22 @@ fn offered_caps(
 }
 
 async fn send_action_result(
-    tx: &mpsc::Sender<Outbound>, request_id: &str, action: &'static str,
+    tx: &mpsc::Sender<Outbound>,
+    request_id: &str,
+    action: &'static str,
     result: DesktopResult<Option<&'static str>>,
 ) {
-    let code = match &result { Ok(Some(code)) | Err(code) => *code, Ok(None) => "OK" };
+    let code = match &result {
+        Ok(Some(code)) | Err(code) => *code,
+        Ok(None) => "OK",
+    };
     log::info!("operation=desktop_action action={action} stable_code={code}");
     let message = desktop_caps::action_result(request_id, action, result);
-    let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(Outbound::Plain(Message::Text(message.to_string().into())))).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        tx.send(Outbound::Plain(Message::Text(message.to_string().into()))),
+    )
+    .await;
 }
 
 // Safety exception for v0.15.98 clients: the current host must be capturable
@@ -1041,15 +1264,22 @@ fn host_blocks_capture(host: host_state::Snapshot) -> bool {
 }
 
 fn check_native_action(
-    authority: &RemoteAccessAuthority, principal: &RemotePrincipal, service: &DesktopService,
+    authority: &RemoteAccessAuthority,
+    principal: &RemotePrincipal,
+    service: &DesktopService,
 ) -> DesktopResult<()> {
-    if host_state::snapshot().blocks_frames() { return Err("SYSTEM_ACTION_DENIED"); }
+    if host_state::snapshot().blocks_frames() {
+        return Err("SYSTEM_ACTION_DENIED");
+    }
     authorize(authority, principal, service, true).map_err(|e| e.code)?;
     Ok(())
 }
 
 async fn copy_image(
-    png_base64: String, authority: &RemoteAccessAuthority, principal: &RemotePrincipal, service: &DesktopService,
+    png_base64: String,
+    authority: &RemoteAccessAuthority,
+    principal: &RemotePrincipal,
+    service: &DesktopService,
 ) -> DesktopResult<Option<&'static str>> {
     check_native_action(authority, principal, service)?;
     static IMAGE_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -1057,7 +1287,9 @@ async fn copy_image(
     let png = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         image_clipboard::decode_png(&png_base64)
-    }).await.map_err(|_| "CLIPBOARD_WRITE_FAILED")??;
+    })
+    .await
+    .map_err(|_| "CLIPBOARD_WRITE_FAILED")??;
     check_native_action(authority, principal, service)?;
     image_clipboard::copy_png(&png)?;
     Ok(Some("clipboardOnly"))
@@ -1091,11 +1323,18 @@ impl FrameFence {
         state.0 = state.0.wrapping_add(1);
     }
 
-    fn epoch(&self) -> u64 { self.0.lock().unwrap_or_else(|e| e.into_inner()).0 }
+    fn epoch(&self) -> u64 {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
 
     // Recheck after the socket is ready, not before awaiting capacity. Once
     // start_send succeeds bytes belong to the transport and cannot be undone.
-    async fn send<S: Sink<Message> + Unpin>(&self, sink: &mut S, message: Message, epoch: u64) -> Result<(), S::Error> {
+    async fn send<S: Sink<Message> + Unpin>(
+        &self,
+        sink: &mut S,
+        message: Message,
+        epoch: u64,
+    ) -> Result<(), S::Error> {
         let mut message = Some(message);
         let admitted = std::future::poll_fn(|cx| {
             let mut sink = Pin::new(&mut *sink);
@@ -1103,20 +1342,26 @@ impl FrameFence {
                 Poll::Ready(Ok(())) => {
                     let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
                     let admitted = *state == (epoch, false);
-                    if admitted { sink.start_send(message.take().unwrap())?; }
+                    if admitted {
+                        sink.start_send(message.take().unwrap())?;
+                    }
                     Poll::Ready(Ok(admitted))
                 }
                 Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
                 Poll::Pending => Poll::Pending,
             }
-        }).await?;
-        if admitted { sink.flush().await?; }
+        })
+        .await?;
+        if admitted {
+            sink.flush().await?;
+        }
         Ok(())
     }
 }
 
 fn send_json(tx: &mpsc::Sender<Outbound>, value: Value) -> bool {
-    tx.try_send(Outbound::Plain(Message::Text(value.to_string().into()))).is_ok()
+    tx.try_send(Outbound::Plain(Message::Text(value.to_string().into())))
+        .is_ok()
 }
 fn send_error(tx: &mpsc::Sender<Outbound>, code: &'static str) -> bool {
     send_json(tx, error_body(code, None, true))
@@ -1179,17 +1424,31 @@ fn cancellation_close(
 // (keyframe or LTR refresh): the follow-up must then bypass the coalesce window.
 fn report_media_drops(video: &mut u64, audio: &mut u64) {
     if *video != 0 || *audio != 0 {
-        log::info!("operation=desktop_media_drop stable_code=BACKPRESSURE video={} audio={}",
-            std::mem::take(video), std::mem::take(audio));
+        log::info!(
+            "operation=desktop_media_drop stable_code=BACKPRESSURE video={} audio={}",
+            std::mem::take(video),
+            std::mem::take(audio)
+        );
     }
 }
 
-fn send_frame(tx: &mpsc::Sender<Outbound>, bytes: Vec<u8>, epoch: u64, recover: impl FnOnce(bool)) -> bool {
-    match tx.try_send(Outbound::Video { message: Message::Binary(bytes.into()), epoch }) {
+fn send_frame(
+    tx: &mpsc::Sender<Outbound>,
+    bytes: Vec<u8>,
+    epoch: u64,
+    recover: impl FnOnce(bool),
+) -> bool {
+    match tx.try_send(Outbound::Video {
+        message: Message::Binary(bytes.into()),
+        epoch,
+    }) {
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Full(dropped)) => {
             let was_repair = match dropped {
-                Outbound::Video { message: Message::Binary(bytes), .. } => dropped_packet_is_repair(&bytes),
+                Outbound::Video {
+                    message: Message::Binary(bytes),
+                    ..
+                } => dropped_packet_is_repair(&bytes),
                 _ => false,
             };
             recover(was_repair);
@@ -1212,7 +1471,10 @@ fn dropped_packet_is_repair(bytes: &[u8]) -> bool {
     if header_len == 0 || header_len > screen::MAX_HEADER_BYTES {
         return false;
     }
-    let Some(end) = 4usize.checked_add(header_len).filter(|end| *end <= bytes.len()) else {
+    let Some(end) = 4usize
+        .checked_add(header_len)
+        .filter(|end| *end <= bytes.len())
+    else {
         return false;
     };
     let Ok(header) = serde_json::from_slice::<serde_json::Value>(&bytes[4..end]) else {
@@ -1303,7 +1565,10 @@ async fn run_with_input(
     let cancel = ticket.cancel_token();
     let admission_cancel = cancel.child_token();
     let _cancel_acquisition = admission_cancel.clone().drop_guard();
-    let owner = Arc::new(VirtualDisplayOwner { id, attempted: false.into() });
+    let owner = Arc::new(VirtualDisplayOwner {
+        id,
+        attempted: false.into(),
+    });
     let mut display_grant: Option<MediaConsent> = None;
     let mut restore = None;
     if let Some(p) = &principal {
@@ -1393,7 +1658,10 @@ async fn run_with_input(
     let disconnect = DisconnectPolicy::global();
     let mut unexpected_disconnect = false;
     let mut lock_proof = None;
-    if principal.as_ref().is_some_and(|p| authority.require_scope(p, "screen.control").is_ok()) {
+    if principal
+        .as_ref()
+        .is_some_and(|p| authority.require_scope(p, "screen.control").is_ok())
+    {
         disconnect.cancel_pending();
     }
     loop {
@@ -1839,6 +2107,10 @@ async fn run_with_input(
                     ClientMessage::Start {display,fps,max_width,quality,codec,bitrate,features} => {
                         let requested_codec = codec.unwrap_or(StreamCodec::Jpeg);
                         let requested_bitrate = bitrate.unwrap_or(0);
+                        let is_relayed = carrier.as_ref().is_some_and(DesktopCarrierContext::is_relayed);
+                        let clamped_target_bitrate = screen::clamp_bitrate_kbps(Some(requested_bitrate));
+                        let initial_bitrate_kbps =
+                            initial_bitrate_cap_for_path(is_relayed, clamped_target_bitrate);
                         match screen::list_displays_async().await {
                             Err(e) => Err(e.code()),
                             Ok(displays) if !displays.iter().any(|d|d.id==display) => Err("DISPLAY_NOT_FOUND"),
@@ -1857,6 +2129,7 @@ async fn run_with_input(
                                     queue_capacity:2,
                                     codec:requested_codec,
                                     bitrate_kbps:requested_bitrate,
+                                    initial_bitrate_kbps,
                                 }) {
                                     Err(e) => Err(e.code()),
                                     Ok((session,receiver)) => {
@@ -1869,6 +2142,11 @@ async fn run_with_input(
                                             "operation=desktop_stream_start stable_code=OK codec={} requested_codec={} fps={} bitrate_kbps={}",
                                             codec.as_str(),requested_codec.as_str(),fps,bitrate_kbps
                                         );
+                                        if let Some(start_kbps) = initial_bitrate_kbps.filter(|_| codec.is_video()) {
+                                            log::info!(
+                                                "operation=desktop_relay_initial_bitrate stable_code=OK phase=start initial_bitrate_kbps={start_kbps} target_bitrate_kbps={bitrate_kbps}"
+                                            );
+                                        }
                                         if requested_codec != codec {
                                             log::warn!(
                                                 "desktop_h264_fallback requested={} codec={}",
@@ -1941,6 +2219,7 @@ async fn run_with_input(
                         }
                     }
                     ClientMessage::Reconfigure{fps,max_width,bitrate,quality} => {
+                        let is_relayed = carrier.as_ref().is_some_and(DesktopCarrierContext::is_relayed);
                         match &mut stream {
                             None => Err("INVALID_REQUEST"),
                             Some(live) => match live.session.reconfigure(fps,max_width,bitrate,quality) {
@@ -1948,6 +2227,15 @@ async fn run_with_input(
                                 Ok(settings) => match screen::list_displays_async().await {
                                     Err(e) => Err(e.code()),
                                     Ok(displays) => {
+                                        if let Some(start_kbps) = initial_bitrate_cap_for_path(is_relayed, settings.bitrate_kbps)
+                                            .filter(|_| live.session.codec().is_video())
+                                        {
+                                            live.session.cap_effective_bitrate(start_kbps);
+                                            log::info!(
+                                                "operation=desktop_relay_initial_bitrate stable_code=OK phase=reconfigure initial_bitrate_kbps={start_kbps} target_bitrate_kbps={}",
+                                                settings.bitrate_kbps
+                                            );
+                                        }
                                         log::info!(
                                             "operation=desktop_stream_reconfigure stable_code=OK fps={} max_width={} bitrate_kbps={} quality={}",
                                             settings.fps,settings.max_width,settings.bitrate_kbps,settings.quality
@@ -2089,26 +2377,31 @@ async fn run_with_input(
             .unwrap_or("OK"),
     );
     drop(input);
-    if unexpected_disconnect && negotiated && caps.disconnect_lock && control_active && close.error.is_none() {
+    if unexpected_disconnect
+        && negotiated
+        && caps.disconnect_lock
+        && control_active
+        && close.error.is_none()
+    {
         if let (Some(p), Some(proof)) = (principal.clone(), lock_proof) {
             disconnect.controller_disconnected(id, move || {
-                proof.is_current() && authority.require_scope(&p, "screen.control").is_ok()
+                proof.is_current()
+                    && authority.require_scope(&p, "screen.control").is_ok()
                     && authority.require_scope(&p, "screen.view").is_ok()
             });
-        } else { disconnect.controller_removed(id); }
-    } else { disconnect.controller_removed(id); }
+        } else {
+            disconnect.controller_removed(id);
+        }
+    } else {
+        disconnect.controller_removed(id);
+    }
     report_media_drops(&mut video_drops, &mut audio_drops);
     let _ = close_tx.send(close);
     drop(tx);
     let _ = writer.await;
 }
 
-fn stop_stream(
-    stream: &mut Option<LiveStream>,
-    service: &DesktopService,
-    id: u64,
-    code: &str,
-) {
+fn stop_stream(stream: &mut Option<LiveStream>, service: &DesktopService, id: u64, code: &str) {
     if let Some(live) = stream.take() {
         log::info!("operation=desktop_stream_stop stable_code={code}");
         drop(live);
@@ -2117,23 +2410,36 @@ fn stop_stream(
     service.viewer_stopped(id);
 }
 async fn queue_macos_action(
-    tx: &mpsc::Sender<Outbound>, request_id: String, action: &'static str, key: Option<SystemKey>,
-    text: String, allowed: bool, stream: &Option<LiveStream>, input: &mut Option<InputController>,
-    authority: &Arc<RemoteAccessAuthority>, principal: &RemotePrincipal, service: &DesktopService,
+    tx: &mpsc::Sender<Outbound>,
+    request_id: String,
+    action: &'static str,
+    key: Option<SystemKey>,
+    text: String,
+    allowed: bool,
+    stream: &Option<LiveStream>,
+    input: &mut Option<InputController>,
+    authority: &Arc<RemoteAccessAuthority>,
+    principal: &RemotePrincipal,
+    service: &DesktopService,
 ) -> bool {
     let result: DesktopResult<oneshot::Receiver<Result<(), screen::ScreenError>>> = (|| {
-        if !allowed { return Err("INVALID_REQUEST"); }
+        if !allowed {
+            return Err("INVALID_REQUEST");
+        }
         check_native_action(authority, principal, service)?;
         let display = &stream.as_ref().ok_or("INVALID_REQUEST")?.display;
         #[cfg(target_os = "macos")]
         {
-            let controller = ensure_controller(input,authority,principal)?;
+            let controller = ensure_controller(input, authority, principal)?;
             let (reply, result) = oneshot::channel();
-            controller.macos_action(display,key,text,reply)?;
+            controller.macos_action(display, key, text, reply)?;
             Ok(result)
         }
         #[cfg(not(target_os = "macos"))]
-        { let _ = (display,key,text,input); Err("SCREEN_UNSUPPORTED") }
+        {
+            let _ = (display, key, text, input);
+            Err("SCREEN_UNSUPPORTED")
+        }
     })();
     match result {
         Ok(result) => {
@@ -2145,16 +2451,21 @@ async fn queue_macos_action(
                     Ok(Err(e)) if e.code() == "INPUT_PERMISSION_REQUIRED" => Err(e.code()),
                     _ => Err("SYSTEM_ACTION_DENIED"),
                 };
-                send_action_result(&tx,&request_id,action,result).await;
+                send_action_result(&tx, &request_id, action, result).await;
             });
             true
         }
-        Err(code) => { send_action_result(tx,&request_id,action,Err(code)).await; false }
+        Err(code) => {
+            send_action_result(tx, &request_id, action, Err(code)).await;
+            false
+        }
     }
 }
 
 fn ensure_controller<'a>(
-    input: &'a mut Option<InputController>, authority: &Arc<RemoteAccessAuthority>, principal: &RemotePrincipal,
+    input: &'a mut Option<InputController>,
+    authority: &Arc<RemoteAccessAuthority>,
+    principal: &RemotePrincipal,
 ) -> DesktopResult<&'a InputController> {
     if input.is_none() {
         let authority = Arc::clone(authority);
@@ -2172,11 +2483,14 @@ fn ensure_controller<'a>(
 }
 
 fn inject(
-    msg: ClientMessage, stream: &Option<LiveStream>, input: &mut Option<InputController>,
-    authority: &Arc<RemoteAccessAuthority>, principal: &RemotePrincipal,
+    msg: ClientMessage,
+    stream: &Option<LiveStream>,
+    input: &mut Option<InputController>,
+    authority: &Arc<RemoteAccessAuthority>,
+    principal: &RemotePrincipal,
 ) -> DesktopResult<()> {
     let display = &stream.as_ref().ok_or("INVALID_REQUEST")?.display;
-    let controller = ensure_controller(input,authority,principal)?;
+    let controller = ensure_controller(input, authority, principal)?;
     let result = match msg {
         ClientMessage::Pointer { display: d, u, v } if &d == display => {
             controller.pointer_move(display, u, v)
@@ -2199,6 +2513,19 @@ fn inject(
         _ => return Err("INVALID_REQUEST"),
     };
     result.map_err(|e| e.code())
+}
+
+/// Conservative starting bitrate (kbps) for relayed desktop streams so a new
+/// or reconfigured stream does not immediately saturate a 5G/relay link with
+/// 4 Mbps before ABR measures the path. The user's configured target ceiling
+/// stays intact so ABR ramps up once the link proves clean.
+const RELAY_INITIAL_BITRATE_KBPS: u32 = 1_500;
+
+/// Returns the initial bitrate cap (kbps) to apply for a desktop stream on this
+/// transport path. Direct connections start at the full target; relayed paths
+/// start capped at [`RELAY_INITIAL_BITRATE_KBPS`].
+fn initial_bitrate_cap_for_path(is_relayed: bool, target_bitrate_kbps: u32) -> Option<u32> {
+    is_relayed.then(|| target_bitrate_kbps.min(RELAY_INITIAL_BITRATE_KBPS))
 }
 
 fn decode_binary_json_frame(bytes: &[u8]) -> Result<String, &'static str> {
@@ -2257,14 +2584,12 @@ mod tests {
         )
         .is_err());
         // Reconfigure fields are optional but typed.
-        assert!(serde_json::from_str::<ClientMessage>(
-            r#"{"type":"reconfigure","fps":-1}"#
-        )
-        .is_err());
-        assert!(serde_json::from_str::<ClientMessage>(
-            r#"{"type":"clipboard_set","text":42}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<ClientMessage>(r#"{"type":"reconfigure","fps":-1}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<ClientMessage>(r#"{"type":"clipboard_set","text":42}"#).is_err()
+        );
         assert!(serde_json::from_str::<ClientMessage>(
             r#"{"type":"start","display":"1","token":"bad"}"#
         )
@@ -2276,26 +2601,45 @@ mod tests {
     }
     #[tokio::test]
     async fn congested_writer_rechecks_epoch_after_capacity_returns() {
-        struct BusySink { ready: bool, sent: Vec<Message> }
+        struct BusySink {
+            ready: bool,
+            sent: Vec<Message>,
+        }
         impl Sink<Message> for BusySink {
             type Error = ();
-            fn poll_ready(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<Result<(), ()>> {
-                if self.ready { Poll::Ready(Ok(())) } else { Poll::Pending }
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> Poll<Result<(), ()>> {
+                if self.ready {
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                }
             }
             fn start_send(mut self: Pin<&mut Self>, value: Message) -> Result<(), ()> {
                 self.sent.push(value);
                 Ok(())
             }
-            fn poll_flush(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<Result<(), ()>> {
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> Poll<Result<(), ()>> {
                 Poll::Ready(Ok(()))
             }
-            fn poll_close(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Result<(), ()>> {
+            fn poll_close(
+                self: Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> Poll<Result<(), ()>> {
                 self.poll_flush(cx)
             }
         }
         let fence = FrameFence::default();
         let stale = fence.epoch();
-        let mut sink = BusySink { ready: false, sent: Vec::new() };
+        let mut sink = BusySink {
+            ready: false,
+            sent: Vec::new(),
+        };
         {
             let send = fence.send(&mut sink, Message::Binary(vec![1].into()), stale);
             tokio::pin!(send);
@@ -2304,15 +2648,22 @@ mod tests {
         fence.update(true, false);
         fence.update(false, false);
         sink.ready = true;
-        fence.send(&mut sink, Message::Binary(vec![1].into()), stale).await.unwrap();
-        fence.send(&mut sink, Message::Binary(vec![2].into()), fence.epoch()).await.unwrap();
+        fence
+            .send(&mut sink, Message::Binary(vec![1].into()), stale)
+            .await
+            .unwrap();
+        fence
+            .send(&mut sink, Message::Binary(vec![2].into()), fence.epoch())
+            .await
+            .unwrap();
         assert!(matches!(sink.sent.as_slice(), [Message::Binary(bytes)] if bytes.as_ref() == [2]));
     }
 
     #[tokio::test]
     async fn full_video_queue_drops_without_waiting_and_requests_keyframe() {
         let (tx, mut rx) = mpsc::channel(1);
-        tx.try_send(Outbound::Plain(Message::Binary(vec![1].into()))).unwrap();
+        tx.try_send(Outbound::Plain(Message::Binary(vec![1].into())))
+            .unwrap();
         let recovered = std::sync::atomic::AtomicBool::new(false);
         let was_repair = std::sync::atomic::AtomicBool::new(true);
         // A non-desktop packet is never classified as a repair frame.
@@ -2322,7 +2673,9 @@ mod tests {
         }));
         assert!(recovered.load(Ordering::SeqCst));
         assert!(!was_repair.load(Ordering::SeqCst));
-        assert!(matches!(rx.try_recv(),Ok(Outbound::Plain(Message::Binary(bytes))) if bytes.as_ref()==[1]));
+        assert!(
+            matches!(rx.try_recv(),Ok(Outbound::Plain(Message::Binary(bytes))) if bytes.as_ref()==[1])
+        );
         assert!(rx.try_recv().is_err());
         drop(rx);
         assert!(!send_frame(&tx, vec![3], 0, |_| panic!(
@@ -2340,12 +2693,21 @@ mod tests {
             out.extend_from_slice(b"media");
             out
         }
-        let refresh = packet(r#"{"type":"h264","display":"1","seq":4,"w":2,"h":2,"key":false,"ps":[],"len":5,"recovery":true}"#);
-        let idr = packet(r#"{"type":"h264","display":"1","seq":5,"w":2,"h":2,"key":true,"ps":[4,4],"len":9}"#);
-        let delta = packet(r#"{"type":"h264","display":"1","seq":6,"w":2,"h":2,"key":false,"ps":[],"len":5}"#);
+        let refresh = packet(
+            r#"{"type":"h264","display":"1","seq":4,"w":2,"h":2,"key":false,"ps":[],"len":5,"recovery":true}"#,
+        );
+        let idr = packet(
+            r#"{"type":"h264","display":"1","seq":5,"w":2,"h":2,"key":true,"ps":[4,4],"len":9}"#,
+        );
+        let delta = packet(
+            r#"{"type":"h264","display":"1","seq":6,"w":2,"h":2,"key":false,"ps":[],"len":5}"#,
+        );
         let jpeg_key = packet(r#"{"type":"key","display":"1","seq":7,"w":2,"h":2,"tiles":[]}"#);
         let jpeg_tiles = packet(r#"{"type":"tiles","display":"1","seq":8,"w":2,"h":2,"tiles":[]}"#);
-        assert!(dropped_packet_is_repair(&refresh), "LTR refresh is a repair frame");
+        assert!(
+            dropped_packet_is_repair(&refresh),
+            "LTR refresh is a repair frame"
+        );
         assert!(dropped_packet_is_repair(&idr), "IDR is a repair frame");
         assert!(!dropped_packet_is_repair(&delta), "a delta is not");
         assert!(dropped_packet_is_repair(&jpeg_key));
@@ -2355,7 +2717,8 @@ mod tests {
         // reports `true`, a dropped delta reports `false`.
         for (bytes, expected) in [(refresh, true), (delta, false)] {
             let (tx, rx) = mpsc::channel(1);
-            tx.try_send(Outbound::Plain(Message::Binary(vec![1].into()))).unwrap();
+            tx.try_send(Outbound::Plain(Message::Binary(vec![1].into())))
+                .unwrap();
             let seen = std::sync::atomic::AtomicBool::new(!expected);
             assert!(send_frame(&tx, bytes, 0, |repair| seen.store(repair, Ordering::SeqCst)));
             assert_eq!(seen.load(Ordering::SeqCst), expected);
@@ -2368,7 +2731,28 @@ mod tests {
         let text = decode_binary_json_frame(pointer).expect("valid UTF-8 JSON binary frame");
         assert!(serde_json::from_str::<ClientMessage>(&text).is_ok());
 
-        assert_eq!(decode_binary_json_frame(&[0xff, 0xfe]), Err("binary_non_utf8"));
-        assert_eq!(decode_binary_json_frame(b"not-json"), Err("binary_non_json"));
+        assert_eq!(
+            decode_binary_json_frame(&[0xff, 0xfe]),
+            Err("binary_non_utf8")
+        );
+        assert_eq!(
+            decode_binary_json_frame(b"not-json"),
+            Err("binary_non_json")
+        );
+    }
+
+    #[test]
+    fn relay_initial_bitrate_cap_applies_only_to_relayed_paths_and_respects_lower_targets() {
+        assert_eq!(initial_bitrate_cap_for_path(false, 4_000), None);
+        assert_eq!(initial_bitrate_cap_for_path(false, 1_200), None);
+        assert_eq!(
+            initial_bitrate_cap_for_path(true, 4_000),
+            Some(RELAY_INITIAL_BITRATE_KBPS)
+        );
+        assert_eq!(initial_bitrate_cap_for_path(true, 1_000), Some(1_000));
+        assert!(
+            (1_200..=1_500).contains(&RELAY_INITIAL_BITRATE_KBPS),
+            "relayed initial cap must stay within 1200..=1500 kbps"
+        );
     }
 }

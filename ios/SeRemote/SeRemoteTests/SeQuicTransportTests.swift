@@ -1102,6 +1102,87 @@ struct SeDualPathTests {
         #expect(SeQuicTransport.classifyInboundFirstByte(0x00) == .unknown)
         #expect(SeQuicTransport.classifyInboundFirstByte(0xFF) == .unknown)
     }
+
+    // MARK: - On-demand liveness probe throttling & contract
+
+    @Test func onDemandLivenessProbeEnforcesReadinessReentrancyAndTwoSecondCooldown() {
+        #expect(SeQuicTransport.onDemandProbeCooldown == .seconds(2))
+
+        let t0 = ContinuousClock.now
+        // First probe allowed only when ready, control stream exists, and not in flight.
+        #expect(SeQuicTransport.shouldRunOnDemandLivenessProbe(
+            isReady: true,
+            hasControlStream: true,
+            isProbeInFlight: false,
+            lastProbeAt: nil,
+            now: t0
+        ))
+        #expect(!SeQuicTransport.shouldRunOnDemandLivenessProbe(
+            isReady: false,
+            hasControlStream: true,
+            isProbeInFlight: false,
+            lastProbeAt: nil,
+            now: t0
+        ))
+        #expect(!SeQuicTransport.shouldRunOnDemandLivenessProbe(
+            isReady: true,
+            hasControlStream: false,
+            isProbeInFlight: false,
+            lastProbeAt: nil,
+            now: t0
+        ))
+        #expect(!SeQuicTransport.shouldRunOnDemandLivenessProbe(
+            isReady: true,
+            hasControlStream: true,
+            isProbeInFlight: true,
+            lastProbeAt: nil,
+            now: t0.advanced(by: .seconds(10))
+        ))
+
+        // Inside 2 s cooldown window -> throttled.
+        #expect(!SeQuicTransport.shouldRunOnDemandLivenessProbe(
+            isReady: true,
+            hasControlStream: true,
+            isProbeInFlight: false,
+            lastProbeAt: t0,
+            now: t0
+        ))
+        #expect(!SeQuicTransport.shouldRunOnDemandLivenessProbe(
+            isReady: true,
+            hasControlStream: true,
+            isProbeInFlight: false,
+            lastProbeAt: t0,
+            now: t0.advanced(by: .milliseconds(1999))
+        ))
+
+        // At/after 2 s cooldown -> allowed again.
+        #expect(SeQuicTransport.shouldRunOnDemandLivenessProbe(
+            isReady: true,
+            hasControlStream: true,
+            isProbeInFlight: false,
+            lastProbeAt: t0,
+            now: t0.advanced(by: .seconds(2))
+        ))
+        #expect(SeQuicTransport.shouldRunOnDemandLivenessProbe(
+            isReady: true,
+            hasControlStream: true,
+            isProbeInFlight: false,
+            lastProbeAt: t0,
+            now: t0.advanced(by: .seconds(5))
+        ))
+    }
+
+    @Test func probeLivenessNowSkipsSafelyWhenTransportNotReady() {
+        let origin = URL(string: "https://host.example:8443")!
+        let transport = SeQuicTransport(
+            descriptor: SeWireTransportDescriptor(quicPort: 8443, spkiSha256: String(repeating: "ab", count: 32)),
+            origin: origin,
+            credentials: HostCredentials(accessURL: origin, bearer: "fixture")
+        )
+        #expect(!transport.isReady)
+        transport.probeLivenessNow()
+        #expect(!transport.triggerOnDemandLivenessProbe())
+    }
 }
 
 private extension SeDualPathStateMachine.Action {

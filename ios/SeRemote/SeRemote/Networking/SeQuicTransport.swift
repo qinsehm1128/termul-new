@@ -107,6 +107,10 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     private var controlStream: SeQuicStreamCore?
     private var controlReaderTask: Task<Void, Never>?
     private var livenessTask: Task<Void, Never>?
+    private var onDemandProbeTask: Task<Void, Never>?
+    private var isOnDemandProbeInFlight = false
+    private var lastOnDemandProbeAt: ContinuousClock.Instant?
+    private var consecutivePingFailures = 0
     private var lastInboundAt: ContinuousClock.Instant?
     private var datagramSequence: UInt32 = 0
     private var reassembler = SeWireDatagramReassembler()
@@ -298,12 +302,17 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         let streams = Array(openStreams.values)
         let reader = controlReaderTask
         let liveness = livenessTask
+        let probe = onDemandProbeTask
         group = nil
         datagramConnection = nil
         controlStream = nil
         openStreams.removeAll()
         controlReaderTask = nil
         livenessTask = nil
+        onDemandProbeTask = nil
+        isOnDemandProbeInFlight = false
+        lastOnDemandProbeAt = nil
+        consecutivePingFailures = 0
         let waiters = readyWaiters
         readyWaiters.removeAll()
         let pings = Array(pendingPings.values)
@@ -314,6 +323,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         DispatchQueue.global().async {
             reader?.cancel()
             liveness?.cancel()
+            probe?.cancel()
             for stream in streams { stream.cancel() }
             oldDatagram?.cancel()
             oldGroup?.cancel()
@@ -324,16 +334,20 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
 
     private func fail(token: Int, message: String, state newState: State) {
         let outcome = lock.withLock { () -> (group: NWConnectionGroup?, datagram: NWConnection?, streams: [SeQuicStreamCore], reader: Task<Void, Never>?, liveness: Task<Void, Never>?,
-                                             waiters: [CheckedContinuation<Void, Error>], pings: [PendingPingSlot])? in
+                                             probe: Task<Void, Never>?, waiters: [CheckedContinuation<Void, Error>], pings: [PendingPingSlot])? in
             guard generation == token else { return nil }
             let captured = (group: group, datagram: datagramConnection, streams: Array(openStreams.values), reader: controlReaderTask, liveness: livenessTask,
-                            waiters: readyWaiters, pings: Array(pendingPings.values))
+                            probe: onDemandProbeTask, waiters: readyWaiters, pings: Array(pendingPings.values))
             group = nil
             datagramConnection = nil
             controlStream = nil
             openStreams.removeAll()
             controlReaderTask = nil
             livenessTask = nil
+            onDemandProbeTask = nil
+            isOnDemandProbeInFlight = false
+            lastOnDemandProbeAt = nil
+            consecutivePingFailures = 0
             readyWaiters.removeAll()
             pendingPings.removeAll()
             reassembler.reset()
@@ -344,6 +358,7 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         guard let tornDown = outcome else { return }
         tornDown.reader?.cancel()
         tornDown.liveness?.cancel()
+        tornDown.probe?.cancel()
         for stream in tornDown.streams { stream.cancel() }
         tornDown.datagram?.cancel()
         tornDown.group?.cancel()
@@ -804,13 +819,15 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
         let previous: Task<Void, Never>? = lock.withLock {
             let old = livenessTask
             livenessTask = nil
+            if generation == token {
+                consecutivePingFailures = 0
+            }
             return old
         }
         previous?.cancel()
         let interval = configuration.pingInterval
         let maxFailures = max(1, configuration.maxConsecutivePingFailures)
         let task = Task { [weak self] in
-            var consecutiveFailures = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: interval)
                 guard let self, !Task.isCancelled else { return }
@@ -818,19 +835,19 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
                 let startedAt = ContinuousClock.now
                 do {
                     try await self.ping()
-                    consecutiveFailures = 0
+                    self.resetConsecutivePingFailures(token: token)
                 } catch {
                     guard !Task.isCancelled else { return }
                     if case TransportError.timeout = error {
                         // Any inbound frame on any channel after the ping started
                         // proves the QUIC connection is alive under load.
                         if self.hasInboundActivity(since: startedAt) {
-                            consecutiveFailures = 0
+                            self.resetConsecutivePingFailures(token: token)
                             continue
                         }
-                        consecutiveFailures += 1
-                        if consecutiveFailures < maxFailures {
-                            HostLog.session.info("se-wire control ping timed out (\(consecutiveFailures, privacy: .public)/\(maxFailures, privacy: .public)); keeping QUIC transport")
+                        let failures = self.incrementConsecutivePingFailures(token: token)
+                        if failures < maxFailures {
+                            HostLog.session.info("se-wire control ping timed out (\(failures, privacy: .public)/\(maxFailures, privacy: .public)); keeping QUIC transport")
                             continue
                         }
                     }
@@ -846,6 +863,21 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
             return true
         }
         if !installed { task.cancel() }
+    }
+
+    private func resetConsecutivePingFailures(token: Int) {
+        lock.withLock {
+            guard generation == token else { return }
+            consecutivePingFailures = 0
+        }
+    }
+
+    private func incrementConsecutivePingFailures(token: Int) -> Int {
+        lock.withLock {
+            guard generation == token else { return 0 }
+            consecutivePingFailures += 1
+            return consecutivePingFailures
+        }
     }
 
     private func touchActivity() {
@@ -937,6 +969,104 @@ nonisolated final class SeQuicTransport: @unchecked Sendable {
     nonisolated static func pingNonce(from payload: Data) -> UInt64? {
         guard payload.count == 8 else { return nil }
         return payload.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }.bigEndian
+    }
+
+    /// Minimum cooldown between on-demand liveness probes (e.g. triggered by
+    /// consecutive `HostHTTP` QUIC RPC timeouts) so bursty failures coalesce
+    /// into a single immediate control-stream ping.
+    nonisolated static let onDemandProbeCooldown: Duration = .seconds(2)
+
+    /// Pure gate deciding whether an on-demand liveness probe should launch.
+    /// Exposed for unit tests to verify readiness, re-entrancy, and cooldown
+    /// throttling without a live QUIC stack.
+    nonisolated static func shouldRunOnDemandLivenessProbe(
+        isReady: Bool,
+        hasControlStream: Bool,
+        isProbeInFlight: Bool,
+        lastProbeAt: ContinuousClock.Instant?,
+        now: ContinuousClock.Instant,
+        cooldown: Duration = onDemandProbeCooldown
+    ) -> Bool {
+        guard isReady, hasControlStream, !isProbeInFlight else { return false }
+        if let lastProbeAt, lastProbeAt.duration(to: now) < cooldown {
+            return false
+        }
+        return true
+    }
+
+    /// Immediately send one control-stream ping when `state == .ready` and a
+    /// control stream exists (re-entrancy guarded and throttled to at most once
+    /// per `onDemandProbeCooldown`). If the ping times out with no inbound
+    /// activity on the transport, tears the half-dead connection down via
+    /// `fail(...)` so callers switch to HTTP and trigger reconnect quickly.
+    func probeLivenessNow() {
+        _ = triggerOnDemandLivenessProbe(now: .now)
+    }
+
+    @discardableResult
+    func triggerOnDemandLivenessProbe(now: ContinuousClock.Instant = .now) -> Bool {
+        let token: Int? = lock.withLock {
+            guard Self.shouldRunOnDemandLivenessProbe(
+                isReady: state == .ready,
+                hasControlStream: controlStream != nil,
+                isProbeInFlight: isOnDemandProbeInFlight,
+                lastProbeAt: lastOnDemandProbeAt,
+                now: now,
+                cooldown: Self.onDemandProbeCooldown
+            ) else {
+                return nil
+            }
+            isOnDemandProbeInFlight = true
+            lastOnDemandProbeAt = now
+            return generation
+        }
+        guard let token else {
+            HostLog.session.debug("se-wire on-demand liveness probe skipped (not ready, in flight, or throttled)")
+            return false
+        }
+        HostLog.session.info("se-wire on-demand liveness probe triggered")
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.lock.withLock {
+                    if self.generation == token {
+                        self.isOnDemandProbeInFlight = false
+                        self.onDemandProbeTask = nil
+                    }
+                }
+            }
+            guard !Task.isCancelled, self.currentGeneration() == token else { return }
+            let startedAt = ContinuousClock.now
+            do {
+                try await self.ping()
+                self.resetConsecutivePingFailures(token: token)
+                HostLog.session.info("se-wire on-demand liveness probe succeeded")
+            } catch {
+                guard !Task.isCancelled, self.currentGeneration() == token else { return }
+                if case TransportError.timeout = error {
+                    if self.hasInboundActivity(since: startedAt) {
+                        self.resetConsecutivePingFailures(token: token)
+                        HostLog.session.info("se-wire on-demand liveness ping timed out, but inbound activity proves QUIC transport is alive")
+                        return
+                    }
+                    let maxFailures = max(1, self.configuration.maxConsecutivePingFailures)
+                    let failures = self.incrementConsecutivePingFailures(token: token)
+                    HostLog.session.error("se-wire on-demand control ping timed out (\(failures, privacy: .public)/\(maxFailures, privacy: .public)) with no inbound activity; tearing transport down")
+                } else {
+                    HostLog.session.error("se-wire on-demand control ping failed (\(String(describing: error), privacy: .public)); tearing transport down")
+                }
+                self.fail(token: token, message: "control ping timed out", state: .failed("control ping timed out"))
+            }
+        }
+        let installed: Bool = lock.withLock {
+            guard generation == token else { return false }
+            if isOnDemandProbeInFlight {
+                onDemandProbeTask = task
+            }
+            return true
+        }
+        if !installed { task.cancel() }
+        return true
     }
 
     /// Control-stream liveness for channel owners that need a quick verdict.

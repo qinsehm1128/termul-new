@@ -28,10 +28,151 @@ struct DesktopVirtualKeyboardTests {
                 #expect(Self.hostAccepts(keyCode: code), "Unsupported host key code: \(code) for \(key.id)")
             case let .combo(code, _):
                 #expect(Self.hostAccepts(keyCode: code), "Unsupported combo key code: \(code) for \(key.id)")
-            case .modifier:
+            case .modifier, .capsLock, .toggleFunctionLayer, .arrowCluster:
                 break
             }
         }
+        // Explicitly verify all 4 arrow cluster keys match the host contract.
+        #expect(DesktopVirtualKeyboardCatalog.arrowClusterKeys.map(\.action) == [
+            .key(code: "ArrowLeft", shiftedText: nil, repeatable: true),
+            .key(code: "ArrowUp", shiftedText: nil, repeatable: true),
+            .key(code: "ArrowDown", shiftedText: nil, repeatable: true),
+            .key(code: "ArrowRight", shiftedText: nil, repeatable: true),
+        ])
+    }
+
+    @Test func capsLockTogglesShiftLockLocallyWithoutEmittingWireCapsLock() {
+        var state = DesktopVirtualKeyboardState()
+        let capsKey = DesktopVirtualKey(id: "mod.capsLock", label: "⇪", action: .capsLock)
+
+        // First tap locks shift locally with zero wire messages (host parse_key has no CapsLock).
+        let first = DesktopVirtualKeyboardCatalog.synthesizeInput(for: capsKey, state: &state)
+        #expect(first.isEmpty)
+        #expect(state.shift == .locked)
+
+        // Locked shift persists across multiple letter presses.
+        let keyA = DesktopVirtualKey(label: "a", shiftedLabel: "A", action: .key(code: "a"))
+        let aOut = DesktopVirtualKeyboardCatalog.synthesizeInput(for: keyA, state: &state)
+        #expect(aOut == [
+            .key(code: "a", down: true, modifiers: DesktopModifiers(shift: true)),
+            .key(code: "a", down: false, modifiers: DesktopModifiers(shift: true)),
+        ])
+        #expect(state.shift == .locked)
+
+        // Second tap unlocks shift.
+        let second = DesktopVirtualKeyboardCatalog.synthesizeInput(for: capsKey, state: &state)
+        #expect(second.isEmpty)
+        #expect(state.shift == .off)
+    }
+
+    @Test func macAnsiMainLayoutMatchesPhysicalKeyOrderAndStagger() {
+        // Esc is pinned at top-left, never in bottom row.
+        #expect(DesktopVirtualKeyboardCatalog.escapeKey.action == .key(code: "Escape"))
+        #expect(DesktopVirtualKeyboardCatalog.escapeKey.label == "esc")
+
+        for isWide in [false, true] {
+            let rows = DesktopVirtualKeyboardCatalog.mainRows(isWide: isWide)
+            #expect(rows == DesktopVirtualKeyboardCatalog.deckMainRows(isWide: isWide))
+            #expect(rows.count == 5)
+
+            // Every row must have distinct key IDs so SwiftUI ForEach never collides.
+            for row in rows {
+                let ids = row.map(\.id)
+                #expect(Set(ids).count == ids.count, "Duplicate key IDs in row (isWide=\(isWide)): \(ids)")
+            }
+
+            // Row 1: ` 1..0 - = ⌫ (Backspace at top-right with weight 1.45)
+            let row1 = rows[0]
+            #expect(row1.first?.label == "`")
+            #expect(row1.first?.shiftedLabel == "~")
+            #expect(row1.last?.action == .key(code: "Backspace", shiftedText: nil, repeatable: true))
+            #expect(row1.last?.widthWeight == 1.45)
+            #expect(row1.count == 14)
+
+            // Row 2: ⇥ Q..P [ ] (wide adds \)
+            let row2 = rows[1]
+            #expect(row2.first?.action == .key(code: "Tab"))
+            #expect(row2.first?.widthWeight == 1.35)
+            let row2Labels = row2.map(\.label)
+            #expect(Array(row2Labels[1...10]) == ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"])
+            #expect(row2Labels.contains("["))
+            #expect(row2Labels.contains("]"))
+            #expect(row2Labels.contains("\\") == isWide)
+
+            // Row 3 (Home): ⇪ A..L ; (wide adds ') ↩ (Enter at home-right with accent)
+            let row3 = rows[2]
+            #expect(row3.first?.action == .capsLock)
+            #expect(row3.first?.widthWeight == 1.55)
+            let row3Labels = row3.map(\.label)
+            #expect(Array(row3Labels[1...9]) == ["a", "s", "d", "f", "g", "h", "j", "k", "l"])
+            #expect(row3Labels.contains(";"))
+            #expect(row3Labels.contains("'") == isWide)
+            #expect(row3.last?.action == .key(code: "Enter"))
+            #expect(row3.last?.widthWeight == 1.65)
+            #expect(row3.last?.isAccentKey == true)
+            // Caps Lock wider than Tab ensures A sits staggered to the right of Q.
+            #expect((row3.first?.widthWeight ?? 0) > (row2.first?.widthWeight ?? 0))
+
+            // Row 4 (Shift): ⇧ Z..M , . / ⇧ (punctuation , . / always present)
+            let row4 = rows[3]
+            #expect(row4.first?.action == .modifier(.shift))
+            #expect(row4.first?.widthWeight == 1.8)
+            let row4Labels = row4.map(\.label)
+            #expect(Array(row4Labels[1...7]) == ["z", "x", "c", "v", "b", "n", "m"])
+            #expect(Array(row4Labels[8...10]) == [",", ".", "/"])
+            #expect(row4.last?.action == .modifier(.shift))
+            #expect(row4.last?.widthWeight == (isWide ? 1.4 : 1.2))
+
+            // Row 5 (Bottom Mac row): fn ⌃ ⌥ ⌘ space ⌘ [⌥] + inverted-T arrow cluster (no Esc)
+            let row5 = rows[4]
+            #expect(!row5.contains(where: { $0.action == .key(code: "Escape") }))
+            if isWide {
+                #expect(row5.map(\.action) == [
+                    .toggleFunctionLayer,
+                    .modifier(.control),
+                    .modifier(.alt),
+                    .modifier(.meta),
+                    .key(code: "Space", shiftedText: nil, repeatable: true),
+                    .modifier(.meta),
+                    .modifier(.alt),
+                    .arrowCluster,
+                ])
+            } else {
+                #expect(row5.map(\.action) == [
+                    .toggleFunctionLayer,
+                    .modifier(.control),
+                    .modifier(.alt),
+                    .modifier(.meta),
+                    .key(code: "Space", shiftedText: nil, repeatable: true),
+                    .modifier(.meta),
+                    .arrowCluster,
+                ])
+            }
+            let spaceKey = row5.first(where: { $0.id == "key.space" })
+            #expect((spaceKey?.widthWeight ?? 0) >= 3.4 && (spaceKey?.widthWeight ?? 0) <= 4.0)
+        }
+    }
+
+    @Test func functionLayerIncludesFKeysFullSymbolsNavAndMacBottomRow() {
+        let fnRows = DesktopVirtualKeyboardCatalog.functionRows(isWide: false)
+        #expect(fnRows.count == 5)
+        #expect(fnRows[0].map(\.label) == ["F1", "F2", "F3", "F4", "F5", "F6"])
+        #expect(fnRows[1].map(\.label) == ["F7", "F8", "F9", "F10", "F11", "F12"])
+        let symbolLabels = fnRows[2].map(\.label)
+        #expect(symbolLabels.contains("`"))
+        #expect(symbolLabels.contains("\\"))
+        #expect(symbolLabels.contains("'"))
+        #expect(fnRows[2].last?.action == .key(code: "Delete", shiftedText: nil, repeatable: true))
+        let navCodes = fnRows[3].compactMap { key -> String? in
+            if case let .key(code, _, _) = key.action { return code }
+            return nil
+        }
+        #expect(navCodes.contains("Home"))
+        #expect(navCodes.contains("End"))
+        #expect(navCodes.contains("PageUp"))
+        #expect(navCodes.contains("PageDown"))
+        #expect(fnRows[4].first?.action == .toggleFunctionLayer)
+        #expect(fnRows[4].last?.action == .arrowCluster)
     }
 
     @Test func stickyModifierConsumesAfterOneKeyWhileLockedPersists() {

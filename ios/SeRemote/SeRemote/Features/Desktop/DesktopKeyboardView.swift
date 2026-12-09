@@ -1,6 +1,30 @@
 import SwiftUI
 import UIKit
 
+/// Pure gating rules preventing UIKit's `textViewDidEndEditing` from collapsing
+/// the logical keyboard session while the toolbar keyboard switcher popover is open.
+nonisolated enum DesktopKeyboardBridgeDismissalPolicy {
+    static func shouldDismissOnEndEditing(preserveVisibilityOnEndEditing: Bool) -> Bool {
+        !preserveVisibilityOnEndEditing
+    }
+
+    static func shouldHideKeyboard(
+        currentMode: DesktopKeyboardMode,
+        fullscreenPresented: Bool,
+        switcherPresented: Bool
+    ) -> Bool {
+        currentMode == .phone && !fullscreenPresented && !switcherPresented
+    }
+
+    static func shouldRequestFocus(
+        enabled: Bool,
+        visible: Bool,
+        preserveVisibilityOnEndEditing: Bool
+    ) -> Bool {
+        enabled && visible && !preserveVisibilityOnEndEditing
+    }
+}
+
 /// A real UITextView supplies the system text/IME pipeline; only committed text
 /// is sent. Its accessory remains available with software and hardware keyboards.
 struct DesktopKeyboardBridge: UIViewRepresentable {
@@ -8,6 +32,7 @@ struct DesktopKeyboardBridge: UIViewRepresentable {
     @Environment(\.seThemeMode) private var theme
     @Binding var visible: Bool
     let enabled: Bool
+    var preserveVisibilityOnEndEditing: Bool = false
     let onInput: (DesktopInputMessage) -> Void
     var onSwitchToComputerKeyboard: (() -> Void)?
 
@@ -32,14 +57,23 @@ struct DesktopKeyboardBridge: UIViewRepresentable {
         view.onSwitchToComputerKeyboard = onSwitchToComputerKeyboard
         view.inputEnabled = enabled
         view.wantsKeyboard = visible
+        view.preserveVisibilityOnEndEditing = preserveVisibilityOnEndEditing
         view.applyTheme(background: UIColor(theme.barSurface), foreground: UIColor(palette.ink),
                         accent: UIColor(palette.accent), night: theme.isNight)
-        if enabled && visible {
+        if DesktopKeyboardBridgeDismissalPolicy.shouldRequestFocus(
+            enabled: enabled,
+            visible: visible,
+            preserveVisibilityOnEndEditing: preserveVisibilityOnEndEditing
+        ) {
             view.requestFocusIfNeeded()
-        } else {
+        } else if !(enabled && visible) {
             view.cancelFocusRetry()
             view.releaseModifiers()
             view.resignFocusIfNeeded()
+        } else {
+            // Switcher popover is open while keyboard stays logically active:
+            // pause focus retries so we do not fight popover presentation.
+            view.cancelFocusRetry()
         }
     }
 
@@ -56,6 +90,7 @@ final class DesktopKeyboardTextView: UITextView, UITextViewDelegate {
     var onSwitchToComputerKeyboard: (() -> Void)?
     var inputEnabled = false
     var wantsKeyboard = false
+    var preserveVisibilityOnEndEditing = false
     private var sticky = DesktopModifiers()
     private var consumedHardwarePresses = Set<UIPress>()
     private var isResettingBuffer = false
@@ -115,13 +150,13 @@ final class DesktopKeyboardTextView: UITextView, UITextViewDelegate {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil, inputEnabled, wantsKeyboard, !isFirstResponder {
+        if window != nil, inputEnabled, wantsKeyboard, !preserveVisibilityOnEndEditing, !isFirstResponder {
             requestFocusIfNeeded()
         }
     }
 
     func requestFocusIfNeeded() {
-        guard inputEnabled, wantsKeyboard else { return }
+        guard inputEnabled, wantsKeyboard, !preserveVisibilityOnEndEditing else { return }
         if isFirstResponder {
             cancelFocusRetry()
             return
@@ -137,14 +172,14 @@ final class DesktopKeyboardTextView: UITextView, UITextViewDelegate {
             for delayMs in [30, 90, 180, 320] {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard let self, !Task.isCancelled else { return }
-                guard self.inputEnabled, self.wantsKeyboard else { return }
+                guard self.inputEnabled, self.wantsKeyboard, !self.preserveVisibilityOnEndEditing else { return }
                 if self.isFirstResponder { return }
                 if self.window != nil, self.becomeFirstResponder() {
                     return
                 }
             }
             guard let self, !Task.isCancelled else { return }
-            if self.inputEnabled, self.wantsKeyboard, !self.isFirstResponder {
+            if self.inputEnabled, self.wantsKeyboard, !self.isFirstResponder, !self.preserveVisibilityOnEndEditing {
                 self.onVisibility?(false)
             }
         }
@@ -206,6 +241,9 @@ final class DesktopKeyboardTextView: UITextView, UITextViewDelegate {
     func textViewDidEndEditing(_ textView: UITextView) {
         cancelFocusRetry()
         releaseModifiers()
+        guard DesktopKeyboardBridgeDismissalPolicy.shouldDismissOnEndEditing(
+            preserveVisibilityOnEndEditing: preserveVisibilityOnEndEditing
+        ) else { return }
         onVisibility?(false)
     }
 

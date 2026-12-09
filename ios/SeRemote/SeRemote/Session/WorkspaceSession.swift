@@ -450,24 +450,13 @@ final class WorkspaceSession {
             connectionEpoch &+= 1
             HostLog.session.info("Host connect succeeded")
 
-            // Populate secondary catalogs and post-connect recovery asynchronously
-            // so the workspace opens right away instead of blocking on the spinner.
+            // Populate secondary catalogs and post-connect recovery as independent
+            // concurrent child tasks (no all-or-nothing barrier) so a slow catalog
+            // endpoint never blocks workspace recovery or worktree port scanning.
             bootstrapRefreshTask?.cancel()
             bootstrapRefreshTask = Task { @MainActor [weak self] in
-                guard let self, self.startEpoch == epoch else { return }
-                async let conversationsRefresh: Void = self.conversations.refresh()
-                async let projectsRefresh: Void = self.projects.refresh()
-                async let liveAgentsRefresh: Void = self.liveAgents.refresh()
-                async let hookStatesRefresh: Void = self.liveAgents.refreshHookStates(activeTerminalID: self.activeSignalTerminalID)
-                async let desktopRefresh: Void = self.refreshDesktopSupport()
-                _ = await (conversationsRefresh, projectsRefresh, liveAgentsRefresh, hookStatesRefresh, desktopRefresh)
-                guard !Task.isCancelled, self.startEpoch == epoch else { return }
-                await self.refreshWorktreePorts()
-                if wasEstablished {
-                    await self.restoreWorkspaceAfterReconnect()
-                } else {
-                    await self.terminals.recoverAfterReconnect()
-                }
+                guard let self, !Task.isCancelled, self.startEpoch == epoch else { return }
+                await self.runBootstrapRefresh(epoch: epoch, wasEstablished: wasEstablished)
             }
         } catch is CancellationError {
             HostLog.session.info("Host connect cancelled")
@@ -1434,25 +1423,93 @@ final class WorkspaceSession {
         telemetry.setTransport(.offline)
     }
 
+    /// Run post-connect bootstrap refreshes and workspace recovery as independent
+    /// concurrent child tasks inside a structured `TaskGroup` so cancelling
+    /// `bootstrapRefreshTask` cancels all child work, while no slow endpoint
+    /// stalls workspace recovery or worktree port scanning.
+    private func runBootstrapRefresh(epoch: Int, wasEstablished: Bool) async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { [weak self] in
+                await self?.bootstrapRestoreWorkspace(epoch: epoch, wasEstablished: wasEstablished)
+            }
+            group.addTask { [weak self] in
+                await self?.bootstrapRefreshProjectsAndPorts(epoch: epoch)
+            }
+            group.addTask { [weak self] in
+                await self?.bootstrapRefreshConversations(epoch: epoch)
+            }
+            group.addTask { [weak self] in
+                await self?.bootstrapRefreshLiveAgents(epoch: epoch)
+            }
+            group.addTask { [weak self] in
+                await self?.bootstrapRefreshHookStates(epoch: epoch)
+            }
+            group.addTask { [weak self] in
+                await self?.bootstrapRefreshDesktopSupport(epoch: epoch)
+            }
+        }
+    }
+
+    private func bootstrapRestoreWorkspace(epoch: Int, wasEstablished: Bool) async {
+        guard !Task.isCancelled, startEpoch == epoch else { return }
+        if wasEstablished {
+            await restoreWorkspaceAfterReconnect(epoch: epoch)
+        } else {
+            await terminals.recoverAfterReconnect()
+        }
+    }
+
+    private func bootstrapRefreshProjectsAndPorts(epoch: Int) async {
+        guard !Task.isCancelled, startEpoch == epoch else { return }
+        await projects.refresh()
+        guard !Task.isCancelled, startEpoch == epoch else { return }
+        await refreshWorktreePorts()
+    }
+
+    private func bootstrapRefreshConversations(epoch: Int) async {
+        guard !Task.isCancelled, startEpoch == epoch else { return }
+        await conversations.refresh()
+    }
+
+    private func bootstrapRefreshLiveAgents(epoch: Int) async {
+        guard !Task.isCancelled, startEpoch == epoch else { return }
+        await liveAgents.refresh()
+    }
+
+    private func bootstrapRefreshHookStates(epoch: Int) async {
+        guard !Task.isCancelled, startEpoch == epoch else { return }
+        await liveAgents.refreshHookStates(activeTerminalID: activeSignalTerminalID)
+    }
+
+    private func bootstrapRefreshDesktopSupport(epoch: Int) async {
+        guard !Task.isCancelled, startEpoch == epoch else { return }
+        await refreshDesktopSupport()
+    }
+
     /// Re-bind the active ACP conversation and refresh scoped terminals on a
     /// freshly reconnected transport pair so streaming, permissions, and PTY
     /// watches resume seamlessly.
-    private func restoreWorkspaceAfterReconnect() async {
+    private func restoreWorkspaceAfterReconnect(epoch: Int) async {
+        guard !Task.isCancelled, startEpoch == epoch else { return }
         await terminals.recoverAfterReconnect()
+        guard !Task.isCancelled, startEpoch == epoch else { return }
         switch workspace {
         case .conversation:
             if let active = conversations.active {
                 let refreshed = conversations.conversations.first(where: { $0.id == active.id }) ?? active
                 conversations.select(refreshed)
                 let binding = await conversations.binding(for: refreshed)
+                guard !Task.isCancelled, startEpoch == epoch else { return }
                 await chat.bindConversation(refreshed, binding: binding)
             }
+            guard !Task.isCancelled, startEpoch == epoch else { return }
             await refreshActiveTerminals()
         case .project:
             if let active = projects.active,
                let refreshed = projects.projects.first(where: { $0.id == active.id }) {
                 await projects.select(refreshed)
             }
+            guard !Task.isCancelled, startEpoch == epoch else { return }
             await refreshActiveTerminals()
         case .home:
             break
@@ -2083,10 +2140,13 @@ final class WorkspaceSession {
     /// any extra terminal cwds currently listed in the hub.
     func refreshWorktreePorts(extraPaths: [String] = []) async {
         guard phase == .connected else { return }
+        let epoch = startEpoch
         let paths = projects.projects.compactMap(\.path)
             + quickTerminals.records.map(\.cwd)
             + extraPaths
-        worktreePorts = await http.scanWorktreePorts(worktreePaths: paths)
+        let ports = await http.scanWorktreePorts(worktreePaths: paths)
+        guard !Task.isCancelled, epoch == startEpoch, phase == .connected else { return }
+        worktreePorts = ports
     }
 
     /// Build a mobile-reachable preview URL for a detected host port, preferring

@@ -101,4 +101,69 @@ struct QuicHttpRpcContentTypeTests {
         #expect(storeCopyA.origin == switchedOrigin)
         #expect(storeCopyB.origin == switchedOrigin)
     }
+
+    @Test func idempotentQuicAttemptTimeoutIsSixSeconds() {
+        #expect(HostHTTP.idempotentQuicAttemptTimeout == .seconds(6))
+        #expect(HostQuicBinding.consecutiveTimeoutProbeThreshold == 2)
+    }
+
+    @Test func twoConsecutiveQuicTimeoutsTriggerProbeAndSuccessResetsStreak() {
+        let origin = URL(string: "https://relay.example.com:8443")!
+        let binding = HostQuicBinding(origin: origin)
+        var probeCount = 0
+
+        // First timeout increments streak to 1 without triggering probe.
+        let firstTriggered = binding.recordQuicRpcError(
+            SeQuicTransport.TransportError.timeout("rpc")
+        ) {
+            probeCount += 1
+        }
+        #expect(!firstTriggered)
+        #expect(probeCount == 0)
+        #expect(binding.currentConsecutiveQuicTimeouts == 1)
+
+        // Non-timeout transport errors do not advance the timeout streak.
+        let nonTimeoutTriggered = binding.recordQuicRpcError(
+            SeQuicTransport.TransportError.streamClosed
+        ) {
+            probeCount += 1
+        }
+        #expect(!nonTimeoutTriggered)
+        #expect(probeCount == 0)
+        #expect(binding.currentConsecutiveQuicTimeouts == 1)
+
+        // A single successful QUIC RPC resets the streak back to 0.
+        binding.recordQuicRpcSuccess()
+        #expect(binding.currentConsecutiveQuicTimeouts == 0)
+
+        // Timeout #1 after reset -> streak 1, no probe.
+        #expect(!binding.recordQuicRpcError(SeQuicTransport.TransportError.timeout("rpc meta")) {
+            probeCount += 1
+        })
+        #expect(probeCount == 0)
+        #expect(binding.currentConsecutiveQuicTimeouts == 1)
+
+        // Timeout #2 consecutively -> triggers probe and resets counter to 0.
+        #expect(binding.recordQuicRpcError(SeQuicTransport.TransportError.timeout("rpc body")) {
+            probeCount += 1
+        })
+        #expect(probeCount == 1)
+        #expect(binding.currentConsecutiveQuicTimeouts == 0)
+
+        // Next timeout starts a fresh streak (does not double-fire immediately).
+        #expect(!binding.recordQuicRpcError(SeQuicTransport.TransportError.timeout("rpc")) {
+            probeCount += 1
+        })
+        #expect(probeCount == 1)
+        #expect(binding.currentConsecutiveQuicTimeouts == 1)
+
+        // Rebinding to a new QUIC transport resets any leftover timeout count.
+        let freshTransport = SeQuicTransport(
+            descriptor: SeWireTransportDescriptor(quicPort: 8443, spkiSha256: String(repeating: "cd", count: 32)),
+            origin: origin,
+            credentials: HostCredentials(accessURL: origin, bearer: "tok-123")
+        )
+        binding.transport = freshTransport
+        #expect(binding.currentConsecutiveQuicTimeouts == 0)
+    }
 }

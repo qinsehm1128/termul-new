@@ -12,9 +12,12 @@ struct IpcResult<T: Decodable>: Decodable {
 /// the session wins the 3 s QUIC connect race or switches active endpoints,
 /// every store updates without being rebuilt.
 nonisolated final class HostQuicBinding: @unchecked Sendable {
+    nonisolated static let consecutiveTimeoutProbeThreshold = 2
+
     private let lock = NSLock()
     private var stored: SeQuicTransport?
     private var storedOrigin: URL
+    private var consecutiveQuicTimeouts = 0
 
     init(origin: URL, transport: SeQuicTransport? = nil) {
         self.storedOrigin = origin
@@ -23,12 +26,72 @@ nonisolated final class HostQuicBinding: @unchecked Sendable {
 
     var transport: SeQuicTransport? {
         get { lock.withLock { stored } }
-        set { lock.withLock { stored = newValue } }
+        set {
+            lock.withLock {
+                if stored !== newValue {
+                    consecutiveQuicTimeouts = 0
+                }
+                stored = newValue
+            }
+        }
     }
 
     var origin: URL {
         get { lock.withLock { storedOrigin } }
         set { lock.withLock { storedOrigin = newValue } }
+    }
+
+    /// Current consecutive QUIC RPC timeout count (diagnostics & tests).
+    var currentConsecutiveQuicTimeouts: Int {
+        lock.withLock { consecutiveQuicTimeouts }
+    }
+
+    /// Clear accumulated timeout count after any QUIC RPC response arrives.
+    func recordQuicRpcSuccess() {
+        lock.withLock {
+            consecutiveQuicTimeouts = 0
+        }
+    }
+
+    /// Increment consecutive QUIC RPC timeout count. Returns `true` (and resets
+    /// the counter to `0`) once the threshold is reached.
+    func recordQuicRpcTimeout(threshold: Int = consecutiveTimeoutProbeThreshold) -> Bool {
+        lock.withLock {
+            Self.advanceConsecutiveTimeoutCounter(&consecutiveQuicTimeouts, threshold: threshold)
+        }
+    }
+
+    /// Record a QUIC RPC failure; only `SeQuicTransport.TransportError.timeout`
+    /// advances the streak. Invokes `onTriggerProbe` when the threshold hits.
+    @discardableResult
+    func recordQuicRpcError(
+        _ error: Error,
+        threshold: Int = consecutiveTimeoutProbeThreshold,
+        onTriggerProbe: () -> Void
+    ) -> Bool {
+        guard let transportError = error as? SeQuicTransport.TransportError,
+              case .timeout = transportError else {
+            return false
+        }
+        guard recordQuicRpcTimeout(threshold: threshold) else {
+            return false
+        }
+        onTriggerProbe()
+        return true
+    }
+
+    /// Pure threshold rule shared by runtime tracking and unit tests.
+    nonisolated static func advanceConsecutiveTimeoutCounter(
+        _ count: inout Int,
+        threshold: Int = consecutiveTimeoutProbeThreshold
+    ) -> Bool {
+        let limit = max(1, threshold)
+        count += 1
+        if count >= limit {
+            count = 0
+            return true
+        }
+        return false
     }
 }
 
@@ -87,10 +150,14 @@ struct HostHTTP: Sendable {
         return try unwrap(result)
     }
 
-    /// Idempotent GET budget. A dead Keep-Alive socket used to sit here for
-    /// the full 20 s request timeout; 8 s plus one pool-flushing retry turns a
-    /// 20 s zombie hang into a fresh connection within the same window.
+    /// Idempotent GET budget over HTTP. A dead Keep-Alive socket used to sit
+    /// here for the full 20 s request timeout; 8 s plus one pool-flushing retry
+    /// turns a 20 s zombie hang into a fresh connection within the same window.
     nonisolated static let idempotentAttemptTimeout: TimeInterval = 8
+
+    /// Idempotent GET budget over QUIC RPC. Keeps a half-dead QUIC relay from
+    /// stalling every page fetch for 20 s before falling back to HTTP.
+    nonisolated static let idempotentQuicAttemptTimeout: Duration = .seconds(6)
 
     func getEnvelope<T: Decodable>(_ path: String, query: [String: String] = [:]) async throws -> IpcResult<T> {
         var components = URLComponents(url: url(for: path), resolvingAgainstBaseURL: false)
@@ -114,7 +181,11 @@ struct HostHTTP: Sendable {
     private func decodeIdempotent<T: Decodable>(_ request: URLRequest, path: String) async throws -> IpcResult<T> {
         if let quic, quic.isReady {
             do {
-                let data = try await quicRpcData(method: "GET", path: path)
+                let data = try await quicRpcData(
+                    method: "GET",
+                    path: path,
+                    timeout: Self.idempotentQuicAttemptTimeout
+                )
                 return try decodeEnvelope(data, status: 200)
             } catch {
                 guard Self.mayFallBackToHTTP(error) else { throw error }
@@ -156,7 +227,17 @@ struct HostHTTP: Sendable {
         timeout: Duration = .seconds(20)
     ) async throws -> Data {
         guard let quic else { throw HostError.unexpected("QUIC transport is not attached") }
-        let response = try await quic.httpRpc(method: method, path: path, headers: headers, body: body, timeout: timeout)
+        let response: SeWireRpcResponse
+        do {
+            response = try await quic.httpRpc(method: method, path: path, headers: headers, body: body, timeout: timeout)
+            quicBinding.recordQuicRpcSuccess()
+        } catch {
+            quicBinding.recordQuicRpcError(error) {
+                HostLog.session.info("HostHTTP hit \(HostQuicBinding.consecutiveTimeoutProbeThreshold, privacy: .public) consecutive QUIC RPC timeouts; triggering immediate liveness probe")
+                quic.probeLivenessNow()
+            }
+            throw error
+        }
         if let failure = Self.responseError(statusCode: response.status, data: response.body) {
             failure.publishAccessFailure(origin: origin)
             throw failure
@@ -216,7 +297,10 @@ struct HostHTTP: Sendable {
 
     /// Desktop endpoints return raw JSON/image bytes, not an IPC envelope.
     func desktopInfo() async throws -> DesktopInfo {
-        let data = try await desktopData(path: "/remote/desktop/info")
+        let data = try await desktopData(
+            path: "/remote/desktop/info",
+            quicTimeout: Self.idempotentQuicAttemptTimeout
+        )
         return try JSONDecoder().decode(DesktopInfo.self, from: data)
     }
 
@@ -226,13 +310,17 @@ struct HostHTTP: Sendable {
         ])
     }
 
-    private func desktopData(path: String, query: [String: String] = [:]) async throws -> Data {
+    private func desktopData(
+        path: String,
+        query: [String: String] = [:],
+        quicTimeout: Duration = .seconds(20)
+    ) async throws -> Data {
         let fullPath = requestPath(path, query: query)
         // QUIC first when it is up; an access failure is rethrown, only a
         // transport hiccup falls through to HTTP.
         if let quic, quic.isReady {
             do {
-                return try await quicRpcData(method: "GET", path: fullPath)
+                return try await quicRpcData(method: "GET", path: fullPath, timeout: quicTimeout)
             } catch {
                 guard Self.mayFallBackToHTTP(error) else { throw error }
                 HostLog.session.info("QUIC desktop GET \(path, privacy: .public) unavailable; using HTTP")

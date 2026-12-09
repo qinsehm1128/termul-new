@@ -142,4 +142,34 @@ struct DesktopKeyboardBridgeTests {
         #expect(!disabled.shouldCallSuper)
         #expect(disabled.messages.isEmpty)
     }
+
+    @Test func switcherPopoverSuppressesEndEditingDismissalAndRefocusesOnClose() {
+        // While the keyboard switcher popover is open, UIKit's textViewDidEndEditing
+        // must NOT clear logical keyboard visibility or fight the popover for focus.
+        #expect(!DesktopKeyboardBridgeDismissalPolicy.shouldDismissOnEndEditing(preserveVisibilityOnEndEditing: true))
+        #expect(!DesktopKeyboardBridgeDismissalPolicy.shouldHideKeyboard(
+            currentMode: .phone, fullscreenPresented: false, switcherPresented: true
+        ))
+        #expect(!DesktopKeyboardBridgeDismissalPolicy.shouldRequestFocus(
+            enabled: true, visible: true, preserveVisibilityOnEndEditing: true
+        ))
+
+        // Once the switcher popover dismisses while remaining in `.phone` mode,
+        // normal dismissal handling resumes and focus is requested again automatically.
+        #expect(DesktopKeyboardBridgeDismissalPolicy.shouldDismissOnEndEditing(preserveVisibilityOnEndEditing: false))
+        #expect(DesktopKeyboardBridgeDismissalPolicy.shouldHideKeyboard(
+            currentMode: .phone, fullscreenPresented: false, switcherPresented: false
+        ))
+        #expect(DesktopKeyboardBridgeDismissalPolicy.shouldRequestFocus(
+            enabled: true, visible: true, preserveVisibilityOnEndEditing: false
+        ))
+
+        // Switching to `.computer` or handing off to fullscreen still ignores phone resign callbacks.
+        #expect(!DesktopKeyboardBridgeDismissalPolicy.shouldHideKeyboard(
+            currentMode: .computer, fullscreenPresented: false, switcherPresented: false
+        ))
+        #expect(!DesktopKeyboardBridgeDismissalPolicy.shouldHideKeyboard(
+            currentMode: .phone, fullscreenPresented: true, switcherPresented: false
+        ))
+    }
 }

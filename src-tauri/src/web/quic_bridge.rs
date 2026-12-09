@@ -116,7 +116,11 @@ fn reliable_frames(
 /// bytes when FEC is on so an encoded parity packet (11-byte header + a 2-byte
 /// length prefix per chunk) still fits the negotiated datagram size.
 fn desktop_frame_datagrams(seq: u32, payload: &[u8], max: usize, fec_enabled: bool) -> Vec<Bytes> {
-    let budget = if fec_enabled { max.saturating_sub(4) } else { max };
+    let budget = if fec_enabled {
+        max.saturating_sub(4)
+    } else {
+        max
+    };
     let Ok(chunks) = chunk_payload(DatagramKind::DesktopFrameChunk, seq, payload, budget) else {
         return Vec::new();
     };
@@ -124,13 +128,19 @@ fn desktop_frame_datagrams(seq: u32, payload: &[u8], max: usize, fec_enabled: bo
         return chunks;
     }
     let total = chunks.len() as u16;
-    let mut out = Vec::with_capacity(chunks.len() + chunks.len().div_ceil(FEC_STRIPE_SIZE as usize));
+    let mut out =
+        Vec::with_capacity(chunks.len() + chunks.len().div_ceil(FEC_STRIPE_SIZE as usize));
     let mut group_start = 0u16;
     for stripe in chunks.chunks(FEC_STRIPE_SIZE as usize) {
         out.extend(stripe.iter().cloned());
         if stripe.len() >= 2 {
             let payloads: Vec<&[u8]> = stripe.iter().map(|c| &c[DATAGRAM_HEADER_LEN..]).collect();
-            out.push(Bytes::from(encode_fec_stripe(seq, group_start, total, &payloads)));
+            out.push(Bytes::from(encode_fec_stripe(
+                seq,
+                group_start,
+                total,
+                &payloads,
+            )));
         }
         group_start += stripe.len() as u16;
     }
@@ -213,7 +223,13 @@ impl DatagramSink {
     /// in the remaining buffer it is skipped instead: the phone sees the
     /// sequence gap, requests a keyframe, and its loss report steps ABR down.
     /// Returns `false` when the frame was dropped for backpressure.
-    fn send_desktop_frame(&self, seq: u32, payload: &[u8], fec_enabled: bool, budget_cap: usize) -> bool {
+    fn send_desktop_frame(
+        &self,
+        seq: u32,
+        payload: &[u8],
+        fec_enabled: bool,
+        budget_cap: usize,
+    ) -> bool {
         let Some(max) = self.max_size().map(|max| max.min(budget_cap)) else {
             return true;
         };
@@ -222,7 +238,10 @@ impl DatagramSink {
             Self::Direct(_) => 0,
             Self::Relay { .. } => se_transport::RELAY_ENVELOPE_HEADER_LEN,
         };
-        let needed: usize = datagrams.iter().map(|datagram| datagram.len() + envelope).sum();
+        let needed: usize = datagrams
+            .iter()
+            .map(|datagram| datagram.len() + envelope)
+            .sum();
         if !frame_fits_send_buffer(needed, self.connection().datagram_send_buffer_space()) {
             return false;
         }
@@ -232,7 +251,9 @@ impl DatagramSink {
                     let _ = conn.send_datagram(datagram);
                 }
             }
-            Self::Relay { conn, client_id, .. } => {
+            Self::Relay {
+                conn, client_id, ..
+            } => {
                 // `0x15` parity packets ride the same opaque relay envelope, so
                 // `se-relay` forwards them with zero extra logic.
                 for datagram in datagrams {
@@ -320,7 +341,11 @@ fn video_datagrams_preferred(relayed: bool, datagram_max: Option<usize>) -> bool
 /// Route for one desktop frame: datagram paths split keyframes onto a uni-stream
 /// and deltas onto datagrams; every other path keeps all frames in order on
 /// the reliable Desktop stream.
-fn desktop_video_route(relayed: bool, datagram_max: Option<usize>, payload: &[u8]) -> DesktopFrameRoute {
+fn desktop_video_route(
+    relayed: bool,
+    datagram_max: Option<usize>,
+    payload: &[u8],
+) -> DesktopFrameRoute {
     if video_datagrams_preferred(relayed, datagram_max) {
         desktop_frame_route(payload, true)
     } else {
@@ -328,16 +353,43 @@ fn desktop_video_route(relayed: bool, datagram_max: Option<usize>, payload: &[u8
     }
 }
 
+/// Timeout for an HTTP-RPC stream waiting on control-stream authentication.
+/// Kept short (3 s) so an orphaned or unready relayed RPC stream fails fast
+/// instead of blocking the client UI for 15 s.
+const HTTP_RPC_AUTH_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Map each `se-wire/1` / `se-relay/1` channel kind to its Quinn stream
+/// priority (`i32`; higher values are scheduled first).
+///
+/// Control heartbeats and page/API HTTP-RPC (`20`) must never queue behind
+/// reliable desktop video (`0`); TCP fallback (`15`) and interactive
+/// ACP/Terminal streams (`10`) also strictly outrank desktop video (`0`).
+const fn channel_stream_priority(kind: se_transport::ChannelKind) -> i32 {
+    match kind {
+        se_transport::ChannelKind::Control | se_transport::ChannelKind::HttpRpc => 20,
+        se_transport::ChannelKind::Acp | se_transport::ChannelKind::Terminal => 10,
+        se_transport::ChannelKind::Desktop
+        | se_transport::ChannelKind::DesktopKeyframeUni
+        | se_transport::ChannelKind::RelayDesktopKeyframeUni => 0,
+        se_transport::ChannelKind::RelayTcpStream
+        | se_transport::ChannelKind::RelayRegister
+        | se_transport::ChannelKind::RelayClientStream => 15,
+    }
+}
+
 /// Phone-reported queueing delay above which delta frames are skipped.
-/// Set above normal 5G+relay jitter (400–1200 ms) so ABR handles routine
-/// congestion without breaking HEVC P-frame ancestry.
-const VIDEO_BACKLOG_ENTER: Duration = Duration::from_millis(1500);
+/// Tightened to 750 ms so reliable-stream queues drain quickly before frames
+/// pile up seconds behind on 5G/relay links.
+const VIDEO_BACKLOG_ENTER: Duration = Duration::from_millis(750);
 /// Delay at or below which delta frames flow again.
-const VIDEO_BACKLOG_EXIT: Duration = Duration::from_millis(700);
+const VIDEO_BACKLOG_EXIT: Duration = Duration::from_millis(350);
 /// Minimum interval between upstream `recover` requests while congested/fenced.
 const VIDEO_BACKLOG_REPAIR_COOLDOWN: Duration = Duration::from_millis(1200);
 /// Send timestamps remembered for matching `ackedSeq` reports.
 const VIDEO_SEND_HISTORY: usize = 512;
+/// Fallback cap (ms) on the baseline RTT used when estimating reliable-stream
+/// queuing delay from send→ack elapsed time if `rttMs` is absent or 0.
+const RELIABLE_QUEUE_BASELINE_CAP_MS: u64 = 250;
 
 /// Bounds latency of video on the reliable Desktop stream.
 ///
@@ -354,6 +406,7 @@ const VIDEO_SEND_HISTORY: usize = 512;
 struct VideoBacklog {
     sent: std::collections::VecDeque<(u64, std::time::Instant)>,
     last_acked: Option<u64>,
+    min_delay_ms: Option<u64>,
     congested_since: Option<std::time::Instant>,
     /// True once at least one delta frame has been skipped; stays true until
     /// a self-contained repair frame (`key == true`) passes through.
@@ -370,6 +423,7 @@ impl VideoBacklog {
             // A new capture stream restarted sequence numbers.
             self.sent.clear();
             self.last_acked = None;
+            self.min_delay_ms = None;
             self.congested_since = None;
             self.awaiting_repair = false;
             self.last_repair_request = None;
@@ -377,10 +431,9 @@ impl VideoBacklog {
         if is_repair {
             // A self-contained IDR / LTR refresh closes any skipped-delta gap.
             self.awaiting_repair = false;
-            if self
-                .congested_since
-                .is_some_and(|since| at.saturating_duration_since(since) >= VIDEO_BACKLOG_REPAIR_COOLDOWN)
-            {
+            if self.congested_since.is_some_and(|since| {
+                at.saturating_duration_since(since) >= VIDEO_BACKLOG_REPAIR_COOLDOWN
+            }) {
                 self.congested_since = None;
             }
         }
@@ -420,6 +473,34 @@ impl VideoBacklog {
         self.congested_since.is_some()
     }
 
+    /// Estimate reliable-stream queuing delay (ms) from a measured send→ack
+    /// `delay` and the client-reported `rtt_ms`.
+    ///
+    /// Subtracts the session's observed minimum delay, capped by `rtt_ms` when
+    /// reported (or [`RELIABLE_QUEUE_BASELINE_CAP_MS`] otherwise) so an already
+    /// congested startup cannot inflate the baseline and mask queuing.
+    fn estimate_queue_delay_ms(
+        &mut self,
+        acked_seq: u64,
+        delay: Duration,
+        client_rtt_ms: Option<u64>,
+    ) -> u32 {
+        let delay_ms = delay.as_millis() as u64;
+        if acked_seq > 0 {
+            self.min_delay_ms = Some(
+                self.min_delay_ms
+                    .map_or(delay_ms, |prev| prev.min(delay_ms)),
+            );
+        }
+        let observed_min = self.min_delay_ms.unwrap_or(delay_ms);
+        let baseline_cap = match client_rtt_ms {
+            Some(rtt) if rtt > 0 => rtt,
+            _ => RELIABLE_QUEUE_BASELINE_CAP_MS,
+        };
+        let baseline = observed_min.min(baseline_cap);
+        delay_ms.saturating_sub(baseline).min(u64::from(u32::MAX)) as u32
+    }
+
     /// Decide whether to skip a non-repair delta frame at `now`.
     /// Returns `(skip, should_request_repair)`. Once any delta is skipped,
     /// `awaiting_repair` prevents orphaned P-frames from leaking until a
@@ -432,9 +513,9 @@ impl VideoBacklog {
         }
         self.awaiting_repair = true;
         self.skipped = self.skipped.wrapping_add(1);
-        let request_repair = self
-            .last_repair_request
-            .is_none_or(|last| now.saturating_duration_since(last) >= VIDEO_BACKLOG_REPAIR_COOLDOWN);
+        let request_repair = self.last_repair_request.is_none_or(|last| {
+            now.saturating_duration_since(last) >= VIDEO_BACKLOG_REPAIR_COOLDOWN
+        });
         if request_repair {
             self.last_repair_request = Some(now);
         }
@@ -453,7 +534,9 @@ fn desktop_frame_header(bytes: &[u8]) -> Option<(u64, bool)> {
     if header_len == 0 || header_len > 256 * 1024 {
         return None;
     }
-    let end = 4usize.checked_add(header_len).filter(|end| *end <= bytes.len())?;
+    let end = 4usize
+        .checked_add(header_len)
+        .filter(|end| *end <= bytes.len())?;
     #[derive(serde::Deserialize)]
     struct Probe {
         seq: u64,
@@ -464,8 +547,8 @@ fn desktop_frame_header(bytes: &[u8]) -> Option<(u64, bool)> {
     Some((probe.seq, is_desktop_keyframe_packet(bytes).is_some()))
 }
 
-/// `ackedSeq` of a phone `{"type":"stats",...}` report.
-fn desktop_stats_acked_seq(text: &str) -> Option<u64> {
+/// `(ackedSeq, rttMs)` of a phone `{"type":"stats",...}` report.
+fn desktop_stats_fields(text: &str) -> Option<(u64, Option<u64>)> {
     if !text.contains("\"stats\"") {
         return None;
     }
@@ -473,7 +556,44 @@ fn desktop_stats_acked_seq(text: &str) -> Option<u64> {
     if value.get("type")?.as_str()? != "stats" {
         return None;
     }
-    value.get("ackedSeq")?.as_u64()
+    let acked_seq = value.get("ackedSeq")?.as_u64()?;
+    let rtt_ms = value.get("rttMs").and_then(serde_json::Value::as_u64);
+    Some((acked_seq, rtt_ms))
+}
+
+/// `ackedSeq` of a phone `{"type":"stats",...}` report.
+#[cfg(test)]
+fn desktop_stats_acked_seq(text: &str) -> Option<u64> {
+    desktop_stats_fields(text).map(|(acked, _)| acked)
+}
+
+/// Injects reliable-stream measured queuing delay into a client `stats` JSON
+/// message via `queueMs = max(existing_queue_ms, measured_queue_ms)`.
+///
+/// Non-`stats` messages and invalid JSON are returned unchanged. Clients that
+/// did not negotiate `delayAbr` remain unaffected because
+/// `StreamSession::report_stats` strips `queue_ms`/`trend_ms` unless `delayAbr`
+/// was negotiated.
+fn inject_reliable_queue_ms(text: &str, measured_queue_ms: u32) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return text.to_owned();
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return text.to_owned();
+    };
+    if obj.get("type").and_then(serde_json::Value::as_str) != Some("stats") {
+        return text.to_owned();
+    }
+    let existing = obj
+        .get("queueMs")
+        .and_then(serde_json::Value::as_u64)
+        .map(|v| v.min(u64::from(u32::MAX)) as u32)
+        .unwrap_or(0);
+    obj.insert(
+        "queueMs".to_string(),
+        serde_json::Value::from(existing.max(measured_queue_ms)),
+    );
+    serde_json::to_string(&value).unwrap_or_else(|_| text.to_owned())
 }
 
 /// How a binary desktop frame leaves the host toward one client.
@@ -594,7 +714,11 @@ struct DirectRttEvidence {
 
 impl DirectRttEvidence {
     fn sample(&mut self, peer: SocketAddr, acks: u64, rtt: Duration) -> Option<QuicRttSample> {
-        if self.peer.replace(peer).is_some_and(|previous| previous != peer) {
+        if self
+            .peer
+            .replace(peer)
+            .is_some_and(|previous| previous != peer)
+        {
             // The counter covers the whole connection. Don't attribute old
             // ACKs or a previous address's sample to the new address.
             self.ack_count = acks;
@@ -608,7 +732,10 @@ impl DirectRttEvidence {
                 us,
             });
         }
-        if self.rtt.is_some_and(|sample| sample.at.elapsed() >= DESKTOP_PATH_TTL) {
+        if self
+            .rtt
+            .is_some_and(|sample| sample.at.elapsed() >= DESKTOP_PATH_TTL)
+        {
             // Keep the ACK watermark so re-reading stale stats cannot refresh it.
             self.rtt = None;
         }
@@ -653,12 +780,18 @@ impl ForwardedEpochs {
             #[serde(rename = "audio_state")]
             AudioState { enabled: bool, epoch: u32 },
             #[serde(rename = "meta")]
-            Meta { #[serde(rename = "cursorEpoch")] cursor_epoch: u32 },
+            Meta {
+                #[serde(rename = "cursorEpoch")]
+                cursor_epoch: u32,
+            },
         }
         match serde_json::from_str::<Event>(text) {
             // A meta without cursorEpoch is legacy: it carries no cursor epoch
             // to arm, so the last successfully forwarded one stays recorded.
-            Ok(Event::Meta { cursor_epoch }) => self.cursor.0.store(u64::from(cursor_epoch) + 1, Ordering::Release),
+            Ok(Event::Meta { cursor_epoch }) => self
+                .cursor
+                .0
+                .store(u64::from(cursor_epoch) + 1, Ordering::Release),
             Ok(Event::AudioState { enabled, epoch }) => {
                 if enabled {
                     self.audio.0.store(u64::from(epoch) + 1, Ordering::Release);
@@ -704,7 +837,11 @@ impl DesktopCarrierContext {
 
     fn is_live(&self) -> bool {
         self.ctx.conn.close_reason().is_none()
-            && self.ctx.authority.validate_principal(&self.principal).is_ok()
+            && self
+                .ctx
+                .authority
+                .validate_principal(&self.principal)
+                .is_ok()
     }
 
     pub(crate) fn is_relayed(&self) -> bool {
@@ -734,7 +871,9 @@ impl DesktopCarrierContext {
                 // The legacy fallback budget isn't a confirmed client-leg
                 // negotiation. New media requires both legs to report.
                 let client = limits.lock().get(client_id).copied();
-                client.and_then(|max| relay_inner_datagram_budget(conn.max_datagram_size(), Some(max)))
+                client.and_then(|max| {
+                    relay_inner_datagram_budget(conn.max_datagram_size(), Some(max))
+                })
             }
         };
         max.is_some_and(|size| {
@@ -759,7 +898,9 @@ impl DesktopCarrierContext {
                 limits,
             } => {
                 let client = limits.lock().get(client_id).copied();
-                client.and_then(|max| relay_inner_datagram_budget(conn.max_datagram_size(), Some(max)))
+                client.and_then(|max| {
+                    relay_inner_datagram_budget(conn.max_datagram_size(), Some(max))
+                })
             }
         };
         let Some(max) = max else {
@@ -771,14 +912,22 @@ impl DesktopCarrierContext {
         };
         // The MTU budget excludes the envelope; Quinn's send buffer includes
         // it. A media datagram is never split or queued for later.
-        if !media_datagram_fits(datagram.len(), max, envelope, self.ctx.conn.datagram_send_buffer_space()) {
+        if !media_datagram_fits(
+            datagram.len(),
+            max,
+            envelope,
+            self.ctx.conn.datagram_send_buffer_space(),
+        ) {
             return false;
         }
         match &self.ctx.datagram_sink {
             DatagramSink::Direct(conn) => conn.send_datagram(datagram).is_ok(),
-            DatagramSink::Relay { conn, client_id, .. } => {
+            DatagramSink::Relay {
+                conn, client_id, ..
+            } => {
                 // The relay strips the envelope and forwards the media bytes unchanged.
-                conn.send_datagram(encode_relay_datagram(*client_id, &datagram)).is_ok()
+                conn.send_datagram(encode_relay_datagram(*client_id, &datagram))
+                    .is_ok()
             }
         }
     }
@@ -878,7 +1027,9 @@ impl DesktopActivityLease {
             carrier,
             sample: RwLock::default(),
         });
-        DESKTOP_ACTIVITIES.write().insert(id, Arc::downgrade(&activity));
+        DESKTOP_ACTIVITIES
+            .write()
+            .insert(id, Arc::downgrade(&activity));
         Self { id, activity }
     }
 
@@ -1056,16 +1207,23 @@ pub fn start_quic_server(
                     "QUIC UDP port {} unavailable ({error}); falling back to an OS-assigned port",
                     preferred.port()
                 );
-                let (endpoint, shared_udp) =
-                    se_transport::bind_server_shared_socket(wildcard_fallback, &identity, &[ALPN_SE_WIRE])
-                        .map_err(|error| format!("failed to bind QUIC endpoint: {error}"))?;
+                let (endpoint, shared_udp) = se_transport::bind_server_shared_socket(
+                    wildcard_fallback,
+                    &identity,
+                    &[ALPN_SE_WIRE],
+                )
+                .map_err(|error| format!("failed to bind QUIC endpoint: {error}"))?;
                 (endpoint, shared_udp, wildcard_fallback)
             }
         };
     let local_addr = endpoint
         .local_addr()
         .map_err(|error| format!("failed to read QUIC endpoint address: {error}"))?;
-    debug_assert_ne!(local_addr.port(), 0, "QUIC endpoint must bind a concrete port (asked {bound})");
+    debug_assert_ne!(
+        local_addr.port(),
+        0,
+        "QUIC endpoint must bind a concrete port (asked {bound})"
+    );
 
     let mode = if bind_ip.is_loopback() {
         "direct"
@@ -1105,7 +1263,9 @@ pub fn start_quic_server(
     );
 
     let http_addr = resolve_local_http_addr(http_local_addr);
-    tokio::spawn(run_accept_loop(endpoint, app, authority, http_addr, shutdown));
+    tokio::spawn(run_accept_loop(
+        endpoint, app, authority, http_addr, shutdown,
+    ));
     Ok(handle)
 }
 
@@ -1204,7 +1364,9 @@ fn spawn_direct_datagram_loop(ctx: Arc<StreamCtx>) {
                     // Direct-path liveness probe: echo the nonce + candidate_idx
                     // immediately so the peer can confirm this lane.
                     if let Some((nonce, candidate_idx)) = decode_path_probe(&datagram) {
-                        let _ = ctx.conn.send_datagram(encode_path_ack(nonce, candidate_idx, 0));
+                        let _ = ctx
+                            .conn
+                            .send_datagram(encode_path_ack(nonce, candidate_idx, 0));
                         continue;
                     }
                     if let Ok(d) = decode_datagram(&datagram) {
@@ -1237,18 +1399,29 @@ async fn dispatch_stream(
     let kind = read_channel_header(&mut recv)
         .await
         .map_err(|error| format!("bad channel header: {error}"))?;
+    let priority = channel_stream_priority(kind);
+    if let Err(error) = send.set_priority(priority) {
+        debug!(?kind, priority, %error, "failed setting stream priority");
+    }
     match kind {
         se_transport::ChannelKind::Control => handle_control(send, recv, ctx).await,
         se_transport::ChannelKind::HttpRpc => handle_http_rpc(send, recv, ctx).await,
-        se_transport::ChannelKind::Acp => {
-            handle_ws_bridge(send, recv, ctx, "/ws", &[], None).await
-        }
+        se_transport::ChannelKind::Acp => handle_ws_bridge(send, recv, ctx, "/ws", &[], None).await,
         se_transport::ChannelKind::Terminal => {
-            handle_ws_bridge(send, recv, ctx, "/terminal/ws", &["se-terminal-v2.binary"], None).await
+            handle_ws_bridge(
+                send,
+                recv,
+                ctx,
+                "/terminal/ws",
+                &["se-terminal-v2.binary"],
+                None,
+            )
+            .await
         }
         se_transport::ChannelKind::Desktop => handle_desktop_bridge(send, recv, ctx).await,
         other => {
-            let payload = ControlClosePayload::new("UNSUPPORTED_CHANNEL", "unsupported channel kind");
+            let payload =
+                ControlClosePayload::new("UNSUPPORTED_CHANNEL", "unsupported channel kind");
             let frame = Frame::close_json(&payload).map_err(|error| error.to_string())?;
             let _ = write_frame(&mut send, &frame).await;
             Err(format!("unsupported channel kind: {other:?}"))
@@ -1390,7 +1563,9 @@ fn should_default_json_content_type(method: &str, body: &[u8]) -> bool {
         return false;
     }
     matches!(
-        body.iter().copied().find(|byte| !byte.is_ascii_whitespace()),
+        body.iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace()),
         Some(b'{' | b'[')
     )
 }
@@ -1400,7 +1575,7 @@ async fn handle_http_rpc(
     mut recv: RecvStream,
     ctx: Arc<StreamCtx>,
 ) -> Result<(), String> {
-    let Some(session) = ctx.auth.wait(Duration::from_secs(15)).await else {
+    let Some(session) = ctx.auth.wait(HTTP_RPC_AUTH_WAIT_TIMEOUT).await else {
         let payload = ControlClosePayload::new("AUTH_FAILED", "unauthenticated");
         if let Ok(frame) = Frame::close_json(&payload) {
             let _ = write_frame(&mut send, &frame).await;
@@ -1596,21 +1771,28 @@ async fn handle_ws_bridge(
                 let mut proof_header = HeaderValue::from_str(&proof.to_string())
                     .expect("a UUID is a valid header value");
                 proof_header.set_sensitive(true);
-                request.headers_mut().insert(DESKTOP_BRIDGE_PROOF, proof_header);
-                DESKTOP_BRIDGE_HANDOFFS.write().insert(peer, PendingDesktopBridge {
-                    proof,
-                    bearer_digest: digest(session.token.as_bytes()),
-                    carrier: carrier.clone(),
-                });
+                request
+                    .headers_mut()
+                    .insert(DESKTOP_BRIDGE_PROOF, proof_header);
+                DESKTOP_BRIDGE_HANDOFFS.write().insert(
+                    peer,
+                    PendingDesktopBridge {
+                        proof,
+                        bearer_digest: digest(session.token.as_bytes()),
+                        carrier: carrier.clone(),
+                    },
+                );
                 handoff = Some(DesktopBridgeHandoff(peer));
             } else {
-                debug!(stable_code = "NO_LOOPBACK", "desktop carrier handoff unavailable");
+                debug!(
+                    stable_code = "NO_LOOPBACK",
+                    "desktop carrier handoff unavailable"
+                );
             }
         }
-        let result = tokio_tungstenite::client_async(
-            request,
-            tokio_tungstenite::MaybeTlsStream::Plain(tcp),
-        ).await;
+        let result =
+            tokio_tungstenite::client_async(request, tokio_tungstenite::MaybeTlsStream::Plain(tcp))
+                .await;
         drop(handoff);
         result
     };
@@ -1642,13 +1824,20 @@ async fn handle_desktop_bridge(
     recv: RecvStream,
     ctx: Arc<StreamCtx>,
 ) -> Result<(), String> {
-    // Control + input travel on this bidi stream. Give it the highest priority
-    // so pointer/keyboard input always preempts video on a weak network; IDR
-    // keyframes use dedicated priority-0 uni-streams.
-    let _ = send.set_priority(10);
+    // `dispatch_stream` already sets `ChannelKind::Desktop` to priority 0
+    // (lowest, matching IDR uni-streams) so reliable video frames never starve
+    // `Control`/`HttpRpc` (20) or `Acp`/`Terminal` (10).
     let (tx, rx) = mpsc::channel::<Bytes>(256);
     ctx.install_desktop_input(tx);
-    let result = handle_ws_bridge(send, recv, Arc::clone(&ctx), DESKTOP_STREAM_PATH, &[], Some(rx)).await;
+    let result = handle_ws_bridge(
+        send,
+        recv,
+        Arc::clone(&ctx),
+        DESKTOP_STREAM_PATH,
+        &[],
+        Some(rx),
+    )
+    .await;
     ctx.clear_desktop_input();
     result
 }
@@ -1667,7 +1856,9 @@ async fn pump_ws_quic(
 
     let frames = reliable_frames(recv, se_transport::ChannelKind::Desktop);
     tokio::pin!(frames);
-    let forwarded = activity.as_ref().map(|lease| lease.activity.carrier.forwarded.as_ref());
+    let forwarded = activity
+        .as_ref()
+        .map(|lease| lease.activity.carrier.forwarded.as_ref());
     let mut datagram_seq: u32 = 0;
     // Adaptive FEC hysteresis for this desktop session: parity only costs
     // bandwidth while the measured path loss is above 1%.
@@ -1699,19 +1890,33 @@ async fn pump_ws_quic(
                 let Some(Ok(frame)) = frame else { break };
                 match frame.frame_type {
                     FrameType::Text => {
-                        let text = String::from_utf8_lossy(&frame.payload).into_owned();
-                        if is_desktop {
-                            if let Some(acked) = desktop_stats_acked_seq(&text) {
+                        let mut text = String::from_utf8_lossy(&frame.payload).into_owned();
+                        if is_desktop && !ctx.datagram_sink.prefers_video_datagrams() {
+                            if let Some((acked, client_rtt_ms)) = desktop_stats_fields(&text) {
                                 let was = backlog.is_congested();
                                 let delay = backlog.note_acked(acked, std::time::Instant::now());
-                                if was != backlog.is_congested() {
-                                    info!(
-                                        target: "se_manager::web::quic_bridge",
-                                        congested = backlog.is_congested(),
-                                        delay_ms = delay.map_or(0, |d| d.as_millis() as u64),
-                                        skipped = backlog.skipped,
-                                        "desktop video backlog state changed"
-                                    );
+                                if let Some(delay) = delay {
+                                    let measured_queue_ms = if acked > 0 {
+                                        let q = backlog.estimate_queue_delay_ms(
+                                            acked,
+                                            delay,
+                                            client_rtt_ms,
+                                        );
+                                        text = inject_reliable_queue_ms(&text, q);
+                                        Some(q)
+                                    } else {
+                                        None
+                                    };
+                                    if was != backlog.is_congested() {
+                                        info!(
+                                            target: "se_manager::web::quic_bridge",
+                                            congested = backlog.is_congested(),
+                                            delay_ms = delay.as_millis() as u64,
+                                            measured_queue_ms = measured_queue_ms.unwrap_or(0),
+                                            skipped = backlog.skipped,
+                                            "desktop video backlog state changed"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1964,9 +2169,7 @@ impl RelayStreamLease {
     }
 
     /// Evict idle entries when the map exceeds [`RELAY_CLIENT_CEILING`].
-    fn sweep_idle_entries(
-        clients: &Arc<parking_lot::Mutex<HashMap<u64, Arc<RelayClientEntry>>>>,
-    ) {
+    fn sweep_idle_entries(clients: &Arc<parking_lot::Mutex<HashMap<u64, Arc<RelayClientEntry>>>>) {
         let mut guard = clients.lock();
         if guard.len() <= RELAY_CLIENT_CEILING {
             return;
@@ -1974,7 +2177,10 @@ impl RelayStreamLease {
         let idle: Vec<u64> = guard
             .iter()
             .filter(|(_, entry)| {
-                entry.active_streams.load(std::sync::atomic::Ordering::SeqCst) == 0
+                entry
+                    .active_streams
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == 0
                     && entry.ctx.desktop_input_tx().is_none()
             })
             .map(|(id, _)| *id)
@@ -2025,13 +2231,15 @@ impl RelayReverseConnector {
 
 impl std::fmt::Debug for RelayReverseConnector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RelayReverseConnector").finish_non_exhaustive()
+        f.debug_struct("RelayReverseConnector")
+            .finish_non_exhaustive()
     }
 }
 
 /// Record (or, for 0, forget) one relayed client's datagram limit.
 fn apply_client_datagram_limit(limits: &RelayDatagramLimits, value: serde_json::Value) {
-    let Ok(limit) = serde_json::from_value::<se_transport::ControlClientDatagramLimit>(value) else {
+    let Ok(limit) = serde_json::from_value::<se_transport::ControlClientDatagramLimit>(value)
+    else {
         debug!("se-relay sent a malformed client_datagram_limit");
         return;
     };
@@ -2205,8 +2413,7 @@ async fn run_one_relay_connection(
         "hostId": host_id,
         "version": env!("CARGO_PKG_VERSION"),
     });
-    let register_json =
-        serde_json::to_vec(&register_body).map_err(|error| error.to_string())?;
+    let register_json = serde_json::to_vec(&register_body).map_err(|error| error.to_string())?;
     write_frame(&mut register_send, &Frame::text(register_json))
         .await
         .map_err(|error| error.to_string())?;
@@ -2376,6 +2583,10 @@ async fn dispatch_relay_stream(
     match kind {
         se_transport::ChannelKind::RelayTcpStream => {
             use tokio::io::AsyncWriteExt;
+            let tcp_priority = channel_stream_priority(se_transport::ChannelKind::RelayTcpStream);
+            if let Err(error) = send.set_priority(tcp_priority) {
+                debug!(priority = tcp_priority, %error, "failed setting relay TCP stream priority");
+            }
             // After the channel header the remainder of the stream is raw TCP
             // payload destined for the loopback HTTP server.
             let tcp = tokio::net::TcpStream::connect(("127.0.0.1", http_local_port))
@@ -2460,7 +2671,10 @@ mod tests {
     }
 
     /// A shutdown future that fires when the sender is dropped or triggered.
-    fn shutdown_pair() -> (watch::Sender<bool>, impl Future<Output = ()> + Send + 'static) {
+    fn shutdown_pair() -> (
+        watch::Sender<bool>,
+        impl Future<Output = ()> + Send + 'static,
+    ) {
         let (tx, mut rx) = watch::channel(false);
         let future = async move {
             while !*rx.borrow() {
@@ -2499,9 +2713,7 @@ mod tests {
         (handle, shutdown_tx, dir)
     }
 
-    async fn connect_client(
-        handle: &QuicHostHandle,
-    ) -> (quinn::Endpoint, Connection) {
+    async fn connect_client(handle: &QuicHostHandle) -> (quinn::Endpoint, Connection) {
         let addr: SocketAddr = (Ipv4Addr::LOCALHOST, handle.local_quic_port).into();
         timeout(
             Duration::from_secs(10),
@@ -2524,7 +2736,10 @@ mod tests {
         ok
     }
 
-    async fn authenticated_control(conn: &Connection, token: &str) -> (ControlAuthOk, SendStream, RecvStream) {
+    async fn authenticated_control(
+        conn: &Connection,
+        token: &str,
+    ) -> (ControlAuthOk, SendStream, RecvStream) {
         let (mut send, mut recv) = conn.open_bi().await.expect("control stream");
         write_channel_header(&mut send, se_transport::ChannelKind::Control)
             .await
@@ -2544,11 +2759,7 @@ mod tests {
         (reply.as_json().expect("auth ok json"), send, recv)
     }
 
-    async fn rpc_get(
-        conn: &Connection,
-        path: &str,
-        bearer: Option<&str>,
-    ) -> (u16, Vec<u8>) {
+    async fn rpc_get(conn: &Connection, path: &str, bearer: Option<&str>) -> (u16, Vec<u8>) {
         let (mut send, mut recv) = conn.open_bi().await.expect("rpc stream");
         write_channel_header(&mut send, se_transport::ChannelKind::HttpRpc)
             .await
@@ -2564,7 +2775,9 @@ mod tests {
             body_len: 0,
         };
         let meta_json = serde_json::to_vec(&meta).unwrap();
-        write_frame(&mut send, &Frame::text(meta_json)).await.unwrap();
+        write_frame(&mut send, &Frame::text(meta_json))
+            .await
+            .unwrap();
         let _ = send.finish();
 
         let meta_frame = read_frame_for(&mut recv, se_transport::ChannelKind::HttpRpc)
@@ -2583,31 +2796,26 @@ mod tests {
 
     /// Test router with a `/health` endpoint and a `/remote/transport` route
     /// protected by the same capability middleware as production.
-    fn test_app(
-        authority: Arc<RemoteAccessAuthority>,
-        quic: QuicHostHandle,
-    ) -> Router {
+    fn test_app(authority: Arc<RemoteAccessAuthority>, quic: QuicHostHandle) -> Router {
         use super::super::auth::{capability_middleware, RemoteRouteClass};
         Router::new()
             .route("/health", get(|| async { "ok" }))
             .route(
                 "/remote/transport",
-                get(
-                    |Extension(handle): Extension<QuicHostHandle>| async move {
-                        let descriptor = handle.descriptor();
-                        Json(serde_json::json!({
-                            "success": true,
-                            "data": {
-                                "quicPort": descriptor.quic_port,
-                                "quicHost": descriptor.quic_host,
-                                "spkiSha256": descriptor.spki_sha256,
-                                "alpn": descriptor.alpn,
-                                "mode": descriptor.mode,
-                                "datagrams": descriptor.datagrams,
-                            }
-                        }))
-                    },
-                )
+                get(|Extension(handle): Extension<QuicHostHandle>| async move {
+                    let descriptor = handle.descriptor();
+                    Json(serde_json::json!({
+                        "success": true,
+                        "data": {
+                            "quicPort": descriptor.quic_port,
+                            "quicHost": descriptor.quic_host,
+                            "spkiSha256": descriptor.spki_sha256,
+                            "alpn": descriptor.alpn,
+                            "mode": descriptor.mode,
+                            "datagrams": descriptor.datagrams,
+                        }
+                    }))
+                })
                 .route_layer(middleware::from_fn(capability_middleware))
                 .route_layer(middleware::from_fn(
                     |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
@@ -2693,7 +2901,9 @@ mod tests {
             .expect("auth reply");
         assert!(reply.as_json::<ControlAuthOk>().is_some());
 
-        write_frame(&mut send, &Frame::ping([7u8; 8])).await.unwrap();
+        write_frame(&mut send, &Frame::ping([7u8; 8]))
+            .await
+            .unwrap();
         let pong = read_frame_for(&mut recv, se_transport::ChannelKind::Control)
             .await
             .expect("pong frame");
@@ -2803,7 +3013,9 @@ mod tests {
 
         // Revoke the device: the host must send DEVICE_REVOKED on Control and
         // close the QUIC connection with APP_ERR_DEVICE_REVOKED.
-        authority.revoke_device(&device_id).expect("revoke succeeds");
+        authority
+            .revoke_device(&device_id)
+            .expect("revoke succeeds");
 
         let close_frame = timeout(
             Duration::from_secs(5),
@@ -2945,7 +3157,10 @@ mod tests {
             {
                 let lease = RelayStreamLease::new(client_id, entry, Arc::clone(&clients));
                 // While the stream is live the entry must not be evicted.
-                assert!(clients.lock().contains_key(&client_id), "round {round}: live stream keeps entry");
+                assert!(
+                    clients.lock().contains_key(&client_id),
+                    "round {round}: live stream keeps entry"
+                );
                 drop(lease);
             }
             assert!(
@@ -3012,9 +3227,18 @@ mod tests {
             assert!(matches!(msg, Some(Message::Text(msg)) if msg.as_str() == text));
         }
         for kind in [
-            "desktop_capabilities", "set_visibility", "system_key", "dictation_text",
-            "set_disconnect_policy", "desktop_unlock", "copy_image_to_clipboard",
-            "set_audio", "set_virtual_display", "authenticate", "key", "clipboard_set",
+            "desktop_capabilities",
+            "set_visibility",
+            "system_key",
+            "dictation_text",
+            "set_disconnect_policy",
+            "desktop_unlock",
+            "copy_image_to_clipboard",
+            "set_audio",
+            "set_virtual_display",
+            "authenticate",
+            "key",
+            "clipboard_set",
         ] {
             let text = serde_json::json!({"type": kind}).to_string();
             assert!(desktop_input_datagram_to_ws_message(Bytes::from(text)).is_none());
@@ -3022,7 +3246,8 @@ mod tests {
         assert!(desktop_input_datagram_to_ws_message(Bytes::from_static(&[0xff])).is_none());
         assert!(desktop_input_datagram_to_ws_message(Bytes::from_static(
             br#"{"type":"pointer","type":"system_key"}"#,
-        )).is_none());
+        ))
+        .is_none());
     }
 
     // -----------------------------------------------------------------------
@@ -3060,12 +3285,24 @@ mod tests {
 
         // Delta frames → 0x10 datagram when negotiated, else reliable stream.
         let delta = desktop_packet(r#"{"type":"h264","key":false,"seq":7}"#, b"d");
-        assert_eq!(desktop_frame_route(&delta, true), DesktopFrameRoute::Datagram);
-        assert_eq!(desktop_frame_route(&delta, false), DesktopFrameRoute::Reliable);
+        assert_eq!(
+            desktop_frame_route(&delta, true),
+            DesktopFrameRoute::Datagram
+        );
+        assert_eq!(
+            desktop_frame_route(&delta, false),
+            DesktopFrameRoute::Reliable
+        );
 
         // Malformed/non-desktop payloads never become keyframes.
-        assert_eq!(desktop_frame_route(b"not-a-desktop-packet", true), DesktopFrameRoute::Datagram);
-        assert_eq!(desktop_frame_route(b"not-a-desktop-packet", false), DesktopFrameRoute::Reliable);
+        assert_eq!(
+            desktop_frame_route(b"not-a-desktop-packet", true),
+            DesktopFrameRoute::Datagram
+        );
+        assert_eq!(
+            desktop_frame_route(b"not-a-desktop-packet", false),
+            DesktopFrameRoute::Reliable
+        );
     }
 
     fn datagram_kinds(datagrams: &[Bytes]) -> Vec<u8> {
@@ -3095,16 +3332,30 @@ mod tests {
         let datagrams = desktop_frame_datagrams(9, &payload, 1200, true);
         let kinds = datagram_kinds(&datagrams);
         assert_eq!(kinds.iter().filter(|k| **k == 0x10).count(), 8);
-        assert_eq!(kinds.iter().filter(|k| **k == 0x15).count(), 2, "one parity per stripe");
+        assert_eq!(
+            kinds.iter().filter(|k| **k == 0x15).count(),
+            2,
+            "one parity per stripe"
+        );
         // Every datagram (chunks AND parity) fits the negotiated size.
         for datagram in &datagrams {
-            assert!(datagram.len() <= 1200, "datagram {len} exceeds max", len = datagram.len());
+            assert!(
+                datagram.len() <= 1200,
+                "datagram {len} exceeds max",
+                len = datagram.len()
+            );
         }
         let parities: Vec<_> = datagrams.iter().filter(|d| d[0] == 0x15).collect();
         let first = se_transport::decode_fec_packet(&parities[0]).unwrap();
         let second = se_transport::decode_fec_packet(&parities[1]).unwrap();
-        assert_eq!((first.group_start, first.group_count, first.chunk_total), (0, 4, 8));
-        assert_eq!((second.group_start, second.group_count, second.chunk_total), (4, 4, 8));
+        assert_eq!(
+            (first.group_start, first.group_count, first.chunk_total),
+            (0, 4, 8)
+        );
+        assert_eq!(
+            (second.group_start, second.group_count, second.chunk_total),
+            (4, 4, 8)
+        );
         assert_eq!(first.seq, 9);
     }
 
@@ -3112,7 +3363,11 @@ mod tests {
     fn desktop_fec_single_chunk_frame_gets_no_parity() {
         let payload = vec![0x42u8; 100];
         let datagrams = desktop_frame_datagrams(3, &payload, 1200, true);
-        assert_eq!(datagrams.len(), 1, "one chunk has no recoverable stripe member");
+        assert_eq!(
+            datagrams.len(),
+            1,
+            "one chunk has no recoverable stripe member"
+        );
         assert_eq!(datagrams[0][0], 0x10);
     }
 
@@ -3176,7 +3431,9 @@ mod tests {
         assert!(!forwarded.audio.matches(0));
 
         drop(recv);
-        assert!(forward_ws_text(&mut send, enabled, Some(&forwarded)).await.is_err());
+        assert!(forward_ws_text(&mut send, enabled, Some(&forwarded))
+            .await
+            .is_err());
         assert!(!forwarded.audio.matches(0));
     }
 
@@ -3236,11 +3493,14 @@ mod tests {
         image::RgbImage::from_fn(192, 128, synthetic_pixel)
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
-        Frame::text(serde_json::to_vec(&serde_json::json!({
-            "type": "copy_image_to_clipboard",
-            "requestId": "9de475ae-bf0b-410a-9d61-2befbc6dcd98",
-            "pngBase64": base64::engine::general_purpose::STANDARD.encode(png.into_inner()),
-        })).unwrap())
+        Frame::text(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "copy_image_to_clipboard",
+                "requestId": "9de475ae-bf0b-410a-9d61-2befbc6dcd98",
+                "pngBase64": base64::engine::general_purpose::STANDARD.encode(png.into_inner()),
+            }))
+            .unwrap(),
+        )
     }
 
     #[tokio::test]
@@ -3264,7 +3524,10 @@ mod tests {
         for (seq, end) in [2, 64, encoded.len() / 2].into_iter().enumerate() {
             client.write_all(&encoded[offset..end]).await.unwrap();
             offset = end;
-            let header = format!(r#"{{"type":"key","display":"d","seq":{seq},"w":16,"h":16,"tiles":[{{"x":0,"y":0,"w":16,"h":16,"len":{}}}]}}"#, jpeg.len());
+            let header = format!(
+                r#"{{"type":"key","display":"d","seq":{seq},"w":16,"h":16,"tiles":[{{"x":0,"y":0,"w":16,"h":16,"len":{}}}]}}"#,
+                jpeg.len()
+            );
             let video = Frame::binary(desktop_packet(&header, &jpeg));
             // Always poll the incomplete inbound frame before the ready video
             // branch. Exercise both header and payload cancellation with valid
@@ -3280,12 +3543,20 @@ mod tests {
         }
 
         client.write_all(&encoded[offset..]).await.unwrap();
-        write_frame(&mut client, &Frame::ping([7; 8])).await.unwrap();
+        write_frame(&mut client, &Frame::ping([7; 8]))
+            .await
+            .unwrap();
         client.shutdown().await.unwrap();
         let received = frames.next().await.unwrap().unwrap();
         assert_eq!(received.frame_type, FrameType::Text);
-        assert!(received.payload == upload.payload, "clipboard message changed in transit");
-        assert_eq!(frames.next().await.unwrap().unwrap().ping_nonce(), Some([7; 8]));
+        assert!(
+            received.payload == upload.payload,
+            "clipboard message changed in transit"
+        );
+        assert_eq!(
+            frames.next().await.unwrap().unwrap().ping_nonce(),
+            Some([7; 8])
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3325,7 +3596,10 @@ mod tests {
         ) -> Response {
             let relayed = desktop_carrier_context(None, peer.clone(), &headers).map(|carrier| {
                 assert!(carrier.datagrams_available());
-                assert_eq!(carrier.path_observation().unwrap().sample_source, Some("quic"));
+                assert_eq!(
+                    carrier.path_observation().unwrap().sample_source,
+                    Some("quic")
+                );
                 carrier.is_relayed()
             });
             // Even the same socket cannot consume the bridge handoff twice.
@@ -3392,7 +3666,11 @@ mod tests {
             .expect("ws listener");
         let addr = listener.local_addr().expect("ws addr");
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
         (addr, tx, close_rx, server)
     }
@@ -3401,9 +3679,16 @@ mod tests {
     async fn desktop_idr_routes_to_uni_stream_and_delta_to_datagram() {
         let authority = Arc::new(RemoteAccessAuthority::desktop_memory());
         let (device_id, token) = pair_device(&authority).await;
-        authority.set_device_scopes(&device_id, vec!["screen.view".to_string()]).unwrap();
+        authority
+            .set_device_scopes(&device_id, vec!["screen.view".to_string()])
+            .unwrap();
         let fake_peer: SocketAddr = (Ipv4Addr::LOCALHOST, 1).into();
-        assert!(desktop_carrier_context(None, Some(Extension(ConnectInfo(fake_peer))), &HeaderMap::new()).is_none());
+        assert!(desktop_carrier_context(
+            None,
+            Some(Extension(ConnectInfo(fake_peer))),
+            &HeaderMap::new()
+        )
+        .is_none());
         let (ws_addr, ws_tx, mut closed, ws_server) = start_desktop_ws_server().await;
         {
             use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -3411,36 +3696,65 @@ mod tests {
             // A regular WebSocket can send the same header name and a valid
             // bearer, but it has no registered bridge handoff for that socket.
             let mut request = format!("ws://{ws_addr}{DESKTOP_STREAM_PATH}")
-                .into_client_request().unwrap();
-            request.headers_mut().insert(DESKTOP_BRIDGE_PROOF, uuid::Uuid::new_v4().to_string().parse().unwrap());
-            request.headers_mut().insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+                .into_client_request()
+                .unwrap();
+            request.headers_mut().insert(
+                DESKTOP_BRIDGE_PROOF,
+                uuid::Uuid::new_v4().to_string().parse().unwrap(),
+            );
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
             let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-            assert_eq!(ws.next().await.unwrap().unwrap().into_text().unwrap(), "no-carrier");
+            assert_eq!(
+                ws.next().await.unwrap().unwrap().into_text().unwrap(),
+                "no-carrier"
+            );
             ws.close(None).await.unwrap();
         }
 
         let placeholder = QuicHostHandle::for_test(9, &"a".repeat(64));
-        let app = test_app(authority.clone(), placeholder).route(DESKTOP_INFO_PATH, get(
-            |carrier: Option<Extension<DesktopCarrierContext>>, headers: HeaderMap| async move {
-                let observation = desktop_carrier_context(carrier, None, &headers)
-                    .and_then(|carrier| carrier.path_observation());
-                Json(observation)
-            },
-        ));
+        let app = test_app(authority.clone(), placeholder).route(
+            DESKTOP_INFO_PATH,
+            get(
+                |carrier: Option<Extension<DesktopCarrierContext>>, headers: HeaderMap| async move {
+                    let observation = desktop_carrier_context(carrier, None, &headers)
+                        .and_then(|carrier| carrier.path_observation());
+                    Json(observation)
+                },
+            ),
+        );
         let (handle, _shutdown, _dir) = start_test_host_at(authority.clone(), app, ws_addr).await;
         let (client_endpoint, conn) = connect_client(&handle).await;
         let (_, mut control_send, mut control_recv) = authenticated_control(&conn, &token).await;
 
         // A successful liveness probe followed by a client-reported route
         // leaves the diagnostic kind unknown, with independently observed RTT.
-        conn.send_datagram(se_transport::encode_path_probe(42, 3)).unwrap();
-        let ack = timeout(Duration::from_secs(10), conn.read_datagram()).await.unwrap().unwrap();
+        conn.send_datagram(se_transport::encode_path_probe(42, 3))
+            .unwrap();
+        let ack = timeout(Duration::from_secs(10), conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(se_transport::decode_path_ack(&ack), Some((42, 3, 0)));
         let switch = serde_json::json!({"type":"path_switch", "path":"tailnet", "rttUs":123});
-        write_frame(&mut control_send, &Frame::text(serde_json::to_vec(&switch).unwrap())).await.unwrap();
-        write_frame(&mut control_send, &Frame::ping([3; 8])).await.unwrap();
-        let pong = timeout(Duration::from_secs(10), read_frame_for(&mut control_recv, se_transport::ChannelKind::Control))
-            .await.unwrap().unwrap();
+        write_frame(
+            &mut control_send,
+            &Frame::text(serde_json::to_vec(&switch).unwrap()),
+        )
+        .await
+        .unwrap();
+        write_frame(&mut control_send, &Frame::ping([3; 8]))
+            .await
+            .unwrap();
+        let pong = timeout(
+            Duration::from_secs(10),
+            read_frame_for(&mut control_recv, se_transport::ChannelKind::Control),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(pong.ping_nonce(), Some([3; 8]));
 
         let (status, body) = rpc_get(&conn, DESKTOP_INFO_PATH, Some(&token)).await;
@@ -3458,9 +3772,13 @@ mod tests {
         write_channel_header(&mut desktop_send, se_transport::ChannelKind::Desktop)
             .await
             .unwrap();
-        let proof_result = timeout(Duration::from_secs(10), read_frame_for(
-            &mut desktop_recv, se_transport::ChannelKind::Desktop,
-        )).await.unwrap().unwrap();
+        let proof_result = timeout(
+            Duration::from_secs(10),
+            read_frame_for(&mut desktop_recv, se_transport::ChannelKind::Desktop),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(&proof_result.payload[..], b"direct");
         let upload = clipboard_upload_fixture();
         let encoded = se_transport::encode_frame(&upload);
@@ -3485,11 +3803,19 @@ mod tests {
         .expect("keyframe read within timeout")
         .expect("valid keyframe uni framing");
         assert_eq!(header.seq, 41);
-        assert_eq!(&payload[..], &key_frame[..], "IDR payload delivered verbatim");
+        assert_eq!(
+            &payload[..],
+            &key_frame[..],
+            "IDR payload delivered verbatim"
+        );
         let device_list = super::super::devices_api::list_service(&authority).unwrap();
         let device_list = serde_json::to_value(device_list).unwrap();
-        let paired = device_list["devices"].as_array().unwrap().iter()
-            .find(|entry| entry["id"] == device_id).unwrap();
+        let paired = device_list["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == device_id)
+            .unwrap();
         assert_eq!(paired["pathObservation"]["kind"], "unknown");
         assert_eq!(paired["pathObservation"]["active"], true);
         let mut eof = [0u8; 1];
@@ -3514,33 +3840,68 @@ mod tests {
         assert_eq!(decoded.kind, DatagramKind::DesktopFrameChunk);
         assert_eq!(decoded.chunk_index, 0);
         assert_eq!(decoded.chunk_total, 1);
-        assert_eq!(decoded.payload, &delta[..], "delta payload rides the datagram");
+        assert_eq!(
+            decoded.payload,
+            &delta[..],
+            "delta payload rides the datagram"
+        );
 
         assert!(
-            timeout(Duration::from_millis(500), conn.accept_uni()).await.is_err(),
+            timeout(Duration::from_millis(500), conn.accept_uni())
+                .await
+                .is_err(),
             "a delta frame must not open a keyframe uni-stream"
         );
 
         desktop_send.write_all(&encoded[64..]).await.unwrap();
-        let echoed = timeout(Duration::from_secs(10), read_frame_for(
-            &mut desktop_recv, se_transport::ChannelKind::Desktop,
-        )).await.unwrap().unwrap();
+        let echoed = timeout(
+            Duration::from_secs(10),
+            read_frame_for(&mut desktop_recv, se_transport::ChannelKind::Desktop),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(echoed.frame_type, FrameType::Text);
-        assert!(echoed.payload == upload.payload, "clipboard message changed at the WS bridge");
+        assert!(
+            echoed.payload == upload.payload,
+            "clipboard message changed at the WS bridge"
+        );
 
-        write_frame(&mut desktop_send, &Frame { frame_type: FrameType::Close, payload: Bytes::new() })
-            .await.unwrap();
-        assert_eq!(timeout(Duration::from_secs(10), closed.recv()).await.unwrap(), Some(true));
+        write_frame(
+            &mut desktop_send,
+            &Frame {
+                frame_type: FrameType::Close,
+                payload: Bytes::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(10), closed.recv())
+                .await
+                .unwrap(),
+            Some(true)
+        );
 
         let (mut fin_send, mut fin_recv) = conn.open_bi().await.unwrap();
-        write_channel_header(&mut fin_send, se_transport::ChannelKind::Desktop).await.unwrap();
+        write_channel_header(&mut fin_send, se_transport::ChannelKind::Desktop)
+            .await
+            .unwrap();
         let proof_result = timeout(
             Duration::from_secs(10),
             read_frame_for(&mut fin_recv, se_transport::ChannelKind::Desktop),
-        ).await.unwrap().unwrap();
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(&proof_result.payload[..], b"direct");
         fin_send.finish().unwrap();
-        assert_eq!(timeout(Duration::from_secs(10), closed.recv()).await.unwrap(), Some(false));
+        assert_eq!(
+            timeout(Duration::from_secs(10), closed.recv())
+                .await
+                .unwrap(),
+            Some(false)
+        );
 
         client_endpoint.close(VarInt::from_u32(0), b"done");
         ws_server.abort();
@@ -3659,28 +4020,44 @@ mod tests {
         assert_eq!(delay, Duration::from_millis(100));
         assert_eq!(backlog.decide_delta(t_ack2), (false, false));
         // Repeated ack on static desktop must be ignored.
-        assert!(backlog.note_acked(2, t0 + Duration::from_millis(5_000)).is_none());
-        assert_eq!(backlog.decide_delta(t0 + Duration::from_millis(5_000)), (false, false));
-        // Normal 5G+relay jitter (1100 ms) must NOT drop P-frames.
-        let t_ack3 = t0 + Duration::from_millis(99 + 1100);
+        assert!(backlog
+            .note_acked(2, t0 + Duration::from_millis(5_000))
+            .is_none());
+        assert_eq!(
+            backlog.decide_delta(t0 + Duration::from_millis(5_000)),
+            (false, false)
+        );
+        // Jitter below VIDEO_BACKLOG_ENTER (600 ms <= 750 ms) must NOT drop P-frames.
+        let t_ack3 = t0 + Duration::from_millis(99 + 600);
         backlog.note_acked(3, t_ack3);
         assert_eq!(backlog.decide_delta(t_ack3), (false, false));
-        // Severe backlog (1800 ms > 1500 ms): enters congestion, skips deltas,
-        // and emits one rate-limited repair request.
-        let t_ack4 = t0 + Duration::from_millis(132 + 1800);
+        // Backlog above VIDEO_BACKLOG_ENTER (900 ms > 750 ms): enters congestion,
+        // skips deltas, and emits one rate-limited repair request.
+        let t_ack4 = t0 + Duration::from_millis(132 + 900);
         backlog.note_acked(4, t_ack4);
         assert!(backlog.is_congested());
         assert_eq!(backlog.decide_delta(t_ack4), (true, true));
-        assert_eq!(backlog.decide_delta(t_ack4 + Duration::from_millis(33)), (true, false));
-        // Even if delay later drains, orphaned deltas stay fenced until a repair
-        // frame passes so the decoder never sees a broken P-frame gap.
+        assert_eq!(
+            backlog.decide_delta(t_ack4 + Duration::from_millis(33)),
+            (true, false)
+        );
+        // Hysteresis: delay between VIDEO_BACKLOG_EXIT (350 ms) and ENTER (750 ms)
+        // stays congested until delay drops to or below 350 ms.
+        let t_ack5 = t0 + Duration::from_millis(165 + 500);
+        backlog.note_acked(5, t_ack5);
+        assert!(backlog.is_congested());
+        // Even if delay later drains (<= 350 ms), orphaned deltas stay fenced
+        // until a repair frame passes so the decoder never sees a broken P-frame gap.
         let t_ack9 = t0 + Duration::from_millis(297 + 200);
         backlog.note_acked(9, t_ack9);
         assert!(!backlog.is_congested());
         assert_eq!(backlog.decide_delta(t_ack9).0, true);
         // Repair frame passes -> fence clears and deltas resume cleanly.
         backlog.note_sent(10, true, t_ack9 + Duration::from_millis(10));
-        assert_eq!(backlog.decide_delta(t_ack9 + Duration::from_millis(40)), (false, false));
+        assert_eq!(
+            backlog.decide_delta(t_ack9 + Duration::from_millis(40)),
+            (false, false)
+        );
         // Unknown seq changes nothing; seq restart clears history.
         assert!(backlog.note_acked(1234, t0).is_none());
         backlog.note_sent(0, true, t0);
@@ -3696,8 +4073,13 @@ mod tests {
         backlog.note_sent(0, true, t0);
         let _ = backlog.note_acked(0, t0 + Duration::from_millis(2_000));
         assert!(!backlog.is_congested());
-        assert!(backlog.note_acked(0, t0 + Duration::from_millis(3_000)).is_none());
-        assert_eq!(backlog.decide_delta(t0 + Duration::from_millis(3_000)), (false, false));
+        assert!(backlog
+            .note_acked(0, t0 + Duration::from_millis(3_000))
+            .is_none());
+        assert_eq!(
+            backlog.decide_delta(t0 + Duration::from_millis(3_000)),
+            (false, false)
+        );
 
         // When a later frame enters congestion, a repair frame after the
         // cooldown clears both the fence and congestion without deadlocking.
@@ -3708,7 +4090,10 @@ mod tests {
         let repair_at = enter_at + VIDEO_BACKLOG_REPAIR_COOLDOWN;
         backlog.note_sent(2, true, repair_at);
         assert!(!backlog.is_congested());
-        assert_eq!(backlog.decide_delta(repair_at + Duration::from_millis(33)), (false, false));
+        assert_eq!(
+            backlog.decide_delta(repair_at + Duration::from_millis(33)),
+            (false, false)
+        );
     }
 
     #[test]
@@ -3719,8 +4104,14 @@ mod tests {
             out.extend_from_slice(b"media");
             out
         }
-        assert_eq!(desktop_frame_header(&packet(r#"{"type":"hevc","seq":7,"key":false}"#)), Some((7, false)));
-        assert_eq!(desktop_frame_header(&packet(r#"{"type":"hevc","seq":8,"key":true}"#)), Some((8, true)));
+        assert_eq!(
+            desktop_frame_header(&packet(r#"{"type":"hevc","seq":7,"key":false}"#)),
+            Some((7, false))
+        );
+        assert_eq!(
+            desktop_frame_header(&packet(r#"{"type":"hevc","seq":8,"key":true}"#)),
+            Some((8, true))
+        );
         // RV-003: an LTR refresh (`key:false, recovery:true`) is reported as a
         // repair frame, so `!key && should_skip_delta()` in the pump lets it
         // through even while the backlog is congested.
@@ -3732,11 +4123,16 @@ mod tests {
         );
         // `recovery:false` and `ts`/`ltr` alone stay ordinary deltas.
         assert_eq!(
-            desktop_frame_header(&packet(r#"{"type":"h264","seq":10,"key":false,"recovery":false,"ts":11}"#)),
+            desktop_frame_header(&packet(
+                r#"{"type":"h264","seq":10,"key":false,"recovery":false,"ts":11}"#
+            )),
             Some((10, false))
         );
         assert_eq!(desktop_frame_header(b"xx"), None);
-        assert_eq!(desktop_stats_acked_seq(r#"{"type":"stats","ackedSeq":42,"lostFrames":0}"#), Some(42));
+        assert_eq!(
+            desktop_stats_acked_seq(r#"{"type":"stats","ackedSeq":42,"lostFrames":0}"#),
+            Some(42)
+        );
         assert_eq!(desktop_stats_acked_seq(r#"{"type":"keyframe"}"#), None);
     }
 
@@ -3745,7 +4141,10 @@ mod tests {
         assert!(!video_datagrams_preferred(true, Some(1150)));
         assert!(video_datagrams_preferred(false, Some(1400)));
         assert!(!video_datagrams_preferred(false, None));
-        assert_eq!(desktop_frame_route(b"delta", false), DesktopFrameRoute::Reliable);
+        assert_eq!(
+            desktop_frame_route(b"delta", false),
+            DesktopFrameRoute::Reliable
+        );
         assert_eq!(
             desktop_video_route(true, Some(1150), b"delta"),
             DesktopFrameRoute::Reliable
@@ -3756,11 +4155,17 @@ mod tests {
     fn path_stats_link_to_fec_and_datagram_budget() {
         let relay = PathStats::relay();
         assert_eq!(relay.active_kind, None);
-        assert!(!relay.fec_baseline_enabled, "relay FEC is loss-triggered only");
+        assert!(
+            !relay.fec_baseline_enabled,
+            "relay FEC is loss-triggered only"
+        );
 
         let p2p = PathStats::for_path("p2p", 1200);
         assert_eq!(p2p.active_kind, Some(se_transport::ActivePathKind::P2p));
-        assert!(!p2p.fec_baseline_enabled, "direct path is pure loss-triggered");
+        assert!(
+            !p2p.fec_baseline_enabled,
+            "direct path is pure loss-triggered"
+        );
         assert!(
             p2p.recommended_mtu > relay.recommended_mtu,
             "direct P2P budget must exceed the relay budget"
@@ -3816,7 +4221,10 @@ mod tests {
             Some(RELAY_FALLBACK_CLIENT_DATAGRAM)
         );
         // A small client leg wins over a large host leg.
-        assert_eq!(relay_inner_datagram_budget(Some(1400), Some(1159)), Some(1159));
+        assert_eq!(
+            relay_inner_datagram_budget(Some(1400), Some(1159)),
+            Some(1159)
+        );
         // PMTU growth on the client leg is used, bounded by the host leg.
         assert_eq!(
             relay_inner_datagram_budget(Some(1300), Some(1411)),
@@ -3841,14 +4249,33 @@ mod tests {
     #[test]
     fn relay_media_datagram_fits_exact_inner_limit_and_charges_envelope_only_to_buffer() {
         let envelope = se_transport::RELAY_ENVELOPE_HEADER_LEN;
-        let audio = se_transport::encode_desktop_audio(1, 2, 960, false, &[0xf8, 0xff, 0xfe]).unwrap();
+        let audio =
+            se_transport::encode_desktop_audio(1, 2, 960, false, &[0xf8, 0xff, 0xfe]).unwrap();
         let wrapped = encode_relay_datagram(7, &audio);
-        for (host, client) in [(wrapped.len(), audio.len() + 1), (wrapped.len() + 1, audio.len())] {
+        for (host, client) in [
+            (wrapped.len(), audio.len() + 1),
+            (wrapped.len() + 1, audio.len()),
+        ] {
             let budget = relay_inner_datagram_budget(Some(host), Some(client as u32)).unwrap();
             assert_eq!(budget, audio.len());
-            assert!(media_datagram_fits(audio.len(), budget, envelope, wrapped.len()));
-            assert!(!media_datagram_fits(audio.len() + 1, budget, envelope, wrapped.len() + 1));
-            assert!(!media_datagram_fits(audio.len(), budget, envelope, wrapped.len() - 1));
+            assert!(media_datagram_fits(
+                audio.len(),
+                budget,
+                envelope,
+                wrapped.len()
+            ));
+            assert!(!media_datagram_fits(
+                audio.len() + 1,
+                budget,
+                envelope,
+                wrapped.len() + 1
+            ));
+            assert!(!media_datagram_fits(
+                audio.len(),
+                budget,
+                envelope,
+                wrapped.len() - 1
+            ));
         }
     }
 
@@ -3879,7 +4306,10 @@ mod tests {
         apply_client_datagram_limit(&limits, message(4, 0));
         assert_eq!(limits.lock().get(&4), None);
         // Malformed messages are ignored.
-        apply_client_datagram_limit(&limits, serde_json::json!({"type": "client_datagram_limit"}));
+        apply_client_datagram_limit(
+            &limits,
+            serde_json::json!({"type": "client_datagram_limit"}),
+        );
         assert_eq!(limits.lock().len(), 1);
     }
 
@@ -3901,7 +4331,9 @@ mod tests {
             body_len: body.len() as u64,
         };
         let meta_json = serde_json::to_vec(&meta).unwrap();
-        write_frame(&mut send, &Frame::text(meta_json)).await.unwrap();
+        write_frame(&mut send, &Frame::text(meta_json))
+            .await
+            .unwrap();
         if !body.is_empty() {
             write_frame(&mut send, &Frame::binary(body.to_vec()))
                 .await
@@ -3936,7 +4368,10 @@ mod tests {
         assert!(should_default_json_content_type("POST", br#"{"id":1}"#));
         assert!(should_default_json_content_type("post", b" \n\t [1, 2]"));
         assert!(should_default_json_content_type("PUT", br#"{"name":"a"}"#));
-        assert!(should_default_json_content_type("PATCH", br#"[{"op":"add"}]"#));
+        assert!(should_default_json_content_type(
+            "PATCH",
+            br#"[{"op":"add"}]"#
+        ));
 
         assert!(!should_default_json_content_type("GET", br#"{"id":1}"#));
         assert!(!should_default_json_content_type("DELETE", br#"{"id":1}"#));
@@ -3989,7 +4424,10 @@ mod tests {
             br#"  {"target":"shell","cwd":"/tmp"}"#,
         )
         .await;
-        assert_eq!(status, 200, "missing content-type on JSON POST must not 415");
+        assert_eq!(
+            status, 200,
+            "missing content-type on JSON POST must not 415"
+        );
         let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json response");
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["payload"]["target"], "shell");
@@ -3999,7 +4437,10 @@ mod tests {
             &conn,
             "POST",
             "/echo-ct",
-            vec![("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())],
+            vec![(
+                "Content-Type".to_string(),
+                "text/plain; charset=utf-8".to_string(),
+            )],
             br#"{"looks":"like json"}"#,
         )
         .await;
@@ -4045,5 +4486,90 @@ mod tests {
         );
 
         client_endpoint.close(VarInt::from_u32(0), b"done");
+    }
+
+    #[test]
+    fn channel_stream_priority_tiers_strictly_isolate_video_from_control_and_rpc() {
+        use se_transport::ChannelKind;
+
+        assert_eq!(channel_stream_priority(ChannelKind::Control), 20);
+        assert_eq!(channel_stream_priority(ChannelKind::HttpRpc), 20);
+        assert_eq!(channel_stream_priority(ChannelKind::RelayTcpStream), 15);
+        assert_eq!(channel_stream_priority(ChannelKind::Acp), 10);
+        assert_eq!(channel_stream_priority(ChannelKind::Terminal), 10);
+        assert_eq!(channel_stream_priority(ChannelKind::Desktop), 0);
+        assert_eq!(channel_stream_priority(ChannelKind::DesktopKeyframeUni), 0);
+        assert_eq!(
+            channel_stream_priority(ChannelKind::RelayDesktopKeyframeUni),
+            0
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_rpc_auth_wait_timeout_is_three_seconds() {
+        assert_eq!(HTTP_RPC_AUTH_WAIT_TIMEOUT, Duration::from_secs(3));
+        let auth = AuthState::default();
+        let started = tokio::time::Instant::now();
+        let session = auth.wait(HTTP_RPC_AUTH_WAIT_TIMEOUT).await;
+        assert!(session.is_none());
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn reliable_backlog_delay_injects_queue_ms_into_stats_without_breaking_other_messages() {
+        let t0 = std::time::Instant::now();
+        let mut backlog = VideoBacklog::default();
+        backlog.note_sent(1, false, t0);
+        backlog.note_sent(2, false, t0 + Duration::from_millis(33));
+
+        // Healthy baseline sample: 130 ms send→ack with 120 ms RTT -> 10 ms queue.
+        let d1 = backlog
+            .note_acked(1, t0 + Duration::from_millis(130))
+            .expect("frame 1 acked");
+        assert_eq!(backlog.estimate_queue_delay_ms(1, d1, Some(120)), 10);
+
+        // Congested sample: 620 ms send→ack -> 500 ms queue above 120 ms baseline.
+        let d2 = backlog
+            .note_acked(2, t0 + Duration::from_millis(33 + 620))
+            .expect("frame 2 acked");
+        let q2 = backlog.estimate_queue_delay_ms(2, d2, Some(120));
+        assert_eq!(q2, 500);
+
+        // Merges with max(client queueMs, measured queueMs).
+        let with_lower_client = r#"{"type":"stats","ackedSeq":2,"lostFrames":0,"receivedFrames":15,"jitterMs":4,"rttMs":120,"queueMs":25,"trendMs":0}"#;
+        let injected = inject_reliable_queue_ms(with_lower_client, q2);
+        let parsed: serde_json::Value = serde_json::from_str(&injected).expect("valid json");
+        assert_eq!(parsed["queueMs"].as_u64(), Some(500));
+        assert_eq!(parsed["trendMs"].as_i64(), Some(0));
+
+        // Higher client-reported queueMs is preserved.
+        let with_higher_client = r#"{"type":"stats","ackedSeq":2,"lostFrames":0,"receivedFrames":15,"jitterMs":4,"rttMs":120,"queueMs":800,"trendMs":15}"#;
+        let kept = inject_reliable_queue_ms(with_higher_client, q2);
+        let parsed_kept: serde_json::Value = serde_json::from_str(&kept).expect("valid json");
+        assert_eq!(parsed_kept["queueMs"].as_u64(), Some(800));
+
+        // Client stats without queueMs receives the measured queueMs cleanly.
+        let legacy_stats = r#"{"type":"stats","ackedSeq":2,"lostFrames":0,"receivedFrames":15,"jitterMs":4,"rttMs":120}"#;
+        let injected_legacy = inject_reliable_queue_ms(legacy_stats, q2);
+        let parsed_legacy: serde_json::Value =
+            serde_json::from_str(&injected_legacy).expect("valid json");
+        assert_eq!(parsed_legacy["queueMs"].as_u64(), Some(500));
+
+        // Already-congested startup still surfaces queuing via RTT cap.
+        let mut startup_backlog = VideoBacklog::default();
+        startup_backlog.note_sent(1, false, t0);
+        let startup_delay = startup_backlog
+            .note_acked(1, t0 + Duration::from_millis(620))
+            .expect("startup frame acked");
+        assert_eq!(
+            startup_backlog.estimate_queue_delay_ms(1, startup_delay, Some(120)),
+            500
+        );
+
+        // Non-stats JSON and malformed text pass through untouched.
+        let keyframe = r#"{"type":"keyframe"}"#;
+        assert_eq!(inject_reliable_queue_ms(keyframe, 500), keyframe);
+        let garbage = "not-json";
+        assert_eq!(inject_reliable_queue_ms(garbage, 500), garbage);
     }
 }

@@ -33,9 +33,9 @@ use se_transport::{
     channel_header_bytes, decode_relay_datagram, encode_desktop_keyframe_uni, encode_frame,
     encode_relay_datagram, load_or_generate_identity, read_channel_header, read_frame_for,
     read_relay_desktop_keyframe_uni, write_frame, CertIdentity, ChannelKind,
-    ControlClientDatagramLimit, ControlClientHello,
-    ControlClientHelloOk, ControlPunchCandidates, Frame, FrameType, NatKind, ObservedEndpoint,
-    TransportCandidate, ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED, APP_ERR_GOING_AWAY,
+    ControlClientDatagramLimit, ControlClientHello, ControlClientHelloOk, ControlPunchCandidates,
+    Frame, FrameType, NatKind, ObservedEndpoint, TransportCandidate, ALPN_SE_RELAY, ALPN_SE_WIRE,
+    APP_ERR_AUTH_FAILED, APP_ERR_GOING_AWAY,
 };
 
 use crate::config::{ConfigError, RelayConfig};
@@ -129,9 +129,10 @@ impl RelayState {
                 host_id = %previous.host_id,
                 "relay: replacing previous host"
             );
-            previous
-                .conn
-                .close(VarInt::from_u32(APP_ERR_GOING_AWAY), b"replaced by newer host");
+            previous.conn.close(
+                VarInt::from_u32(APP_ERR_GOING_AWAY),
+                b"replaced by newer host",
+            );
         }
         *guard = Some(HostConnection {
             conn: conn.clone(),
@@ -148,7 +149,9 @@ impl RelayState {
     /// Clear the host slot only if it still belongs to `generation`.
     async fn clear_host_if_generation(&self, generation: u64) {
         let mut guard = self.host.write().await;
-        let matches = guard.as_ref().is_some_and(|host| host.generation == generation);
+        let matches = guard
+            .as_ref()
+            .is_some_and(|host| host.generation == generation);
         if matches {
             guard.take();
         }
@@ -226,6 +229,26 @@ impl RelayState {
     }
 }
 
+/// Map each `se-wire/1` / `se-relay/1` channel kind to its Quinn stream
+/// priority (`i32`; higher values are scheduled first).
+///
+/// Control heartbeats and page/API HTTP-RPC must never queue behind a 4 Mbps
+/// reliable desktop video stream; interactive ACP/Terminal channels sit in the
+/// middle; desktop video (both reliable bidi and IDR uni-streams) stays at the
+/// lowest priority (`0`).
+pub(crate) const fn channel_stream_priority(kind: ChannelKind) -> i32 {
+    match kind {
+        ChannelKind::Control | ChannelKind::HttpRpc => 20,
+        ChannelKind::Acp | ChannelKind::Terminal => 10,
+        ChannelKind::Desktop
+        | ChannelKind::DesktopKeyframeUni
+        | ChannelKind::RelayDesktopKeyframeUni => 0,
+        ChannelKind::RelayTcpStream
+        | ChannelKind::RelayRegister
+        | ChannelKind::RelayClientStream => 15,
+    }
+}
+
 /// Serial-number comparison for wrapping `u32` sequence numbers.
 fn seq_is_newer(candidate: u32, current: u32) -> bool {
     candidate != current && candidate.wrapping_sub(current) < u32::MAX / 2
@@ -281,7 +304,10 @@ impl RelayServer {
 
 /// Load (or generate) the relay's TLS identity from `config.cert_dir`.
 pub fn load_identity(config: &RelayConfig) -> Result<CertIdentity, RelayError> {
-    Ok(load_or_generate_identity(&config.cert_dir, &config.san_names)?)
+    Ok(load_or_generate_identity(
+        &config.cert_dir,
+        &config.san_names,
+    )?)
 }
 
 /// Load/generate the identity, persist `spki.txt`, and return the SPKI hex.
@@ -579,6 +605,10 @@ async fn handle_host(state: Arc<RelayState>, conn: Connection) {
     }
 
     info!(host_id = %request.host_id, version = %request.version, "relay: host registered");
+    let register_priority = channel_stream_priority(ChannelKind::Control);
+    if let Err(error) = tx.set_priority(register_priority) {
+        debug!(priority = register_priority, %error, "relay: failed setting host register stream priority");
+    }
 
     let pings = tokio::spawn(host_ping_loop(tx, rx, kind, signal_rx));
     let datagrams = tokio::spawn(host_datagram_loop(state.clone(), conn.clone()));
@@ -658,8 +688,12 @@ async fn forward_keyframe_to_client(client: Connection, seq: u32, payload: Bytes
             return;
         }
     };
-    // Video IDR is the lowest-priority traffic: control/input streams use 10.
-    let _ = send.set_priority(0);
+    // Video IDR is the lowest-priority traffic (0): control/RPC use 20,
+    // TCP fallback uses 15, and ACP/terminal streams use 10.
+    let keyframe_priority = channel_stream_priority(ChannelKind::DesktopKeyframeUni);
+    if let Err(error) = send.set_priority(keyframe_priority) {
+        debug!(%error, seq, priority = keyframe_priority, "relay: failed setting keyframe uni-stream priority");
+    }
     let body = match encode_desktop_keyframe_uni(seq, &payload) {
         Ok(body) => body,
         Err(error) => {
@@ -757,7 +791,10 @@ impl DatagramForwardStats {
                 "relay: datagram forwarding dropped under congestion"
             );
         }
-        *self = Self { since: Some(now), ..Self::default() };
+        *self = Self {
+            since: Some(now),
+            ..Self::default()
+        };
     }
 }
 
@@ -794,7 +831,11 @@ async fn client_datagram_limit_loop(state: Arc<RelayState>, conn: Connection, cl
             let changed = last != Some((host.generation, size));
             if changed && push_client_datagram_limit(&host, client_id, size) {
                 if last.map(|(_, previous)| previous) != Some(size) {
-                    info!(client_id, max_datagram_size = size, "relay: client datagram limit");
+                    info!(
+                        client_id,
+                        max_datagram_size = size,
+                        "relay: client datagram limit"
+                    );
                 }
                 last = Some((host.generation, size));
             }
@@ -835,7 +876,10 @@ impl ClientLinkStats {
         let sent = stats.path.sent_packets.saturating_sub(self.sent_packets);
         let lost = stats.path.lost_packets.saturating_sub(self.lost_packets);
         let bytes = stats.udp_tx.bytes.saturating_sub(self.sent_bytes);
-        let congestion = stats.path.congestion_events.saturating_sub(self.congestion_events);
+        let congestion = stats
+            .path
+            .congestion_events
+            .saturating_sub(self.congestion_events);
         if sent > 0 {
             let loss_permille = lost.saturating_mul(1000) / sent.max(1);
             let kbps = bytes.saturating_mul(8) / elapsed.as_millis().max(1) as u64;
@@ -885,7 +929,11 @@ fn current_client_datagram_limit(conn: &Connection) -> u32 {
 
 /// Queue one `client_datagram_limit` on the host's register stream. Returns
 /// `false` when the signal queue is full so the caller retries next poll.
-fn push_client_datagram_limit(host: &HostConnection, client_id: u64, max_datagram_size: u32) -> bool {
+fn push_client_datagram_limit(
+    host: &HostConnection,
+    client_id: u64,
+    max_datagram_size: u32,
+) -> bool {
     let message = ControlClientDatagramLimit {
         client_id,
         max_datagram_size,
@@ -934,7 +982,11 @@ async fn handle_client(state: Arc<RelayState>, conn: Connection) {
     debug!(client_id, "relay: client connection accepted");
 
     let datagrams = tokio::spawn(client_datagram_loop(state.clone(), conn.clone(), client_id));
-    let limits = tokio::spawn(client_datagram_limit_loop(state.clone(), conn.clone(), client_id));
+    let limits = tokio::spawn(client_datagram_limit_loop(
+        state.clone(),
+        conn.clone(),
+        client_id,
+    ));
 
     loop {
         tokio::select! {
@@ -1005,9 +1057,9 @@ async fn route_client_stream(
             Ok(frame) => frame,
             Err(_) => return,
         };
-        let is_hello = frame
-            .as_json::<serde_json::Value>()
-            .is_some_and(|value| value.get("type").and_then(|t| t.as_str()) == Some("client_hello"));
+        let is_hello = frame.as_json::<serde_json::Value>().is_some_and(|value| {
+            value.get("type").and_then(|t| t.as_str()) == Some("client_hello")
+        });
         if is_hello {
             handle_client_hello(state, client_id, tx, frame, client_remote).await;
             return;
@@ -1015,7 +1067,7 @@ async fn route_client_stream(
         // Preserve the exact bytes (header + first frame) for the host.
         prefix.extend_from_slice(&encode_frame(&frame));
     }
-    forward_client_stream(state, client_id, tx, rx, prefix).await;
+    forward_client_stream(state, client_id, kind, tx, rx, prefix).await;
 }
 
 /// Handle a `client_hello`: reply `client_hello_ok` with the relay-observed
@@ -1027,6 +1079,10 @@ async fn handle_client_hello(
     frame: Frame,
     client_remote: SocketAddr,
 ) {
+    let control_priority = channel_stream_priority(ChannelKind::Control);
+    if let Err(error) = tx.set_priority(control_priority) {
+        debug!(client_id, priority = control_priority, %error, "relay: failed setting client_hello priority");
+    }
     let hello: ControlClientHello = match frame.as_json() {
         Some(hello) => hello,
         None => {
@@ -1112,12 +1168,16 @@ fn aggregate_nat(host_nat: &str, client_nat: NatKind) -> String {
 async fn forward_client_stream(
     state: Arc<RelayState>,
     client_id: u64,
+    kind: ChannelKind,
     mut client_tx: SendStream,
     client_rx: RecvStream,
     prefix: Vec<u8>,
 ) {
     let Some(host) = state.current_host().await else {
-        debug!(client_id, "relay: no host connected; resetting client stream");
+        debug!(
+            client_id,
+            "relay: no host connected; resetting client stream"
+        );
         let _ = client_tx.reset(VarInt::from_u32(APP_ERR_GOING_AWAY));
         return;
     };
@@ -1130,15 +1190,16 @@ async fn forward_client_stream(
             return;
         }
     };
-    // Interactive client→host traffic (control, pointer/key input) must never
-    // queue behind a large desktop video keyframe: the relay→host half of the
-    // relayed client stream is the highest-priority stream on this connection,
-    // while IDR keyframe uni-streams stay at priority 0.
-    let _ = host_tx.set_priority(10);
-    // Same for the relay→client half: pongs, control replies and terminal
-    // output must not wait behind desktop keyframe uni-streams (priority 0)
-    // on the client connection.
-    let _ = client_tx.set_priority(10);
+    // Tier QUIC stream scheduling by channel kind on both legs so control/RPC
+    // (20) and interactive ACP/terminal streams (10) never queue behind
+    // reliable desktop video or IDR uni-streams (0).
+    let priority = channel_stream_priority(kind);
+    if let Err(error) = host_tx.set_priority(priority) {
+        debug!(client_id, ?kind, priority, %error, "relay: failed setting host stream priority");
+    }
+    if let Err(error) = client_tx.set_priority(priority) {
+        debug!(client_id, ?kind, priority, %error, "relay: failed setting client stream priority");
+    }
 
     let mut header = [0u8; 11];
     header[..3].copy_from_slice(&channel_header_bytes(ChannelKind::RelayClientStream));
@@ -1181,7 +1242,8 @@ async fn tcp_accept_loop(state: Arc<RelayState>, listener: TcpListener) {
 async fn handle_tcp(state: Arc<RelayState>, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
 
-    let initial = match tokio::time::timeout(INITIAL_READ_TIMEOUT, read_initial(&mut stream)).await {
+    let initial = match tokio::time::timeout(INITIAL_READ_TIMEOUT, read_initial(&mut stream)).await
+    {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(error)) => {
             debug!(%error, "relay: TCP initial read failed");
@@ -1228,6 +1290,10 @@ async fn handle_tcp(state: Arc<RelayState>, mut stream: TcpStream) {
             return;
         }
     };
+    let tcp_priority = channel_stream_priority(ChannelKind::RelayTcpStream);
+    if let Err(error) = host_tx.set_priority(tcp_priority) {
+        debug!(priority = tcp_priority, %error, "relay: failed setting host TCP stream priority");
+    }
 
     if let Err(error) = host_tx
         .write_all(&channel_header_bytes(ChannelKind::RelayTcpStream))
@@ -1340,7 +1406,10 @@ mod tests {
 
         // An out-of-order older IDR must never supersede the in-flight one.
         assert!(!state.begin_keyframe(1, 9).await, "older IDR rejected");
-        assert!(!first.is_finished(), "older IDR must not abort the current task");
+        assert!(
+            !first.is_finished(),
+            "older IDR must not abort the current task"
+        );
 
         // A newer IDR aborts the previous task before spawning its own stream.
         assert!(state.begin_keyframe(1, 11).await, "newer IDR accepted");
@@ -1366,7 +1435,10 @@ mod tests {
         })
         .await;
         assert!(stale_aborted.is_ok(), "out-of-order racing task is aborted");
-        assert!(!second.is_finished(), "newest task survives a stale install");
+        assert!(
+            !second.is_finished(),
+            "newest task survives a stale install"
+        );
 
         // Completion cleanup only removes the matching sequence.
         state.finish_keyframe(1, 10).await;

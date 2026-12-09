@@ -33,7 +33,6 @@ fn capture_error(message: impl ToString) -> ScreenError {
     ScreenError::CaptureFailed(message.to_string())
 }
 
-
 /// Client-side reception report used by the closed-loop ABR controller.
 ///
 /// Fields are per-interval counters from the client (roughly once per 500 ms).
@@ -115,16 +114,34 @@ const DELAY_RAMP_NORMAL_REPORTS: u32 = 3;
 
 impl AbrController {
     pub fn new(target_bitrate_kbps: u32, target_fps: u32, min_fps: u32) -> Self {
-        let target_bitrate_kbps = target_bitrate_kbps.clamp(
-            codec::MIN_BITRATE_KBPS,
-            codec::MAX_BITRATE_KBPS,
-        );
+        Self::new_with_initial_bitrate(
+            target_bitrate_kbps,
+            target_bitrate_kbps,
+            target_fps,
+            min_fps,
+        )
+    }
+
+    /// Creates an ABR controller whose ceiling is `target_bitrate_kbps` while
+    /// starting the encoder at `initial_bitrate_kbps` (clamped into
+    /// `MIN_BITRATE_KBPS..=target_bitrate_kbps`), so relayed paths can probe up
+    /// from a conservative start without losing the user's configured ceiling.
+    pub fn new_with_initial_bitrate(
+        target_bitrate_kbps: u32,
+        initial_bitrate_kbps: u32,
+        target_fps: u32,
+        min_fps: u32,
+    ) -> Self {
+        let target_bitrate_kbps =
+            target_bitrate_kbps.clamp(codec::MIN_BITRATE_KBPS, codec::MAX_BITRATE_KBPS);
+        let effective_bitrate_kbps =
+            initial_bitrate_kbps.clamp(codec::MIN_BITRATE_KBPS, target_bitrate_kbps);
         let min_fps = min_fps.max(1).min(target_fps.max(1));
         Self {
             target_bitrate_kbps,
             target_fps: target_fps.max(1),
             min_fps,
-            effective_bitrate_kbps: target_bitrate_kbps,
+            effective_bitrate_kbps,
             effective_fps: target_fps.max(1),
             last_loss_permille: 0,
             overuse_reports: 0,
@@ -134,6 +151,13 @@ impl AbrController {
             last_trend_ms: None,
             delay_mode: false,
         }
+    }
+
+    /// Caps the current effective bitrate without changing `target_bitrate_kbps`,
+    /// allowing ABR to climb back toward the ceiling once the link proves clean.
+    pub fn cap_initial_bitrate(&mut self, max_bitrate_kbps: u32) {
+        let cap = max_bitrate_kbps.clamp(codec::MIN_BITRATE_KBPS, self.target_bitrate_kbps);
+        self.effective_bitrate_kbps = self.effective_bitrate_kbps.min(cap);
     }
 
     pub fn effective_bitrate_kbps(&self) -> u32 {
@@ -166,11 +190,11 @@ impl AbrController {
     /// A user `reconfigure` changed the ceiling. Effective values are pulled
     /// back under the new ceiling but never reset upward for free.
     pub fn set_targets(&mut self, target_bitrate_kbps: u32, target_fps: u32) {
-        let bitrate = target_bitrate_kbps.clamp(
-            codec::MIN_BITRATE_KBPS,
-            codec::MAX_BITRATE_KBPS,
-        );
+        let bitrate = target_bitrate_kbps.clamp(codec::MIN_BITRATE_KBPS, codec::MAX_BITRATE_KBPS);
         let fps = target_fps.max(1);
+        if bitrate == self.target_bitrate_kbps && fps == self.target_fps {
+            return;
+        }
         // A raised ceiling lets the ramp recover; a lowered one caps now.
         self.target_bitrate_kbps = bitrate;
         self.target_fps = fps;
@@ -185,8 +209,7 @@ impl AbrController {
     }
 
     fn near_bitrate_floor(&self) -> bool {
-        self.effective_bitrate_kbps
-            <= codec::MIN_BITRATE_KBPS.saturating_mul(2)
+        self.effective_bitrate_kbps <= codec::MIN_BITRATE_KBPS.saturating_mul(2)
     }
 
     fn step_bitrate_down(&mut self) {
@@ -275,7 +298,8 @@ impl AbrController {
 
         if severe {
             self.effective_bitrate_kbps = ((self.effective_bitrate_kbps as u64 * 7) / 10)
-                .max(u64::from(codec::MIN_BITRATE_KBPS)) as u32;
+                .max(u64::from(codec::MIN_BITRATE_KBPS))
+                as u32;
             if self.near_bitrate_floor() {
                 self.step_fps_down();
             }
@@ -287,7 +311,8 @@ impl AbrController {
             self.normal_reports = 0;
             if self.overuse_reports >= 2 || loss_backstop {
                 self.effective_bitrate_kbps = ((self.effective_bitrate_kbps as u64 * 85) / 100)
-                    .max(u64::from(codec::MIN_BITRATE_KBPS)) as u32;
+                    .max(u64::from(codec::MIN_BITRATE_KBPS))
+                    as u32;
                 // Text-first weak-network ladder: when bandwidth drops below
                 // 1.5 Mbps on a 1080p+ desktop, step FPS down (30 -> 15 -> 10
                 // -> 6) so each frame gets 2.5x–3x more bits for crisp text.
@@ -300,7 +325,7 @@ impl AbrController {
         }
         self.overuse_reports = 0;
 
-        let normal = trend_ms.is_some_and(|trend| trend <= DELAY_TREND_NORMAL_MS)
+        let normal = trend_ms.is_none_or(|trend| trend <= DELAY_TREND_NORMAL_MS)
             && queue_ms.is_some_and(|queue| queue < DELAY_QUEUE_NORMAL_MS)
             && loss < 20;
         if !normal {
@@ -352,8 +377,8 @@ fn rearm_repair(shared: &Shared, stamp: (u64, u64), force_keyframe: bool, force_
         return;
     }
     state.force_keyframe |= force_keyframe;
-    state.force_ltr_refresh = !state.force_keyframe
-        && (state.force_ltr_refresh || force_ltr_refresh);
+    state.force_ltr_refresh =
+        !state.force_keyframe && (state.force_ltr_refresh || force_ltr_refresh);
 }
 
 /// Exact raw-pixel differ. JPEG is lossy, but baselines are compared in raw
@@ -504,6 +529,9 @@ pub struct StreamConfig {
     pub codec: StreamCodec,
     /// H.264 average bitrate in kbps, clamped to 500..=20000.
     pub bitrate_kbps: u32,
+    /// Optional conservative starting bitrate cap (kbps) applied to ABR while
+    /// keeping `bitrate_kbps` as the ramp-up ceiling (used on relayed paths).
+    pub initial_bitrate_kbps: Option<u32>,
 }
 
 impl Default for StreamConfig {
@@ -516,6 +544,7 @@ impl Default for StreamConfig {
             queue_capacity: 2,
             codec: StreamCodec::Jpeg,
             bitrate_kbps: codec::DEFAULT_BITRATE_KBPS,
+            initial_bitrate_kbps: None,
         }
     }
 }
@@ -560,6 +589,9 @@ struct State {
     max_width: u32,
     quality: u8,
     bitrate_kbps: u32,
+    /// Pending cap applied to ABR's effective bitrate on the next capture tick
+    /// without altering the configured `bitrate_kbps` ceiling.
+    pending_bitrate_cap: Option<u32>,
     /// Latest client reception report, consumed by the capture thread's ABR
     /// controller. Only the newest report matters; older ones are stale.
     pending_stats: Option<ClientStats>,
@@ -608,11 +640,17 @@ impl State {
         self.audio_epoch = NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.audio_seq = 0;
         self.audio_queue.clear();
-        self.audio_status = if self.audio_grant.is_some() && !self.paused { AudioStatus::Pending } else { AudioStatus::Off };
+        self.audio_status = if self.audio_grant.is_some() && !self.paused {
+            AudioStatus::Pending
+        } else {
+            AudioStatus::Off
+        };
     }
 
     fn admits(&self, stamp: (u64, u64)) -> bool {
-        !self.stopped && !self.paused && self.receiver_alive
+        !self.stopped
+            && !self.paused
+            && self.receiver_alive
             && (self.generation, self.visibility_epoch) == stamp
     }
 }
@@ -731,7 +769,10 @@ impl Shared {
     /// Drains ABR inputs for one capture tick.
     fn take_abr_inputs(&self) -> (Option<ClientStats>, u32) {
         let mut state = self.lock();
-        (state.pending_stats.take(), std::mem::take(&mut state.queue_drops))
+        (
+            state.pending_stats.take(),
+            std::mem::take(&mut state.queue_drops),
+        )
     }
 
     fn fail(&self, error: ScreenError) {
@@ -747,7 +788,11 @@ impl Shared {
     /// Drains encoded audio for one transport tick.
     fn take_audio(&self) -> Vec<super::audio::AudioPacket> {
         let mut state = self.lock();
-        if state.audio_grant.as_ref().is_some_and(|grant| grant.is_current()) {
+        if state
+            .audio_grant
+            .as_ref()
+            .is_some_and(|grant| grant.is_current())
+        {
             state.audio_queue.drain(..).collect()
         } else {
             state.audio_queue.clear();
@@ -763,9 +808,16 @@ impl Shared {
             return;
         }
         let mut state = self.lock();
-        if state.stopped || state.closed || state.paused || !state.receiver_alive
-            || state.audio_epoch != epoch || state.audio_status != AudioStatus::Active
-            || !state.audio_grant.as_ref().is_some_and(|grant| grant.is_current())
+        if state.stopped
+            || state.closed
+            || state.paused
+            || !state.receiver_alive
+            || state.audio_epoch != epoch
+            || state.audio_status != AudioStatus::Active
+            || !state
+                .audio_grant
+                .as_ref()
+                .is_some_and(|grant| grant.is_current())
         {
             return;
         }
@@ -871,8 +923,12 @@ impl SckSource {
             .ok_or_else(|| capture_error("invalid ScreenCaptureKit target size"))?;
         // Configure at the maximum capture rate: ABR throttles consumption, so
         // FPS step-downs never need to recreate the stream (and never stall it).
-        let capture = sck::SckCapture::new_with_audio(display_id, width, height, codec::MAX_FPS_H264, audio)?;
-        Ok(Self { capture: Some(capture), audio })
+        let capture =
+            sck::SckCapture::new_with_audio(display_id, width, height, codec::MAX_FPS_H264, audio)?;
+        Ok(Self {
+            capture: Some(capture),
+            audio,
+        })
     }
 
     /// Drains encoded Opus packets from the open capture into the stream's
@@ -946,6 +1002,9 @@ impl StreamSession {
         };
         config.fps = codec::clamp_fps(config.codec, Some(config.fps));
         config.bitrate_kbps = codec::clamp_bitrate_kbps(Some(config.bitrate_kbps));
+        config.initial_bitrate_kbps = config
+            .initial_bitrate_kbps
+            .map(|kbps| codec::clamp_bitrate_kbps(Some(kbps)).min(config.bitrate_kbps));
         config.max_width = if config.max_width == 0 {
             1920
         } else {
@@ -1005,6 +1064,7 @@ impl StreamSession {
                 max_width: config.max_width,
                 quality: config.quality,
                 bitrate_kbps: config.bitrate_kbps,
+                pending_bitrate_cap: None,
                 pending_stats: None,
                 queue_drops: 0,
                 loss_permille: 0,
@@ -1108,6 +1168,20 @@ impl StreamSession {
         self.shared.note_queue_drop();
     }
 
+    /// Caps ABR's effective bitrate on the next capture tick without lowering
+    /// the configured target ceiling (e.g. after a relayed `reconfigure`).
+    pub fn cap_effective_bitrate(&self, max_bitrate_kbps: u32) {
+        let mut state = self.shared.lock();
+        let cap = codec::clamp_bitrate_kbps(Some(max_bitrate_kbps)).min(state.bitrate_kbps);
+        state.pending_bitrate_cap = Some(
+            state
+                .pending_bitrate_cap
+                .map_or(cap, |existing| existing.min(cap)),
+        );
+        drop(state);
+        self.shared.changed.notify_all();
+    }
+
     pub fn request_keyframe(&self) {
         self.request_keyframe_inner(false);
     }
@@ -1207,7 +1281,10 @@ impl StreamSession {
         state.force_ltr_refresh = true;
         state.last_keyframe_request = Some(now);
         state.queue.clear();
-        log::info!("operation=desktop_recovery_requested acked={}", state.ltr_acked.len());
+        log::info!(
+            "operation=desktop_recovery_requested acked={}",
+            state.ltr_acked.len()
+        );
         self.shared.changed.notify_all();
     }
 
@@ -1223,7 +1300,9 @@ impl StreamSession {
             return Err(capture_error("stream already stopped"));
         }
         state.display = display;
-        if state.audio_grant.is_some() { state.restart_audio(); }
+        if state.audio_grant.is_some() {
+            state.restart_audio();
+        }
         state.generation = state.generation.wrapping_add(1);
         state.force_keyframe = true;
         state.force_ltr_refresh = false;
@@ -1301,23 +1380,31 @@ impl StreamSession {
     /// epoch so the client flushes its jitter buffer.
     pub(crate) fn set_paused(&self, paused: bool) {
         let mut state = self.shared.lock();
-        if state.paused == paused { return; }
+        if state.paused == paused {
+            return;
+        }
         state.paused = paused;
         state.visibility_epoch = state.visibility_epoch.wrapping_add(1);
         state.ltr_issued.clear();
         state.ltr_acked.clear();
-        state.queue.retain(|event| matches!(event, StreamEvent::Error(_)));
+        state
+            .queue
+            .retain(|event| matches!(event, StreamEvent::Error(_)));
         state.force_keyframe = true;
         state.force_ltr_refresh = false;
         state.pending_stats = None;
-        if state.audio_grant.is_some() { state.restart_audio(); }
+        if state.audio_grant.is_some() {
+            state.restart_audio();
+        }
         self.shared.changed.notify_all();
     }
 
     /// A grant is an operator-consent generation, not just a requested flag.
     pub(crate) fn set_audio_grant(&self, grant: Option<crate::remote::desktop::MediaConsent>) {
         let mut state = self.shared.lock();
-        if state.stopped || state.closed { return; }
+        if state.stopped || state.closed {
+            return;
+        }
         state.audio_grant = grant;
         state.restart_audio();
         self.shared.changed.notify_all();
@@ -1361,7 +1448,9 @@ enum CapturedFrame {
 impl CaptureSource {
     fn suspend(&mut self) {
         #[cfg(target_os = "macos")]
-        if let Self::Sck(source) = self { source.capture = None; }
+        if let Self::Sck(source) = self {
+            source.capture = None;
+        }
     }
 
     fn acquire(
@@ -1375,10 +1464,17 @@ impl CaptureSource {
             #[cfg(target_os = "macos")]
             Self::Sck(source) => {
                 // The audio-enabled source was already admitted above.
-                if !audio { source.ensure(display, max_width, false, None)?; }
+                if !audio {
+                    source.ensure(display, max_width, false, None)?;
+                }
                 // ScreenCaptureKit only emits on content changes; a short wait
                 // catches the frame for this tick without busy-spinning.
-                match source.capture.as_mut().expect("SCK source opened by ensure").next_frame(Duration::from_millis(8)) {
+                match source
+                    .capture
+                    .as_mut()
+                    .expect("SCK source opened by ensure")
+                    .next_frame(Duration::from_millis(8))
+                {
                     sck::Poll::Frame(buffer) => Ok(Some(CapturedFrame::Pixel(buffer))),
                     sck::Poll::Timeout | sck::Poll::Reset => Ok(None),
                 }
@@ -1387,12 +1483,25 @@ impl CaptureSource {
     }
 
     /// An audio-open failure leaves (or reopens) a video-only source.
-    fn ensure_audio(&mut self, display: &str, max_width: u32, grant: &crate::remote::desktop::MediaConsent) -> bool {
+    fn ensure_audio(
+        &mut self,
+        display: &str,
+        max_width: u32,
+        grant: &crate::remote::desktop::MediaConsent,
+    ) -> bool {
         match self {
-            Self::Rgba(_) => { let _ = (display, max_width, grant); false }
+            Self::Rgba(_) => {
+                let _ = (display, max_width, grant);
+                false
+            }
             #[cfg(target_os = "macos")]
-            Self::Sck(source) => source.ensure(display, max_width, true, Some(grant))
-                .is_ok() && source.capture.as_ref().is_some_and(|capture| capture.captures_audio()),
+            Self::Sck(source) => {
+                source.ensure(display, max_width, true, Some(grant)).is_ok()
+                    && source
+                        .capture
+                        .as_ref()
+                        .is_some_and(|capture| capture.captures_audio())
+            }
         }
     }
 
@@ -1412,15 +1521,25 @@ impl SckSource {
     /// Rebinds to a different display, capture width or audio mode. FPS is
     /// deliberately not part of the identity: SCK runs at the ceiling and ABR
     /// throttles.
-    fn ensure(&mut self, display: &str, max_width: u32, audio: bool, grant: Option<&crate::remote::desktop::MediaConsent>) -> Result<(), ScreenError> {
+    fn ensure(
+        &mut self,
+        display: &str,
+        max_width: u32,
+        audio: bool,
+        grant: Option<&crate::remote::desktop::MediaConsent>,
+    ) -> Result<(), ScreenError> {
         // Stop the old audio source before any potentially blocking setup.
-        if self.audio && !audio { self.capture = None; }
+        if self.audio && !audio {
+            self.capture = None;
+        }
         let display_id = sck::parse_display_id(display).ok_or(ScreenError::DisplayNotFound)?;
         let (pixel_width, pixel_height) = super::display_pixel_size(display)?;
         let (width, height) = sck::target_size(pixel_width, pixel_height, max_width)
             .ok_or_else(|| capture_error("invalid ScreenCaptureKit target size"))?;
         if self.capture.as_ref().is_some_and(|capture| {
-            capture.display_id() == display_id && capture.dimensions() == (width, height) && self.audio == audio
+            capture.display_id() == display_id
+                && capture.dimensions() == (width, height)
+                && self.audio == audio
         }) {
             return Ok(());
         }
@@ -1430,7 +1549,12 @@ impl SckSource {
         }
         let admit = || grant.is_none_or(|grant| grant.is_current());
         self.capture = Some(sck::SckCapture::new_with_audio_admission(
-            display_id, width, height, codec::MAX_FPS_H264, audio, &admit,
+            display_id,
+            width,
+            height,
+            codec::MAX_FPS_H264,
+            audio,
+            &admit,
         )?);
         self.audio = audio;
         Ok(())
@@ -1447,7 +1571,13 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
         StreamCodec::H264 | StreamCodec::Hevc => 6.min(config.fps.max(1)),
         StreamCodec::Jpeg => codec::clamp_fps(config.codec, Some(0)).min(15),
     };
-    let mut abr = AbrController::new(config.bitrate_kbps, config.fps, min_fps);
+    let initial_bitrate = config.initial_bitrate_kbps.unwrap_or(config.bitrate_kbps);
+    let mut abr = AbrController::new_with_initial_bitrate(
+        config.bitrate_kbps,
+        initial_bitrate,
+        config.fps,
+        min_fps,
+    );
     let mut seq = 0u64;
     // Boundaries only: start/stop/errors at info, aggregate stats at debug and
     // never more than once per 30 s. A per-tick info line would be 30 lines/s.
@@ -1465,7 +1595,17 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
         config.max_width
     );
     loop {
-        let (display, stamp, force_keyframe, force_ltr_refresh, fps, max_width, quality, bitrate_kbps) = {
+        let (
+            display,
+            stamp,
+            force_keyframe,
+            force_ltr_refresh,
+            fps,
+            max_width,
+            quality,
+            bitrate_kbps,
+            pending_bitrate_cap,
+        ) = {
             let mut state = shared.lock();
             loop {
                 if state.stopped || !state.receiver_alive {
@@ -1479,9 +1619,12 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
                     // queue/state lock across that call.
                     drop(state);
                     source.suspend();
-                    state = shared.changed.wait_while(shared.lock(), |state| {
-                        state.paused && !state.stopped && state.receiver_alive
-                    }).unwrap_or_else(|e| e.into_inner());
+                    state = shared
+                        .changed
+                        .wait_while(shared.lock(), |state| {
+                            state.paused && !state.stopped && state.receiver_alive
+                        })
+                        .unwrap_or_else(|e| e.into_inner());
                     next_capture = Instant::now();
                     continue;
                 }
@@ -1504,11 +1647,15 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
                 state.max_width,
                 state.quality,
                 state.bitrate_kbps,
+                state.pending_bitrate_cap.take(),
             )
         };
         // Closed-loop ABR: a user reconfigure moves the ceiling; client stats
         // and host queue drops move the effective values below it.
         abr.set_targets(bitrate_kbps, fps);
+        if let Some(cap) = pending_bitrate_cap {
+            abr.cap_initial_bitrate(cap);
+        }
         // A hide/show during native work still retires the old SCK source,
         // including its retained frames. A fresh encoder starts with an IDR.
         if source_visibility_epoch != stamp.1 {
@@ -1519,12 +1666,18 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
         }
         let (audio_epoch, grant, audio_status) = {
             let mut state = shared.lock();
-            if !state.admits(stamp) { continue; }
+            if !state.admits(stamp) {
+                continue;
+            }
             if state.audio_grant.as_ref().is_some_and(|g| !g.is_current()) {
                 state.audio_grant = None;
                 state.restart_audio();
             }
-            (state.audio_epoch, state.audio_grant.clone(), state.audio_status)
+            (
+                state.audio_epoch,
+                state.audio_grant.clone(),
+                state.audio_status,
+            )
         };
         let (stats, drops) = shared.take_abr_inputs();
         if let Some(stats) = stats {
@@ -1541,15 +1694,23 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
             Instant::now() + Duration::from_secs_f64(1.0 / f64::from(effective_fps.max(1)));
         let capture_started = Instant::now();
         let result: Result<bool, ScreenError> = (|| {
-            let mut audio = grant.as_ref().is_some_and(|g| g.is_current()) && audio_status != AudioStatus::Unavailable;
+            let mut audio = grant.as_ref().is_some_and(|g| g.is_current())
+                && audio_status != AudioStatus::Unavailable;
             if audio {
-                if source_audio_epoch.is_some_and(|previous| previous != audio_epoch) { source.suspend(); }
+                if source_audio_epoch.is_some_and(|previous| previous != audio_epoch) {
+                    source.suspend();
+                }
                 let ready = source.ensure_audio(&display, max_width, grant.as_ref().unwrap());
                 let mut state = shared.lock();
-                let admitted = state.admits(stamp) && state.audio_epoch == audio_epoch
+                let admitted = state.admits(stamp)
+                    && state.audio_epoch == audio_epoch
                     && grant.as_ref().is_some_and(|g| g.is_current());
                 if admitted {
-                    state.audio_status = if ready { AudioStatus::Active } else { AudioStatus::Unavailable };
+                    state.audio_status = if ready {
+                        AudioStatus::Active
+                    } else {
+                        AudioStatus::Unavailable
+                    };
                 }
                 drop(state);
                 if !admitted {
@@ -1557,7 +1718,9 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
                     return Ok(false);
                 }
                 audio = ready;
-                if audio { source.drain_audio(shared, audio_epoch); }
+                if audio {
+                    source.drain_audio(shared, audio_epoch);
+                }
             }
             source_audio_epoch = audio.then_some(audio_epoch);
             let acquired = source.acquire(&display, max_width, audio)?;
@@ -1590,7 +1753,9 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
                     }
                 }
             };
-            if !shared.lock().admits(stamp) { return Ok(false); }
+            if !shared.lock().admits(stamp) {
+                return Ok(false);
+            }
             let did_publish = match config.codec {
                 StreamCodec::H264 | StreamCodec::Hevc => {
                     let codec = VideoCodec::from_stream(config.codec)
@@ -1972,7 +2137,8 @@ fn capture_video(
     let effective_bitrate_kbps = state.bitrate_kbps.unwrap_or(bitrate_kbps);
     // A new session starts with an IDR, which also covers display switches,
     // resolution changes and codec changes (all recreate the encoder).
-    let recreate = state.encoder.as_ref().map(H264Encoder::dimensions) != Some((even_width, even_height))
+    let recreate = state.encoder.as_ref().map(H264Encoder::dimensions)
+        != Some((even_width, even_height))
         || state.configured_codec != Some(codec);
     if recreate {
         // A new encoder session invalidates every token the previous one issued.
@@ -1981,8 +2147,13 @@ fn capture_video(
         state.still_frame = None;
         state.still_refined = false;
         force_keyframe = true;
-        match H264Encoder::new_with_codec(codec, even_width, even_height, effective_bitrate_kbps, fps)
-        {
+        match H264Encoder::new_with_codec(
+            codec,
+            even_width,
+            even_height,
+            effective_bitrate_kbps,
+            fps,
+        ) {
             Ok(encoder) => {
                 log::info!(
                     "desktop_video_encoder_ready codec={} width={even_width} height={even_height} \
@@ -2156,21 +2327,37 @@ mod tests {
         let (entered, blocked) = std::sync::mpsc::channel();
         let (release, resume) = std::sync::mpsc::channel();
         let mut first = true;
-        let (session, receiver) = StreamSession::start_with_capture(StreamConfig { display: "test".into(), ..Default::default() }, move |_, _| {
-            let size = if std::mem::take(&mut first) {
-                entered.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(2)).unwrap();
-                16
-            } else { 32 };
-            Ok(RgbaImage::from_pixel(size, size, image::Rgba([0, 0, 0, 255])))
-        }).unwrap();
+        let (session, receiver) = StreamSession::start_with_capture(
+            StreamConfig {
+                display: "test".into(),
+                ..Default::default()
+            },
+            move |_, _| {
+                let size = if std::mem::take(&mut first) {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(2)).unwrap();
+                    16
+                } else {
+                    32
+                };
+                Ok(RgbaImage::from_pixel(
+                    size,
+                    size,
+                    image::Rgba([0, 0, 0, 255]),
+                ))
+            },
+        )
+        .unwrap();
         blocked.recv_timeout(Duration::from_secs(2)).unwrap();
         session.set_paused(true);
         session.set_paused(false);
         release.send(()).unwrap();
         let frame = event_frame(receiver.recv_timeout(Duration::from_secs(2)).unwrap());
         assert_eq!(frame.header.r#type, FrameType::Key);
-        assert_eq!(frame.header.w, 32, "the 16px frame finished after the hide/show and must not publish");
+        assert_eq!(
+            frame.header.w, 32,
+            "the 16px frame finished after the hide/show and must not publish"
+        );
         assert_eq!(session.shared.lock().generation, 0);
     }
 
@@ -2178,9 +2365,14 @@ mod tests {
     fn audio_opt_out_fences_queued_and_deferred_epochs_even_after_reenable() {
         use crate::remote::desktop::{DesktopService, DesktopSettingsUpdate};
         let service = DesktopService::for_tests(true, true);
-        let opt_in = |allowed| service.update_settings(DesktopSettingsUpdate {
-            allow_audio: Some(allowed), ..Default::default()
-        }).unwrap();
+        let opt_in = |allowed| {
+            service
+                .update_settings(DesktopSettingsUpdate {
+                    allow_audio: Some(allowed),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
         opt_in(true);
         let grant = service.audio_consent().unwrap();
         let shared = shared(2);
@@ -2195,8 +2387,14 @@ mod tests {
         assert_eq!(shared.lock().audio_queue.len(), 1);
         opt_in(false);
         opt_in(true);
-        assert!(!grant.is_current(), "deferred Start must not consume an invalidated grant");
-        assert_eq!(grant.while_current(|| panic!("revoked audio reached transmit")), None::<()>);
+        assert!(
+            !grant.is_current(),
+            "deferred Start must not consume an invalidated grant"
+        );
+        assert_eq!(
+            grant.while_current(|| panic!("revoked audio reached transmit")),
+            None::<()>
+        );
         shared.stamp_audio(active, 2, false, vec![2]);
         assert!(shared.take_audio().is_empty());
     }
@@ -2205,10 +2403,20 @@ mod tests {
     fn audio_with_non_native_capture_never_reports_enabled() {
         use crate::remote::desktop::{DesktopService, DesktopSettingsUpdate};
         let service = DesktopService::for_tests(true, true);
-        service.update_settings(DesktopSettingsUpdate { allow_audio: Some(true), ..Default::default() }).unwrap();
-        let (session, receiver) = StreamSession::start_with_capture(StreamConfig { display: "test".into(), ..Default::default() }, |_, _| {
-            Ok(RgbaImage::from_pixel(32, 32, image::Rgba([1, 2, 3, 255])))
-        }).unwrap();
+        service
+            .update_settings(DesktopSettingsUpdate {
+                allow_audio: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let (session, receiver) = StreamSession::start_with_capture(
+            StreamConfig {
+                display: "test".into(),
+                ..Default::default()
+            },
+            |_, _| Ok(RgbaImage::from_pixel(32, 32, image::Rgba([1, 2, 3, 255]))),
+        )
+        .unwrap();
         session.set_audio_grant(service.audio_consent());
         let deadline = Instant::now() + Duration::from_secs(2);
         while session.audio_status().1 == AudioStatus::Pending && Instant::now() < deadline {
@@ -2228,19 +2436,42 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&calls);
-        let (session, rx) = StreamSession::start_with_capture(StreamConfig { display: "1".into(), ..Default::default() }, move |_, _| {
-            count.fetch_add(1, Ordering::SeqCst);
-            Ok(RgbaImage::new(64, 64))
-        }).unwrap();
-        assert_eq!(event_frame(rx.recv_timeout(Duration::from_secs(2)).unwrap()).header.r#type, FrameType::Key);
+        let (session, rx) = StreamSession::start_with_capture(
+            StreamConfig {
+                display: "1".into(),
+                ..Default::default()
+            },
+            move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(RgbaImage::new(64, 64))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            event_frame(rx.recv_timeout(Duration::from_secs(2)).unwrap())
+                .header
+                .r#type,
+            FrameType::Key
+        );
         let generation = session.shared.lock().generation;
         session.set_paused(true);
-        assert!(matches!(rx.recv_timeout(Duration::from_millis(300)), Err(RecvTimeoutError::Timeout)));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(300)),
+            Err(RecvTimeoutError::Timeout)
+        ));
         let paused = calls.load(Ordering::SeqCst);
-        assert!(matches!(rx.recv_timeout(Duration::from_millis(300)), Err(RecvTimeoutError::Timeout)));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(300)),
+            Err(RecvTimeoutError::Timeout)
+        ));
         assert_eq!(calls.load(Ordering::SeqCst), paused);
         session.set_paused(false);
-        assert_eq!(event_frame(rx.recv_timeout(Duration::from_secs(2)).unwrap()).header.r#type, FrameType::Key);
+        assert_eq!(
+            event_frame(rx.recv_timeout(Duration::from_secs(2)).unwrap())
+                .header
+                .r#type,
+            FrameType::Key
+        );
         assert_eq!(session.shared.lock().generation, generation);
     }
 
@@ -2263,6 +2494,7 @@ mod tests {
                 max_width: 1920,
                 quality: 75,
                 bitrate_kbps: codec::DEFAULT_BITRATE_KBPS,
+                pending_bitrate_cap: None,
                 pending_stats: None,
                 queue_drops: 0,
                 loss_permille: 0,
@@ -2320,7 +2552,10 @@ mod tests {
         assert_eq!(updated.bitrate_kbps, 500);
         assert_eq!(updated.quality, 1);
         let state = state.lock();
-        assert!(!state.stopped && !state.closed, "reconfigure must stay live");
+        assert!(
+            !state.stopped && !state.closed,
+            "reconfigure must stay live"
+        );
         assert_eq!(state.fps, 5);
         assert_eq!(state.max_width, 1920);
         assert_eq!(state.bitrate_kbps, 500);
@@ -2687,6 +2922,7 @@ mod tests {
             queue_capacity: 4,
             codec: StreamCodec::H264,
             bitrate_kbps: 4_000,
+            initial_bitrate_kbps: None,
         };
         let (mut session, receiver) = StreamSession::start_with_capture(config, move |_, _| {
             let n = counter.fetch_add(1, Ordering::SeqCst) as u32;
@@ -2869,12 +3105,15 @@ mod tests {
         assert_eq!(loss_report(10, 90).loss_permille(), 100);
         assert_eq!(loss_report(100, 0).loss_permille(), 1000);
         // Saturates rather than overflowing on hostile counters.
-        assert_eq!(ClientStats {
-            lost_frames: u32::MAX,
-            received_frames: u32::MAX,
-            ..ClientStats::default()
-        }
-        .loss_permille(), 500);
+        assert_eq!(
+            ClientStats {
+                lost_frames: u32::MAX,
+                received_frames: u32::MAX,
+                ..ClientStats::default()
+            }
+            .loss_permille(),
+            500
+        );
     }
 
     #[test]
@@ -2892,7 +3131,11 @@ mod tests {
             abr.on_stats(loss_report(90, 10));
         }
         assert_eq!(abr.effective_bitrate_kbps(), codec::MIN_BITRATE_KBPS);
-        assert_eq!(abr.effective_fps(), 15, "severe loss near the floor drops FPS");
+        assert_eq!(
+            abr.effective_fps(),
+            15,
+            "severe loss near the floor drops FPS"
+        );
     }
 
     #[test]
@@ -2933,7 +3176,11 @@ mod tests {
         for _ in 0..40 {
             abr.on_stats(ClientStats::default());
         }
-        assert_eq!(abr.effective_bitrate_kbps(), 4_000, "never above the ceiling");
+        assert_eq!(
+            abr.effective_bitrate_kbps(),
+            4_000,
+            "never above the ceiling"
+        );
         assert_eq!(abr.effective_fps(), 60);
     }
 
@@ -2989,7 +3236,11 @@ mod tests {
             });
         }
         assert_eq!(abr.effective_bitrate_kbps(), codec::MIN_BITRATE_KBPS);
-        assert_eq!(abr.effective_fps(), 6, "weak-network video steps down to 6 fps");
+        assert_eq!(
+            abr.effective_fps(),
+            6,
+            "weak-network video steps down to 6 fps"
+        );
         // Clean delay reports climb 6 -> 10 -> 15 -> 30.
         let mut seen = vec![abr.effective_fps()];
         for _ in 0..25 {
@@ -3193,7 +3444,10 @@ mod tests {
             state.last_keyframe_request = Some(Instant::now());
         }
         session.request_recovery();
-        assert!(!shared.lock().force_ltr_refresh, "window still blocks a normal request");
+        assert!(
+            !shared.lock().force_ltr_refresh,
+            "window still blocks a normal request"
+        );
         // The host dropped the repair frame itself: it must not wait.
         session.request_recovery_now();
         let state = shared.lock();
@@ -3264,7 +3518,10 @@ mod tests {
             other => panic!("expected a published frame, got {other:?}"),
         };
         let frame = codec::decode_h264_frame(&packet).unwrap();
-        assert!(frame.header.ts.is_some(), "every video frame carries a publish ts");
+        assert!(
+            frame.header.ts.is_some(),
+            "every video frame carries a publish ts"
+        );
     }
 
     // -- Delay-driven ABR (RV-010) ---------------------------------------------
@@ -3281,7 +3538,11 @@ mod tests {
     fn delay_abr_steps_down_only_after_two_overuse_reports() {
         let mut abr = AbrController::new(4_000, 60, 15);
         abr.on_stats(delay_report(200, 20));
-        assert_eq!(abr.effective_bitrate_kbps(), 4_000, "one report is not enough");
+        assert_eq!(
+            abr.effective_bitrate_kbps(),
+            4_000,
+            "one report is not enough"
+        );
         abr.on_stats(delay_report(200, 20));
         assert_eq!(abr.effective_bitrate_kbps(), 3_400, "two reports: x0.85");
         assert_eq!(abr.effective_fps(), 60);
@@ -3292,7 +3553,11 @@ mod tests {
     fn delay_abr_severe_overload_acts_immediately() {
         let mut abr = AbrController::new(4_000, 60, 15);
         abr.on_stats(delay_report(450, 0));
-        assert_eq!(abr.effective_bitrate_kbps(), 2_800, "severe: x0.7 on the first report");
+        assert_eq!(
+            abr.effective_bitrate_kbps(),
+            2_800,
+            "severe: x0.7 on the first report"
+        );
     }
 
     #[test]
@@ -3305,11 +3570,19 @@ mod tests {
         // Two normal reports are consumed by the post-backoff hold.
         abr.on_stats(delay_report(10, 0));
         abr.on_stats(delay_report(10, 0));
-        assert_eq!(abr.effective_bitrate_kbps(), backed_off, "hold after backoff");
+        assert_eq!(
+            abr.effective_bitrate_kbps(),
+            backed_off,
+            "hold after backoff"
+        );
         // Three more normal reports are needed before the first +4%.
         abr.on_stats(delay_report(10, 0));
         abr.on_stats(delay_report(10, 0));
-        assert_eq!(abr.effective_bitrate_kbps(), backed_off, "no ramp before 3 normal reports");
+        assert_eq!(
+            abr.effective_bitrate_kbps(),
+            backed_off,
+            "no ramp before 3 normal reports"
+        );
         abr.on_stats(delay_report(10, 0));
         assert_eq!(abr.effective_bitrate_kbps(), 3_536, "ramp is +4%");
         // A single normal report between two reports keeps ramping (already
@@ -3330,7 +3603,11 @@ mod tests {
             trend_ms: Some(0),
             ..ClientStats::default()
         });
-        assert_eq!(abr.effective_bitrate_kbps(), 3_400, "heavy loss costs bitrate at once");
+        assert_eq!(
+            abr.effective_bitrate_kbps(),
+            3_400,
+            "heavy loss costs bitrate at once"
+        );
     }
 
     #[test]
@@ -3347,12 +3624,107 @@ mod tests {
         assert!(session.client_delay_abr());
         let _ = session.report_stats(delay_report(200, 20));
         let (stats, _) = shared.take_abr_inputs();
-        assert_eq!(stats.unwrap().queue_ms, Some(200), "delayAbr negotiated: fields kept");
+        assert_eq!(
+            stats.unwrap().queue_ms,
+            Some(200),
+            "delayAbr negotiated: fields kept"
+        );
         // Without `delayAbr` the delay fields are stripped before the ABR sees them.
         session.set_client_features(true, false);
         let _ = session.report_stats(delay_report(200, 20));
         let (stats, _) = shared.take_abr_inputs();
         let stats = stats.unwrap();
         assert_eq!((stats.queue_ms, stats.trend_ms), (None, None));
+    }
+
+    #[test]
+    fn abr_initial_bitrate_starts_capped_and_ramps_to_target() {
+        let mut abr = AbrController::new_with_initial_bitrate(4_000, 1_500, 30, 6);
+        assert_eq!(abr.target_bitrate_kbps(), 4_000);
+        assert_eq!(abr.effective_bitrate_kbps(), 1_500);
+
+        // No-op per-tick set_targets must not wipe delay-ABR ramp counters.
+        for _ in 0..3 {
+            abr.set_targets(4_000, 30);
+            abr.on_stats(delay_report(10, 0));
+        }
+        assert_eq!(
+            abr.effective_bitrate_kbps(),
+            1_560,
+            "3 clean reports ramp +4% from the relayed start bitrate"
+        );
+
+        // Clean link can eventually climb all the way up to the user ceiling.
+        for _ in 0..80 {
+            abr.set_targets(4_000, 30);
+            abr.on_stats(delay_report(10, 0));
+        }
+        assert_eq!(abr.effective_bitrate_kbps(), 4_000);
+
+        // cap_initial_bitrate caps effective bitrate while preserving target.
+        abr.cap_initial_bitrate(1_500);
+        assert_eq!(abr.effective_bitrate_kbps(), 1_500);
+        assert_eq!(abr.target_bitrate_kbps(), 4_000);
+    }
+
+    #[test]
+    fn abr_queue_only_reliable_delay_stats_back_off_with_zero_loss_and_recover() {
+        let mut abr = AbrController::new_with_initial_bitrate(4_000, 1_500, 30, 6);
+        // Reliable QUIC stream hides packet loss (loss = 0), but host-measured
+        // queuing delay above DELAY_QUEUE_SEVERE_MS (> 400 ms) must still back off.
+        abr.on_stats(ClientStats {
+            acked_seq: 10,
+            lost_frames: 0,
+            received_frames: 30,
+            jitter_ms: 5,
+            rtt_ms: 120,
+            queue_ms: Some(450),
+            trend_ms: None,
+        });
+        assert_eq!(abr.last_report().0, "delay");
+        assert_eq!(
+            abr.effective_bitrate_kbps(),
+            1_050,
+            "severe reliable queue delay cuts bitrate x0.7 even with zero loss"
+        );
+
+        // Two overuse reports (> 150 ms) with no-op set_targets in between also cut.
+        abr.on_stats(ClientStats {
+            acked_seq: 11,
+            lost_frames: 0,
+            received_frames: 30,
+            queue_ms: Some(220),
+            trend_ms: None,
+            ..ClientStats::default()
+        });
+        abr.set_targets(4_000, 30);
+        abr.on_stats(ClientStats {
+            acked_seq: 12,
+            lost_frames: 0,
+            received_frames: 30,
+            queue_ms: Some(220),
+            trend_ms: None,
+            ..ClientStats::default()
+        });
+        assert_eq!(abr.effective_bitrate_kbps(), 892);
+        assert!(abr.effective_fps() < 30, "below 1.5 Mbps steps FPS down");
+
+        // Once queue clears (< 40 ms), queue-only delay reports still allow ramp-up
+        // after hold (2) + normal (3) reports.
+        let low = abr.effective_bitrate_kbps();
+        for _ in 0..5 {
+            abr.on_stats(ClientStats {
+                acked_seq: 20,
+                lost_frames: 0,
+                received_frames: 30,
+                queue_ms: Some(15),
+                trend_ms: None,
+                ..ClientStats::default()
+            });
+        }
+        assert!(
+            abr.effective_bitrate_kbps() > low,
+            "queue-only healthy reports recover bitrate"
+        );
     }
 }

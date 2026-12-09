@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use quinn::{Connection, Endpoint};
 use se_transport::{
-    connect_pinned, encode_datagram, read_channel_header, read_frame, read_frame_for, write_frame,
-    write_channel_header, ChannelKind, ControlClientHello, DatagramKind, Frame, FrameType,
-    ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED,
+    connect_pinned, encode_datagram, read_channel_header, read_frame, read_frame_for,
+    write_channel_header, write_frame, ChannelKind, ControlClientHello, DatagramKind, Frame,
+    FrameType, ALPN_SE_RELAY, ALPN_SE_WIRE, APP_ERR_AUTH_FAILED,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -65,14 +65,9 @@ async fn connect_host(relay: &RunningRelay) -> (Endpoint, Connection) {
 
 /// Dial the relay as a client (`se-wire/1`), pinning the relay's SPKI.
 async fn connect_client(relay: &RunningRelay) -> (Endpoint, Connection) {
-    connect_pinned(
-        relay.addr,
-        "localhost",
-        &relay.spki_sha256,
-        &[ALPN_SE_WIRE],
-    )
-    .await
-    .expect("client connects to relay")
+    connect_pinned(relay.addr, "localhost", &relay.spki_sha256, &[ALPN_SE_WIRE])
+        .await
+        .expect("client connects to relay")
 }
 
 /// Register and immediately read the response, leaving the register stream idle.
@@ -91,7 +86,9 @@ async fn register(conn: &Connection, secret: &str) -> serde_json::Value {
         .await
         .expect("write register frame");
     tx.flush().await.expect("flush register");
-    let response = read_frame(&mut rx, 64 * 1024).await.expect("read register reply");
+    let response = read_frame(&mut rx, 64 * 1024)
+        .await
+        .expect("read register reply");
     serde_json::from_slice(&response.payload).expect("register reply is JSON")
 }
 
@@ -261,8 +258,8 @@ async fn client_datagram_round_trips_through_relay() {
             .expect("host receives datagram")
             .expect("read datagram ok");
         assert_eq!(datagram[0], 0x12, "RelayEnvelope framing");
-        let (client_id, inner) = se_transport::decode_relay_datagram(datagram.as_ref())
-            .expect("valid relay envelope");
+        let (client_id, inner) =
+            se_transport::decode_relay_datagram(datagram.as_ref()).expect("valid relay envelope");
         assert!(client_id >= 1);
         let inner = inner.to_vec();
         let echo = se_transport::encode_relay_datagram(client_id, &inner);
@@ -389,11 +386,7 @@ async fn tcp_fallback_is_503_offline_and_proxied_online() {
         h_rx.read_exact(&mut relay_header)
             .await
             .expect("read tcp relay header");
-        assert_eq!(
-            relay_header,
-            [0x53u8, 0x01, 0x12],
-            "RelayTcpStream framing"
-        );
+        assert_eq!(relay_header, [0x53u8, 0x01, 0x12], "RelayTcpStream framing");
 
         // Read the HTTP request up to the end of its headers.
         let mut request = Vec::new();
@@ -449,7 +442,9 @@ async fn host_keyframe_uni_stream_is_forwarded_to_client() {
     // The host learns its relay-assigned client id from the relay envelope on
     // the pointer datagram, exactly as the production reverse connector does.
     let pointer = encode_datagram(DatagramKind::DesktopPointer, 0, b"pointer");
-    let max = client_conn.max_datagram_size().expect("datagrams negotiated");
+    let max = client_conn
+        .max_datagram_size()
+        .expect("datagrams negotiated");
     assert!(pointer.len() <= max);
     client_conn
         .send_datagram(pointer)
@@ -495,7 +490,10 @@ async fn host_keyframe_uni_stream_is_forwarded_to_client() {
         .await
         .expect("EOF within timeout")
         .expect("read ok");
-    assert_eq!(read, None, "uni-stream must finish cleanly after the keyframe");
+    assert_eq!(
+        read, None,
+        "uni-stream must finish cleanly after the keyframe"
+    );
 
     let expected = timeout(STEP, host).await.expect("host task done").unwrap();
     assert_eq!(expected, b"idr-keyframe-payload");
@@ -519,7 +517,8 @@ async fn print_spki_returns_64_char_hex() {
     let spki = crate::server::persist_spki(&config).expect("persist spki");
     assert_eq!(spki.len(), 64, "SPKI SHA-256 is 64 hex chars");
     assert!(
-        spki.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        spki.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
         "SPKI must be lowercase hex: {spki}"
     );
     assert!(
@@ -539,7 +538,11 @@ async fn register_ok_reports_relay_observed_endpoint() {
     assert_eq!(reply["type"], "register_ok");
 
     let observed = reply["observed"].as_array().expect("observed array");
-    assert_eq!(observed.len(), 1, "primary QUIC observation is always present");
+    assert_eq!(
+        observed.len(),
+        1,
+        "primary QUIC observation is always present"
+    );
     assert_eq!(observed[0]["src"], "relay");
     let addr = observed[0]["addr"].as_str().expect("observed addr");
     let parsed: SocketAddr = addr.parse().expect("observed addr is ip:port");
@@ -578,13 +581,20 @@ async fn client_hello_delivers_punch_candidates_to_client_and_host() {
         ],
         "nat": "cone"
     });
-    write_frame(&mut h_tx, &Frame::text(serde_json::to_vec(&request).unwrap()))
-        .await
-        .expect("write register frame");
+    write_frame(
+        &mut h_tx,
+        &Frame::text(serde_json::to_vec(&request).unwrap()),
+    )
+    .await
+    .expect("write register frame");
     h_tx.flush().await.expect("flush register");
-    let reply: serde_json::Value =
-        serde_json::from_slice(&read_frame(&mut h_rx, 64 * 1024).await.expect("register reply").payload)
-            .expect("register reply JSON");
+    let reply: serde_json::Value = serde_json::from_slice(
+        &read_frame(&mut h_rx, 64 * 1024)
+            .await
+            .expect("register reply")
+            .payload,
+    )
+    .expect("register reply JSON");
     assert_eq!(reply["type"], "register_ok");
     let host_observed = reply["observed"][0]["addr"]
         .as_str()
@@ -633,7 +643,10 @@ async fn client_hello_delivers_punch_candidates_to_client_and_host() {
     assert_eq!(punch["clientObserved"], client_observed);
     assert_eq!(punch["hostLan"], serde_json::json!(["192.168.1.10:4433"]));
     assert_eq!(punch["hostTailnet"], serde_json::json!(["100.64.0.4:4433"]));
-    assert_eq!(punch["clientLan"], serde_json::json!(["192.168.1.20:40000"]));
+    assert_eq!(
+        punch["clientLan"],
+        serde_json::json!(["192.168.1.20:40000"])
+    );
 
     // The SAME punch_candidates is pushed to the host over its register stream.
     let host_punch_frame = timeout(STEP, read_frame(&mut h_rx, 64 * 1024))
@@ -730,13 +743,20 @@ async fn host_learns_each_client_datagram_limit_and_its_removal() {
         "hostId": "host-1",
         "version": "test",
     });
-    write_frame(&mut h_tx, &Frame::text(serde_json::to_vec(&request).unwrap()))
-        .await
-        .expect("write register frame");
+    write_frame(
+        &mut h_tx,
+        &Frame::text(serde_json::to_vec(&request).unwrap()),
+    )
+    .await
+    .expect("write register frame");
     h_tx.flush().await.expect("flush register");
-    let reply: serde_json::Value =
-        serde_json::from_slice(&read_frame(&mut h_rx, 64 * 1024).await.expect("register reply").payload)
-            .expect("register reply JSON");
+    let reply: serde_json::Value = serde_json::from_slice(
+        &read_frame(&mut h_rx, 64 * 1024)
+            .await
+            .expect("register reply")
+            .payload,
+    )
+    .expect("register reply JSON");
     assert_eq!(reply["type"], "register_ok");
 
     let (client_endpoint, client_conn) = connect_client(&fixture.relay).await;
@@ -746,15 +766,24 @@ async fn host_learns_each_client_datagram_limit_and_its_removal() {
     assert!(size > 0, "a connected client reports a usable limit");
 
     // A datagram of exactly that size must be forwardable to the client.
-    let max = client_conn.max_datagram_size().expect("client accepts datagrams");
-    assert!(size as usize <= 1500, "limit {size} is a datagram size, not garbage");
+    let max = client_conn
+        .max_datagram_size()
+        .expect("client accepts datagrams");
+    assert!(
+        size as usize <= 1500,
+        "limit {size} is a datagram size, not garbage"
+    );
     assert!(max > 0);
 
     client_conn.close(0u32.into(), b"bye");
     drop(client_endpoint);
     let gone = next_host_message(&mut h_rx, "client_datagram_limit").await;
     assert_eq!(gone["clientId"].as_u64(), Some(client_id));
-    assert_eq!(gone["maxDatagramSize"].as_u64(), Some(0), "disconnect clears the limit");
+    assert_eq!(
+        gone["maxDatagramSize"].as_u64(),
+        Some(0),
+        "disconnect clears the limit"
+    );
 
     drop(host_endpoint);
 }
@@ -762,10 +791,54 @@ async fn host_learns_each_client_datagram_limit_and_its_removal() {
 #[test]
 fn client_datagram_limit_never_rises_after_a_lower_value() {
     let mut floor = None;
-    assert_eq!(super::server::conservative_datagram_limit(&mut floor, 1170), 1170);
+    assert_eq!(
+        super::server::conservative_datagram_limit(&mut floor, 1170),
+        1170
+    );
     // An MTU probe raised quinn's limit: keep reporting the proven floor.
-    assert_eq!(super::server::conservative_datagram_limit(&mut floor, 1359), 1170);
-    assert_eq!(super::server::conservative_datagram_limit(&mut floor, 1150), 1150);
+    assert_eq!(
+        super::server::conservative_datagram_limit(&mut floor, 1359),
+        1170
+    );
+    assert_eq!(
+        super::server::conservative_datagram_limit(&mut floor, 1150),
+        1150
+    );
     // Datagrams briefly unavailable (0) keep the last floor.
-    assert_eq!(super::server::conservative_datagram_limit(&mut floor, 0), 1150);
+    assert_eq!(
+        super::server::conservative_datagram_limit(&mut floor, 0),
+        1150
+    );
+}
+
+#[test]
+fn channel_stream_priority_strictly_tiers_control_rpc_tcp_interactive_and_video() {
+    use super::server::channel_stream_priority;
+
+    assert_eq!(channel_stream_priority(ChannelKind::Control), 20);
+    assert_eq!(channel_stream_priority(ChannelKind::HttpRpc), 20);
+    assert_eq!(channel_stream_priority(ChannelKind::RelayTcpStream), 15);
+    assert_eq!(channel_stream_priority(ChannelKind::Acp), 10);
+    assert_eq!(channel_stream_priority(ChannelKind::Terminal), 10);
+    assert_eq!(channel_stream_priority(ChannelKind::Desktop), 0);
+    assert_eq!(channel_stream_priority(ChannelKind::DesktopKeyframeUni), 0);
+    assert_eq!(
+        channel_stream_priority(ChannelKind::RelayDesktopKeyframeUni),
+        0
+    );
+
+    // Ordering invariants: control/RPC outrank TCP fallback, which outranks
+    // interactive ACP/Terminal, which outranks reliable/IDR desktop video.
+    assert!(
+        channel_stream_priority(ChannelKind::Control)
+            > channel_stream_priority(ChannelKind::RelayTcpStream)
+    );
+    assert!(
+        channel_stream_priority(ChannelKind::RelayTcpStream)
+            > channel_stream_priority(ChannelKind::Terminal)
+    );
+    assert!(
+        channel_stream_priority(ChannelKind::Terminal)
+            > channel_stream_priority(ChannelKind::Desktop)
+    );
 }
