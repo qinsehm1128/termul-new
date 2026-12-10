@@ -2,6 +2,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 
 void se_desktop_observe_power(void (*callback)(bool)) {
@@ -137,4 +138,116 @@ uint8_t se_desktop_cursor_shape(void) {
         });
     }
     return atomic_load(&latest_shape);
+}
+
+#pragma mark - Display wake, screensaver dismissal, and idle-sleep prevention
+
+static BOOL se_is_screensaver_app(NSRunningApplication *app) {
+    if (app == nil || app.terminated) return NO;
+    NSString *bundleId = app.bundleIdentifier;
+    if ([bundleId isEqualToString:@"com.apple.ScreenSaver.Engine"] ||
+        [bundleId isEqualToString:@"com.apple.ScreenSaver.Engine.legacyScreenSaver"]) {
+        return YES;
+    }
+    NSString *name = app.localizedName;
+    if (name != nil &&
+        [name rangeOfString:@"ScreenSaverEngine" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        return YES;
+    }
+    NSString *execPath = app.executableURL.path;
+    if (execPath != nil &&
+        [execPath rangeOfString:@"ScreenSaverEngine" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        return YES;
+    }
+    return NO;
+}
+
+static bool se_screensaver_running(void) {
+    NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+    for (NSRunningApplication *app in apps) {
+        if (se_is_screensaver_app(app)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool se_post_wake_nudge(void) {
+    // Only synthesize a HID nudge when Accessibility trust is already granted so
+    // background/view-only wake checks never trigger an unwanted TCC prompt.
+    if (!AXIsProcessTrusted()) return false;
+    CGEventRef current = CGEventCreate(NULL);
+    if (!current) return false;
+    CGPoint location = CGEventGetLocation(current);
+    CFRelease(current);
+    CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, location, kCGMouseButtonLeft);
+    if (!move) return false;
+    CGEventPost(kCGHIDEventTap, move);
+    CFRelease(move);
+    return true;
+}
+
+bool se_desktop_is_screensaver_or_display_asleep(void) {
+    @autoreleasepool {
+        if (CGDisplayIsAsleep(CGMainDisplayID())) {
+            return true;
+        }
+        return se_screensaver_running();
+    }
+}
+
+bool se_desktop_wake_display(bool dismiss_screensaver) {
+    @autoreleasepool {
+        IOPMAssertionID assertionID = kIOPMNullAssertionID;
+        IOReturn declared = IOPMAssertionDeclareUserActivity(
+            CFSTR("Termul remote wake display"),
+            kIOPMUserActiveLocal,
+            &assertionID
+        );
+        bool woke = (declared == kIOReturnSuccess);
+        if (declared == kIOReturnSuccess && assertionID != kIOPMNullAssertionID) {
+            IOPMAssertionRelease(assertionID);
+        }
+        if (dismiss_screensaver) {
+            bool found_screensaver = false;
+            NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+            for (NSRunningApplication *app in apps) {
+                if (se_is_screensaver_app(app)) {
+                    found_screensaver = true;
+                    [app terminate];
+                    woke = true;
+                }
+            }
+            if (found_screensaver || se_screensaver_running()) {
+                if (se_post_wake_nudge()) {
+                    woke = true;
+                }
+            }
+        }
+        return woke;
+    }
+}
+
+void se_desktop_set_prevent_display_sleep(bool active) {
+    @autoreleasepool {
+        static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+        static IOPMAssertionID assertionID = kIOPMNullAssertionID;
+        os_unfair_lock_lock(&lock);
+        if (active) {
+            if (assertionID == kIOPMNullAssertionID) {
+                IOPMAssertionID created = kIOPMNullAssertionID;
+                if (IOPMAssertionCreateWithName(
+                        kIOPMAssertionTypePreventUserIdleDisplaySleep,
+                        kIOPMAssertionLevelOn,
+                        CFSTR("Termul remote desktop session active"),
+                        &created) == kIOReturnSuccess) {
+                    assertionID = created;
+                }
+            }
+        } else if (assertionID != kIOPMNullAssertionID) {
+            IOPMAssertionRelease(assertionID);
+            assertionID = kIOPMNullAssertionID;
+        }
+        os_unfair_lock_unlock(&lock);
+    }
 }

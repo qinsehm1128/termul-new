@@ -1649,6 +1649,7 @@ async fn run_with_input(
     let mut next_cursor_datagram = next_host;
     let mut next_path = next_host;
     let mut next_drop_log = next_host + Duration::from_secs(10);
+    let mut last_input_wake_probe: Option<tokio::time::Instant> = None;
     let (mut video_drops, mut audio_drops) = (0u64, 0u64);
     // Audio requested before `start` is applied to the next stream so a
     // client that enables audio first still gets it once capture begins.
@@ -1995,9 +1996,23 @@ async fn run_with_input(
                         if !caps.visibility_pause { Err("INVALID_REQUEST") }
                         else {
                             visible = requested;
+                            let woke = if visible && service.is_native() {
+                                tokio::task::spawn_blocking(|| {
+                                    host_state::wake_display_if_needed("visibility_resume")
+                                })
+                                .await
+                                .unwrap_or(false)
+                            } else {
+                                false
+                            };
                             let paused = !visible || host_blocks_capture(host) || restore.is_some();
                             frame_fence.update(paused, false);
-                            if let Some(live) = &stream { live.session.set_paused(paused); }
+                            if let Some(live) = &stream {
+                                live.session.set_paused(paused);
+                                if woke && !paused {
+                                    live.session.request_keyframe();
+                                }
+                            }
                             log::info!("operation=desktop_set_visibility visible={visible} stable_code=OK");
                             Ok(())
                         }
@@ -2005,6 +2020,14 @@ async fn run_with_input(
                     ClientMessage::DesktopUnlock {request_id,..} => {
                         if uuid::Uuid::parse_str(&request_id).is_err() { Err("INVALID_REQUEST") }
                         else {
+                            if service.is_native()
+                                && host_state::snapshot().state == host_state::State::Locked
+                            {
+                                let _ = tokio::task::spawn_blocking(|| {
+                                    host_state::wake_display_now("unlock_attempt")
+                                })
+                                .await;
+                            }
                             send_action_result(&tx,&request_id,"desktop_unlock",Err("UNLOCK_OS_DENIED")).await;
                             Ok(())
                         }
@@ -2105,6 +2128,12 @@ async fn run_with_input(
                     }
                     ClientMessage::Start { .. } if host_blocks_capture(host_state::snapshot()) => Err("SCREEN_UNSUPPORTED"),
                     ClientMessage::Start {display,fps,max_width,quality,codec,bitrate,features} => {
+                        if service.is_native() {
+                            let _ = tokio::task::spawn_blocking(|| {
+                                host_state::wake_display_if_needed("stream_start")
+                            })
+                            .await;
+                        }
                         let requested_codec = codec.unwrap_or(StreamCodec::Jpeg);
                         let requested_bitrate = bitrate.unwrap_or(0);
                         let is_relayed = carrier.as_ref().is_some_and(DesktopCarrierContext::is_relayed);
@@ -2344,6 +2373,25 @@ async fn run_with_input(
                     }
                     ClientMessage::Stop => { close=DesktopClose::stopped(); break; }
                     msg => {
+                        if stream.is_some()
+                            && service.is_native()
+                            && !host_blocks_capture(host)
+                            && should_probe_input_wake(
+                                &mut last_input_wake_probe,
+                                tokio::time::Instant::now(),
+                            )
+                        {
+                            let woke = tokio::task::spawn_blocking(|| {
+                                host_state::wake_display_if_needed("remote_input")
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if woke {
+                                if let Some(live) = &stream {
+                                    live.session.request_keyframe();
+                                }
+                            }
+                        }
                         let result=inject(msg,&stream,&mut input,&authority,p);
                         if result.is_ok() && !control_active {
                             control_active=true;
@@ -2513,6 +2561,24 @@ fn inject(
         _ => return Err("INVALID_REQUEST"),
     };
     result.map_err(|e| e.code())
+}
+
+/// Minimum interval between screensaver/display-sleep wake probes on the hot
+/// remote-input path so 60-120 Hz pointer streams do not repeatedly schedule
+/// blocking native probes while the desktop is already awake.
+const INPUT_WAKE_PROBE_INTERVAL: Duration = Duration::from_millis(250);
+
+fn should_probe_input_wake(
+    last_probe: &mut Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> bool {
+    if last_probe
+        .is_some_and(|prev| now.saturating_duration_since(prev) < INPUT_WAKE_PROBE_INTERVAL)
+    {
+        return false;
+    }
+    *last_probe = Some(now);
+    true
 }
 
 /// Conservative starting bitrate (kbps) for relayed desktop streams so a new
@@ -2754,5 +2820,24 @@ mod tests {
             (1_200..=1_500).contains(&RELAY_INITIAL_BITRATE_KBPS),
             "relayed initial cap must stay within 1200..=1500 kbps"
         );
+    }
+
+    #[test]
+    fn input_wake_probe_throttles_rapid_pointer_bursts() {
+        let mut last = None;
+        let t0 = tokio::time::Instant::now();
+        assert!(should_probe_input_wake(&mut last, t0));
+        assert!(!should_probe_input_wake(
+            &mut last,
+            t0 + Duration::from_millis(16)
+        ));
+        assert!(!should_probe_input_wake(
+            &mut last,
+            t0 + Duration::from_millis(249)
+        ));
+        assert!(should_probe_input_wake(
+            &mut last,
+            t0 + Duration::from_millis(250)
+        ));
     }
 }

@@ -749,26 +749,57 @@ nonisolated enum DesktopFloatingBallLayout {
 
 // MARK: - Trackpad gesture sequencing (T5 / T7)
 
+/// Quick-switch finger mode for the inset trackpad bottom bar.
+/// Defaults to `.single` (standard pointer / tap / drag-lock behavior);
+/// selecting `.twoFinger`, `.threeFinger`, or `.multiFinger` remaps
+/// single-finger touches to the corresponding macOS multi-finger gestures
+/// while keeping native physical multi-finger gestures active.
+nonisolated enum DesktopTrackpadFingerMode: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case single
+    case twoFinger
+    case threeFinger
+    case multiFinger
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .single: String(localized: "单指")
+        case .twoFinger: String(localized: "双指")
+        case .threeFinger: String(localized: "三指")
+        case .multiFinger: String(localized: "多指")
+        }
+    }
+
+    var accessibilityLabel: String {
+        switch self {
+        case .single: String(localized: "单指模式")
+        case .twoFinger: String(localized: "双指滚动与右键模式")
+        case .threeFinger: String(localized: "三指拖移模式")
+        case .multiFinger: String(localized: "多指系统手势模式")
+        }
+    }
+}
+
 /// Deterministic state machine behind the inset trackpad. The canvas feeds it
 /// raw touch events; it decides what the host receives so the gesture rules
 /// are unit-testable without UIKit:
 ///
+/// - **Single-finger mode (`.single`, default)**: pointer movement, tap click,
+///   double-tap-and-hold drag, long-press / pill drag lock, plus physical
+///   two-finger scroll/right-click and three-finger system swipes.
+/// - **Two-finger mode (`.twoFinger`)**: single-finger drag scrolls and single
+///   tap right-clicks; long press never arms drag lock.
+/// - **Three-finger mode (`.threeFinger`)**: single-finger drag immediately
+///   engages macOS-style three-finger drag (`dragBegan` / `pointerDelta` /
+///   `dragEnded` on lift); tap clicks.
+/// - **Multi-finger mode (`.multiFinger`)**: single-finger swipe maps to
+///   Spaces left/right, Mission Control (up), and Spotlight (down); tap opens
+///   Mission Control.
 /// - **Drag lock**: a long press that completes (or the Drag Lock pill) arms a
-///   lock exactly once (one haptic, accent ring, "tap to drop"). While locked,
-///   any finger movement is a drag (pointer moves only; the left button is
-///   already held). Lifting the finger keeps the lock ("lift and continue");
-///   putting a second finger down after the long press drags instead of
-///   scrolling; a subsequent tap releases.
-/// - **Double-tap-and-hold drag**: a single tap followed within ~280 ms by a
-///   touch that moves past a tiny threshold (or holds briefly) engages an
-///   active drag (`dragBegan` / `left down`), streams relative moves, and
-///   releases (`dragEnded` / `left up`) on lift or cancellation.
-/// - **Scroll**: two fingers landing together—or staggered by a few
-///   milliseconds—scroll (never a drag, never a click).
-/// - **Two-finger tap**: crisp two-finger tap emits a right click.
-/// - **Three-finger swipe**: dominant axis ≥ 1.5× the other and ≥ 24 pt past
-///   the start fires one system key per gesture (left/right/up), even when
-///   fingers arrive slightly staggered, never continuing into scroll.
+///   lock exactly once (one haptic, accent ring, "tap to drop"). Enabling drag
+///   lock from another mode switches back to `.single`; switching away from
+///   `.single` while held always releases the left button cleanly first.
 nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
     nonisolated enum Event: Equatable, Sendable {
         /// One or more fingers touched down (or an additional finger joined an
@@ -792,6 +823,8 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
         case rightTapped(location: CGPoint)
         /// Explicit Drag-Lock pill toggle.
         case setDragLocked(Bool)
+        /// Explicit trackpad finger-mode shortcut bar selection.
+        case setFingerMode(DesktopTrackpadFingerMode)
     }
 
     nonisolated enum Output: Equatable, Sendable {
@@ -800,19 +833,19 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
         case lockEngaged
         /// Lock released by a tap or toggle: the caller sends `left up`.
         case lockReleased
-        /// Double-tap-and-hold drag engaged: the caller sends `left down` once.
+        /// Double-tap-and-hold or three-finger drag engaged: the caller sends `left down` once.
         case dragBegan
-        /// Double-tap-and-hold drag ended on lift/cancel: the caller sends `left up`.
+        /// Double-tap-and-hold or three-finger drag ended on lift/cancel: the caller sends `left up`.
         case dragEnded
         /// Relative pointer movement in **points of the rendered image**.
         case pointerDelta(CGSize)
         /// Two-finger scroll in trackpad points (already sign-flipped).
         case scroll(CGSize)
-        /// Three-finger swipe resolved to a system action.
+        /// Three-finger or multi-finger swipe resolved to a system action.
         case systemKey(DesktopCapabilities.SystemKey)
         /// A single tap with no lock and no drag.
         case click
-        /// Two fingers landed together and tapped (right click).
+        /// Two fingers landed together and tapped (right click), or single tap in `.twoFinger` mode.
         case rightClick
     }
 
@@ -831,12 +864,17 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
     /// Minimum movement in points to promote a pending double-tap touch into an
     /// active drag (filters 1-5 pt thumb roll jitter during a crisp double-click).
     static let doubleTapDragMoveThreshold: CGFloat = 6
-    /// Three-finger swipe threshold in points and the dominant-axis ratio.
+    /// Small debounce threshold in points before single-finger motion in
+    /// `.threeFinger` mode starts a macOS three-finger drag (so taps stay clicks).
+    static let threeFingerDragMoveThreshold: CGFloat = 4
+    /// Three-finger / multi-finger swipe threshold in points and dominant-axis ratio.
     static let swipeThreshold: CGFloat = 24
     static let swipeDominance: CGFloat = 1.5
 
+    /// Active single-finger gesture mapping mode (defaults to `.single`).
+    private(set) var fingerMode: DesktopTrackpadFingerMode = .single
     private(set) var locked = false
-    /// True while a MacBook-style double-tap-and-hold drag is holding the left button.
+    /// True while a double-tap-and-hold or `.threeFinger` drag is holding the left button.
     private(set) var activeDrag = false
     /// True after a second single-finger touch landed within `doubleTapDragWindow`
     /// of a prior tap and has not yet crossed the drag threshold or lifted.
@@ -845,11 +883,13 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
     private(set) var longPressArmed = false
     /// Number of fingers currently down.
     private(set) var fingers = 0
-    /// Whether the current sequence has entered two-finger scroll.
+    /// Whether the current sequence has entered physical two-finger scroll.
     private(set) var scrolling = false
     private var threeFingerActive = false
     private var threeFingerStart: CGPoint?
     private var threeFingerFired = false
+    private var singleSwipeStart: CGPoint?
+    private var singleSwipeFired = false
     private var moved: CGFloat = 0
     private var tapStart: CGPoint?
     private var lastSingleTapAt: TimeInterval?
@@ -873,7 +913,7 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
         return release
     }
 
-    /// Release any held left button (drag lock or double-tap-and-hold drag).
+    /// Release any held left button (drag lock or active drag).
     mutating func releaseLock() -> [DesktopInputMessage] {
         guard locked || activeDrag else { return [] }
         locked = false
@@ -890,6 +930,8 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
         threeFingerActive = false
         threeFingerStart = nil
         threeFingerFired = false
+        singleSwipeStart = nil
+        singleSwipeFired = false
         moved = 0
         tapStart = nil
     }
@@ -903,9 +945,10 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
         case let .moved(count, location, delta):
             return movedEvent(fingers: count, location: location, delta: delta)
         case let .longPressCompleted(count, location):
-            // Only a single-finger press arms the lock; two/three fingers
-            // or an active double-tap drag must never arm a second lock.
-            guard count == 1, !scrolling, !threeFingerActive, !activeDrag else { return [] }
+            // Only a single-finger press in `.single` mode arms the lock;
+            // multi-finger modes, physical multi-touch, or an active drag
+            // must never arm a lock.
+            guard fingerMode == .single, count == 1, !scrolling, !threeFingerActive, !activeDrag else { return [] }
             if locked {
                 // Pressing again while locked does not re-engage; keep dragging.
                 return []
@@ -920,7 +963,7 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
             locked = true
             return [.lockEngaged]
         case .doubleTapHoldConfirmed:
-            guard doubleTapDragPending, !isButtonHeld, !scrolling, !threeFingerActive else { return [] }
+            guard fingerMode == .single, doubleTapDragPending, !isButtonHeld, !scrolling, !threeFingerActive else { return [] }
             doubleTapDragPending = false
             activeDrag = true
             let carry = pendingDragDelta
@@ -929,8 +972,28 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
                 return [.dragBegan, .pointerDelta(carry)]
             }
             return [.dragBegan]
+        case let .setFingerMode(mode):
+            guard mode != fingerMode else { return [] }
+            fingerMode = mode
+            lastSingleTapAt = nil
+            lastSingleTapLocation = nil
+            if locked && mode != .single {
+                locked = false
+                resetSequence()
+                return [.lockReleased]
+            }
+            if activeDrag {
+                activeDrag = false
+                resetSequence()
+                return [.dragEnded]
+            }
+            resetSequence()
+            return []
         case let .setDragLocked(desired):
             if desired {
+                if fingerMode != .single {
+                    fingerMode = .single
+                }
                 if locked { return [] }
                 if activeDrag {
                     // Promote active drag to locked without double-sending left down.
@@ -942,6 +1005,8 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
                 pendingDragDelta = .zero
                 lastSingleTapAt = nil
                 lastSingleTapLocation = nil
+                singleSwipeStart = nil
+                singleSwipeFired = false
                 locked = true
                 return [.lockEngaged]
             } else {
@@ -996,7 +1061,9 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
             threeFingerActive = !isButtonHeld && count >= 3
             threeFingerStart = threeFingerActive ? location : nil
             threeFingerFired = false
-            if count == 1, !isButtonHeld,
+            singleSwipeStart = (!isButtonHeld && count == 1 && fingerMode == .multiFinger) ? location : nil
+            singleSwipeFired = false
+            if fingerMode == .single, count == 1, !isButtonHeld,
                let lastTap = lastSingleTapAt,
                at >= lastTap,
                at - lastTap <= Self.doubleTapDragWindow,
@@ -1006,7 +1073,7 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
                 lastSingleTapLocation = nil
             } else {
                 doubleTapDragPending = false
-                if count != 1 {
+                if count != 1 || fingerMode != .single {
                     lastSingleTapAt = nil
                     lastSingleTapLocation = nil
                 }
@@ -1017,6 +1084,8 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
                 pendingDragDelta = .zero
                 lastSingleTapAt = nil
                 lastSingleTapLocation = nil
+                singleSwipeStart = nil
+                singleSwipeFired = false
             }
             if count >= 3 {
                 threeFingerActive = true
@@ -1046,18 +1115,37 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
             resetSequence()
             return [.dragEnded]
         }
-        let completedDoubleTap = doubleTapDragPending
-        resetSequence()
-        if completedDoubleTap {
-            // Finishing the second tap of a double-click must not re-arm
-            // double-tap-drag for an immediate cursor move afterwards.
+        switch fingerMode {
+        case .single:
+            let completedDoubleTap = doubleTapDragPending
+            resetSequence()
+            if completedDoubleTap {
+                // Finishing the second tap of a double-click must not re-arm
+                // double-tap-drag for an immediate cursor move afterwards.
+                lastSingleTapAt = nil
+                lastSingleTapLocation = nil
+            } else {
+                lastSingleTapAt = at
+                lastSingleTapLocation = at == nil ? nil : location
+            }
+            return [.click]
+        case .twoFinger:
             lastSingleTapAt = nil
             lastSingleTapLocation = nil
-        } else {
-            lastSingleTapAt = at
-            lastSingleTapLocation = at == nil ? nil : location
+            resetSequence()
+            return [.rightClick]
+        case .threeFinger:
+            lastSingleTapAt = nil
+            lastSingleTapLocation = nil
+            resetSequence()
+            return [.click]
+        case .multiFinger:
+            let alreadyFired = singleSwipeFired
+            lastSingleTapAt = nil
+            lastSingleTapLocation = nil
+            resetSequence()
+            return alreadyFired ? [] : [.systemKey(.allWindows)]
         }
-        return [.click]
     }
 
     private mutating func movedEvent(fingers count: Int, location: CGPoint, delta: CGSize) -> [Output] {
@@ -1074,21 +1162,28 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
                 ? CGPoint(x: location.x - delta.width, y: location.y - delta.height)
                 : nil
             threeFingerFired = false
+            singleSwipeStart = (!isButtonHeld && count == 1 && fingerMode == .multiFinger)
+                ? CGPoint(x: location.x - delta.width, y: location.y - delta.height)
+                : nil
+            singleSwipeFired = false
         }
         moved += hypot(delta.width, delta.height)
 
-        // Drag Lock or active double-tap drag wins: once the left button is
-        // held, every finger drags. A second finger landing after the lock or
-        // drag began must never turn into a scroll.
+        // Drag Lock or active drag wins: once the left button is held, every
+        // finger drags. A second finger landing after the lock or drag began
+        // must never turn into a scroll.
         if isButtonHeld {
             return [.pointerDelta(delta)]
         }
 
-        // Three-finger swipe: supports staggered arrival (1 -> 2 -> 3 fingers)
-        // and swallows trailing touches until lift so it never becomes scroll.
+        // Physical three-finger swipe: works in every finger mode, supports
+        // staggered arrival (1 -> 2 -> 3 fingers) and swallows trailing touches
+        // until lift so it never becomes scroll.
         if count >= 3 {
             doubleTapDragPending = false
             pendingDragDelta = .zero
+            singleSwipeStart = nil
+            singleSwipeFired = false
             scrolling = false
             threeFingerActive = true
             if threeFingerStart == nil {
@@ -1113,11 +1208,14 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
             return []
         }
 
-        // Two-finger scroll: smoothly transitions even when finger 2 arrives
-        // 15-40 ms after finger 1, and suppresses trailing 1-finger lift jitter.
+        // Physical two-finger scroll: works in every finger mode, smoothly
+        // transitions even when finger 2 arrives 15-40 ms after finger 1, and
+        // suppresses trailing 1-finger lift jitter.
         if count == 2 {
             doubleTapDragPending = false
             pendingDragDelta = .zero
+            singleSwipeStart = nil
+            singleSwipeFired = false
             scrolling = true
             return [.scroll(CGSize(width: -delta.width, height: -delta.height))]
         }
@@ -1125,23 +1223,56 @@ nonisolated struct DesktopTrackpadSequencer: Equatable, Sendable {
             return []
         }
 
-        // Pending double-tap-and-hold drag: engage once motion clears tap jitter.
-        if doubleTapDragPending {
+        // Single-finger motion dispatched according to the selected finger mode.
+        switch fingerMode {
+        case .single:
+            // Pending double-tap-and-hold drag: engage once motion clears tap jitter.
+            if doubleTapDragPending {
+                pendingDragDelta.width += delta.width
+                pendingDragDelta.height += delta.height
+                if hypot(pendingDragDelta.width, pendingDragDelta.height) >= Self.doubleTapDragMoveThreshold {
+                    doubleTapDragPending = false
+                    activeDrag = true
+                    let carry = pendingDragDelta
+                    pendingDragDelta = .zero
+                    return [.dragBegan, .pointerDelta(carry)]
+                }
+                return []
+            }
+            if longPressArmed {
+                return []
+            }
+            return [.pointerDelta(delta)]
+
+        case .twoFinger:
+            return [.scroll(CGSize(width: -delta.width, height: -delta.height))]
+
+        case .threeFinger:
             pendingDragDelta.width += delta.width
             pendingDragDelta.height += delta.height
-            if hypot(pendingDragDelta.width, pendingDragDelta.height) >= Self.doubleTapDragMoveThreshold {
-                doubleTapDragPending = false
+            if hypot(pendingDragDelta.width, pendingDragDelta.height) >= Self.threeFingerDragMoveThreshold {
                 activeDrag = true
                 let carry = pendingDragDelta
                 pendingDragDelta = .zero
                 return [.dragBegan, .pointerDelta(carry)]
             }
             return []
-        }
 
-        if longPressArmed {
-            return []
+        case .multiFinger:
+            if singleSwipeStart == nil {
+                singleSwipeStart = CGPoint(x: location.x - delta.width, y: location.y - delta.height)
+            }
+            guard let start = singleSwipeStart, !singleSwipeFired else { return [] }
+            let dx = location.x - start.x
+            let dy = location.y - start.y
+            let ax = abs(dx), ay = abs(dy)
+            guard max(ax, ay) >= Self.swipeThreshold else { return [] }
+            guard max(ax, ay) >= Self.swipeDominance * max(1, min(ax, ay)) else { return [] }
+            singleSwipeFired = true
+            if ax >= ay {
+                return [.systemKey(dx >= 0 ? .spaceRight : .spaceLeft)]
+            }
+            return [.systemKey(dy <= 0 ? .allWindows : .spotlight)]
         }
-        return [.pointerDelta(delta)]
     }
 }

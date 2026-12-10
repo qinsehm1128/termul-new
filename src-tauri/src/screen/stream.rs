@@ -96,21 +96,36 @@ pub struct AbrController {
     last_trend_ms: Option<i32>,
     /// True after the last report took the delay path.
     delay_mode: bool,
+    /// Last timestamp a host queue drop stepped the bitrate down, used to
+    /// coalesce burst drops inside a single tick or cooldown window.
+    last_drop_backoff: Option<Instant>,
 }
 
 /// Overuse: trend above this many ms (per 4 frames) is congestion.
 const DELAY_TREND_OVERUSE_MS: i32 = 12;
 /// Overuse: queued delay above this many ms is congestion.
-const DELAY_QUEUE_OVERUSE_MS: u32 = 150;
+const DELAY_QUEUE_OVERUSE_MS: u32 = 180;
 /// Severe overload: act on a single report.
-const DELAY_QUEUE_SEVERE_MS: u32 = 400;
+const DELAY_QUEUE_SEVERE_MS: u32 = 500;
 /// Normal: trend at or below this and queue below this.
-const DELAY_TREND_NORMAL_MS: i32 = 4;
-const DELAY_QUEUE_NORMAL_MS: u32 = 40;
+const DELAY_TREND_NORMAL_MS: i32 = 6;
+const DELAY_QUEUE_NORMAL_MS: u32 = 80;
+/// Excellent link queue threshold for accelerated low-bitrate recovery.
+const DELAY_QUEUE_EXCELLENT_MS: u32 = 40;
 /// Reports to hold after a back-off before the ramp may start.
-const DELAY_HOLD_REPORTS: u32 = 2;
-/// Consecutive normal reports before each +4% step.
-const DELAY_RAMP_NORMAL_REPORTS: u32 = 3;
+const DELAY_HOLD_REPORTS: u32 = 1;
+/// Consecutive normal reports before each ramp step.
+const DELAY_RAMP_NORMAL_REPORTS: u32 = 2;
+/// Bitrate ceiling below which an excellent link uses accelerated recovery.
+const FAST_RECOVERY_CEILING_KBPS: u32 = 2_000;
+/// Text-first weak-network threshold: step FPS down whenever bitrate drops at
+/// or below this level so every remaining frame keeps enough bits for sharp text.
+const FPS_PROTECT_BITRATE_KBPS: u32 = 1_800;
+/// Minimum bitrate required before stepping FPS back up on recovery so a
+/// low-bitrate link does not dilute per-frame text clarity too early.
+const FPS_RECOVERY_MIN_BITRATE_KBPS: u32 = 1_600;
+/// Cooldown window for coalescing burst host queue drops into one ABR step-down.
+const QUEUE_DROP_COOLDOWN: Duration = Duration::from_millis(500);
 
 impl AbrController {
     pub fn new(target_bitrate_kbps: u32, target_fps: u32, min_fps: u32) -> Self {
@@ -150,6 +165,7 @@ impl AbrController {
             last_queue_ms: None,
             last_trend_ms: None,
             delay_mode: false,
+            last_drop_backoff: None,
         }
     }
 
@@ -206,6 +222,7 @@ impl AbrController {
         self.overuse_reports = 0;
         self.hold_reports = 0;
         self.normal_reports = 0;
+        self.last_drop_backoff = None;
     }
 
     fn near_bitrate_floor(&self) -> bool {
@@ -297,10 +314,10 @@ impl AbrController {
         let loss_backstop = loss > 100;
 
         if severe {
-            self.effective_bitrate_kbps = ((self.effective_bitrate_kbps as u64 * 7) / 10)
+            self.effective_bitrate_kbps = ((self.effective_bitrate_kbps as u64 * 78) / 100)
                 .max(u64::from(codec::MIN_BITRATE_KBPS))
                 as u32;
-            if self.near_bitrate_floor() {
+            if self.effective_bitrate_kbps <= FPS_PROTECT_BITRATE_KBPS {
                 self.step_fps_down();
             }
             self.reset_after_backoff();
@@ -313,10 +330,10 @@ impl AbrController {
                 self.effective_bitrate_kbps = ((self.effective_bitrate_kbps as u64 * 85) / 100)
                     .max(u64::from(codec::MIN_BITRATE_KBPS))
                     as u32;
-                // Text-first weak-network ladder: when bandwidth drops below
-                // 1.5 Mbps on a 1080p+ desktop, step FPS down (30 -> 15 -> 10
-                // -> 6) so each frame gets 2.5x–3x more bits for crisp text.
-                if self.effective_bitrate_kbps <= 1_500 {
+                // Text-first weak-network ladder: when bandwidth drops at or
+                // below 1.8 Mbps on a 1080p+ desktop, step FPS down (30 -> 15
+                // -> 10 -> 6) so each frame gets more bits for crisp text.
+                if self.effective_bitrate_kbps <= FPS_PROTECT_BITRATE_KBPS {
                     self.step_fps_down();
                 }
                 self.reset_after_backoff();
@@ -341,10 +358,28 @@ impl AbrController {
         if self.normal_reports < DELAY_RAMP_NORMAL_REPORTS {
             return;
         }
-        // +4% per normal report, never above the ceiling; FPS climbs the ladder.
-        self.effective_bitrate_kbps = ((self.effective_bitrate_kbps as u64 * 104) / 100)
-            .min(u64::from(self.target_bitrate_kbps)) as u32;
-        if self.effective_fps < self.target_fps {
+        // Hybrid multiplicative + additive recovery:
+        // - Excellent link (< 40 ms queue, 0 loss) while repairing from low
+        //   bitrate (< 2 Mbps): +max(18%, 300 kbps) per report (~3-4 s from
+        //   500 kbps back to 2500+ kbps).
+        // - Normal relay link (< 80 ms queue, < 2% loss): +max(12%, 200 kbps)
+        //   per report so a 500 kbps trough climbs past 2000 kbps within 5 s.
+        let excellent = queue_ms.is_some_and(|queue| queue < DELAY_QUEUE_EXCELLENT_MS) && loss == 0;
+        let current = self.effective_bitrate_kbps;
+        let increment = if excellent && current < FAST_RECOVERY_CEILING_KBPS {
+            ((u64::from(current) * 18) / 100).max(300) as u32
+        } else {
+            ((u64::from(current) * 12) / 100).max(200) as u32
+        };
+        self.effective_bitrate_kbps = current
+            .saturating_add(increment)
+            .min(self.target_bitrate_kbps);
+        // Only recover FPS once bitrate can sustain crisp per-frame text
+        // (or has already reached the user's configured target ceiling).
+        if self.effective_fps < self.target_fps
+            && (self.effective_bitrate_kbps >= FPS_RECOVERY_MIN_BITRATE_KBPS
+                || self.effective_bitrate_kbps >= self.target_bitrate_kbps)
+        {
             self.step_fps_up();
         }
     }
@@ -358,14 +393,34 @@ impl AbrController {
     }
 
     /// The host could not push a frame (transport or internal queue full).
+    ///
+    /// Burst drops within `QUEUE_DROP_COOLDOWN` coalesce into at most one
+    /// bitrate step-down so a momentary stall cannot repeatedly slash bitrate.
     pub fn on_queue_drop(&mut self) {
+        self.on_queue_drops_at(1, Instant::now());
+    }
+
+    /// Applies `drops` host queue drops observed at `now`, coalescing any burst
+    /// within a tick or `QUEUE_DROP_COOLDOWN` into at most one step-down.
+    pub fn on_queue_drops_at(&mut self, drops: u32, now: Instant) -> bool {
+        if drops == 0 {
+            return false;
+        }
+        if self
+            .last_drop_backoff
+            .is_some_and(|at| now.saturating_duration_since(at) < QUEUE_DROP_COOLDOWN)
+        {
+            return false;
+        }
         self.step_bitrate_down();
-        if self.near_bitrate_floor() {
+        if self.effective_bitrate_kbps <= FPS_PROTECT_BITRATE_KBPS {
             self.step_fps_down();
         }
         // A host-side queue drop is a backoff too: the delay path must not
         // ramp straight back up on the next report.
-        self.hold_reports = DELAY_HOLD_REPORTS;
+        self.reset_after_backoff();
+        self.last_drop_backoff = Some(now);
+        true
     }
 }
 
@@ -1683,8 +1738,8 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
         if let Some(stats) = stats {
             abr.on_stats(stats);
         }
-        for _ in 0..drops {
-            abr.on_queue_drop();
+        if drops > 0 {
+            abr.on_queue_drops_at(drops, Instant::now());
         }
         let effective_bitrate_kbps = abr.effective_bitrate_kbps();
         let effective_fps = abr.effective_fps();
@@ -1766,6 +1821,37 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
                     } else {
                         effective_bitrate_kbps
                     };
+                    let now = Instant::now();
+                    let mut encode_force_keyframe = force_keyframe;
+                    let mut encode_force_ltr_refresh = force_ltr_refresh;
+                    let mut clarity_refresh_trough = None;
+                    if is_still_refine {
+                        if video_state.last_encoded_bitrate_kbps
+                            < STILL_REFINE_KEYFRAME_THRESHOLD_KBPS
+                            && !encode_force_keyframe
+                            && !encode_force_ltr_refresh
+                        {
+                            if shared.ltr_refresh_available() {
+                                encode_force_ltr_refresh = true;
+                            } else {
+                                encode_force_keyframe = true;
+                            }
+                        }
+                    } else if should_trigger_clarity_refresh(
+                        video_state.degraded_trough_kbps,
+                        encode_bitrate,
+                        video_state.last_clarity_refresh,
+                        now,
+                    ) {
+                        clarity_refresh_trough = video_state.degraded_trough_kbps;
+                        if !encode_force_keyframe && !encode_force_ltr_refresh {
+                            if shared.ltr_refresh_available() {
+                                encode_force_ltr_refresh = true;
+                            } else {
+                                encode_force_keyframe = true;
+                            }
+                        }
+                    }
                     let input = match &frame {
                         CapturedFrame::Rgba(image) => FrameInput::Rgba(image),
                         #[cfg(target_os = "macos")]
@@ -1777,8 +1863,8 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
                         &display,
                         seq,
                         input,
-                        force_keyframe,
-                        force_ltr_refresh,
+                        encode_force_keyframe,
+                        encode_force_ltr_refresh,
                         &mut video_state,
                         encode_bitrate,
                         effective_fps,
@@ -1786,14 +1872,31 @@ fn capture_loop(shared: &Shared, config: &StreamConfig, mut source: CaptureSourc
                     )?;
                     if published_now {
                         if is_still_refine {
+                            let from_kbps = video_state.last_encoded_bitrate_kbps;
                             log::info!(
-                                "operation=desktop_still_refine seq={seq} from_kbps={} boost_kbps={encode_bitrate}",
-                                video_state.last_encoded_bitrate_kbps
+                                "operation=desktop_still_refine seq={seq} from_kbps={from_kbps} boost_kbps={encode_bitrate} keyframe={encode_force_keyframe} ltr_refresh={encode_force_ltr_refresh}"
                             );
                             video_state.still_refined = true;
                             video_state.last_encoded_bitrate_kbps = encode_bitrate;
+                            if encode_force_keyframe || encode_force_ltr_refresh {
+                                video_state.degraded_trough_kbps = None;
+                                video_state.last_clarity_refresh = Some(now);
+                            }
                         } else {
-                            video_state.last_motion_at = Some(Instant::now());
+                            if let Some(trough) = clarity_refresh_trough {
+                                log::info!(
+                                    "operation=desktop_clarity_refresh trough_kbps={trough} recovered_kbps={encode_bitrate} keyframe={encode_force_keyframe} ltr_refresh={encode_force_ltr_refresh}"
+                                );
+                                video_state.degraded_trough_kbps = None;
+                                video_state.last_clarity_refresh = Some(now);
+                            } else if encode_bitrate < CLARITY_TROUGH_THRESHOLD_KBPS {
+                                video_state.degraded_trough_kbps = Some(
+                                    video_state
+                                        .degraded_trough_kbps
+                                        .map_or(encode_bitrate, |prev| prev.min(encode_bitrate)),
+                                );
+                            }
+                            video_state.last_motion_at = Some(now);
                             video_state.last_encoded_bitrate_kbps = encode_bitrate;
                             video_state.still_refined = false;
                             // Retain the settled frame only when encoded below
@@ -1926,8 +2029,19 @@ fn publish_frame(
 const STILL_REFINE_DELAY: Duration = Duration::from_millis(400);
 /// Frames encoded below this bitrate trigger a single still-screen refinement.
 const STILL_REFINE_TRIGGER_KBPS: u32 = 2_500;
-/// Temporary encoder bitrate used for the one-shot crisp refinement P-frame.
+/// Temporary encoder bitrate used for the one-shot crisp refinement frame.
 const STILL_REFINE_BOOST_KBPS: u32 = 6_000;
+/// When a still screen was last encoded below this bitrate, still refinement
+/// forces an LTR refresh / keyframe to clear the blurry high-QP reference.
+const STILL_REFINE_KEYFRAME_THRESHOLD_KBPS: u32 = 1_500;
+/// Frames encoded below this bitrate record a low-bitrate visual trough.
+const CLARITY_TROUGH_THRESHOLD_KBPS: u32 = 1_400;
+/// Bitrate gain above the recorded trough needed before firing a clarity refresh.
+const CLARITY_REFRESH_MIN_GAIN_KBPS: u32 = 500;
+/// Minimum recovered bitrate needed before firing a clarity refresh.
+const CLARITY_REFRESH_MIN_BITRATE_KBPS: u32 = 1_500;
+/// Cooldown between automatic post-trough clarity refreshes.
+const CLARITY_REFRESH_COOLDOWN: Duration = Duration::from_secs(2);
 
 fn should_refine_still(
     last_motion_at: Option<Instant>,
@@ -1939,6 +2053,23 @@ fn should_refine_still(
         && last_encoded_bitrate_kbps > 0
         && last_encoded_bitrate_kbps < STILL_REFINE_TRIGGER_KBPS
         && last_motion_at.is_some_and(|at| now.saturating_duration_since(at) >= STILL_REFINE_DELAY)
+}
+
+fn should_trigger_clarity_refresh(
+    trough_kbps: Option<u32>,
+    current_bitrate_kbps: u32,
+    last_refresh: Option<Instant>,
+    now: Instant,
+) -> bool {
+    let Some(trough) = trough_kbps else {
+        return false;
+    };
+    if current_bitrate_kbps < CLARITY_REFRESH_MIN_BITRATE_KBPS
+        || current_bitrate_kbps < trough.saturating_add(CLARITY_REFRESH_MIN_GAIN_KBPS)
+    {
+        return false;
+    }
+    last_refresh.is_none_or(|last| now.saturating_duration_since(last) >= CLARITY_REFRESH_COOLDOWN)
 }
 
 #[derive(Default)]
@@ -1953,6 +2084,11 @@ struct H264State {
     last_motion_at: Option<Instant>,
     last_encoded_bitrate_kbps: u32,
     still_refined: bool,
+    /// Lowest bitrate observed when a frame was encoded below
+    /// `CLARITY_TROUGH_THRESHOLD_KBPS`; cleared after a clarity refresh or IDR.
+    degraded_trough_kbps: Option<u32>,
+    /// Timestamp of the last automatic post-trough clarity refresh.
+    last_clarity_refresh: Option<Instant>,
     /// Set after a dropped frame or queue overflow: the next frame must be an IDR.
     force_keyframe: bool,
     /// Effective bitrate after oversize/encode-failure step-downs.
@@ -2146,6 +2282,7 @@ fn capture_video(
         state.encoder = None;
         state.still_frame = None;
         state.still_refined = false;
+        state.degraded_trough_kbps = None;
         force_keyframe = true;
         match H264Encoder::new_with_codec(
             codec,
@@ -3230,7 +3367,7 @@ mod tests {
         let mut abr = AbrController::new(4_000, 30, 6);
         for _ in 0..25 {
             abr.on_stats(ClientStats {
-                queue_ms: Some(500),
+                queue_ms: Some(550),
                 trend_ms: Some(25),
                 ..ClientStats::default()
             });
@@ -3241,7 +3378,8 @@ mod tests {
             6,
             "weak-network video steps down to 6 fps"
         );
-        // Clean delay reports climb 6 -> 10 -> 15 -> 30.
+        // Clean delay reports climb 6 -> 10 -> 15 -> 30 once bitrate recovers
+        // past the clarity-protection threshold.
         let mut seen = vec![abr.effective_fps()];
         for _ in 0..25 {
             abr.on_stats(ClientStats {
@@ -3552,42 +3690,47 @@ mod tests {
     #[test]
     fn delay_abr_severe_overload_acts_immediately() {
         let mut abr = AbrController::new(4_000, 60, 15);
+        // A single 450 ms jitter spike stays below DELAY_QUEUE_SEVERE_MS (500 ms)
+        // and only counts as one overuse report without cutting immediately.
         abr.on_stats(delay_report(450, 0));
         assert_eq!(
             abr.effective_bitrate_kbps(),
-            2_800,
-            "severe: x0.7 on the first report"
+            4_000,
+            "single 450 ms spike is not severe"
+        );
+        abr.on_stats(delay_report(550, 0));
+        assert_eq!(
+            abr.effective_bitrate_kbps(),
+            3_120,
+            "severe (> 500 ms): x0.78 on the first report"
         );
     }
 
     #[test]
-    fn delay_abr_holds_after_backoff_then_ramps_after_three_normal_reports() {
+    fn delay_abr_holds_after_backoff_then_ramps_after_two_normal_reports() {
         let mut abr = AbrController::new(4_000, 60, 15);
         abr.on_stats(delay_report(200, 20));
         abr.on_stats(delay_report(200, 20));
         let backed_off = abr.effective_bitrate_kbps();
         assert_eq!(backed_off, 3_400);
-        // Two normal reports are consumed by the post-backoff hold.
-        abr.on_stats(delay_report(10, 0));
+        // One normal report is consumed by the post-backoff hold.
         abr.on_stats(delay_report(10, 0));
         assert_eq!(
             abr.effective_bitrate_kbps(),
             backed_off,
             "hold after backoff"
         );
-        // Three more normal reports are needed before the first +4%.
-        abr.on_stats(delay_report(10, 0));
+        // Two more normal reports are needed before the first ramp step.
         abr.on_stats(delay_report(10, 0));
         assert_eq!(
             abr.effective_bitrate_kbps(),
             backed_off,
-            "no ramp before 3 normal reports"
+            "no ramp before 2 normal reports"
         );
         abr.on_stats(delay_report(10, 0));
-        assert_eq!(abr.effective_bitrate_kbps(), 3_536, "ramp is +4%");
-        // A single normal report between two reports keeps ramping (already
-        // past the gate), never above the ceiling.
-        for _ in 0..100 {
+        assert_eq!(abr.effective_bitrate_kbps(), 3_808, "ramp is +12%");
+        // Further normal reports keep ramping (already past the gate), never above ceiling.
+        for _ in 0..20 {
             abr.on_stats(delay_report(10, 0));
         }
         assert_eq!(abr.effective_bitrate_kbps(), 4_000, "capped at the target");
@@ -3644,18 +3787,30 @@ mod tests {
         assert_eq!(abr.effective_bitrate_kbps(), 1_500);
 
         // No-op per-tick set_targets must not wipe delay-ABR ramp counters.
-        for _ in 0..3 {
-            abr.set_targets(4_000, 30);
-            abr.on_stats(delay_report(10, 0));
-        }
+        abr.set_targets(4_000, 30);
+        abr.on_stats(delay_report(10, 0));
         assert_eq!(
             abr.effective_bitrate_kbps(),
-            1_560,
-            "3 clean reports ramp +4% from the relayed start bitrate"
+            1_500,
+            "first clean report warms the ramp counter"
+        );
+        abr.set_targets(4_000, 30);
+        abr.on_stats(delay_report(10, 0));
+        assert_eq!(
+            abr.effective_bitrate_kbps(),
+            1_800,
+            "2nd clean report ramps +max(18%, 300) on an excellent link below 2 Mbps"
+        );
+        abr.set_targets(4_000, 30);
+        abr.on_stats(delay_report(10, 0));
+        assert_eq!(
+            abr.effective_bitrate_kbps(),
+            2_124,
+            "3rd clean report continues fast low-bitrate recovery"
         );
 
-        // Clean link can eventually climb all the way up to the user ceiling.
-        for _ in 0..80 {
+        // Clean link climbs all the way up to the user ceiling quickly.
+        for _ in 0..20 {
             abr.set_targets(4_000, 30);
             abr.on_stats(delay_report(10, 0));
         }
@@ -3671,24 +3826,29 @@ mod tests {
     fn abr_queue_only_reliable_delay_stats_back_off_with_zero_loss_and_recover() {
         let mut abr = AbrController::new_with_initial_bitrate(4_000, 1_500, 30, 6);
         // Reliable QUIC stream hides packet loss (loss = 0), but host-measured
-        // queuing delay above DELAY_QUEUE_SEVERE_MS (> 400 ms) must still back off.
+        // queuing delay above DELAY_QUEUE_SEVERE_MS (> 500 ms) must still back off.
         abr.on_stats(ClientStats {
             acked_seq: 10,
             lost_frames: 0,
             received_frames: 30,
             jitter_ms: 5,
             rtt_ms: 120,
-            queue_ms: Some(450),
+            queue_ms: Some(550),
             trend_ms: None,
         });
         assert_eq!(abr.last_report().0, "delay");
         assert_eq!(
             abr.effective_bitrate_kbps(),
-            1_050,
-            "severe reliable queue delay cuts bitrate x0.7 even with zero loss"
+            1_170,
+            "severe reliable queue delay cuts bitrate x0.78 even with zero loss"
+        );
+        assert_eq!(
+            abr.effective_fps(),
+            15,
+            "below 1.8 Mbps steps FPS down immediately to protect text clarity"
         );
 
-        // Two overuse reports (> 150 ms) with no-op set_targets in between also cut.
+        // Two overuse reports (> 180 ms) with no-op set_targets in between also cut.
         abr.on_stats(ClientStats {
             acked_seq: 11,
             lost_frames: 0,
@@ -3706,13 +3866,17 @@ mod tests {
             trend_ms: None,
             ..ClientStats::default()
         });
-        assert_eq!(abr.effective_bitrate_kbps(), 892);
-        assert!(abr.effective_fps() < 30, "below 1.5 Mbps steps FPS down");
+        assert_eq!(abr.effective_bitrate_kbps(), 994);
+        assert_eq!(
+            abr.effective_fps(),
+            10,
+            "continued weak link steps FPS down"
+        );
 
-        // Once queue clears (< 40 ms), queue-only delay reports still allow ramp-up
-        // after hold (2) + normal (3) reports.
+        // Once queue clears (< 80 ms), queue-only delay reports recover after
+        // hold (1) + normal (2) reports.
         let low = abr.effective_bitrate_kbps();
-        for _ in 0..5 {
+        for _ in 0..3 {
             abr.on_stats(ClientStats {
                 acked_seq: 20,
                 lost_frames: 0,
@@ -3726,5 +3890,153 @@ mod tests {
             abr.effective_bitrate_kbps() > low,
             "queue-only healthy reports recover bitrate"
         );
+    }
+
+    #[test]
+    fn abr_burst_queue_drops_coalesce_within_cooldown() {
+        let mut abr = AbrController::new(4_000, 30, 6);
+        let t0 = Instant::now();
+        // A burst of 3 dropped frames in a single 33 ms tick must trigger at most
+        // one step-down (4000 -> 3000), never 0.75^3 = 1687 kbps.
+        assert!(abr.on_queue_drops_at(3, t0));
+        assert_eq!(abr.effective_bitrate_kbps(), 3_000);
+        // Additional drops inside the 500 ms cooldown window are throttled.
+        assert!(!abr.on_queue_drops_at(2, t0 + Duration::from_millis(100)));
+        assert!(!abr.on_queue_drops_at(5, t0 + Duration::from_millis(499)));
+        assert_eq!(abr.effective_bitrate_kbps(), 3_000);
+        // Once cooldown elapses, the next drop applies one more step-down.
+        assert!(abr.on_queue_drops_at(2, t0 + QUEUE_DROP_COOLDOWN));
+        assert_eq!(abr.effective_bitrate_kbps(), 2_250);
+        // Zero drops never step down.
+        assert!(!abr.on_queue_drops_at(0, t0 + Duration::from_secs(2)));
+        assert_eq!(abr.effective_bitrate_kbps(), 2_250);
+        // Calling public `on_queue_drop()` twice back-to-back also coalesces.
+        let mut abr2 = AbrController::new(4_000, 30, 6);
+        abr2.on_queue_drop();
+        abr2.on_queue_drop();
+        assert_eq!(abr2.effective_bitrate_kbps(), 3_000);
+    }
+
+    #[test]
+    fn abr_fast_recovery_from_trough_under_relay_queue() {
+        let mut abr = AbrController::new(4_000, 30, 6);
+        for _ in 0..15 {
+            abr.on_stats(delay_report(550, 25));
+        }
+        assert_eq!(abr.effective_bitrate_kbps(), codec::MIN_BITRATE_KBPS);
+        assert_eq!(abr.effective_fps(), 6);
+
+        // Under typical 5G + relay jitter (55 ms queue, +2 ms trend), bitrate must
+        // climb smoothly from 500 kbps to >= 2000 kbps within 10 reports (5 s).
+        for _ in 0..10 {
+            abr.on_stats(delay_report(55, 2));
+        }
+        assert!(
+            abr.effective_bitrate_kbps() >= 2_000,
+            "expected >= 2000 kbps within 10 relay reports, got {}",
+            abr.effective_bitrate_kbps()
+        );
+
+        // Under an excellent link (< 40 ms queue, 0 loss), recovery from 500 kbps
+        // is even faster: reaches >= 2500 kbps within 9 reports (4.5 s).
+        let mut fast = AbrController::new(4_000, 30, 6);
+        for _ in 0..15 {
+            fast.on_stats(delay_report(550, 25));
+        }
+        assert_eq!(fast.effective_bitrate_kbps(), codec::MIN_BITRATE_KBPS);
+        for _ in 0..9 {
+            fast.on_stats(delay_report(15, 0));
+        }
+        assert!(
+            fast.effective_bitrate_kbps() >= 2_500,
+            "expected >= 2500 kbps within 9 excellent reports, got {}",
+            fast.effective_bitrate_kbps()
+        );
+    }
+
+    #[test]
+    fn clarity_refresh_triggers_after_trough_recovery_and_respects_cooldown() {
+        let t0 = Instant::now();
+        // No low-bitrate trough recorded -> never trigger.
+        assert!(!should_trigger_clarity_refresh(None, 3_000, None, t0));
+        // Still below minimum recovered bitrate (1500 kbps) -> wait.
+        assert!(!should_trigger_clarity_refresh(Some(500), 1_400, None, t0));
+        // Gain above trough below +500 kbps -> wait.
+        assert!(!should_trigger_clarity_refresh(
+            Some(1_200),
+            1_600,
+            None,
+            t0
+        ));
+        // Recovered past both thresholds -> trigger.
+        assert!(should_trigger_clarity_refresh(Some(500), 1_500, None, t0));
+        assert!(should_trigger_clarity_refresh(Some(1_200), 1_700, None, t0));
+        // Inside 2 s cooldown -> suppress repeat trigger.
+        assert!(!should_trigger_clarity_refresh(
+            Some(500),
+            2_500,
+            Some(t0),
+            t0 + Duration::from_millis(1_999)
+        ));
+        // At/after 2 s cooldown -> allow next refresh if a new trough occurs.
+        assert!(should_trigger_clarity_refresh(
+            Some(500),
+            2_500,
+            Some(t0),
+            t0 + CLARITY_REFRESH_COOLDOWN
+        ));
+    }
+
+    #[test]
+    fn abr_low_bitrate_protects_per_frame_clarity_before_raising_fps() {
+        // Stepping down at or below 1800 kbps lowers FPS right away so per-frame
+        // bit budget stays high enough for sharp text.
+        let mut abr = AbrController::new_with_initial_bitrate(4_000, 2_200, 30, 6);
+        abr.on_stats(delay_report(550, 0));
+        assert_eq!(abr.effective_bitrate_kbps(), 1_716);
+        assert_eq!(
+            abr.effective_fps(),
+            15,
+            "dropping to 1716 kbps (<= 1800) must immediately step FPS down"
+        );
+
+        // Drive to the 500 kbps / 6 fps floor, then recover under 55 ms relay queue.
+        for _ in 0..12 {
+            abr.on_stats(delay_report(550, 20));
+        }
+        assert_eq!(abr.effective_bitrate_kbps(), codec::MIN_BITRATE_KBPS);
+        assert_eq!(abr.effective_fps(), 6);
+
+        // While bitrate is <= 1500 kbps, FPS must remain at 6 fps instead of
+        // jumping back to 10/15/30 fps and diluting bits per frame.
+        for _ in 0..15 {
+            abr.on_stats(delay_report(55, 0));
+            if abr.effective_bitrate_kbps() <= 1_500 {
+                assert_eq!(
+                    abr.effective_fps(),
+                    6,
+                    "must keep 6 fps while bitrate={} kbps <= 1500",
+                    abr.effective_bitrate_kbps()
+                );
+            }
+        }
+        assert_eq!(
+            abr.effective_fps(),
+            30,
+            "FPS recovers to target once bitrate rises well above 1600 kbps"
+        );
+
+        // If the user explicitly configured a low ceiling (< 1600 kbps), FPS still
+        // recovers once bitrate reaches that ceiling.
+        let mut low_ceiling = AbrController::new(1_200, 30, 6);
+        for _ in 0..10 {
+            low_ceiling.on_stats(delay_report(550, 20));
+        }
+        assert_eq!(low_ceiling.effective_fps(), 6);
+        for _ in 0..15 {
+            low_ceiling.on_stats(delay_report(15, 0));
+        }
+        assert_eq!(low_ceiling.effective_bitrate_kbps(), 1_200);
+        assert_eq!(low_ceiling.effective_fps(), 30);
     }
 }

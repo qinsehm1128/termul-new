@@ -99,4 +99,26 @@ struct DesktopHostStateTests {
         #expect(model(.unknown).kind == .unknown)
         #expect(model(.locked).kind == .locked)
     }
+
+    @Test("Locked and permission cards expose manual refresh so unlocked or Apple Watch sessions can resume immediately")
+    func refreshActionGateAndLockedCopy() {
+        let locked = model(.locked)
+        #expect(locked.canRefreshState)
+        #expect(locked.refreshActionTitle == String(localized: "Refresh"))
+        let withUnlock = locked.lockedBodyCopy(canSendUnlock: true)
+        let withoutUnlock = locked.lockedBodyCopy(canSendUnlock: false)
+        #expect(!withUnlock.isEmpty)
+        #expect(!withoutUnlock.isEmpty)
+        #expect(withUnlock != withoutUnlock)
+
+        let permission = model(.permissionsMissing, reason: "SCREEN_PERMISSION_REQUIRED")
+        #expect(permission.canRefreshState)
+        #expect(permission.refreshActionTitle == String(localized: "Retry"))
+
+        for code in [DesktopHostState.Code.sleeping, .waking, .unsupported, .unknown, .ready] {
+            let state = model(code)
+            #expect(!state.canRefreshState)
+            #expect(state.refreshActionTitle == nil)
+        }
+    }
 }

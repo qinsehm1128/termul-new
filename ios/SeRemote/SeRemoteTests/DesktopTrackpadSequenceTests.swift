@@ -371,4 +371,184 @@ struct DesktopTrackpadSequenceTests {
         acc.reset()
         #expect(acc.ingest(CGSize(width: 0, height: -0.4)) == nil)
     }
+
+    // MARK: Finger-mode shortcut bar (single / twoFinger / threeFinger / multiFinger)
+
+    @Test func defaultFingerModeIsSingleAndCasesMatchTitles() {
+        let sequencer = DesktopTrackpadSequencer()
+        #expect(sequencer.fingerMode == .single)
+        #expect(DesktopTrackpadFingerMode.allCases == [.single, .twoFinger, .threeFinger, .multiFinger])
+        #expect(DesktopTrackpadFingerMode.single.title == "单指")
+        #expect(DesktopTrackpadFingerMode.twoFinger.title == "双指")
+        #expect(DesktopTrackpadFingerMode.threeFinger.title == "三指")
+        #expect(DesktopTrackpadFingerMode.multiFinger.title == "多指")
+    }
+
+    @Test func twoFingerModeMapsSingleFingerSlideToScrollAndTapToRightClick() {
+        var sequencer = DesktopTrackpadSequencer()
+        #expect(sequencer.handle(.setFingerMode(.twoFinger)).isEmpty)
+        #expect(sequencer.fingerMode == .twoFinger)
+
+        // Single-finger slide emits continuous sign-flipped scroll deltas.
+        #expect(sequencer.handle(.began(fingers: 1, location: center, at: 1.00)).isEmpty)
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 100, y: 112), delta: CGSize(width: 0, height: 12))) == [.scroll(CGSize(width: 0, height: -12))])
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 106, y: 120), delta: CGSize(width: 6, height: 8))) == [.scroll(CGSize(width: -6, height: -8))])
+        #expect(sequencer.handle(.lifted).isEmpty)
+
+        // Single-finger tap emits rightClick.
+        #expect(sequencer.handle(.began(fingers: 1, location: center, at: 1.40)).isEmpty)
+        #expect(sequencer.handle(.tappedAt(location: center, at: 1.46)) == [.rightClick])
+
+        // Long press never arms drag lock in two-finger mode.
+        #expect(sequencer.handle(.longPressCompleted(fingers: 1, location: center)).isEmpty)
+        #expect(!sequencer.locked)
+        #expect(!sequencer.isButtonHeld)
+    }
+
+    @Test func threeFingerModeMapsSingleFingerSlideToDragAndTapToClick() {
+        var sequencer = DesktopTrackpadSequencer()
+        #expect(sequencer.handle(.setFingerMode(.threeFinger)).isEmpty)
+        #expect(sequencer.fingerMode == .threeFinger)
+
+        // Below 4pt debounce jitter: does not start dragging yet.
+        #expect(sequencer.handle(.began(fingers: 1, location: center, at: 1.00)).isEmpty)
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 102, y: 100), delta: CGSize(width: 2, height: 0))).isEmpty)
+        #expect(!sequencer.activeDrag)
+
+        // Crossing 4pt debounce engages dragBegan + carries accumulated delta.
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 106, y: 100), delta: CGSize(width: 4, height: 0))) == [.dragBegan, .pointerDelta(CGSize(width: 6, height: 0))])
+        #expect(sequencer.activeDrag)
+        #expect(sequencer.isButtonHeld)
+        #expect(sequencer.isDragging)
+
+        // Subsequent moves stream pointerDelta while left button stays held.
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 124, y: 112), delta: CGSize(width: 18, height: 12))) == [.pointerDelta(CGSize(width: 18, height: 12))])
+
+        // Lift ends the drag cleanly.
+        #expect(sequencer.handle(.lifted) == [.dragEnded])
+        #expect(!sequencer.activeDrag)
+        #expect(!sequencer.isButtonHeld)
+
+        // Tap without dragging emits a plain left click.
+        #expect(sequencer.handle(.began(fingers: 1, location: center, at: 1.50)).isEmpty)
+        #expect(sequencer.handle(.tappedAt(location: center, at: 1.55)) == [.click])
+
+        // Long press never arms drag lock in three-finger mode.
+        #expect(sequencer.handle(.longPressCompleted(fingers: 1, location: center)).isEmpty)
+        #expect(!sequencer.locked)
+    }
+
+    @Test func multiFingerModeMapsSingleFingerSwipesAndTapToSystemKeys() {
+        var sequencer = DesktopTrackpadSequencer()
+        #expect(sequencer.handle(.setFingerMode(.multiFinger)).isEmpty)
+        #expect(sequencer.fingerMode == .multiFinger)
+
+        // Swipe left -> spaceLeft (fires once per gesture).
+        #expect(sequencer.handle(.began(fingers: 1, location: center, at: 1.00)).isEmpty)
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 60, y: 102), delta: CGSize(width: -40, height: 2))) == [.systemKey(.spaceLeft)])
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 20, y: 102), delta: CGSize(width: -40, height: 0))).isEmpty)
+        #expect(sequencer.handle(.lifted).isEmpty)
+
+        // Swipe right -> spaceRight.
+        #expect(sequencer.handle(.began(fingers: 1, location: center, at: 2.00)).isEmpty)
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 145, y: 98), delta: CGSize(width: 45, height: -2))) == [.systemKey(.spaceRight)])
+        #expect(sequencer.handle(.lifted).isEmpty)
+
+        // Swipe up -> allWindows (Mission Control).
+        #expect(sequencer.handle(.began(fingers: 1, location: center, at: 3.00)).isEmpty)
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 102, y: 55), delta: CGSize(width: 2, height: -45))) == [.systemKey(.allWindows)])
+        #expect(sequencer.handle(.lifted).isEmpty)
+
+        // Swipe down -> spotlight.
+        #expect(sequencer.handle(.began(fingers: 1, location: center, at: 4.00)).isEmpty)
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 98, y: 148), delta: CGSize(width: -2, height: 48))) == [.systemKey(.spotlight)])
+        #expect(sequencer.handle(.lifted).isEmpty)
+
+        // Below threshold or ambiguous diagonal emits nothing.
+        #expect(sequencer.handle(.began(fingers: 1, location: center, at: 5.00)).isEmpty)
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 118, y: 100), delta: CGSize(width: 18, height: 0))).isEmpty)
+        #expect(sequencer.handle(.lifted).isEmpty)
+        #expect(sequencer.handle(.began(fingers: 1, location: center, at: 5.50)).isEmpty)
+        #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 132, y: 132), delta: CGSize(width: 32, height: 32))).isEmpty)
+        #expect(sequencer.handle(.lifted).isEmpty)
+
+        // Single-finger tap -> allWindows.
+        #expect(sequencer.handle(.began(fingers: 1, location: center, at: 6.00)).isEmpty)
+        #expect(sequencer.handle(.tappedAt(location: center, at: 6.05)) == [.systemKey(.allWindows)])
+
+        // Long press never arms drag lock in multi-finger mode.
+        #expect(sequencer.handle(.longPressCompleted(fingers: 1, location: center)).isEmpty)
+        #expect(!sequencer.locked)
+    }
+
+    @Test func switchingAwayFromSingleModeWhileLockedOrDraggingSafelyReleasesLeftButton() {
+        for targetMode in [DesktopTrackpadFingerMode.twoFinger, .threeFinger, .multiFinger] {
+            var sequencer = DesktopTrackpadSequencer()
+            #expect(sequencer.handle(.setDragLocked(true)) == [.lockEngaged])
+            #expect(sequencer.locked)
+            #expect(sequencer.handle(.setFingerMode(targetMode)) == [.lockReleased])
+            #expect(!sequencer.locked)
+            #expect(!sequencer.isButtonHeld)
+            #expect(sequencer.fingerMode == targetMode)
+        }
+
+        // Re-selecting `.single` while already locked in `.single` preserves the lock.
+        var staySingle = DesktopTrackpadSequencer()
+        #expect(staySingle.handle(.setDragLocked(true)) == [.lockEngaged])
+        #expect(staySingle.handle(.setFingerMode(.single)).isEmpty)
+        #expect(staySingle.locked)
+
+        // Switching mode mid-activeDrag (e.g., from threeFinger drag) releases via dragEnded.
+        var midDrag = DesktopTrackpadSequencer()
+        #expect(midDrag.handle(.setFingerMode(.threeFinger)).isEmpty)
+        #expect(midDrag.handle(.began(fingers: 1, location: center, at: 1.0)).isEmpty)
+        #expect(midDrag.handle(.moved(fingers: 1, location: CGPoint(x: 112, y: 100), delta: CGSize(width: 12, height: 0))) == [.dragBegan, .pointerDelta(CGSize(width: 12, height: 0))])
+        #expect(midDrag.activeDrag)
+        #expect(midDrag.handle(.setFingerMode(.twoFinger)) == [.dragEnded])
+        #expect(!midDrag.activeDrag)
+        #expect(!midDrag.isButtonHeld)
+        #expect(midDrag.fingerMode == .twoFinger)
+    }
+
+    @Test func enablingDragLockFromNonSingleModeSwitchesBackToSingleAndEngagesLock() {
+        for startMode in [DesktopTrackpadFingerMode.twoFinger, .threeFinger, .multiFinger] {
+            var sequencer = DesktopTrackpadSequencer()
+            #expect(sequencer.handle(.setFingerMode(startMode)).isEmpty)
+            #expect(sequencer.fingerMode == startMode)
+
+            #expect(sequencer.handle(.setDragLocked(true)) == [.lockEngaged])
+            #expect(sequencer.fingerMode == .single)
+            #expect(sequencer.locked)
+            #expect(sequencer.isButtonHeld)
+
+            // Dragging moves pointer and tapping releases lock.
+            #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 120, y: 100), delta: CGSize(width: 20, height: 0))) == [.pointerDelta(CGSize(width: 20, height: 0))])
+            #expect(sequencer.handle(.tapped(location: center)) == [.lockReleased])
+            #expect(!sequencer.locked)
+            #expect(sequencer.fingerMode == .single)
+        }
+    }
+
+    @Test func physicalMultiFingerGesturesKeepWorkingInEveryFingerMode() {
+        for mode in DesktopTrackpadFingerMode.allCases {
+            var sequencer = DesktopTrackpadSequencer()
+            _ = sequencer.handle(.setFingerMode(mode))
+
+            // Physical two-finger scroll.
+            #expect(sequencer.handle(.began(fingers: 2, location: center, at: 1.0)).isEmpty)
+            #expect(sequencer.handle(.moved(fingers: 2, location: CGPoint(x: 100, y: 110), delta: CGSize(width: 0, height: 10))) == [.scroll(CGSize(width: 0, height: -10))])
+            #expect(sequencer.handle(.moved(fingers: 1, location: CGPoint(x: 102, y: 112), delta: CGSize(width: 2, height: 2))).isEmpty)
+            #expect(sequencer.handle(.lifted).isEmpty)
+
+            // Physical two-finger right tap.
+            #expect(sequencer.handle(.began(fingers: 2, location: center, at: 2.0)).isEmpty)
+            #expect(sequencer.handle(.rightTapped(location: center)) == [.rightClick])
+
+            // Physical three-finger swipe.
+            #expect(sequencer.handle(.began(fingers: 3, location: center, at: 3.0)).isEmpty)
+            #expect(sequencer.handle(.moved(fingers: 3, location: CGPoint(x: 140, y: 100), delta: CGSize(width: 40, height: 0))) == [.systemKey(.spaceRight)])
+            #expect(sequencer.handle(.moved(fingers: 2, location: CGPoint(x: 160, y: 100), delta: CGSize(width: 20, height: 0))).isEmpty)
+            #expect(sequencer.handle(.lifted).isEmpty)
+        }
+    }
 }

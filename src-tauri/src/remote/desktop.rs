@@ -396,6 +396,10 @@ impl DesktopService {
         self.snapshot(&self.state.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    pub(crate) fn is_native(&self) -> bool {
+        self.native
+    }
+
     pub fn view_enabled(&self) -> bool {
         self.state
             .lock()
@@ -455,7 +459,12 @@ impl DesktopService {
                 service.invalidate_disconnect_locks(&mut state);
                 state.audio_grant.invalidate();
                 state.virtual_display_grant.invalidate();
+                state.viewers.clear();
+                state.controllers.clear();
                 let _ = service.stop.send(());
+            }
+            if service.native {
+                screen::host_state::set_prevent_display_sleep(false);
             }
             screen::virtual_display::registry().release_all();
         }
@@ -493,6 +502,9 @@ impl DesktopService {
         if stop_streams {
             state.audio_grant.invalidate();
             state.viewers.clear();
+            if self.native {
+                screen::host_state::set_prevent_display_sleep(false);
+            }
             let _ = self.stop.send(());
         }
     }
@@ -616,11 +628,14 @@ impl DesktopService {
 
     fn emit(&self, state: &mut State) {
         state.revision = state.revision.saturating_add(1);
+        let active = !state.viewers.is_empty() || !state.controllers.is_empty();
+        if self.native {
+            screen::host_state::set_prevent_display_sleep(active);
+        }
         #[cfg(desktop)]
-        self.activity.send_if_modified(|active| {
-            let next = !state.viewers.is_empty() || !state.controllers.is_empty();
-            let changed = *active != next;
-            *active = next;
+        self.activity.send_if_modified(|current| {
+            let changed = *current != active;
+            *current = active;
             changed
         });
         (self.sink)(DesktopState {
@@ -1440,6 +1455,26 @@ mod tests {
         assert!(!store.load().unwrap().desktop_control_enabled);
         assert!(!service.try_rearm_deferred_control_inner(false, || Ok(())));
         assert!(!service.control_enabled());
+    }
+
+    #[test]
+    fn active_session_tracks_viewers_and_clears_on_stop_or_emergency_stop() {
+        let (service, events) = observed();
+        assert!(!service.is_native());
+        service.viewer_started(1, "Display 1".into());
+        assert_eq!(events.lock().unwrap().last().unwrap().viewers, 1);
+        service.viewer_started(2, "Display 1".into());
+        assert_eq!(events.lock().unwrap().last().unwrap().viewers, 2);
+        service.viewer_stopped(1);
+        assert_eq!(events.lock().unwrap().last().unwrap().viewers, 1);
+        service.viewer_stopped(2);
+        assert_eq!(events.lock().unwrap().last().unwrap().viewers, 0);
+
+        service.viewer_started(3, "Display 1".into());
+        assert_eq!(events.lock().unwrap().last().unwrap().viewers, 1);
+        service.emergency_stop().unwrap();
+        assert_eq!(events.lock().unwrap().last().unwrap().viewers, 0);
+        assert_eq!(events.lock().unwrap().last().unwrap().controllers, 0);
     }
 }
 

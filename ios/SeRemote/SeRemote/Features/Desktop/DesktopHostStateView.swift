@@ -85,6 +85,26 @@ nonisolated enum DesktopHostStatePresentation {
             return Self.wakeNoTargetCopy
         }
 
+        /// Whether the card should offer a manual host-state refresh button (e.g.
+        /// after unlocking via the Mac or Apple Watch, or granting a permission).
+        var canRefreshState: Bool {
+            refreshActionTitle != nil
+        }
+
+        var refreshActionTitle: String? {
+            switch kind {
+            case .locked: String(localized: "Refresh")
+            case .permissionsMissing: String(localized: "Retry")
+            case .sleeping, .waking, .unsupported, .unknown: nil
+            }
+        }
+
+        func lockedBodyCopy(canSendUnlock: Bool) -> String {
+            canSendUnlock
+                ? String(localized: "The password is stored only in this iPhone's keychain. Unlock sends it over the encrypted direct link after you confirm with Face ID.")
+                : String(localized: "This Mac is locked. Unlock this Mac on the Mac. Remote Control can only show the screen while it is locked.")
+        }
+
         static let wakeNoTargetCopy = String(localized: "This Mac did not advertise a usable wake address. Check Wake for network access on the Mac.")
         static let wakeSameNetworkNote = String(localized: "Works only when this iPhone and the Mac are on the same local network.")
         static let wakeSendFailedCopy = String(localized: "No wake packet could be sent. Check Local Network permission and the connection to the Mac’s network.")
@@ -213,9 +233,7 @@ private struct DesktopHostStateCard: View {
     private var bodyCopy: String {
         switch model.kind {
         case .locked:
-            socket.canSendUnlock
-                ? String(localized: "The password is stored only in this iPhone's keychain. Unlock sends it over the encrypted direct link after you confirm with Face ID.")
-                : String(localized: "This Mac is locked. Unlock this Mac on the Mac. Remote Control can only show the screen while it is locked.")
+            model.lockedBodyCopy(canSendUnlock: socket.canSendUnlock)
         case .sleeping:
             String(localized: "The Mac is asleep. Your agent session is kept; the screen is no longer streamed.")
         case .waking:
@@ -235,6 +253,15 @@ private struct DesktopHostStateCard: View {
         case .locked:
             if socket.canSendUnlock {
                 SeSolidButton(title: String(localized: "Face ID unlock"), icon: .lock) { showsUnlock = true }
+                if let title = model.refreshActionTitle {
+                    SeOutlineButton(title: title, icon: .refresh) {
+                        Task { await session.refreshDesktopSupport() }
+                    }
+                }
+            } else if let title = model.refreshActionTitle {
+                SeSolidButton(title: title, icon: .refresh) {
+                    Task { await session.refreshDesktopSupport() }
+                }
             }
         case .sleeping:
             if model.canOfferWake(wakeTarget: wakeTarget) {
@@ -254,8 +281,10 @@ private struct DesktopHostStateCard: View {
                     .multilineTextAlignment(.center)
             }
         case .permissionsMissing:
-            SeSolidButton(title: String(localized: "Retry"), icon: .refresh) {
-                Task { await session.refreshDesktopSupport() }
+            if let title = model.refreshActionTitle {
+                SeSolidButton(title: title, icon: .refresh) {
+                    Task { await session.refreshDesktopSupport() }
+                }
             }
         case .waking, .unsupported, .unknown:
             EmptyView()

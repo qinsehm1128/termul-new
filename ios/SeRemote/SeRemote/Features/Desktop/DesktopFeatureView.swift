@@ -54,8 +54,9 @@ struct DesktopFeatureView: View {
     @State private var fullscreenPresented = false
     @State private var fullscreenAutomation = DesktopFullscreenAutomationState()
     @State private var fullscreenOptOut = false
-    // Drag Lock (held by the inset trackpad)
+    // Drag Lock & Finger Mode (held by the inset trackpad; defaults to single-finger)
     @State private var trackpadLocked = false
+    @State private var trackpadFingerMode: DesktopTrackpadFingerMode = .single
     @State private var trackpadScrollAccumulator = DesktopTrackpadScrollAccumulator()
     // Loupe visibility: the setting is the default; a double-tap toggles for
     // this session without rewriting the preference.
@@ -491,6 +492,7 @@ struct DesktopFeatureView: View {
                 canEnableControl: canEnableControl,
                 systemKeysAvailable: socket.capabilities?.systemKeys.isEmpty == false,
                 locked: $trackpadLocked,
+                fingerMode: $trackpadFingerMode,
                 height: showTrackpad ? trackpadHeight : DesktopSessionMetrics.minimumTrackpadHeight,
                 onOutput: handleTrackpadOutput,
                 onRelease: { message in

@@ -3,9 +3,10 @@ import UIKit
 
 /// The inset trackpad (prototype 02): a recessed well that drives the host
 /// pointer relatively, scrolls with two fingers, locks a drag after a long
-/// press and resolves three-finger swipes to system keys. The rules live in
-/// `DesktopTrackpadSequencer`; this view only translates touches and renders
-/// the lock state (accent ring + "tap to drop" hint).
+/// press, maps single-finger touches via the bottom finger-mode shortcut bar
+/// (`单指 / 双指 / 三指 / 多指`, default `单指`) and resolves three-finger swipes
+/// to system keys. The rules live in `DesktopTrackpadSequencer`; this view only
+/// translates touches and renders the active mode and lock state.
 struct DesktopTrackpadView: View {
     let displayID: String?
     /// Enabled only while the device may send input; otherwise the surface is
@@ -16,6 +17,8 @@ struct DesktopTrackpadView: View {
     let systemKeysAvailable: Bool
     /// Current lock state owned by the feature view.
     @Binding var locked: Bool
+    /// Active single-finger gesture mode owned by the feature view (default `.single`).
+    @Binding var fingerMode: DesktopTrackpadFingerMode
     /// Height of the recessed well. The prototype's 168 pt is the default; a
     /// short phone shrinks it so the session fits one screen.
     var height: CGFloat = DesktopTrackpadView.defaultHeight
@@ -42,6 +45,7 @@ struct DesktopTrackpadView: View {
                                       lineWidth: highlighted ? 1.5 : 1)
                 )
             DesktopTrackpadSurface(displayID: displayID, enabled: enabled, locked: locked,
+                                   fingerMode: fingerMode,
                                    bridge: surfaceBridge,
                                    onOutput: handleOutput, onRelease: onRelease)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -54,9 +58,10 @@ struct DesktopTrackpadView: View {
                     .accessibilityHidden(true)
             } else {
                 VStack {
-                    Spacer()
-                    HStack {
-                        Spacer()
+                    Spacer(minLength: 0)
+                    HStack(spacing: 6) {
+                        fingerModePicker
+                        Spacer(minLength: 6)
                         dragLockPill
                     }
                     .padding(.horizontal, 8)
@@ -67,6 +72,7 @@ struct DesktopTrackpadView: View {
         .frame(height: height)
         .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: locked)
         .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: dragging)
+        .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: fingerMode)
         .accessibilityElement(children: enabled ? .contain : .ignore)
         .accessibilityLabel(Text("Trackpad"))
         .accessibilityValue(Text(statusText))
@@ -89,15 +95,68 @@ struct DesktopTrackpadView: View {
         }
     }
 
+    private var fingerModePicker: some View {
+        HStack(spacing: 2) {
+            ForEach(DesktopTrackpadFingerMode.allCases) { mode in
+                let selected = fingerMode == mode
+                Button {
+                    selectFingerMode(mode)
+                } label: {
+                    Text(mode.title)
+                        .font(SeNocturneType.font(10.5, weight: selected ? .semibold : .medium, mono: true))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(selected ? palette.accent : palette.inkSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            selected ? palette.accentSubtle.opacity(0.95) : Color.clear,
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(selected ? palette.accent.opacity(0.6) : Color.clear,
+                                              lineWidth: 0.8)
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(SePressable(scale: 0.94))
+                .accessibilityLabel(Text(mode.accessibilityLabel))
+                .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
+                .accessibilityIdentifier("desktop.trackpad.mode.\(mode.rawValue)")
+            }
+        }
+        .padding(2)
+        .background(theme.insetFill.opacity(0.85), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(palette.stroke.opacity(0.8), lineWidth: 0.8)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("desktop.trackpad.modePicker")
+    }
+
+    private func selectFingerMode(_ mode: DesktopTrackpadFingerMode) {
+        UISelectionFeedbackGenerator().selectionChanged()
+        fingerMode = mode
+        surfaceBridge.send?(.setFingerMode(mode))
+    }
+
     private var dragLockPill: some View {
         Button {
-            surfaceBridge.send?(.setDragLocked(!locked))
+            let desired = !locked
+            if desired && fingerMode != .single {
+                fingerMode = .single
+            }
+            surfaceBridge.send?(.setDragLocked(desired))
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: locked ? "lock.fill" : "hand.draw")
                     .font(.system(size: 10, weight: .semibold))
-                Text(locked ? String(localized: "轻点放下") : String(localized: "Drag Lock"))
+                Text(locked ? String(localized: "轻点放下") : String(localized: "拖拽锁"))
                     .font(SeNocturneType.font(10.5, weight: .medium, mono: true))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .foregroundStyle(locked ? palette.accent : palette.inkSecondary)
             .padding(.horizontal, 10)
@@ -121,12 +180,14 @@ struct DesktopTrackpadView: View {
 
     private var statusText: String {
         if !enabled { return String(localized: "Trackpad paused") }
-        return locked ? String(localized: "Drag locked. Tap to drop.") : String(localized: "Ready")
+        if locked { return String(localized: "Drag locked. Tap to drop.") }
+        return fingerMode == .single ? String(localized: "Ready") : fingerMode.accessibilityLabel
     }
 
     private func handleOutput(_ output: DesktopTrackpadSequencer.Output) {
         switch output {
         case .lockEngaged:
+            if fingerMode != .single { fingerMode = .single }
             locked = true
             dragging = false
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -146,6 +207,9 @@ struct DesktopTrackpadView: View {
         case .systemKey where !systemKeysAvailable:
             // Not negotiated: the gesture is consumed locally, nothing sent.
             break
+        case .systemKey:
+            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.65)
+            onOutput(output)
         default:
             onOutput(output)
         }
@@ -163,6 +227,7 @@ private struct DesktopTrackpadSurface: UIViewRepresentable {
     let displayID: String?
     let enabled: Bool
     let locked: Bool
+    let fingerMode: DesktopTrackpadFingerMode
     let bridge: DesktopTrackpadSurfaceBridge
     let onOutput: (DesktopTrackpadSequencer.Output) -> Void
     let onRelease: (DesktopInputMessage) -> Void
@@ -171,15 +236,35 @@ private struct DesktopTrackpadSurface: UIViewRepresentable {
         var surface: DesktopTrackpadSurface
         private var sequencer = DesktopTrackpadSequencer()
 
-        init(surface: DesktopTrackpadSurface) { self.surface = surface }
+        init(surface: DesktopTrackpadSurface) {
+            self.surface = surface
+            _ = sequencer.handle(.setFingerMode(surface.fingerMode))
+        }
 
         var isLocked: Bool { sequencer.locked }
         var isActiveDrag: Bool { sequencer.activeDrag }
         var isDoubleTapDragPending: Bool { sequencer.doubleTapDragPending }
+        var fingerMode: DesktopTrackpadFingerMode { sequencer.fingerMode }
 
         func handle(_ event: DesktopTrackpadSequencer.Event) {
             guard surface.enabled else { return }
             for output in sequencer.handle(event) { surface.onOutput(output) }
+        }
+
+        func syncFingerMode(_ mode: DesktopTrackpadFingerMode) {
+            guard sequencer.fingerMode != mode else { return }
+            let outputs = sequencer.handle(.setFingerMode(mode))
+            if surface.enabled {
+                for output in outputs { surface.onOutput(output) }
+            } else {
+                for output in outputs {
+                    if case .lockReleased = output {
+                        surface.onRelease(.button(button: DesktopMouseButton.left.wire, down: false))
+                    } else if case .dragEnded = output {
+                        surface.onRelease(.button(button: DesktopMouseButton.left.wire, down: false))
+                    }
+                }
+            }
         }
 
         func release() {
@@ -197,6 +282,7 @@ private struct DesktopTrackpadSurface: UIViewRepresentable {
         view.isLocked = { [weak coordinator] in coordinator?.isLocked ?? false }
         view.isActiveDrag = { [weak coordinator] in coordinator?.isActiveDrag ?? false }
         view.isDoubleTapDragPending = { [weak coordinator] in coordinator?.isDoubleTapDragPending ?? false }
+        view.fingerMode = { [weak coordinator] in coordinator?.fingerMode ?? .single }
         bridge.send = { [weak coordinator] event in coordinator?.handle(event) }
         return view
     }
@@ -213,6 +299,12 @@ private struct DesktopTrackpadSurface: UIViewRepresentable {
             coordinator.release()
         }
         coordinator.surface = self
+        if coordinator.fingerMode != fingerMode {
+            coordinator.syncFingerMode(fingerMode)
+            if fingerMode != .single {
+                view.cancelHoldTimers()
+            }
+        }
         view.isUserInteractionEnabled = enabled
     }
 
@@ -222,6 +314,7 @@ private struct DesktopTrackpadSurface: UIViewRepresentable {
         view.isLocked = nil
         view.isActiveDrag = nil
         view.isDoubleTapDragPending = nil
+        view.fingerMode = nil
         view.cancelTouch()
     }
 }
@@ -231,6 +324,7 @@ final class DesktopTrackpadUIView: UIView {
     var isLocked: (() -> Bool)?
     var isActiveDrag: (() -> Bool)?
     var isDoubleTapDragPending: (() -> Bool)?
+    var fingerMode: (() -> DesktopTrackpadFingerMode)?
 
     private var lastLocations: [Int: CGPoint] = [:]
     private var lastCentroid: CGPoint?
@@ -254,6 +348,10 @@ final class DesktopTrackpadUIView: UIView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func cancelHoldTimers() {
+        cancelTimers()
+    }
 
     func cancelTouch() {
         cancelTimers()
@@ -293,7 +391,7 @@ final class DesktopTrackpadUIView: UIView {
             longPressFired = false
             lockEngagedThisTouch = false
             onEvent?(.began(fingers: touchesCount, location: current, at: now))
-            if touchesCount == 1 {
+            if touchesCount == 1, (fingerMode?() ?? .single) == .single {
                 if isDoubleTapDragPending?() == true {
                     armDoubleTapHold()
                 } else if isLocked?() != true {
@@ -366,13 +464,15 @@ final class DesktopTrackpadUIView: UIView {
 
             if wasLockEngagedThisTouch || wasLongPress || wasActiveDrag {
                 // Lifting after engaging long-press lock keeps the lock active
-                // ("lift and continue"); lifting after double-tap drag emits leftUp.
+                // ("lift and continue"); lifting after double-tap or three-finger
+                // drag emits leftUp.
                 onEvent?(.lifted)
             } else if maxFingers == 2, maxExcursion < 18, duration < 0.45 {
                 // Crisp two-finger tap -> right click.
                 onEvent?(.rightTapped(location: tapOrigin))
             } else if maxFingers == 1, maxExcursion < 12, duration < 0.45 {
-                // Single tap -> click (or drops an already-engaged drag lock).
+                // Single tap -> click (or drops an already-engaged drag lock, or
+                // dispatches the active finger mode's tap action).
                 // Uses radial excursion from touch-down rather than cumulative
                 // 120 Hz path length so stationary thumb jitter never eats taps.
                 onEvent?(.tappedAt(location: tapOrigin, at: now))
@@ -403,10 +503,12 @@ final class DesktopTrackpadUIView: UIView {
 
     private func armLongPress(fingers: Int, location: CGPoint) {
         longPressTimer?.cancel()
-        guard fingers == 1 else { return }
+        guard fingers == 1, (fingerMode?() ?? .single) == .single else { return }
         longPressTimer = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(DesktopTrackpadSequencer.longPressDuration))
-            guard let self, !Task.isCancelled, self.touchesCount == 1, self.maxDisplacement < 12 else { return }
+            guard let self, !Task.isCancelled,
+                  (self.fingerMode?() ?? .single) == .single,
+                  self.touchesCount == 1, self.maxDisplacement < 12 else { return }
             self.longPressFired = true
             self.lockEngagedThisTouch = true
             self.onEvent?(.longPressCompleted(fingers: 1, location: self.lastCentroid ?? location))
