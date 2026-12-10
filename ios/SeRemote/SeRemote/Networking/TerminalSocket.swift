@@ -155,6 +155,11 @@ final class TerminalSocket {
     /// one multiplexed QUIC stream (kind 0x04) instead of a WebSocket; any
     /// transport failure falls back to the WebSocket path on the next connect.
     private var quic: SeQuicTransport?
+    /// The specific QUIC transport instance that owns the live `quicStream`.
+    /// Kept separate from `quic` so swapping `quic` to a newer transport never
+    /// makes probes or readiness checks mistake the new transport's health for
+    /// an old stream's dead transport.
+    private var activeQuicTransport: SeQuicTransport?
     private var quicStream: SeQuicChannelStream?
     /// True while the live connection is a QUIC stream rather than a socket.
     private var isOnQuic = false
@@ -190,17 +195,35 @@ final class TerminalSocket {
     /// for the next (and current) connection; a `nil` or not-ready transport
     /// keeps the WebSocket path, so an old host or a UDP-blocked network
     /// changes nothing for callers.
+    ///
+    /// When replacing the underlying transport while a live QUIC stream still
+    /// rides a different (often stale or soon-to-be-cancelled) transport, tear
+    /// down the old stream cleanly and trigger `onDisconnected` so higher
+    /// layers proactively migrate instead of leaving a half-dead stream behind.
     func attachQuic(_ transport: SeQuicTransport?) {
         quic = transport
         if transport == nil || transport?.isReady != true {
             // Not usable now: any live QUIC stream is dropped so the next
             // connect takes the WebSocket path.
-            if isOnQuic {
-                quicStream?.close()
-                quicStream = nil
-                isOnQuic = false
-                if isConnected {
-                    stopSocketOnly()
+            if isOnQuic || quicStream != nil {
+                let wasConnected = isConnected
+                stopSocketOnly()
+                if wasConnected {
+                    onDisconnected?()
+                }
+            }
+            return
+        }
+        if isOnQuic, let newTransport = transport, activeQuicTransport !== newTransport {
+            // The live QUIC stream belongs to a previous transport. Migrate
+            // immediately if that transport is no longer ready or no write/RPC
+            // is currently in flight, preventing a silent half-dead stream.
+            let oldTransportDead = activeQuicTransport?.isReady != true
+            if oldTransportDead || pending.isEmpty {
+                HostLog.session.info("Migrating terminal QUIC stream to replacement ready transport")
+                let wasConnected = isConnected
+                stopSocketOnly()
+                if wasConnected {
                     onDisconnected?()
                 }
             }
@@ -209,6 +232,87 @@ final class TerminalSocket {
 
     /// Whether the next connect can use QUIC.
     private var prefersQuic: Bool { quic?.isReady == true }
+
+    /// Pure classifier for transient transport failures where tearing down a
+    /// stale socket/stream and retrying an idempotent request once is safe.
+    ///
+    /// Terminal access/auth denials (`deviceRevoked`, `forbidden`,
+    /// `rePairingRequired`), business IPC replies (`HostError.ipc`),
+    /// unconfirmed writes (`TerminalWriteUnconfirmed`), and task cancellations
+    /// are never retryable.
+    nonisolated static func isRetryableTransportError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if error is TerminalWriteUnconfirmed { return false }
+        if error is TerminalFrameNotSent { return true }
+        if let hostError = error as? HostError {
+            switch hostError {
+            case .network:
+                return true
+            case .deviceRevoked, .forbidden, .rePairingRequired, .ipc, .unexpected:
+                return false
+            }
+        }
+        if let quicError = error as? SeQuicTransport.TransportError {
+            switch quicError {
+            case .notReady, .timeout, .streamClosed, .closed:
+                return true
+            case .badDescriptor, .pinRejected, .cancelled:
+                return false
+            }
+        }
+        let urlErrorCode: URLError.Code? = {
+            if let urlError = error as? URLError {
+                return urlError.code
+            }
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain {
+                return URLError.Code(rawValue: nsError.code)
+            }
+            return nil
+        }()
+        if let code = urlErrorCode {
+            switch code {
+            case .timedOut,
+                 .networkConnectionLost,
+                 .notConnectedToInternet,
+                 .cannotConnectToHost,
+                 .cannotFindHost,
+                 .dnsLookupFailed,
+                 .dataNotAllowed,
+                 .internationalRoamingOff,
+                 .callIsActive,
+                 .resourceUnavailable:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    /// Run an idempotent terminal operation and transparently retry it once
+    /// when the first attempt fails with a retryable transport error.
+    nonisolated static func retryOnceOnTransportFailure<T>(
+        operation: () async throws -> T,
+        onRetry: (Error) async -> Void
+    ) async throws -> T {
+        do {
+            return try await operation()
+        } catch {
+            guard isRetryableTransportError(error) else { throw error }
+            await onRetry(error)
+            return try await operation()
+        }
+    }
+
+    /// Drop a stale connection before an automatic single retry without
+    /// cancelling a newer connection another caller already established.
+    func resetForRetryIfGenerationMatches(_ generation: Int) {
+        guard !isRevoked else { return }
+        if connectionGeneration == generation && (isConnected || task != nil || quicStream != nil) {
+            stop()
+        }
+    }
 
     /// A reply is only declared lost after `timeout` of inbound silence. While
     /// frames keep arriving the reply is queued behind them (replies and PTY
@@ -336,6 +440,7 @@ final class TerminalSocket {
     /// `handleFrame` / `binaryOutputFrame` path the WebSocket uses.
     private func connectOverQuic(transport: SeQuicTransport, token: String) async throws {
         let stream = try await transport.openChannel(.terminal)
+        activeQuicTransport = transport
         quicStream = stream
         isOnQuic = true
         receiveTask = Task { await self.quicReceiveLoop(stream: stream) }
@@ -659,8 +764,9 @@ final class TerminalSocket {
     /// shortcut. Used inside a waiting request so 5 s of true silence forces a
     /// real ping instead of trusting a possibly dead link.
     private func probeLinkNow() async -> TransportLiveness {
-        if let quic, isOnQuic {
-            return await quic.probeLiveness()
+        if isOnQuic {
+            guard let transport = activeQuicTransport ?? quic, transport.isReady else { return .dead }
+            return await transport.probeLiveness()
         }
         guard let task else { return .dead }
         return await WebSocketLiveness.probe(task, timeout: .seconds(4))
@@ -686,6 +792,7 @@ final class TerminalSocket {
         // itself is shared with ACP/desktop, so only this channel is closed.
         let oldStream = quicStream
         quicStream = nil
+        activeQuicTransport = nil
         isOnQuic = false
         openGate?.failOpen(HostError.network(String(localized: "Disconnected from the host.")))
         openGate = nil
@@ -714,6 +821,12 @@ final class TerminalSocket {
                 try? await Task.sleep(for: .seconds(12))
                 guard !Task.isCancelled, self.isConnected,
                       self.task != nil || self.quicStream != nil else { return }
+                if self.isOnQuic, (self.activeQuicTransport ?? self.quic)?.isReady != true {
+                    HostLog.session.error("Terminal QUIC transport no longer ready; resetting stale stream")
+                    self.stopSocketOnly()
+                    self.onDisconnected?()
+                    return
+                }
                 if self.isRecentlyActive(within: .seconds(10)) {
                     consecutiveUnknowns = 0
                     continue
@@ -759,9 +872,20 @@ final class TerminalSocket {
         let data = try WireJSON.data(from: body)
         let reply: Data = try await withCheckedThrowingContinuation { continuation in
             if isOnQuic {
-                guard let stream = quicStream else {
+                let streamTransport = activeQuicTransport ?? quic
+                guard let stream = quicStream, streamTransport?.isReady == true else {
+                    let wasConnected = isConnected
+                    if quicStream != nil || isConnected {
+                        HostLog.session.info("Terminal QUIC transport not ready before sending type=\(type, privacy: .public); tearing down for fast reconnect")
+                        stopSocketOnly()
+                        if wasConnected {
+                            onDisconnected?()
+                        }
+                    }
                     continuation.resume(
-                        throwing: HostError.network(String(localized: "Disconnected from the host."))
+                        throwing: unsentAsNetwork
+                            ? HostError.network(String(localized: "Disconnected from the host."))
+                            : TerminalFrameNotSent(message: String(localized: "Disconnected from the host."))
                     )
                     return
                 }
@@ -780,12 +904,29 @@ final class TerminalSocket {
                         let quietSince = max(self.lastInboundAt ?? started, started)
                         let waited = started.duration(to: now)
                         let silentFor = quietSince.duration(to: now)
+                        // If the underlying QUIC transport is no longer ready,
+                        // fail fast without waiting for another silence window.
+                        if (self.activeQuicTransport ?? self.quic)?.isReady != true, self.quicStream === stream {
+                            guard let waiting = self.pending.removeValue(forKey: id) else { return }
+                            self.timeoutTasks.removeValue(forKey: id)
+                            let frames = self.inboundFrameCount &- framesAtStart
+                            let bytes = self.inboundByteCount &- bytesAtStart
+                            HostLog.session.error("Terminal request fast-failed on unready QUIC transport type=\(type, privacy: .public) inboundFrames=\(frames, privacy: .public) inboundBytes=\(bytes, privacy: .public)")
+                            waiting.resume(throwing: HostError.network(String(localized: "The terminal host did not respond. Try again.")))
+                            let wasConnected = self.isConnected
+                            self.stopSocketOnly()
+                            if wasConnected {
+                                self.onDisconnected?()
+                            }
+                            return
+                        }
                         // 5 s silent with zero inbound frames: ask the link with
                         // a 2 s ping instead of waiting out the full timeout.
                         if self.inboundFrameCount &- framesAtStart == 0, silentFor >= .seconds(5) {
                             let liveness = await self.probeLinkNow()
                             guard !Task.isCancelled, self.pending[id] != nil else { return }
-                            if liveness == .dead, self.inboundFrameCount &- framesAtStart == 0 {
+                            let transportStillReady = (self.activeQuicTransport ?? self.quic)?.isReady == true
+                            if !transportStillReady || liveness == .dead {
                                 unknownProbes = 2
                             } else if liveness == .unknown, self.inboundFrameCount &- framesAtStart == 0 {
                                 unknownProbes += 1

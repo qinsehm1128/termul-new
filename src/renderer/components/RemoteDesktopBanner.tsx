@@ -69,19 +69,19 @@ export function RemoteDesktopBanner(): React.JSX.Element | null {
         {state.controllers > 0 ? 'SeRemote 正在控制' : 'SeRemote 正在查看'}
         {state.display !== null && ` · 屏幕 ${state.display}`}
       </span>
-      <span aria-hidden="true">·</span>
+      <a href={`#${remoteAccessHref('devices')}`} className="shrink-0 underline">
+        设备
+      </a>
+      <span aria-hidden="true" className="mx-0.5 h-3.5 w-px bg-border" />
       <button
         type="button"
         disabled={stopping}
         onClick={() => void stop()}
-        className="shrink-0 font-medium underline disabled:opacity-50"
-        title="立即停止查看和控制（应用内 Ctrl+Alt+Meta+.）"
+        className="shrink-0 rounded border border-destructive/40 px-2 py-0.5 font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:opacity-50"
+        title="立即断开远程桌面并关闭远程控制（应用内 Ctrl+Alt+Meta+.）"
       >
         {stopping ? '停止中…' : '停止'}
       </button>
-      <a href={`#${remoteAccessHref('devices')}`} className="shrink-0 underline">
-        设备
-      </a>
       {error && (
         <span role="alert" className="text-destructive">
           {error}

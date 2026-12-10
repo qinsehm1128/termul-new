@@ -61,6 +61,126 @@ struct DesktopControlSwitchTests {
     }
 }
 
+@Suite("Desktop control persistence policy")
+struct DesktopControlPersistencePolicyTests {
+    @Test func reconnectPreservesDesiredControlAndAutoResumesWhenStreamingReturns() {
+        var policy = DesktopControlPersistencePolicy()
+        #expect(!policy.desiredControlActive)
+
+        let arm = policy.applyUserRequest(true, canEnableControl: true)
+        #expect(arm == .activateControl(autoResumed: false))
+        #expect(policy.desiredControlActive)
+
+        // Transport enters .reconnecting while control was active: suspend safely, keep intent.
+        let onDrop = policy.reconcile(.init(
+            canEnableControl: false,
+            controlActive: true,
+            connectionState: .reconnecting
+        ))
+        #expect(onDrop == .suspendControl)
+        #expect(policy.desiredControlActive)
+
+        // While still reconnecting and already suspended, reconcile is a no-op and preserves intent.
+        let whileReconnecting = policy.reconcile(.init(
+            canEnableControl: false,
+            controlActive: false,
+            connectionState: .reconnecting
+        ))
+        #expect(whileReconnecting == .none)
+        #expect(policy.desiredControlActive)
+
+        // Stream recovers (.streaming + canEnableControl): auto-resume control.
+        let onRecover = policy.reconcile(.init(
+            canEnableControl: true,
+            controlActive: false,
+            connectionState: .streaming
+        ))
+        #expect(onRecover == .activateControl(autoResumed: true))
+        #expect(policy.desiredControlActive)
+
+        // Once active again, repeated reconcile is idempotent.
+        let steady = policy.reconcile(.init(
+            canEnableControl: true,
+            controlActive: true,
+            connectionState: .streaming
+        ))
+        #expect(steady == .none)
+    }
+
+    @Test func transientInactiveBackgroundAndTabSwitchSuspendThenAutoResume() {
+        var policy = DesktopControlPersistencePolicy()
+        #expect(policy.applyUserRequest(true, canEnableControl: true) == .activateControl(autoResumed: false))
+
+        // Control Center / Notification Center (.inactive) or tab switch suspends live input only.
+        #expect(policy.handleTransientInterruption(controlActive: true) == .suspendControl)
+        #expect(policy.desiredControlActive)
+        #expect(policy.handleTransientInterruption(controlActive: false) == .none)
+        #expect(policy.desiredControlActive)
+
+        // While hidden/inactive/backgrounded, eligibility is false; intent stays intact.
+        let paused = policy.reconcile(.init(
+            canEnableControl: false,
+            controlActive: false,
+            connectionState: .paused
+        ))
+        #expect(paused == .none)
+        #expect(policy.desiredControlActive)
+
+        // Returning to foreground / selected tab restores control automatically.
+        let resumed = policy.reconcile(.init(
+            canEnableControl: true,
+            controlActive: false,
+            connectionState: .streaming
+        ))
+        #expect(resumed == .activateControl(autoResumed: true))
+        #expect(policy.desiredControlActive)
+    }
+
+    @Test func explicitWatchClearsIntentEvenDuringReconnectAndNeverAutoResumes() {
+        var policy = DesktopControlPersistencePolicy()
+        #expect(policy.applyUserRequest(true, canEnableControl: true) == .activateControl(autoResumed: false))
+
+        // Explicit Watch while streaming disables intent and never auto-resumes.
+        #expect(policy.applyUserRequest(false, canEnableControl: true) == .relinquishControl)
+        #expect(!policy.desiredControlActive)
+        #expect(policy.reconcile(.init(canEnableControl: true, controlActive: false)) == .none)
+
+        // Re-arm, then drop to reconnecting, then explicitly tap Watch while reconnecting.
+        #expect(policy.applyUserRequest(true, canEnableControl: true) == .activateControl(autoResumed: false))
+        #expect(policy.reconcile(.init(canEnableControl: false, controlActive: true, connectionState: .reconnecting)) == .suspendControl)
+        #expect(policy.applyUserRequest(false, canEnableControl: false) == .relinquishControl)
+        #expect(!policy.desiredControlActive)
+
+        // Stream returns: must remain in Watch mode.
+        #expect(policy.reconcile(.init(canEnableControl: true, controlActive: false, connectionState: .streaming)) == .none)
+    }
+
+    @Test func hostDenialsRevocationAndHostLockClearIntentAndBlockAutoResume() {
+        let hardRevocations: [DesktopControlPersistencePolicy.Context] = [
+            .init(canEnableControl: false, controlActive: true, hostControlEnabled: false),
+            .init(canEnableControl: false, controlActive: true, deviceAllowsControl: false),
+            .init(canEnableControl: false, controlActive: true, accessibilityGranted: false),
+            .init(canEnableControl: false, controlActive: true, connectionState: .revoked),
+            .init(canEnableControl: false, controlActive: true, hostBlocksFrames: true),
+            .init(canEnableControl: true, controlActive: false, issue: .controlDisabled),
+            .init(canEnableControl: true, controlActive: false, issue: .inputPermission),
+            .init(canEnableControl: true, controlActive: false, issue: .controlForbidden),
+        ]
+
+        for context in hardRevocations {
+            var policy = DesktopControlPersistencePolicy()
+            #expect(policy.applyUserRequest(true, canEnableControl: true) == .activateControl(autoResumed: false))
+            #expect(policy.reconcile(context) == .relinquishControl)
+            #expect(!policy.desiredControlActive)
+
+            // Even if eligibility later returns, control must NOT auto-resume without user action.
+            let later = policy.reconcile(.init(canEnableControl: true, controlActive: false))
+            #expect(later == .none)
+            #expect(!policy.desiredControlActive)
+        }
+    }
+}
+
 @Suite("Desktop session metrics")
 struct DesktopSessionMetricsTests {
     @Test func exactPhoneAllocationsCountTheCaptionAndPickerRowOnce() {

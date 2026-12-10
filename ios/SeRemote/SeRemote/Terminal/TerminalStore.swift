@@ -280,7 +280,6 @@ final class TerminalStore {
         cols: Int,
         rows: Int
     ) async throws -> TerminalPTYViewer {
-        try await ensureConnected()
         guard let socket else {
             throw HostError.network(String(localized: "Disconnected from the host."))
         }
@@ -310,7 +309,19 @@ final class TerminalStore {
         let box = TerminalViewerBox(viewer: viewer)
         viewers[terminalId] = box
         do {
-            try await viewer.attach(claim: resolved)
+            var attemptGeneration = socket.connectionGeneration
+            try await TerminalSocket.retryOnceOnTransportFailure(
+                operation: { [self] in
+                    attemptGeneration = socket.connectionGeneration
+                    try await self.ensureConnected()
+                    attemptGeneration = socket.connectionGeneration
+                    try await viewer.attach(claim: resolved)
+                },
+                onRetry: { error in
+                    HostLog.session.info("Standalone viewer attach hit transient transport error (\(error.localizedDescription, privacy: .public)); rebuilding connection and retrying once")
+                    socket.resetForRetryIfGenerationMatches(attemptGeneration)
+                }
+            )
         } catch {
             if viewers[terminalId] === box {
                 viewers.removeValue(forKey: terminalId)
@@ -402,9 +413,23 @@ final class TerminalStore {
         isConnecting = true
         defer { isConnecting = false }
         do {
-            try await ensureConnected()
-            guard let socket else { return }
-            let listed = try await socket.list(conversationId: conversationId, projectId: projectId)
+            guard let socket else {
+                try await ensureConnected()
+                return
+            }
+            var attemptGeneration = socket.connectionGeneration
+            let listed = try await TerminalSocket.retryOnceOnTransportFailure(
+                operation: { [self] in
+                    attemptGeneration = socket.connectionGeneration
+                    try await self.ensureConnected()
+                    attemptGeneration = socket.connectionGeneration
+                    return try await socket.list(conversationId: conversationId, projectId: projectId)
+                },
+                onRetry: { error in
+                    HostLog.session.info("Terminal catalog refresh hit transient transport error (\(error.localizedDescription, privacy: .public)); rebuilding connection and retrying once")
+                    socket.resetForRetryIfGenerationMatches(attemptGeneration)
+                }
+            )
             let ownedById = Dictionary(uniqueKeysWithValues: terminals.filter(\.owned).map { ($0.id, $0) })
             let previousActive = activeId
             terminals = Self.liveTerminals(from: listed, ownedById: ownedById)
@@ -559,31 +584,43 @@ final class TerminalStore {
     func open(_ terminalId: String) async {
         guard let socket else { return }
         do {
-            try await ensureConnected()
-            // Already watching this PTY on this connection: only re-assert the
-            // phone viewport. Re-watching here replayed the whole scrollback
-            // into the mounted canvas on every return from T1.
-            if isWatching(terminalId) {
-                activeId = terminalId
-                scheduleRefit(force: true)
-                return
-            }
-            // Same PTY on a new connection: resume at the tracked cursor. A
-            // watch from seq 0 resends the whole retained log, and every
-            // reply on this socket queues behind it.
-            if watchedId == terminalId {
-                await recoverAfterReconnect()
-                if isWatching(terminalId) {
-                    activeId = terminalId
-                    scheduleRefit(force: true)
-                    return
+            var attemptGeneration = socket.connectionGeneration
+            let attached: TerminalAttachResult? = try await TerminalSocket.retryOnceOnTransportFailure(
+                operation: { [self] in
+                    attemptGeneration = socket.connectionGeneration
+                    try await self.ensureConnected()
+                    attemptGeneration = socket.connectionGeneration
+                    // Already watching this PTY on this connection: only re-assert the
+                    // phone viewport. Re-watching here replayed the whole scrollback
+                    // into the mounted canvas on every return from T1.
+                    if self.isWatching(terminalId) {
+                        self.activeId = terminalId
+                        self.scheduleRefit(force: true)
+                        return nil
+                    }
+                    // Same PTY on a new connection: resume at the tracked cursor. A
+                    // watch from seq 0 resends the whole retained log, and every
+                    // reply on this socket queues behind it.
+                    if self.watchedId == terminalId {
+                        await self.recoverAfterReconnect()
+                        if self.isWatching(terminalId) {
+                            self.activeId = terminalId
+                            self.scheduleRefit(force: true)
+                            return nil
+                        }
+                    }
+                    if let watchedId = self.watchedId, watchedId != terminalId {
+                        await self.releaseDisplayMode(for: watchedId)
+                        await socket.detach(terminalId: watchedId)
+                    }
+                    return try await socket.watch(terminalId: terminalId, lastSeq: 0)
+                },
+                onRetry: { error in
+                    HostLog.session.info("Terminal watch hit transient transport error (\(error.localizedDescription, privacy: .public)); rebuilding connection and retrying once")
+                    socket.resetForRetryIfGenerationMatches(attemptGeneration)
                 }
-            }
-            if let watchedId, watchedId != terminalId {
-                await releaseDisplayMode(for: watchedId)
-                await socket.detach(terminalId: watchedId)
-            }
-            let attached = try await socket.watch(terminalId: terminalId, lastSeq: 0)
+            )
+            guard let attached else { return }
             if let index = terminals.firstIndex(where: { $0.id == terminalId }) {
                 terminals[index].terminalScreenEngine = attached.terminalScreenEngine
                 if let seq = attached.latestSeq {

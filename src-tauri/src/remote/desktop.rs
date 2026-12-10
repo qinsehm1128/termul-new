@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -13,6 +14,7 @@ use super::tunnel::config::TunnelConfigStore;
 use crate::screen;
 
 pub const STATE_EVENT: &str = "remote-desktop://state";
+const DEFERRED_REARM_COOLDOWN: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -57,7 +59,9 @@ impl DesktopSettingsUpdate {
 
     fn apply_opt_ins(&self, current: DesktopOptIns) -> DesktopOptIns {
         DesktopOptIns {
-            allow_remote_unlock: self.allow_remote_unlock.unwrap_or(current.allow_remote_unlock),
+            allow_remote_unlock: self
+                .allow_remote_unlock
+                .unwrap_or(current.allow_remote_unlock),
             allow_wake_on_lan: self.allow_wake_on_lan.unwrap_or(current.allow_wake_on_lan),
             disconnect_lock_allowed: self
                 .disconnect_lock_allowed
@@ -94,6 +98,8 @@ pub struct DesktopState {
 struct State {
     view_enabled: bool,
     control_enabled: bool,
+    desired_control_enabled: bool,
+    last_deferred_rearm_attempt: Option<Instant>,
     opt_ins: DesktopOptIns,
     disconnect_lock_grant: Arc<AtomicBool>,
     audio_grant: MediaConsent,
@@ -126,7 +132,10 @@ pub(crate) struct MediaConsent {
 
 impl MediaConsent {
     fn new(native: bool) -> Self {
-        Self { current: Arc::new(Mutex::new(true)), native }
+        Self {
+            current: Arc::new(Mutex::new(true)),
+            native,
+        }
     }
 
     fn invalidate(&mut self) {
@@ -142,7 +151,8 @@ impl MediaConsent {
     /// not take the desktop service lock or do native work in `send`.
     pub(crate) fn while_current<T>(&self, send: impl FnOnce() -> T) -> Option<T> {
         let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        (*current && (!self.native || crate::host_admission::HostAdmission::global().is_open())).then(send)
+        (*current && (!self.native || crate::host_admission::HostAdmission::global().is_open()))
+            .then(send)
     }
 }
 
@@ -159,25 +169,31 @@ pub struct DesktopService {
 static GLOBAL: OnceLock<Arc<DesktopService>> = OnceLock::new();
 
 impl DesktopService {
-    /// Install before starting HTTP/WS listeners; restore persisted local consent.
-    pub fn initialize(
+    fn from_store_with_rearm<F>(
         store: Arc<TunnelConfigStore>,
+        native: bool,
         sink: impl Fn(DesktopState) + Send + Sync + 'static,
-    ) -> Result<Arc<Self>, String> {
+        rearm: F,
+    ) -> Result<Arc<Self>, String>
+    where
+        F: FnOnce() -> Result<(), screen::ScreenError>,
+    {
         let config = store.load()?;
-        screen::host_state::observe_power();
-        let disconnect_policy_path = store.parent_dir().join("desktop-disconnect-policy.json");
-        let service = Self::new(
+        let desired_control = config.desktop_view_enabled && config.desktop_control_enabled;
+        let service = Self::new_with_desired(
             Some(store),
             config.desktop_view_enabled,
             false,
+            desired_control,
             config.desktop_opt_ins,
-            true,
+            native,
             sink,
         );
-        screen::kill_switch();
-        if config.desktop_view_enabled && config.desktop_control_enabled {
-            match screen::rearm() {
+        if native {
+            screen::kill_switch();
+        }
+        if desired_control {
+            match rearm() {
                 Ok(()) => {
                     service
                         .state
@@ -187,11 +203,30 @@ impl DesktopService {
                     audit("desktop_control_enable", "OK");
                 }
                 Err(error) => {
-                    service.persist(config.desktop_view_enabled, false, config.desktop_opt_ins)?;
+                    // Never silently overwrite the user's persisted desktop_control_enabled = true
+                    // when startup rearm transiently fails (e.g. update restart or macOS TCC delay).
+                    // Input stays disarmed until a subsequent rearm succeeds.
+                    log::warn!(
+                        target: "se_manager::remote::desktop",
+                        "operation=desktop_control_enable_startup stable_code={} error={}; keeping persisted desktop_control_enabled=true and deferring rearm",
+                        error.code(),
+                        error
+                    );
                     audit("desktop_control_enable", error.code());
                 }
             }
         }
+        Ok(service)
+    }
+
+    /// Install before starting HTTP/WS listeners; restore persisted local consent.
+    pub fn initialize(
+        store: Arc<TunnelConfigStore>,
+        sink: impl Fn(DesktopState) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>, String> {
+        screen::host_state::observe_power();
+        let disconnect_policy_path = store.parent_dir().join("desktop-disconnect-policy.json");
+        let service = Self::from_store_with_rearm(store, true, sink, screen::rearm)?;
         GLOBAL
             .set(service.clone())
             .map_err(|_| "desktop service already initialized".to_string())?;
@@ -223,10 +258,31 @@ impl DesktopService {
             .clone()
     }
 
+    #[cfg(test)]
     fn new(
         store: Option<Arc<TunnelConfigStore>>,
         view_enabled: bool,
         control_enabled: bool,
+        opt_ins: DesktopOptIns,
+        native: bool,
+        sink: impl Fn(DesktopState) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Self::new_with_desired(
+            store,
+            view_enabled,
+            control_enabled,
+            view_enabled && control_enabled,
+            opt_ins,
+            native,
+            sink,
+        )
+    }
+
+    fn new_with_desired(
+        store: Option<Arc<TunnelConfigStore>>,
+        view_enabled: bool,
+        control_enabled: bool,
+        desired_control_enabled: bool,
         opt_ins: DesktopOptIns,
         native: bool,
         sink: impl Fn(DesktopState) + Send + Sync + 'static,
@@ -237,6 +293,8 @@ impl DesktopService {
             state: Mutex::new(State {
                 view_enabled,
                 control_enabled,
+                desired_control_enabled,
+                last_deferred_rearm_attempt: None,
                 opt_ins,
                 disconnect_lock_grant: Arc::new(AtomicBool::new(true)),
                 audio_grant: MediaConsent::new(native),
@@ -282,7 +340,59 @@ impl DesktopService {
         }
     }
 
+    /// If persisted local consent enabled control but startup rearm transiently
+    /// failed (e.g. macOS TCC delay), attempt to rearm now without mutating disk config.
+    pub fn try_rearm_deferred_control(&self) -> bool {
+        if !self.native {
+            return false;
+        }
+        self.try_rearm_deferred_control_inner(false, screen::rearm)
+    }
+
+    fn try_rearm_deferred_control_inner<F>(&self, respect_cooldown: bool, rearm: F) -> bool
+    where
+        F: FnOnce() -> Result<(), screen::ScreenError>,
+    {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.view_enabled || !state.desired_control_enabled || state.control_enabled {
+            return state.control_enabled;
+        }
+        if respect_cooldown
+            && state
+                .last_deferred_rearm_attempt
+                .is_some_and(|at| at.elapsed() < DEFERRED_REARM_COOLDOWN)
+        {
+            return false;
+        }
+        state.last_deferred_rearm_attempt = Some(Instant::now());
+        match rearm() {
+            Ok(()) => {
+                state.control_enabled = true;
+                state.last_deferred_rearm_attempt = None;
+                self.emit(&mut state);
+                audit("desktop_control_rearm_deferred", "OK");
+                log::info!(
+                    target: "se_manager::remote::desktop",
+                    "operation=desktop_control_rearm_deferred stable_code=OK; restored persisted desktop_control_enabled=true"
+                );
+                true
+            }
+            Err(error) => {
+                log::debug!(
+                    target: "se_manager::remote::desktop",
+                    "operation=desktop_control_rearm_deferred stable_code={} error={}",
+                    error.code(),
+                    error
+                );
+                false
+            }
+        }
+    }
+
     pub fn settings(&self) -> DesktopSettings {
+        if self.native {
+            let _ = self.try_rearm_deferred_control_inner(false, screen::rearm);
+        }
         self.snapshot(&self.state.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
@@ -294,6 +404,9 @@ impl DesktopService {
     }
 
     pub fn control_enabled(&self) -> bool {
+        if self.native {
+            let _ = self.try_rearm_deferred_control_inner(true, screen::rearm);
+        }
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -313,8 +426,11 @@ impl DesktopService {
 
     pub(crate) fn virtual_display_consent(&self) -> Option<MediaConsent> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (state.view_enabled && state.control_enabled && state.opt_ins.allow_virtual_display
-            && state.virtual_display_grant.is_current()).then(|| state.virtual_display_grant.clone())
+        (state.view_enabled
+            && state.control_enabled
+            && state.opt_ins.allow_virtual_display
+            && state.virtual_display_grant.is_current())
+        .then(|| state.virtual_display_grant.clone())
     }
 
     /// Capture on controller admission, not when the connection drops. The
@@ -368,6 +484,8 @@ impl DesktopService {
         self.invalidate_disconnect_locks(state);
         state.virtual_display_grant.invalidate();
         state.control_enabled = false;
+        state.desired_control_enabled = false;
+        state.last_deferred_rearm_attempt = None;
         state.controllers.clear();
         if self.native {
             screen::kill_switch();
@@ -392,7 +510,10 @@ impl DesktopService {
         })
     }
 
-    pub fn update_settings(&self, update: DesktopSettingsUpdate) -> Result<DesktopSettings, String> {
+    pub fn update_settings(
+        &self,
+        update: DesktopSettingsUpdate,
+    ) -> Result<DesktopSettings, String> {
         const OPERATION: &str = "desktop_settings_update";
         audit(OPERATION, "BEGIN");
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -421,7 +542,15 @@ impl DesktopService {
         }
         let view_enabled = update.view_enabled.unwrap_or(state.view_enabled);
         // Input cannot remain armed with screen sharing disabled.
-        let control_enabled = view_enabled && update.control_enabled.unwrap_or(state.control_enabled);
+        let desired_control = view_enabled
+            && update
+                .control_enabled
+                .unwrap_or(state.desired_control_enabled);
+        let control_enabled = if update_screen {
+            desired_control
+        } else {
+            state.control_enabled
+        };
         if update_screen {
             state.view_enabled = view_enabled;
             if !control_enabled {
@@ -435,7 +564,7 @@ impl DesktopService {
                 }
             }
         }
-        if let Err(error) = self.persist(view_enabled, control_enabled, opt_ins) {
+        if let Err(error) = self.persist(view_enabled, desired_control, opt_ins) {
             // Failed writes must never leave newly-enabled input live.
             if update_screen {
                 self.kill(&mut state, !view_enabled);
@@ -445,6 +574,10 @@ impl DesktopService {
             return Err(error);
         }
         state.control_enabled = control_enabled;
+        state.desired_control_enabled = desired_control;
+        if control_enabled {
+            state.last_deferred_rearm_attempt = None;
+        }
         state.opt_ins = opt_ins;
         self.emit(&mut state);
         if update_screen {
@@ -947,10 +1080,12 @@ mod tests {
     #[test]
     fn desktop_settings_update_is_strict_and_incremental() {
         let service = DesktopService::for_tests(true, true);
-        let patch = serde_json::from_str(r#"{
+        let patch = serde_json::from_str(
+            r#"{
             "allowRemoteUnlock":true,"allowWakeOnLan":true,"disconnectLockAllowed":true,
             "allowAudio":true,"allowVirtualDisplay":true
-        }"#)
+        }"#,
+        )
         .unwrap();
         service.update_settings(patch).unwrap();
         let patch = serde_json::from_str(r#"{"allowAudio":false}"#).unwrap();
@@ -982,14 +1117,8 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn desktop_settings_opt_in_rejects_unsupported_hosts() {
-        let service = DesktopService::new(
-            None,
-            true,
-            false,
-            DesktopOptIns::default(),
-            true,
-            |_| {},
-        );
+        let service =
+            DesktopService::new(None, true, false, DesktopOptIns::default(), true, |_| {});
         let patch = serde_json::from_str(r#"{"allowVirtualDisplay":true}"#).unwrap();
         assert_eq!(
             service.update_settings(patch),
@@ -1170,7 +1299,9 @@ mod tests {
         assert!(service.opt_ins().allow_wake_on_lan);
         assert!(service.opt_ins().allow_audio);
         assert!(!service.opt_ins().allow_virtual_display);
-        assert!(!serde_json::to_string(&service.settings()).unwrap().contains(SENTINEL));
+        assert!(!serde_json::to_string(&service.settings())
+            .unwrap()
+            .contains(SENTINEL));
         assert_eq!(reopened.pairing_token().unwrap().as_deref(), Some(SENTINEL));
     }
 
@@ -1179,13 +1310,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let blocked = dir.path().join("not-a-directory");
         std::fs::write(&blocked, "blocked").unwrap();
-        let service = DesktopService::new(Some(Arc::new(TunnelConfigStore::new(blocked))), true, true,
-            DesktopOptIns { allow_audio: true, allow_virtual_display: true, ..Default::default() }, false, |_| {});
+        let service = DesktopService::new(
+            Some(Arc::new(TunnelConfigStore::new(blocked))),
+            true,
+            true,
+            DesktopOptIns {
+                allow_audio: true,
+                allow_virtual_display: true,
+                ..Default::default()
+            },
+            false,
+            |_| {},
+        );
         let audio = service.audio_consent().unwrap();
         let display = service.virtual_display_consent().unwrap();
-        assert!(service.update_settings(DesktopSettingsUpdate {
-            allow_audio: Some(false), allow_virtual_display: Some(false), ..Default::default()
-        }).is_err());
+        assert!(service
+            .update_settings(DesktopSettingsUpdate {
+                allow_audio: Some(false),
+                allow_virtual_display: Some(false),
+                ..Default::default()
+            })
+            .is_err());
         assert!(!audio.is_current() && !display.is_current());
         assert!(service.audio_consent().is_none() && service.virtual_display_consent().is_none());
     }
@@ -1214,6 +1359,86 @@ mod tests {
         assert!(!service.control_enabled());
         assert_eq!(stop.try_recv(), Ok(()));
         assert!(service.set_settings(true, true).is_err());
+        assert!(!service.control_enabled());
+    }
+
+    #[test]
+    fn startup_rearm_failure_preserves_persisted_control_and_auto_rearms_when_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(TunnelConfigStore::new(dir.path().to_path_buf()));
+        store
+            .set_desktop_settings(true, true, DesktopOptIns::default())
+            .unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let output = events.clone();
+        let service = DesktopService::from_store_with_rearm(
+            store.clone(),
+            false,
+            move |state| output.lock().unwrap().push(state),
+            || Err(screen::ScreenError::InputPermissionRequired),
+        )
+        .unwrap();
+
+        // Startup failure must NOT overwrite persisted desktop_control_enabled = true.
+        assert!(
+            store.load().unwrap().desktop_control_enabled,
+            "transient startup rearm failure must not persist desktop_control_enabled=false"
+        );
+        // Input remains disarmed until rearm actually succeeds.
+        assert!(!service.control_enabled());
+
+        // Toggling an unrelated opt-in must also keep persisted desktop_control_enabled = true.
+        service
+            .update_settings(DesktopSettingsUpdate {
+                allow_audio: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(store.load().unwrap().desktop_control_enabled);
+        assert!(!service.control_enabled());
+
+        // While permission is still missing, deferred rearm keeps control off.
+        assert!(!service.try_rearm_deferred_control_inner(false, || {
+            Err(screen::ScreenError::InputPermissionRequired)
+        }));
+        assert!(!service.control_enabled());
+
+        // Once Accessibility permission is ready, deferred rearm restores control and emits state.
+        assert!(service.try_rearm_deferred_control_inner(false, || Ok(())));
+        assert!(service.control_enabled());
+        assert!(store.load().unwrap().desktop_control_enabled);
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .last()
+                .map(|state| state.control_enabled),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn explicit_emergency_stop_or_disable_prevents_deferred_rearm() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(TunnelConfigStore::new(dir.path().to_path_buf()));
+        store
+            .set_desktop_settings(true, true, DesktopOptIns::default())
+            .unwrap();
+
+        let service = DesktopService::from_store_with_rearm(
+            store.clone(),
+            false,
+            |_| {},
+            || Err(screen::ScreenError::InputPermissionRequired),
+        )
+        .unwrap();
+        assert!(store.load().unwrap().desktop_control_enabled);
+
+        // Explicit emergency stop permanently revokes intent and persists false.
+        service.emergency_stop().unwrap();
+        assert!(!store.load().unwrap().desktop_control_enabled);
+        assert!(!service.try_rearm_deferred_control_inner(false, || Ok(())));
         assert!(!service.control_enabled());
     }
 }

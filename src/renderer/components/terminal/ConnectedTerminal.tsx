@@ -735,6 +735,9 @@ async function attachResumedTerminalRenderer(
       const nextStore = useTerminalStore.getState()
       nextStore.setTerminalHealthStatus(record.id, 'running')
       nextStore.setTerminalResumeCursor(record.id, watched.data.latestSeq)
+      if (watched.data.displayMode) {
+        nextStore.setTerminalDisplayMode?.(terminalId, watched.data.displayMode)
+      }
       return {
         attached: true,
         stale: false,
@@ -854,6 +857,7 @@ function ConnectedTerminalComponent({
   // 1. STABLE ID DERIVATION
   const targetId = storeTerminalId || externalTerminalId
   const [cleanupRecoveryId, setCleanupRecoveryId] = useState<string | null>(null)
+  const [activePtyId, setActivePtyId] = useState<string | null>(externalTerminalId ?? null)
 
   // 2. STORE HOOKS (Must be at the top)
   const {
@@ -863,6 +867,7 @@ function ConnectedTerminalComponent({
     terminalCwd,
     terminalKind,
     terminalAgentId,
+    storeDisplayMode,
     cleanupRecovery,
     recordTerminalCleanupFailure,
     retryTerminalCleanup,
@@ -870,6 +875,7 @@ function ConnectedTerminalComponent({
   } = useTerminalStore(
     useShallow((state) => {
       const term = state.terminals.find((t) => t.id === targetId)
+      const resolvedPtyId = activePtyId ?? externalTerminalId ?? term?.ptyId
       const recoveryId = cleanupRecoveryId ?? term?.ptyId ?? externalTerminalId ?? targetId
       return {
         healthStatus: term?.healthStatus || 'running',
@@ -881,6 +887,7 @@ function ConnectedTerminalComponent({
         terminalCwd: term?.cwd,
         terminalKind: term?.kind,
         terminalAgentId: term?.agentId,
+        storeDisplayMode: resolvedPtyId ? state.displayModeByPtyId?.[resolvedPtyId] : undefined,
         cleanupRecovery: recoveryId ? state.cleanupRecoveries[recoveryId] : undefined,
         recordTerminalCleanupFailure: state.recordTerminalCleanupFailure,
         retryTerminalCleanup: state.retryTerminalCleanup,
@@ -897,7 +904,17 @@ function ConnectedTerminalComponent({
   const isMobileWebShell = useMobileWebShell()
   const companionGeometry = useCompanionTerminalGeometry()
   const companionTextScale = useCompanionTerminalTextScale()
-  const [parkedByPhone, setParkedByPhone] = useState(false)
+  const [localDisplayModeState, setLocalDisplayModeState] = useState<{
+    ptyId: string
+    mode: 'desktop' | 'phone'
+  } | null>(null)
+  const currentResolvedPtyId = activePtyId ?? externalTerminalId ?? null
+  const effectiveDisplayMode =
+    storeDisplayMode ??
+    (currentResolvedPtyId && localDisplayModeState?.ptyId === currentResolvedPtyId
+      ? localDisplayModeState.mode
+      : undefined)
+  const parkedByPhone = effectiveDisplayMode === 'phone'
   const [linkPopover, setLinkPopover] = useState<{
     target: ResolvedLinkTarget
     anchor: LinkActionPopoverAnchor
@@ -1141,17 +1158,30 @@ function ConnectedTerminalComponent({
   // Edge tracker for the display-mode listener. The listener (not the render
   // path) owns this ref so a burst of events is evaluated in arrival order,
   // independent of when React commits `parkedByPhone`.
-  const wasParkedByPhoneRef = useRef(false)
+  const wasParkedByPhoneRef = useRef(parkedByPhone)
+  if (parkedByPhone) {
+    wasParkedByPhoneRef.current = true
+  }
 
   useEffect(() => {
-    if (!terminalApi.onDisplayModeChanged) return
-    return terminalApi.onDisplayModeChanged((event) => {
-      if (event.terminalId !== ptyIdRef.current) return
-      const parked = event.mode === 'phone'
+    if (externalTerminalId) {
+      setActivePtyId(externalTerminalId)
+    }
+  }, [externalTerminalId])
+
+  useEffect(() => {
+    useTerminalStore.getState().ensureDisplayModeListener?.()
+  }, [])
+
+  const applyDisplayModeTransition = useCallback(
+    (ptyId: string, mode: 'desktop' | 'phone', cols?: number, rows?: number): void => {
+      useTerminalStore.getState().setTerminalDisplayMode?.(ptyId, mode)
+      if (ptyId !== ptyIdRef.current) return
+      const parked = mode === 'phone'
       const wasParked = wasParkedByPhoneRef.current
       wasParkedByPhoneRef.current = parked
       parkedByPhoneRef.current = parked
-      setParkedByPhone(parked)
+      setLocalDisplayModeState({ ptyId, mode })
       if (!parked) {
         const geometry = companionGeometryRef.current
         if (geometry?.surfaceActive && isVisibleRef.current) {
@@ -1177,7 +1207,6 @@ function ConnectedTerminalComponent({
         // (desktop, phone, desktop within a second) must not stack resyncs,
         // and a redundant desktop event must not rotate anything.
         if (wasParked && !isMobileWebShell && isVisibleRef.current) {
-          const ptyId = event.terminalId
           requestAnimationFrame(() => {
             if (parkedByPhoneRef.current || ptyIdRef.current !== ptyId) return
             void resyncRendererInputModes(ptyId, {
@@ -1232,13 +1261,25 @@ function ConnectedTerminalComponent({
           })
         }
       }
-      void logFrontendError({
-        level: 'warn',
-        source: 'terminal.display-mode',
-        message: `mode=${event.mode} ${event.cols}x${event.rows}`
-      })
+      if (cols !== undefined && rows !== undefined) {
+        void logFrontendError({
+          level: 'warn',
+          source: 'terminal.display-mode',
+          message: `mode=${mode} ${cols}x${rows}`
+        })
+      }
+    },
+    [forceResizeFit, isMobileWebShell]
+  )
+  const applyDisplayModeTransitionRef = useRef(applyDisplayModeTransition)
+  applyDisplayModeTransitionRef.current = applyDisplayModeTransition
+
+  useEffect(() => {
+    if (!terminalApi.onDisplayModeChanged) return
+    return terminalApi.onDisplayModeChanged((event) => {
+      applyDisplayModeTransitionRef.current(event.terminalId, event.mode, event.cols, event.rows)
     })
-  }, [forceResizeFit, isMobileWebShell])
+  }, [])
 
   const [terminalInstance, setTerminalInstance] = useState<Terminal | null>(null)
   useTerminalColorTheme(terminalInstance)
@@ -2507,6 +2548,7 @@ function ConnectedTerminalComponent({
           if (result.success) {
             // Update ref immediately so listener can start processing data
             ptyIdRef.current = result.data.id
+            setActivePtyId(result.data.id)
             // Claim the live-writer slot now that spawn has produced the id.
             primaryDataHandleRef.current?.bind(result.data.id)
             claimRendererGate(result.data.id)
@@ -2707,6 +2749,7 @@ function ConnectedTerminalComponent({
         // the awaited attach below opens a window in which both write the same
         // bytes — whole `ls`-class blocks duplicated on replay.
         ptyIdRef.current = externalTerminalId
+        setActivePtyId(externalTerminalId)
         primaryDataHandleRef.current?.bind(externalTerminalId)
         claimRendererGate(externalTerminalId)
         // The gate above is now open and the replay below is one awaited IPC
@@ -3689,7 +3732,13 @@ function ConnectedTerminalComponent({
                       event.stopPropagation()
                       const ptyId = ptyIdRef.current
                       if (!ptyId || !terminalApi.setDisplayMode) return
-                      void terminalApi.setDisplayMode(ptyId, 'desktop', { force: true })
+                      void Promise.resolve(
+                        terminalApi.setDisplayMode(ptyId, 'desktop', { force: true })
+                      ).then((result) => {
+                        if (result?.success && result.data?.mode !== 'phone') {
+                          applyDisplayModeTransitionRef.current(ptyId, 'desktop')
+                        }
+                      })
                     }}
                   >
                     {t('parkedByPhone.resume')}

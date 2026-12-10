@@ -3,7 +3,7 @@ import CoreGraphics
 import Observation
 import UIKit
 
-enum DesktopConnectionState: Equatable {
+nonisolated enum DesktopConnectionState: Equatable, Sendable {
     case idle, connecting, streaming, reconnecting, paused, revoked
 }
 
@@ -23,6 +23,126 @@ nonisolated struct DesktopDisplayFence {
     }
     func accepts(_ display: String) -> Bool { pending.isEmpty && acknowledged == display }
     mutating func reset() { pending.removeAll(); acknowledged = nil }
+}
+
+/// Separates the user's explicit control intent (`desiredControlActive`) from the
+/// transport's live control gate (`DesktopSocket.controlActive`).
+///
+/// Transient interruptions (network reconnect, brief `.inactive` from Control Center
+/// or system alerts, backgrounding, or switching tabs) only suspend live input delivery
+/// and release held keys/buttons while preserving `desiredControlActive`. Once the
+/// stream is eligible again, control resumes automatically.
+///
+/// Only an explicit Watch tap or an authoritative host/permission denial clears
+/// `desiredControlActive` so control never re-arms unexpectedly.
+nonisolated struct DesktopControlPersistencePolicy: Equatable, Sendable {
+    /// Whether the user currently intends to control the remote desktop.
+    private(set) var desiredControlActive = false
+
+    nonisolated struct Context: Equatable, Sendable {
+        let canEnableControl: Bool
+        let controlActive: Bool
+        let deviceAllowsControl: Bool
+        let hostControlEnabled: Bool
+        let accessibilityGranted: Bool
+        let connectionState: DesktopConnectionState
+        let hostBlocksFrames: Bool
+        let issue: DesktopIssue?
+
+        init(
+            canEnableControl: Bool,
+            controlActive: Bool,
+            deviceAllowsControl: Bool = true,
+            hostControlEnabled: Bool = true,
+            accessibilityGranted: Bool = true,
+            connectionState: DesktopConnectionState = .streaming,
+            hostBlocksFrames: Bool = false,
+            issue: DesktopIssue? = nil
+        ) {
+            self.canEnableControl = canEnableControl
+            self.controlActive = controlActive
+            self.deviceAllowsControl = deviceAllowsControl
+            self.hostControlEnabled = hostControlEnabled
+            self.accessibilityGranted = accessibilityGranted
+            self.connectionState = connectionState
+            self.hostBlocksFrames = hostBlocksFrames
+            self.issue = issue
+        }
+
+        /// True when the host or device policy explicitly forbids control, so
+        /// persisted user intent must be cleared rather than merely suspended.
+        var hasHardControlRevocation: Bool {
+            if !deviceAllowsControl { return true }
+            if !hostControlEnabled { return true }
+            if !accessibilityGranted { return true }
+            if connectionState == .revoked { return true }
+            if hostBlocksFrames { return true }
+            if let issue, Self.revokesControlIntent(issue) { return true }
+            return false
+        }
+
+        static func revokesControlIntent(_ issue: DesktopIssue) -> Bool {
+            switch issue {
+            case .controlDisabled, .inputPermission, .controlForbidden,
+                 .disabled, .unsupported, .screenPermission, .viewForbidden:
+                true
+            case .displayNotFound, .captureFailed, .inputFailed,
+                 .invalidRequest, .disconnected, .unknown:
+                false
+            }
+        }
+    }
+
+    nonisolated enum Action: Equatable, Sendable {
+        /// No change to transport control state needed.
+        case none
+        /// Activate live control on the socket (explicit user tap or auto-resume).
+        case activateControl(autoResumed: Bool)
+        /// Release held inputs and pause live control, preserving `desiredControlActive`.
+        case suspendControl
+        /// Permanently relinquish control and clear `desiredControlActive`.
+        case relinquishControl
+    }
+
+    /// User explicitly tapped Control (`true`) or Watch (`false`).
+    mutating func applyUserRequest(_ requested: Bool, canEnableControl: Bool) -> Action {
+        if !requested {
+            desiredControlActive = false
+            return .relinquishControl
+        }
+        guard canEnableControl else { return .none }
+        desiredControlActive = true
+        return .activateControl(autoResumed: false)
+    }
+
+    /// Transient UI/lifecycle interruption (`.inactive`, `.background`, tab switch,
+    /// view disappear outside fullscreen). Suspends live control without clearing intent.
+    mutating func handleTransientInterruption(controlActive: Bool) -> Action {
+        controlActive ? .suspendControl : .none
+    }
+
+    /// Authoritative revocation (explicit disconnect, device revoked, host policy denial).
+    mutating func clearDesiredControl(controlActive: Bool) -> Action {
+        let hadIntent = desiredControlActive
+        desiredControlActive = false
+        return (controlActive || hadIntent) ? .relinquishControl : .none
+    }
+
+    /// Reconciles live transport control against current eligibility and persisted intent.
+    mutating func reconcile(_ context: Context) -> Action {
+        if context.hasHardControlRevocation {
+            let needsRelinquish = desiredControlActive || context.controlActive
+            desiredControlActive = false
+            return needsRelinquish ? .relinquishControl : .none
+        }
+        if !context.canEnableControl {
+            return context.controlActive ? .suspendControl : .none
+        }
+        if desiredControlActive && !context.controlActive {
+            return .activateControl(autoResumed: true)
+        }
+        return .none
+    }
 }
 
 /// One desktop transport per workspace. It never owns or changes a terminal PTY.
@@ -52,6 +172,9 @@ final class DesktopSocket {
     private(set) var issue: DesktopIssue?
     private(set) var controlEnabled = false
     private(set) var controlActive = false
+    /// Persisted user control intent across transient reconnects, `.inactive`, and tab switches.
+    private(set) var controlPersistence = DesktopControlPersistencePolicy()
+    var desiredControlActive: Bool { controlPersistence.desiredControlActive }
     /// Quality tier applied to `start` and `reconfigure`; persisted by the view.
     private(set) var qualityPreset: DesktopQualityPreset = .balanced
     /// Transient clipboard notice, e.g. "已同步剪贴板"; cleared by the view after a beat.
@@ -296,6 +419,7 @@ final class DesktopSocket {
     }
 
     func close() {
+        clearControlIntent(reason: "socket_closed")
         visible = false
         setVisible(false)
         disconnect()
@@ -324,11 +448,9 @@ final class DesktopSocket {
     func setVisible(_ shown: Bool) {
         guard shown != isVisible else { return }
         if !shown {
-            // Input belongs to a surface the user can no longer see: release it
-            // before the gate closes so nothing is held against a hidden view.
-            setControlActive(false)
-            releaseHeldInput()
-            pointerCoalescer.reset()
+            // Input belongs to a surface the user can no longer see: suspend live
+            // control and release held keys/buttons without erasing user intent.
+            suspendControl()
             cursorState = nil
             cursorStateUpdatedAt = nil
             cursorDatagram = nil
@@ -364,6 +486,7 @@ final class DesktopSocket {
     @ObservationIgnored private var resumedSinceStreamStart = false
 
     func revoke() {
+        clearControlIntent(reason: "socket_revoked")
         visible = false
         setVisible(false)
         disconnect()
@@ -443,15 +566,80 @@ final class DesktopSocket {
         return true
     }
 
+    /// Releases held keys/buttons and pauses live input delivery without
+    /// modifying persisted user control intent (`desiredControlActive`).
+    func suspendControl() {
+        pointerCoalescer.reset()
+        pointerTask?.cancel()
+        pointerTask = nil
+        releaseHeldInput()
+        if controlActive {
+            controlActive = false
+        }
+    }
+
+    /// Suspends live control for a transient interruption (reconnect, `.inactive`,
+    /// `.background`, tab switch) while preserving `desiredControlActive`.
+    @discardableResult
+    func suspendControlForTransientInterruption(reason: String = "transient") -> DesktopControlPersistencePolicy.Action {
+        let action = controlPersistence.handleTransientInterruption(controlActive: controlActive)
+        applyControlPersistenceAction(action, reason: reason)
+        return action
+    }
+
+    /// Applies an explicit user Control / Watch switch request.
+    @discardableResult
+    func applyUserControlRequest(_ requested: Bool, canEnableControl: Bool) -> DesktopControlPersistencePolicy.Action {
+        let action = controlPersistence.applyUserRequest(requested, canEnableControl: canEnableControl)
+        applyControlPersistenceAction(action, reason: requested ? "user_enable" : "user_watch")
+        return action
+    }
+
+    /// Reconciles persisted user control intent with current eligibility and host state.
+    @discardableResult
+    func reconcileControlPersistence(
+        _ context: DesktopControlPersistencePolicy.Context,
+        reason: String
+    ) -> DesktopControlPersistencePolicy.Action {
+        let action = controlPersistence.reconcile(context)
+        applyControlPersistenceAction(action, reason: reason)
+        return action
+    }
+
+    /// Clears persisted user control intent and releases any live control.
+    func clearControlIntent(reason: String = "hard_revoke") {
+        let action = controlPersistence.clearDesiredControl(controlActive: controlActive)
+        applyControlPersistenceAction(action, reason: reason)
+    }
+
+    private func applyControlPersistenceAction(
+        _ action: DesktopControlPersistencePolicy.Action,
+        reason: String
+    ) {
+        switch action {
+        case .none:
+            break
+        case .activateControl(let autoResumed):
+            setControlActive(true)
+            if autoResumed, controlActive {
+                HostLog.session.info("desktop control auto-resumed reason=\(reason, privacy: .public)")
+            }
+        case .suspendControl:
+            suspendControl()
+            HostLog.session.info("desktop control suspended (intent preserved) reason=\(reason, privacy: .public)")
+        case .relinquishControl:
+            suspendControl()
+            HostLog.session.info("desktop control relinquished reason=\(reason, privacy: .public)")
+        }
+    }
+
     func setControlActive(_ enabled: Bool) {
         guard enabled != controlActive else { return }
         if !enabled {
-            pointerCoalescer.reset()
-            pointerTask?.cancel()
-            pointerTask = nil
-            releaseHeldInput()
+            suspendControl()
+            return
         }
-        controlActive = enabled && controlEnabled && state == .streaming
+        controlActive = controlEnabled && state == .streaming
     }
 
     // MARK: Capability-gated actions (frozen v1 contract)
@@ -633,6 +821,9 @@ final class DesktopSocket {
     }
 
     private func invalidateTransport() {
+        // Release any held input state and pause live transport control without
+        // clearing `desiredControlActive`, so a transient reconnect can auto-resume.
+        suspendControl()
         authenticated = false
         streamFeatures = []
         // Every caps-gated fact belongs to the connection that produced it.
@@ -648,14 +839,8 @@ final class DesktopSocket {
         clipboardRequest = nil
         frameWorker.setRecoveryAllowed(false)
         configureFrames(display: nil, newStream: true)
-        controlActive = false
-        pointerCoalescer.reset()
         clipboardSync.reset()
         clipboardNotice = nil
-        heldKeys.removeAll()
-        heldButtons.removeAll()
-        pointerTask?.cancel()
-        pointerTask = nil
         sendTask?.cancel()
         sendTask = nil
         heartbeatTask?.cancel()
@@ -720,25 +905,38 @@ final class DesktopSocket {
                 if case HostError.deviceRevoked = error { publishRevocation(); return }
                 if (socket?.closeCode == .normalClosure || socket?.closeCode == .goingAway),
                    let lastServerError {
-                    issue = DesktopIssue(code: lastServerError.code, capability: lastServerError.capability)
+                    let desktopIssue = DesktopIssue(code: lastServerError.code, capability: lastServerError.capability)
+                    issue = desktopIssue
+                    if DesktopControlPersistencePolicy.Context.revokesControlIntent(desktopIssue) {
+                        clearControlIntent(reason: "server_close_\(lastServerError.code)")
+                    }
                     invalidateTransport()
                     state = .idle
                     return
                 }
                 if case HostError.rePairingRequired = error {
+                    clearControlIntent(reason: "repairing_required")
                     issue = DesktopIssue(code: "UNAUTHORIZED")
                     invalidateTransport()
                     state = .idle
                     return
                 }
                 if case HostError.forbidden(let capability) = error {
-                    issue = DesktopIssue(code: "FORBIDDEN", capability: capability)
+                    let desktopIssue = DesktopIssue(code: "FORBIDDEN", capability: capability)
+                    issue = desktopIssue
+                    if DesktopControlPersistencePolicy.Context.revokesControlIntent(desktopIssue) {
+                        clearControlIntent(reason: "forbidden_\(capability)")
+                    }
                     invalidateTransport()
                     state = .idle
                     return
                 }
                 if case HostError.ipc(_, let code) = error {
-                    issue = DesktopIssue(code: code)
+                    let desktopIssue = DesktopIssue(code: code)
+                    issue = desktopIssue
+                    if DesktopControlPersistencePolicy.Context.revokesControlIntent(desktopIssue) {
+                        clearControlIntent(reason: "ipc_\(code)")
+                    }
                     invalidateTransport()
                     state = .idle
                     return
@@ -783,6 +981,9 @@ final class DesktopSocket {
         guard let display = selectedDisplay else { throw HostError.ipc("", "DISPLAY_NOT_FOUND") }
         // The info already carries the host's state as of this probe.
         hostState = metadata.hostState
+        if !metadata.controlEnabled || !metadata.permissions.accessibility || metadata.hostState?.blocksFrames == true {
+            clearControlIntent(reason: "host_info_disallowed")
+        }
         // QUIC first on channel 0x05. An access denial from the server is
         // rethrown; only a transport-level failure falls back to the socket.
         if let quic, quic.isReady {
@@ -1258,8 +1459,8 @@ final class DesktopSocket {
             hostState = next
             if next.blocksFrames {
                 // The desktop is locked/asleep: no input can be applied and no
-                // frame will arrive. Release what this device holds.
-                setControlActive(false)
+                // frame will arrive. Clear persisted intent and release what this device holds.
+                clearControlIntent(reason: "host_blocks_frames")
                 releaseHeldInput()
             }
         case "path_stats":
@@ -1322,7 +1523,7 @@ final class DesktopSocket {
             }
         case "control_state":
             controlEnabled = object["enabled"] as? Bool ?? false
-            if !controlEnabled { setControlActive(false) }
+            if !controlEnabled { clearControlIntent(reason: "host_control_disabled") }
         case "clipboard_sync":
             // Host -> phone text. The pasteboard write is deduplicated so an
             // echo of what this device just pushed never overwrites a newer copy.
@@ -1346,8 +1547,16 @@ final class DesktopSocket {
             // Recorded only for errors that end the session, so a tolerated
             // INVALID_REQUEST cannot later surface as the close reason (RV-007).
             lastServerError = (code, capability)
-            issue = DesktopIssue(code: code, capability: capability)
-            setControlActive(false)
+            let desktopIssue = DesktopIssue(code: code, capability: capability)
+            issue = desktopIssue
+            if code == "CONTROL_DISABLED" {
+                controlEnabled = false
+            }
+            if DesktopControlPersistencePolicy.Context.revokesControlIntent(desktopIssue) || capability == "screen.control" {
+                clearControlIntent(reason: "server_error_\(code)")
+            } else {
+                suspendControl()
+            }
             if !["CONTROL_DISABLED", "INPUT_PERMISSION_REQUIRED"].contains(code), capability != "screen.control" {
                 state = .idle
             }

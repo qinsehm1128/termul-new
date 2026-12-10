@@ -69,22 +69,19 @@ final class TerminalsHubStore {
             state = .loading
         }
         do {
-            try await ensureConnection?()
-            let listed: [LiveTerminalSummary]
-            var fallback = false
-            do {
-                listed = try await socket.list(conversationId: nil, projectId: nil)
-            } catch {
-                guard TerminalsHubPresentation.shouldFallBackToListPerProject(error) else {
-                    throw error
+            var attemptGeneration = socket.connectionGeneration
+            let (listed, fallback) = try await TerminalSocket.retryOnceOnTransportFailure(
+                operation: { [self] in
+                    attemptGeneration = socket.connectionGeneration
+                    try await self.ensureConnection?()
+                    attemptGeneration = socket.connectionGeneration
+                    return try await self.fetchListOnce(socket: socket, projects: projects)
+                },
+                onRetry: { error in
+                    HostLog.session.info("Terminal hub list hit transient transport error (\(error.localizedDescription, privacy: .public)); rebuilding connection and retrying once")
+                    socket.resetForRetryIfGenerationMatches(attemptGeneration)
                 }
-                fallback = true
-                var pages: [[LiveTerminalSummary]] = []
-                for projectId in TerminalsHubPresentation.fallbackProjectIds(projects) {
-                    pages.append(try await socket.list(conversationId: nil, projectId: projectId))
-                }
-                listed = TerminalsHubPresentation.merged(pages)
-            }
+            )
             // A newer refresh (15 s tick, foreground, pull) owns the state.
             guard currentRequest == requestID else { return }
             summaries = listed
@@ -101,6 +98,25 @@ final class TerminalsHubStore {
                 state = .failed(error.localizedDescription)
             }
             HostLog.session.error("Terminal hub list failed")
+        }
+    }
+
+    private func fetchListOnce(
+        socket: TerminalSocket,
+        projects: [HostProject]
+    ) async throws -> ([LiveTerminalSummary], Bool) {
+        do {
+            let listed = try await socket.list(conversationId: nil, projectId: nil)
+            return (listed, false)
+        } catch {
+            guard TerminalsHubPresentation.shouldFallBackToListPerProject(error) else {
+                throw error
+            }
+            var pages: [[LiveTerminalSummary]] = []
+            for projectId in TerminalsHubPresentation.fallbackProjectIds(projects) {
+                pages.append(try await socket.list(conversationId: nil, projectId: projectId))
+            }
+            return (TerminalsHubPresentation.merged(pages), true)
         }
     }
 }

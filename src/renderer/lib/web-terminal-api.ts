@@ -921,6 +921,16 @@ function failure(code: string, error: unknown): IpcResult<never> {
   }
 }
 
+const DISPLAY_MODE_SYNC_SYMBOL = Symbol.for('se.terminalDisplayModeSync')
+
+function syncHostDisplayMode(ptyId: string, mode: TerminalDisplayMode | undefined): void {
+  if (!ptyId || (mode !== 'desktop' && mode !== 'phone')) return
+  const observer = (globalThis as Record<symbol, unknown>)[DISPLAY_MODE_SYNC_SYMBOL]
+  if (typeof observer === 'function') {
+    ;(observer as (id: string, m: TerminalDisplayMode) => void)(ptyId, mode)
+  }
+}
+
 const client = new WebTerminalClient()
 
 export function createWebTerminalApi(): TerminalApi {
@@ -962,9 +972,37 @@ export function createWebTerminalApi(): TerminalApi {
     // The server uses the bound WS scope and current generation, never projectId or a client claim.
     screenStatus: (terminalId) => client.screenStatus(terminalId),
     screenRead: (terminalId, _claim, maxLines) => client.screenRead(terminalId, maxLines),
-    resume: (request) => client.resume(request),
-    attach: (terminalId, claim, lastSeq) => client.attachWithCursor(terminalId, claim, lastSeq),
-    watch: (terminalId, lastSeq) => client.watch(terminalId, lastSeq),
+    resume: async (request) => {
+      const result = await client.resume(request)
+      if (result.success) {
+        syncHostDisplayMode(
+          result.data.terminal.id,
+          (result.data.terminal as TerminalAttachResult & { displayMode?: TerminalDisplayMode })
+            .displayMode
+        )
+      }
+      return result
+    },
+    attach: async (terminalId, claim, lastSeq) => {
+      const result = await client.attachWithCursor(terminalId, claim, lastSeq)
+      if (result.success) {
+        syncHostDisplayMode(
+          result.data.id,
+          (result.data as TerminalAttachResult & { displayMode?: TerminalDisplayMode }).displayMode
+        )
+      }
+      return result
+    },
+    watch: async (terminalId, lastSeq) => {
+      const result = await client.watch(terminalId, lastSeq)
+      if (result.success) {
+        syncHostDisplayMode(
+          result.data.id,
+          (result.data as TerminalAttachResult & { displayMode?: TerminalDisplayMode }).displayMode
+        )
+      }
+      return result
+    },
     onSpawned: (callback) => client.onSpawned(callback),
     onDisplayModeChanged: (callback) => client.onDisplayModeChanged(callback),
     async rotateClaim(terminalId: string, claim: string): Promise<IpcResult<RotatedClaim>> {
@@ -987,18 +1025,23 @@ export function createWebTerminalApi(): TerminalApi {
     },
     write: (terminalId, data) => client.request('write', { terminalId, data }),
     resize: (terminalId, cols, rows) => client.request('resize', { terminalId, cols, rows }),
-    setDisplayMode: (
+    setDisplayMode: async (
       terminalId,
       mode: TerminalDisplayMode,
       options: TerminalDisplayModeOptions = {}
-    ) =>
-      client.request<TerminalDisplayModeState>('set_display_mode', {
+    ) => {
+      const result = await client.request<TerminalDisplayModeState>('set_display_mode', {
         terminalId,
         mode,
         cols: options.cols,
         rows: options.rows,
         force: options.force
-      }),
+      })
+      if (result.success && result.data?.mode) {
+        syncHostDisplayMode(terminalId, result.data.mode)
+      }
+      return result
+    },
     closeView: (terminalId) => client.closeView(terminalId),
     async terminate(terminalId): Promise<IpcResult<void>> {
       const result = await client.request<void>('terminate', { terminalId })
@@ -1047,6 +1090,23 @@ export const webTerminalInternals = {
   },
   setProtected: (terminalId: string, protectedState: boolean) =>
     client.request<void>('set_protected', { terminalId, protected: protectedState }),
-  list: (scope: { conversationId?: string; projectId?: string }) => client.list(scope),
-  watch: (terminalId: string, lastSeq?: number) => client.watch(terminalId, lastSeq)
+  list: async (scope: { conversationId?: string; projectId?: string }) => {
+    const result = await client.list(scope)
+    if (result.success) {
+      for (const terminal of result.data.terminals) {
+        syncHostDisplayMode(terminal.id, terminal.displayMode)
+      }
+    }
+    return result
+  },
+  watch: async (terminalId: string, lastSeq?: number) => {
+    const result = await client.watch(terminalId, lastSeq)
+    if (result.success) {
+      syncHostDisplayMode(
+        result.data.id,
+        (result.data as TerminalAttachResult & { displayMode?: TerminalDisplayMode }).displayMode
+      )
+    }
+    return result
+  }
 }

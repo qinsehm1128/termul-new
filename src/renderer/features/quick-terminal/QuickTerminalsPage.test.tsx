@@ -314,10 +314,11 @@ describe('QuickTerminalsPage', () => {
 
     renderAt('/quick-terminals')
 
-    const live = await screen.findByText('live')
+    const list = screen.getByTestId('quick-terminal-list')
+    const live = await within(list).findByText('live')
     expect(live.parentElement?.textContent).toContain('Running')
-    expect(screen.getByText('stopped').parentElement?.textContent).not.toContain('Running')
-    expect(screen.getByText('exited').parentElement?.textContent).not.toContain('Running')
+    expect(within(list).getByText('stopped').parentElement?.textContent).not.toContain('Running')
+    expect(within(list).getByText('exited').parentElement?.textContent).not.toContain('Running')
   })
 
   it('lists again when the host reports new quick terminals', async () => {
@@ -667,5 +668,97 @@ describe('QuickTerminalsPage', () => {
     )
     expect(api.open).toHaveBeenCalledWith(id, FITTED.cols, FITTED.rows, 'dead')
     expect(api.createTerminal).toHaveBeenCalledWith(id, FITTED.cols, FITTED.rows)
+  })
+
+  it('auto-locks onto a running quick terminal, pins running entries first, and does not bounce back after mobile Back to list', async () => {
+    const stoppedId = '44444444-4444-4444-8444-444444444444'
+    const runningId = '66666666-6666-4666-8666-666666666666'
+    const stopped = { ...record, id: stoppedId, title: 'Stopped entry' }
+    const runningEntry = {
+      ...record,
+      id: runningId,
+      title: 'Active shell',
+      terminalId: 'pty-running'
+    }
+    api.list.mockResolvedValue({ success: true, data: [stopped, runningEntry] })
+    useTerminalStore.getState().adoptQuickTerminal({
+      quickTerminalId: runningId,
+      ptyId: 'pty-running',
+      name: 'Active shell',
+      cwd: runningEntry.cwd
+    })
+
+    renderAt('/quick-terminals')
+
+    // Automatically navigates into the running quick terminal.
+    await waitFor(() =>
+      expect(screen.getByTestId('location').textContent).toBe(`/quick-terminals/${runningId}`)
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId('connected-terminal')).toHaveAttribute('data-pty', 'pty-running')
+    )
+
+    // Running entry is pinned above stopped entries in the list.
+    const listText = screen.getByTestId('quick-terminal-list').textContent ?? ''
+    expect(listText.indexOf('Active shell')).toBeLessThan(listText.indexOf('Stopped entry'))
+
+    // Mobile Back to list stays on /quick-terminals without bouncing back.
+    fireEvent.click(screen.getByRole('button', { name: 'Back to list' }))
+    await waitFor(() => expect(screen.getByTestId('location').textContent).toBe('/quick-terminals'))
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    expect(screen.getByTestId('location').textContent).toBe('/quick-terminals')
+    expect(screen.queryByRole('tablist')).toBeNull()
+  })
+
+  it('stays on the selection hint at /quick-terminals when no quick terminal is running', async () => {
+    api.list.mockResolvedValue({ success: true, data: [record] })
+    renderAt('/quick-terminals')
+
+    await screen.findAllByText('Untitled terminal')
+    expect(screen.getByTestId('location').textContent).toBe('/quick-terminals')
+    expect(screen.queryByTestId('connected-terminal')).toBeNull()
+  })
+
+  it('locks onto the running terminal tab when entering a multi-tab quick terminal whose active tab is not running', async () => {
+    const host = { ...record, terminalIds: ['pty-exited', 'pty-live'], terminalId: 'pty-exited' }
+    api.list.mockResolvedValue({ success: true, data: [host] })
+    api.open.mockImplementation(async (_entryId, _cols, _rows, ptyId) => ({
+      success: true,
+      data: { record: host, terminalId: ptyId, spawned: false }
+    }))
+    useTerminalStore.getState().adoptQuickTerminal({
+      quickTerminalId: id,
+      ptyId: 'pty-exited',
+      name: 'Old shell',
+      cwd: host.cwd
+    })
+    useTerminalStore.getState().setTerminalHealthStatus('pty-exited', 'exited')
+    useTerminalStore.getState().adoptQuickTerminal({
+      quickTerminalId: id,
+      ptyId: 'pty-live',
+      name: 'Live shell',
+      cwd: host.cwd
+    })
+    persistence.read.mockResolvedValue({
+      success: true,
+      data: {
+        tabs: [
+          { id: 'tab-exited', type: 'terminal', terminalId: 'pty-exited' },
+          { id: 'tab-live', type: 'terminal', terminalId: 'pty-live' }
+        ],
+        activeTabId: 'tab-exited',
+        lastTerminalTabId: 'tab-exited'
+      }
+    })
+
+    renderAt(`/quick-terminals/${id}`)
+
+    await waitFor(() =>
+      expect(screen.getByRole('tab', { name: 'Terminal 2' }).getAttribute('aria-selected')).toBe(
+        'true'
+      )
+    )
   })
 })

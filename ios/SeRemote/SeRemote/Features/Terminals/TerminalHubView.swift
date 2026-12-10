@@ -35,8 +35,15 @@ struct TerminalHubView<Header: View>: View {
     @Environment(\.seThemeMode) private var mode
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private struct PresentedPorts: Identifiable {
+        let id = UUID()
+        let title: String
+        let ports: [HostListeningPort]
+    }
+
     @State private var expandedQuick: Set<String> = []
     @State private var collapsedGroups: Set<String> = []
+    @State private var presentedPorts: PresentedPorts?
     @FocusState private var searchFocused: Bool
 
     private static var gutter: CGFloat { 16 }
@@ -84,6 +91,9 @@ struct TerminalHubView<Header: View>: View {
         .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: expandedQuick)
         .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: collapsedGroups)
         .animation(reduceMotion ? nil : SeNocturneMotion.quick, value: query.segment)
+        .sheet(item: $presentedPorts) { sheet in
+            listeningPortsSheet(sheet)
+        }
     }
 
     // MARK: - Top Segment & Slim Filter Strip
@@ -250,75 +260,72 @@ struct TerminalHubView<Header: View>: View {
         let path = TerminalHubIndex.displayPath(shell.cwd)
         let ports = project.listeningPorts.isEmpty ? shell.listeningPorts : project.listeningPorts
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 10) {
-                Button {
-                    actions.openShell(shell)
-                } label: {
-                    HStack(alignment: .center, spacing: 12) {
-                        AgentSignalIndicator(signal: shell.agentSignal, style: .orb)
+        return HStack(alignment: .center, spacing: 8) {
+            Button {
+                actions.openShell(shell)
+            } label: {
+                HStack(alignment: .center, spacing: 12) {
+                    AgentSignalIndicator(signal: shell.agentSignal, style: .orb)
 
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text(verbatim: project.name)
-                                    .font(SeNocturneType.font(15.5, weight: .semibold))
-                                    .foregroundStyle(palette.ink)
-                                    .lineLimit(1)
-                                    .layoutPriority(2)
-                                if let branch = shell.branch {
-                                    branchBadge(branch)
-                                        .layoutPriority(0)
-                                }
-                                signalBadge(for: shell)
-                                    .fixedSize()
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(verbatim: project.name)
+                                .font(SeNocturneType.font(15.5, weight: .semibold))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                                .layoutPriority(2)
+                            if let branch = shell.branch {
+                                branchBadge(branch)
+                                    .layoutPriority(0)
                             }
+                            signalBadge(for: shell)
+                                .fixedSize()
+                        }
 
-                            if command != nil || path != nil {
-                                HStack(spacing: 5) {
-                                    if let command {
-                                        Text(verbatim: command)
-                                            .font(SeNocturneType.font(12.5, weight: .medium))
-                                            .foregroundStyle(palette.inkSecondary)
-                                            .lineLimit(1)
-                                            .layoutPriority(1)
-                                    }
-                                    if command != nil && path != nil {
-                                        Text(verbatim: "·")
-                                            .font(SeNocturneType.font(11.5))
-                                            .foregroundStyle(palette.inkTertiary)
-                                            .fixedSize()
-                                    }
-                                    if let path {
-                                        Text(verbatim: path)
-                                            .font(SeNocturneType.font(11.5, mono: true))
-                                            .foregroundStyle(palette.inkTertiary)
-                                            .lineLimit(1)
-                                            .truncationMode(.head)
-                                            .layoutPriority(0)
-                                    }
+                        if command != nil || path != nil {
+                            HStack(spacing: 5) {
+                                if let command {
+                                    Text(verbatim: command)
+                                        .font(SeNocturneType.font(12.5, weight: .medium))
+                                        .foregroundStyle(palette.inkSecondary)
+                                        .lineLimit(1)
+                                        .layoutPriority(1)
+                                }
+                                if command != nil && path != nil {
+                                    Text(verbatim: "·")
+                                        .font(SeNocturneType.font(11.5))
+                                        .foregroundStyle(palette.inkTertiary)
+                                        .fixedSize()
+                                }
+                                if let path {
+                                    Text(verbatim: path)
+                                        .font(SeNocturneType.font(11.5, mono: true))
+                                        .foregroundStyle(palette.inkTertiary)
+                                        .lineLimit(1)
+                                        .truncationMode(.head)
+                                        .layoutPriority(0)
                                 }
                             }
                         }
-                        Spacer(minLength: 0)
                     }
-                    .contentShape(Rectangle())
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(SePressable())
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-
-                if index.canCreate, let projectID = project.projectID {
-                    cardPlusButton(projectName: project.name) {
-                        actions.newTerminalInProject(projectID)
-                    }
-                } else {
-                    SeIconView(icon: .chevron, size: 11, stroke: 1.6, color: palette.inkTertiary)
-                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(SePressable())
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(selected ? .isSelected : [])
 
             if !ports.isEmpty {
-                listeningPortsRow(ports)
-                    .padding(.leading, 32)
+                compactPortBadge(ports, title: project.name)
+            }
+
+            if index.canCreate, let projectID = project.projectID {
+                cardPlusButton(projectName: project.name) {
+                    actions.newTerminalInProject(projectID)
+                }
+            } else {
+                SeIconView(icon: .chevron, size: 11, stroke: 1.6, color: palette.inkTertiary)
             }
         }
         .padding(.horizontal, 14)
@@ -367,6 +374,9 @@ struct TerminalHubView<Header: View>: View {
                         .layoutPriority(0)
                 }
                 Spacer(minLength: 4)
+                if !project.listeningPorts.isEmpty {
+                    compactPortBadge(project.listeningPorts, title: project.name)
+                }
                 if index.canCreate, let projectID = project.projectID {
                     cardPlusButton(projectName: project.name) {
                         actions.newTerminalInProject(projectID)
@@ -375,13 +385,7 @@ struct TerminalHubView<Header: View>: View {
             }
             .padding(.horizontal, 14)
             .padding(.top, 11)
-            .padding(.bottom, project.listeningPorts.isEmpty ? 9 : 6)
-
-            if !project.listeningPorts.isEmpty {
-                listeningPortsRow(project.listeningPorts)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 9)
-            }
+            .padding(.bottom, 9)
 
             ForEach(project.shells) { shell in
                 Rectangle()
@@ -457,72 +461,80 @@ struct TerminalHubView<Header: View>: View {
         let hasSelected = quick.shells.contains { $0.id == selectedTerminalID }
         let expanded = isExpanded(quick)
 
+        let triggerQuickAction: () -> Void = {
+            if quick.shells.count > 1 {
+                toggle(quick)
+            } else if let shell = quick.primaryRunningShell {
+                actions.openShell(shell)
+            } else {
+                actions.openQuick(quick)
+            }
+        }
+
         return VStack(spacing: 0) {
-            Button {
-                if quick.liveCount > 1 {
-                    toggle(quick)
-                } else if let shell = quick.shells.first {
-                    actions.openShell(shell)
-                } else {
-                    actions.openQuick(quick)
-                }
-            } label: {
-                HStack(alignment: .center, spacing: 12) {
-                    SeIconView(
-                        icon: .bolt,
-                        size: 15,
-                        stroke: 1.7,
-                        color: quick.isRunning ? palette.live : palette.inkTertiary
-                    )
-                    .frame(width: 34, height: 34)
-                    .background(
-                        quick.isRunning ? palette.liveSubtle : mode.insetFill,
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(
-                                quick.isRunning ? palette.live.opacity(0.32) : mode.insetStroke,
-                                lineWidth: 1
-                            )
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: quick.title)
-                            .font(SeNocturneType.font(15.5, weight: .semibold))
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
-
-                        HStack(spacing: 6) {
-                            if quick.isRunning {
-                                AgentSignalIndicator(signal: quick.highestSignal, style: .compact)
-                            }
-                            Text(verbatim: quick.subtitle)
-                                .font(SeNocturneType.font(12, mono: true))
-                                .foregroundStyle(quick.isRunning ? palette.inkSecondary : palette.inkTertiary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+            HStack(alignment: .center, spacing: 8) {
+                Button(action: triggerQuickAction) {
+                    HStack(alignment: .center, spacing: 12) {
+                        SeIconView(
+                            icon: .bolt,
+                            size: 15,
+                            stroke: 1.7,
+                            color: quick.isRunning ? palette.live : palette.inkTertiary
+                        )
+                        .frame(width: 34, height: 34)
+                        .background(
+                            quick.isRunning ? palette.liveSubtle : mode.insetFill,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    quick.isRunning ? palette.live.opacity(0.32) : mode.insetStroke,
+                                    lineWidth: 1
+                                )
                         }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: quick.title)
+                                .font(SeNocturneType.font(15.5, weight: .semibold))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+
+                            HStack(spacing: 6) {
+                                if quick.isRunning {
+                                    AgentSignalIndicator(signal: quick.highestSignal, style: .compact)
+                                }
+                                Text(verbatim: quick.subtitle)
+                                    .font(SeNocturneType.font(12, mono: true))
+                                    .foregroundStyle(quick.isRunning ? palette.inkSecondary : palette.inkTertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+
+                        Spacer(minLength: 4)
                     }
-
-                    Spacer(minLength: 6)
-                    quickTrailing(quick, expanded: expanded)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .frame(minHeight: 62)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(SePressable())
-            .disabled(!quick.canOpen && quick.liveCount == 0)
-            .accessibilityElement(children: .combine)
-            .accessibilityHint(Text(quick.liveCount > 1 ? hubText("Shows its shells") : hubText("Opens the terminal")))
+                .buttonStyle(SePressable())
+                .disabled(!quick.canOpen && quick.liveCount == 0)
+                .accessibilityElement(children: .combine)
+                .accessibilityHint(Text(quick.shells.count > 1 ? hubText("Shows its shells") : hubText("Opens the terminal")))
 
-            if !quick.listeningPorts.isEmpty {
-                listeningPortsRow(quick.listeningPorts)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 10)
+                if !quick.listeningPorts.isEmpty {
+                    compactPortBadge(quick.listeningPorts, title: quick.title)
+                }
+
+                Button(action: triggerQuickAction) {
+                    quickTrailing(quick, expanded: expanded)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(SePressable())
+                .disabled(!quick.canOpen && quick.liveCount == 0)
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(minHeight: 62)
 
             if expanded {
                 ForEach(quick.shells) { shell in
@@ -584,9 +596,9 @@ struct TerminalHubView<Header: View>: View {
                             lineWidth: 1
                         )
                 }
-        } else if quick.liveCount > 1 {
+        } else if quick.shells.count > 1 {
             HStack(spacing: 6) {
-                Text(verbatim: "\(quick.liveCount)")
+                Text(verbatim: "\(quick.shells.count)")
                     .font(SeNocturneType.font(11.5, weight: .semibold, mono: true))
                     .foregroundStyle(palette.live)
                     .padding(.horizontal, 7)
@@ -597,7 +609,7 @@ struct TerminalHubView<Header: View>: View {
             }
         } else {
             HStack(spacing: 6) {
-                if let branch = quick.shells.first?.branch {
+                if let branch = quick.primaryRunningShell?.branch {
                     branchBadge(branch)
                 }
                 SeIconView(icon: .chevron, size: 11, stroke: 1.6, color: palette.inkTertiary)
@@ -702,37 +714,141 @@ struct TerminalHubView<Header: View>: View {
         }
     }
 
-    private func listeningPortsRow(_ ports: [HostListeningPort]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(ports) { port in
-                    Button {
-                        actions.openPort(port)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(palette.live)
-                                .frame(width: 5, height: 5)
-                            Text(verbatim: port.badgeLabel)
-                                .font(SeNocturneType.font(11, weight: .semibold, mono: true))
-                                .foregroundStyle(palette.live)
-                            SeIconView(icon: .open, size: 9.5, stroke: 1.6, color: palette.live.opacity(0.85))
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(palette.liveSubtle, in: Capsule(style: .continuous))
-                        .overlay {
-                            Capsule(style: .continuous)
-                                .strokeBorder(palette.live.opacity(0.32), lineWidth: 1)
-                        }
-                        .contentShape(Capsule(style: .continuous))
-                    }
-                    .buttonStyle(SePressable())
-                    .accessibilityLabel(Text(verbatim: "Open \(port.processName) on port \(port.port)"))
+    @ViewBuilder
+    private func compactPortBadge(_ ports: [HostListeningPort], title: String) -> some View {
+        if let first = ports.first {
+            let isSingle = ports.count == 1
+            let label = isSingle ? first.badgeLabel : "\(first.badgeLabel) +\(ports.count - 1)"
+            Button {
+                if isSingle {
+                    actions.openPort(first)
+                } else {
+                    presentedPorts = PresentedPorts(title: title, ports: ports)
                 }
+            } label: {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(palette.live)
+                        .frame(width: 5, height: 5)
+                    Text(verbatim: label)
+                        .font(SeNocturneType.font(11, weight: .semibold, mono: true))
+                        .foregroundStyle(palette.live)
+                    if isSingle {
+                        SeIconView(icon: .open, size: 9, stroke: 1.6, color: palette.live.opacity(0.85))
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(palette.liveSubtle, in: Capsule(style: .continuous))
+                .overlay {
+                    Capsule(style: .continuous)
+                        .strokeBorder(palette.live.opacity(0.32), lineWidth: 1)
+                }
+                .contentShape(Capsule(style: .continuous))
+                .fixedSize()
+            }
+            .buttonStyle(SePressable())
+            .accessibilityLabel(
+                Text(
+                    verbatim: isSingle
+                        ? "Open \(first.processName) on port \(first.port)"
+                        : "Show \(ports.count) listening ports"
+                )
+            )
+        }
+    }
+
+    private func listeningPortsSheet(_ sheet: PresentedPorts) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(verbatim: sheet.title)
+                    .font(SeNocturneType.font(17, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                Text(verbatim: "\(sheet.ports.count)")
+                    .font(SeNocturneType.font(11.5, weight: .semibold, mono: true))
+                    .foregroundStyle(palette.live)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(palette.liveSubtle, in: Capsule(style: .continuous))
+                Spacer(minLength: 0)
+                Button {
+                    presentedPorts = nil
+                } label: {
+                    SeIconView(icon: .close, size: 13, stroke: 1.7, color: palette.inkSecondary)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(SePressable())
+                .accessibilityLabel(Text(hubText("Close")))
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 16)
+            .padding(.bottom, 10)
+
+            Rectangle()
+                .fill(mode.hairline)
+                .frame(height: 1)
+
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(sheet.ports) { port in
+                        Button {
+                            presentedPorts = nil
+                            actions.openPort(port)
+                        } label: {
+                            HStack(spacing: 12) {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(palette.live)
+                                        .frame(width: 6, height: 6)
+                                    Text(verbatim: port.badgeLabel)
+                                        .font(SeNocturneType.font(13, weight: .semibold, mono: true))
+                                        .foregroundStyle(palette.live)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(palette.liveSubtle, in: Capsule(style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(verbatim: port.processName)
+                                        .font(SeNocturneType.font(14.5, weight: .semibold))
+                                        .foregroundStyle(palette.ink)
+                                        .lineLimit(1)
+                                    let subtitle = [
+                                        port.protocolName.uppercased(),
+                                        TerminalHubIndex.displayPath(port.cwd),
+                                    ]
+                                    .compactMap { $0 }
+                                    .joined(separator: " · ")
+                                    if !subtitle.isEmpty {
+                                        Text(verbatim: subtitle)
+                                            .font(SeNocturneType.font(11.5, mono: true))
+                                            .foregroundStyle(palette.inkTertiary)
+                                            .lineLimit(1)
+                                            .truncationMode(.head)
+                                    }
+                                }
+
+                                Spacer(minLength: 8)
+                                SeIconView(icon: .open, size: 13, stroke: 1.6, color: palette.accent)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .hubCardSurface(selected: false, palette: palette, mode: mode)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(SePressable())
+                        .accessibilityLabel(Text(verbatim: "Open \(port.processName) on port \(port.port)"))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
         }
-        .scrollClipDisabled()
+        .background(mode.sheetSurface.ignoresSafeArea())
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     private func branchBadge(_ branch: String) -> some View {

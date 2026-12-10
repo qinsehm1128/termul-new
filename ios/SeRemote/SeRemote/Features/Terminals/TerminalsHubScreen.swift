@@ -247,8 +247,10 @@ struct TerminalsHubScreen: View {
                 open { try await session.openRequest(for: shell) }
             },
             openQuick: { quick in
-                if let first = quick.shells.first {
+                if let first = quick.primaryRunningShell {
                     session.markTerminalRead(first.id)
+                    open { try await session.openRequest(for: first) }
+                    return
                 }
                 open { try await session.openRequest(forQuick: quick) }
             },

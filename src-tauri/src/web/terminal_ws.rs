@@ -2206,7 +2206,7 @@ fn live_terminal_summary_from_status(
         "screenObservation": status.screen_observation,
         "title": terminal_display_title(&cwd, &status.shell),
         "gitBranch": git_branch,
-        "displayMode": "desktop",
+        "displayMode": status.display_mode.unwrap_or(TerminalDisplayMode::Desktop),
     })
 }
 

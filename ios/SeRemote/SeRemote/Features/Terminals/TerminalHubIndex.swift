@@ -160,6 +160,8 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
 
         var isRunning: Bool { liveCount > 0 }
         var highestSignal: AgentSignalState { shells.map(\.agentSignal).max() ?? .idle }
+        /// Highest-priority running shell to open or pin first for this quick terminal.
+        var primaryRunningShell: Shell? { shells.first }
 
         /// Clean human-readable subtitle for a quick terminal card; never
         /// exposes 36-char UUID workspace directory names.
@@ -553,7 +555,7 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
             }
         }
 
-        let quick: [Quick] = quickCandidates.compactMap { candidate in
+        let unsortedQuick: [Quick] = quickCandidates.compactMap { candidate in
             let textShells = candidate.titleMatches
                 ? candidate.liveShells
                 : candidate.liveShells.filter { matches($0, needle) }
@@ -568,6 +570,17 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
                 guard candidate.liveShells.isEmpty else { return nil }
                 shown = []
             }
+            // Pin the most active / recently active running shell to the top
+            // while keeping host order as the stable tie-breaker.
+            let prioritizedShells = shown.enumerated().sorted { lhs, rhs in
+                if lhs.element.agentSignal != rhs.element.agentSignal {
+                    return lhs.element.agentSignal > rhs.element.agentSignal
+                }
+                if lhs.element.isLast != rhs.element.isLast {
+                    return lhs.element.isLast && !rhs.element.isLast
+                }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
             let quickPaths: [String?] = [candidate.record.cwd] + candidate.liveShells.map(\.cwd)
             return Quick(
                 id: candidate.record.id,
@@ -577,12 +590,28 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
                 projectName: candidate.projectName,
                 target: candidate.record.target,
                 groupID: candidate.groupID,
-                shells: shown,
+                shells: prioritizedShells,
                 liveCount: candidate.liveShells.count,
                 canOpen: !candidate.liveShells.isEmpty || allowsCreate,
                 listeningPorts: matchPorts(listeningPorts, paths: quickPaths)
             )
         }
+        // Running quick terminals always lead; within running ones, active
+        // agent signals and the last-opened shell come first, then host order.
+        let quick: [Quick] = unsortedQuick.enumerated().sorted { lhs, rhs in
+            if lhs.element.isRunning != rhs.element.isRunning {
+                return lhs.element.isRunning && !rhs.element.isRunning
+            }
+            if lhs.element.highestSignal != rhs.element.highestSignal {
+                return lhs.element.highestSignal > rhs.element.highestSignal
+            }
+            let lhsLast = lhs.element.shells.contains(where: \.isLast)
+            let rhsLast = rhs.element.shells.contains(where: \.isLast)
+            if lhsLast != rhsLast {
+                return lhsLast && !rhsLast
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
 
         let listed = visibleProjectShells.filter(shellPasses)
         let groups = catalog.sections(for: listed, listeningPorts: listeningPorts)
@@ -662,23 +691,39 @@ nonisolated struct TerminalHubIndex: Equatable, Sendable {
         return path == root || path.hasPrefix(root + "/")
     }
 
+    /// Reject root, home, and shallow system directories (depth <= 2, e.g.
+    /// `/`, `~`, `/Users`, `/Users/<name>`, `/home/<name>`, `/tmp`, `/var`,
+    /// `/private/tmp`) so home-directory shells cannot claim ports across the
+    /// whole machine and global daemons cannot pollute every project card.
+    nonisolated static func isSpecificWorkspacePath(_ normalizedPath: String) -> Bool {
+        if normalizedPath == "/" || normalizedPath == "~" { return false }
+        let components = normalizedPath.split(separator: "/", omittingEmptySubsequences: true)
+        return components.count > 2
+    }
+
     /// Match detected listening ports against one or more candidate worktree/cwd
     /// paths, deduplicated by port number and sorted ascending.
+    ///
+    /// Strictly one-way ownership: the listening process's `worktreePath` or
+    /// `cwd` must equal or sit inside one of the specific workspace `paths`
+    /// (depth > 2). Reverse matching (`root` inside `candidate`) is disallowed.
     nonisolated static func matchPorts(
         _ ports: [HostListeningPort],
         paths: [String?]
     ) -> [HostListeningPort] {
         guard !ports.isEmpty else { return [] }
-        let normalizedRoots = paths.compactMap(normalizedPath)
+        let normalizedRoots = paths.compactMap(normalizedPath).filter(isSpecificWorkspacePath)
         guard !normalizedRoots.isEmpty else { return [] }
 
         var byPort: [Int: HostListeningPort] = [:]
         for port in ports {
-            let candidates = [normalizedPath(port.worktreePath), normalizedPath(port.cwd)].compactMap { $0 }
+            let candidates = [normalizedPath(port.worktreePath), normalizedPath(port.cwd)]
+                .compactMap { $0 }
+                .filter(isSpecificWorkspacePath)
             guard !candidates.isEmpty else { continue }
             let matchesAny = normalizedRoots.contains { root in
                 candidates.contains { candidate in
-                    path(candidate, isInside: root) || path(root, isInside: candidate)
+                    path(candidate, isInside: root)
                 }
             }
             if matchesAny, byPort[port.port] == nil {

@@ -239,6 +239,7 @@ struct DesktopFeatureView: View {
             previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
             isVisible = true
             updateIdleTimer()
+            reconcileControl(reason: "view_appear")
             if showKeyboardOnOpen, !didApplyKeyboardOnOpen {
                 didApplyKeyboardOnOpen = true
                 keyboardVisible = true
@@ -258,13 +259,19 @@ struct DesktopFeatureView: View {
             if share == nil { cleanupScreenshot() }
             // Presenting the fullscreen cover also makes its presenter
             // disappear. Socket visibility belongs to the selected shell tab.
-            if !fullscreenPresented { relinquishControl() }
+            // A transient disappear suspends live input without erasing user intent.
+            if !fullscreenPresented {
+                suspendControlForTransientInterruption(reason: "view_disappear")
+            }
         }
         .onChange(of: isSelected) { _, selected in
-            guard !selected else { return }
-            keyboardSwitcherPresented = false
-            fullscreenPresented = false
-            relinquishControl()
+            if !selected {
+                keyboardSwitcherPresented = false
+                fullscreenPresented = false
+                suspendControlForTransientInterruption(reason: "tab_deselected")
+            } else {
+                reconcileControl(reason: "tab_selected")
+            }
             updateIdleTimer()
         }
     }
@@ -272,7 +279,13 @@ struct DesktopFeatureView: View {
     private var sessionLifecycle: some View {
         sessionLayout
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { relinquishControl() }
+            if phase != .active {
+                suspendControlForTransientInterruption(
+                    reason: phase == .background ? "scene_background" : "scene_inactive"
+                )
+            } else {
+                reconcileControl(reason: "scene_active")
+            }
             updateIdleTimer()
         }
         .onChange(of: acceptsInput) { _, enabled in
@@ -284,7 +297,24 @@ struct DesktopFeatureView: View {
             }
         }
         .onChange(of: canEnableControl) { _, allowed in
-            if !allowed { relinquishControl() }
+            reconcileControl(reason: allowed ? "eligibility_restored" : "eligibility_lost")
+        }
+        .onChange(of: socket.controlEnabled) { _, enabled in
+            if !enabled { reconcileControl(reason: "host_control_disabled") }
+        }
+        .onChange(of: socket.state) { _, state in
+            if state == .revoked || state == .streaming {
+                reconcileControl(reason: state == .revoked ? "socket_revoked" : "stream_ready")
+            }
+        }
+        .onChange(of: hostBlocksInput) { _, blocked in
+            if blocked { reconcileControl(reason: "host_blocks_frames") }
+        }
+        .onChange(of: socket.issue) { _, issue in
+            if issue != nil { reconcileControl(reason: "socket_issue") }
+        }
+        .onChange(of: allowsControl) { _, allowed in
+            if !allowed { reconcileControl(reason: "device_control_denied") }
         }
     }
 
@@ -1327,7 +1357,7 @@ struct DesktopFeatureView: View {
     private func requestControl(_ requested: Bool) {
         guard let accepted = controlSwitchModel.acceptedRequest(requested) else { return }
         if accepted {
-            socket.setControlActive(true)
+            _ = socket.applyUserControlRequest(true, canEnableControl: canEnableControl)
         } else {
             relinquishControl()
         }
@@ -1338,7 +1368,44 @@ struct DesktopFeatureView: View {
         keyboardVisible = false
         trackpadLocked = false
         trackpadScrollAccumulator.reset()
-        socket.setControlActive(false)
+        _ = socket.applyUserControlRequest(false, canEnableControl: canEnableControl)
+    }
+
+    private func suspendControlForTransientInterruption(reason: String) {
+        keyboardSwitcherPresented = false
+        trackpadLocked = false
+        trackpadScrollAccumulator.reset()
+        _ = socket.suspendControlForTransientInterruption(reason: reason)
+    }
+
+    private func controlPersistenceContext() -> DesktopControlPersistencePolicy.Context {
+        DesktopControlPersistencePolicy.Context(
+            canEnableControl: canEnableControl,
+            controlActive: socket.controlActive,
+            deviceAllowsControl: allowsView && allowsControl,
+            hostControlEnabled: socket.controlEnabled,
+            accessibilityGranted: socket.info?.permissions.accessibility ?? false,
+            connectionState: socket.state,
+            hostBlocksFrames: hostBlocksInput,
+            issue: socket.issue
+        )
+    }
+
+    private func reconcileControl(reason: String) {
+        let action = socket.reconcileControlPersistence(controlPersistenceContext(), reason: reason)
+        switch action {
+        case .relinquishControl:
+            keyboardSwitcherPresented = false
+            keyboardVisible = false
+            trackpadLocked = false
+            trackpadScrollAccumulator.reset()
+        case .suspendControl:
+            keyboardSwitcherPresented = false
+            trackpadLocked = false
+            trackpadScrollAccumulator.reset()
+        case .activateControl, .none:
+            break
+        }
     }
 
     private func updateIdleTimer() {

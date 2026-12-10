@@ -34,7 +34,8 @@ function empty(): QuickWorkspaceLayout {
 }
 export function reconcileQuickWorkspace(
   layout: QuickWorkspaceLayout,
-  record: QuickTerminalRecord
+  record: QuickTerminalRecord,
+  runningPtyIds?: ReadonlySet<string>
 ): QuickWorkspaceLayout {
   const ids = quickTerminalIds(record)
   const tabs = layout.tabs.filter(
@@ -46,11 +47,17 @@ export function reconcileQuickWorkspace(
       tabs.push({ id: `terminal:${terminalId}`, type: 'terminal', terminalId })
     }
   }
+  const preferredRunningTerminalTab =
+    runningPtyIds && runningPtyIds.size > 0
+      ? tabs.find(
+          (tab) => tab.type === 'terminal' && tab.terminalId && runningPtyIds.has(tab.terminalId)
+        )
+      : undefined
   const lastTerminalTabId = tabs.some(
     (tab) => tab.id === layout.lastTerminalTabId && tab.type === 'terminal'
   )
     ? layout.lastTerminalTabId
-    : (tabs.find((tab) => tab.type === 'terminal')?.id ?? null)
+    : (preferredRunningTerminalTab?.id ?? tabs.find((tab) => tab.type === 'terminal')?.id ?? null)
   const activeTabId = tabs.some((tab) => tab.id === layout.activeTabId)
     ? layout.activeTabId
     : (lastTerminalTabId ?? tabs[0]?.id ?? null)

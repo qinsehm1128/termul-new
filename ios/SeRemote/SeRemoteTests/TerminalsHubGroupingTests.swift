@@ -210,6 +210,99 @@ struct TerminalsHubGroupingTests {
         """#.utf8))
         #expect(TerminalsHubPresentation.quickTerminalIds(records) == ["pty-1", "pty-2"])
     }
+
+    // MARK: - Strict port matching (Fix 2)
+
+    private func port(
+        _ port: Int,
+        process: String = "node",
+        cwd: String? = nil,
+        worktreePath: String? = nil
+    ) -> HostListeningPort {
+        HostListeningPort(
+            port: port,
+            pid: 1000 + port,
+            processName: process,
+            cwd: cwd,
+            worktreePath: worktreePath,
+            url: "http://localhost:\(port)",
+            protocolName: "http"
+        )
+    }
+
+    @Test("matchPorts rejects home and shallow root directories so home quick terminals never claim machine-wide ports")
+    func matchPortsRejectsHomeAndShallowDirectories() {
+        let ports = [
+            port(3000, process: "vite", cwd: "/Users/qs/project/me/termul"),
+            port(5173, process: "next", cwd: "/Users/qs/project/dsl/portal/apps/web"),
+            port(8080, process: "daemon", cwd: "/Users/qs"),
+            port(9000, process: "tmp-srv", cwd: "/tmp"),
+        ]
+
+        #expect(TerminalHubIndex.matchPorts(ports, paths: ["/Users/qs"]).isEmpty)
+        #expect(TerminalHubIndex.matchPorts(ports, paths: ["/Users/qs/"]).isEmpty)
+        #expect(TerminalHubIndex.matchPorts(ports, paths: ["/Users"]).isEmpty)
+        #expect(TerminalHubIndex.matchPorts(ports, paths: ["/home/dev"]).isEmpty)
+        #expect(TerminalHubIndex.matchPorts(ports, paths: ["/tmp"]).isEmpty)
+        #expect(TerminalHubIndex.matchPorts(ports, paths: ["/var"]).isEmpty)
+        #expect(TerminalHubIndex.matchPorts(ports, paths: ["/"]).isEmpty)
+        #expect(TerminalHubIndex.matchPorts(ports, paths: ["~"]).isEmpty)
+    }
+
+    @Test("matchPorts never lets global home-dir daemons pollute child projects and matches subdirectories strictly one-way")
+    func matchPortsIsStrictlyOneWayWithoutGlobalLeak() {
+        let globalDaemon = port(7000, process: "ControlCenter", cwd: "/Users/qs", worktreePath: nil)
+        let projectRootPort = port(5173, process: "vite", cwd: "/Users/qs/project/me/termul", worktreePath: "/Users/qs/project/me/termul")
+        let subDirPort = port(3000, process: "next", cwd: "/Users/qs/project/me/termul/apps/web", worktreePath: nil)
+        let siblingPrefixPort = port(4000, process: "api", cwd: "/Users/qs/project/me/termul-v2", worktreePath: "/Users/qs/project/me/termul-v2")
+        let all = [globalDaemon, projectRootPort, subDirPort, siblingPrefixPort]
+
+        // Project root matches itself + its subdirectory, never global /Users/qs or sibling termul-v2.
+        let matchedAtRoot = TerminalHubIndex.matchPorts(all, paths: ["/Users/qs/project/me/termul"])
+        #expect(matchedAtRoot.map(\.port) == [3000, 5173])
+
+        // Subdirectory path matches only ports inside that subdirectory (no reverse parent match).
+        let matchedAtSubDir = TerminalHubIndex.matchPorts(all, paths: ["/Users/qs/project/me/termul/apps/web"])
+        #expect(matchedAtSubDir.map(\.port) == [3000])
+    }
+
+    // MARK: - Quick terminal sorting & active shell lock (Fix 3)
+
+    @Test("Running quick terminals always sort before idle ones and pin the active running shell first")
+    func quickTerminalsSortRunningFirstAndPinActiveShell() throws {
+        let records = try JSONDecoder().decode([QuickTerminalRecordWire].self, from: Data(#"""
+        [
+          {"schemaVersion":2,"id":"q-idle-1","title":"Idle A","target":{"kind":"workspace"},"cwd":"/Users/qs/project/a","createdAtUtc":"t1","updatedAtUtc":"t2","terminalIds":[],"origin":"created"},
+          {"schemaVersion":2,"id":"q-run-1","title":"Run Normal","target":{"kind":"workspace"},"cwd":"/Users/qs/project/b","createdAtUtc":"t1","updatedAtUtc":"t2","terminalIds":["t-b1","t-b2"],"origin":"created"},
+          {"schemaVersion":2,"id":"q-idle-2","title":"Idle B","target":{"kind":"workspace"},"cwd":"/Users/qs/project/c","createdAtUtc":"t1","updatedAtUtc":"t2","terminalIds":[],"origin":"created"},
+          {"schemaVersion":2,"id":"q-run-2","title":"Run Agent","target":{"kind":"workspace"},"cwd":"/Users/qs/project/d","createdAtUtc":"t1","updatedAtUtc":"t2","terminalIds":["t-d1","t-d2"],"origin":"created"}
+        ]
+        """#.utf8))
+
+        let index = TerminalHubIndex.make(
+            summaries: [
+                summary("t-b1", title: "zsh", cwd: "/Users/qs/project/b"),
+                summary("t-b2", title: "pnpm dev", cwd: "/Users/qs/project/b"),
+                summary("t-d1", title: "zsh", cwd: "/Users/qs/project/d"),
+                summary("t-d2", title: "claude", cwd: "/Users/qs/project/d"),
+            ],
+            projects: [],
+            projectGroups: [],
+            quickRecords: records,
+            agentTerminalIDs: ["t-d2"],
+            agentSignalsByTerminal: ["t-d2": .working],
+            lastTerminalID: "t-b2",
+            allowsCreate: true
+        )
+
+        // Running quick terminals lead (active agent first, then other running), idle follow in host order.
+        #expect(index.quick.map(\.id) == ["q-run-2", "q-run-1", "q-idle-1", "q-idle-2"])
+        // Within multi-shell running quick terminals, the active agent shell / last-used shell is pinned first.
+        #expect(index.quick[0].shells.map(\.id) == ["t-d2", "t-d1"])
+        #expect(index.quick[0].primaryRunningShell?.id == "t-d2")
+        #expect(index.quick[1].shells.map(\.id) == ["t-b2", "t-b1"])
+        #expect(index.quick[1].primaryRunningShell?.id == "t-b2")
+    }
 }
 
 /// The switcher sheet's first frame must not flash an empty list before the

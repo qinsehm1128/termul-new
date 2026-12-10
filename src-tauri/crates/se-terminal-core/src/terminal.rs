@@ -105,6 +105,8 @@ pub struct TerminalStatus {
     pub terminal_screen_engine: se_pty::screen::TerminalScreenEngine,
     #[serde(default = "se_pty::screen::ScreenObservationStatus::disabled")]
     pub screen_observation: se_pty::screen::ScreenObservationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_mode: Option<TerminalDisplayMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +236,8 @@ struct AttachReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claim_generation: Option<u64>,
     conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_mode: Option<TerminalDisplayMode>,
 }
 
 impl AttachReply {
@@ -254,6 +258,7 @@ impl AttachReply {
             gap: result.gap,
             claim_generation: generation,
             conversation_id: conversation_id.to_string(),
+            display_mode: result.display_mode,
         }
     }
 
@@ -268,6 +273,7 @@ impl AttachReply {
             rows: self.rows,
             latest_seq: self.latest_seq,
             gap: self.gap,
+            display_mode: self.display_mode,
         }
     }
 }
@@ -409,6 +415,7 @@ pub(crate) fn status_from_instance(
         claim_generation: pty.claim_generation(&instance.id),
         terminal_screen_engine: instance.terminal_screen_engine,
         screen_observation: instance.screen_observation(),
+        display_mode: Some(instance.display_mode()),
     }
 }
 
@@ -3436,6 +3443,22 @@ mod tests {
         assert_eq!((phone_mode.cols, phone_mode.rows), (35, 13));
         let parked = desktop.status(&terminal_id).await.expect("status");
         assert_eq!((parked.cols, parked.rows), (35, 13));
+        assert_eq!(parked.display_mode, Some(TerminalDisplayMode::Phone));
+        let listed = desktop.list().await.expect("list while parked");
+        let listed_entry = listed
+            .iter()
+            .find(|entry| entry.id == terminal_id)
+            .expect("listed terminal");
+        assert_eq!(listed_entry.display_mode, Some(TerminalDisplayMode::Phone));
+        let reattached = desktop
+            .watch(&terminal_id, 0)
+            .await
+            .expect("watch while parked");
+        assert_eq!(
+            reattached.result.display_mode,
+            Some(TerminalDisplayMode::Phone)
+        );
+        drop(reattached);
 
         let restored = desktop
             .set_display_mode(&terminal_id, "desktop", None, None, false)
@@ -3446,6 +3469,11 @@ mod tests {
             (restored.cols, restored.rows),
             (80, 24),
             "the desktop grid must return after the phone leaves"
+        );
+        let restored_status = desktop.status(&terminal_id).await.expect("restored status");
+        assert_eq!(
+            restored_status.display_mode,
+            Some(TerminalDisplayMode::Desktop)
         );
 
         desktop.shutdown().await.expect("shutdown");

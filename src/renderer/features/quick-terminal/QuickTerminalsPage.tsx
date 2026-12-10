@@ -6,7 +6,7 @@ import {
 import { ArrowLeft, FolderPlus, MoreHorizontal, Plus, Terminal as TerminalIcon } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import {
   ListEmptyState,
@@ -101,7 +101,11 @@ export default function QuickTerminalsPage(): React.JSX.Element {
   const translate = (key: string, options?: Record<string, string>): string =>
     String(t(key as never, options as never))
   const navigate = useNavigate()
+  const location = useLocation()
   const { quickTerminalId } = useParams<{ quickTerminalId: string }>()
+  const fromBackToList = Boolean(
+    (location.state as { fromBackToList?: boolean } | null)?.fromBackToList
+  )
   const records = useQuickTerminalStore((state) => state.records)
   const loaded = useQuickTerminalStore((state) => state.loaded)
   const loadError = useQuickTerminalStore((state) => state.loadError)
@@ -118,7 +122,10 @@ export default function QuickTerminalsPage(): React.JSX.Element {
       .map((terminal) => terminal.quickTerminalId)
       .join('\n')
   )
-  const running = useMemo(() => new Set(runningKey.split('\n')), [runningKey])
+  const running = useMemo(
+    () => new Set(runningKey ? runningKey.split('\n') : []),
+    [runningKey]
+  )
   const [query, setQuery] = useState('')
   const [renaming, setRenaming] = useState<QuickTerminalRecord | null>(null)
   const [renameValue, setRenameValue] = useState('')
@@ -139,12 +146,29 @@ export default function QuickTerminalsPage(): React.JSX.Element {
   )
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase()
-    if (!needle) return records
-    return records.filter((record) =>
-      `${quickTerminalName(record)} ${record.cwd}`.toLowerCase().includes(needle)
-    )
-  }, [records, query])
+    const filtered = !needle
+      ? records
+      : records.filter((record) =>
+          `${quickTerminalName(record)} ${record.cwd}`.toLowerCase().includes(needle)
+        )
+    if (running.size === 0) return filtered
+    const active: QuickTerminalRecord[] = []
+    const inactive: QuickTerminalRecord[] = []
+    for (const record of filtered) {
+      if (running.has(record.id)) active.push(record)
+      else inactive.push(record)
+    }
+    return [...active, ...inactive]
+  }, [records, query, running])
   const selected = records.find((record) => record.id === quickTerminalId)
+
+  useEffect(() => {
+    if (!loaded || quickTerminalId || fromBackToList || records.length === 0) return
+    const runningRecord = records.find((record) => running.has(record.id))
+    if (runningRecord) {
+      navigate(`/quick-terminals/${runningRecord.id}`, { replace: true })
+    }
+  }, [loaded, quickTerminalId, fromBackToList, records, running, navigate])
 
   const selectedRef = useRef(selected)
   selectedRef.current = selected
@@ -346,7 +370,11 @@ export default function QuickTerminalsPage(): React.JSX.Element {
         {selected ? (
           <>
             <div className="flex h-9 shrink-0 items-center gap-2 border-b px-2 md:hidden">
-              <Button variant="ghost" size="sm" onClick={() => navigate('/quick-terminals')}>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => navigate('/quick-terminals', { state: { fromBackToList: true } })}
+              >
                 <ArrowLeft className="mr-1 size-4" aria-hidden="true" />
                 {t('backToList')}
               </Button>

@@ -1,7 +1,9 @@
 import type { TerminalAgentSession } from '@shared/types/cli-session.types'
 import type {
   IpcResult,
+  TerminalApi,
   TerminalCoreRestartedEvent,
+  TerminalDisplayMode,
   TerminalReplayCoverage,
   TerminalResumeGrant,
   TerminalSpawnedEvent
@@ -23,6 +25,15 @@ import { formatNumber } from '@/i18n/format'
 import type { AgentTerminalState } from '@/lib/agents/agent-terminal-state'
 import { logFrontendError } from '@/lib/log-api'
 import { terminalApi } from '@/lib/terminal-api'
+
+declare module '@shared/types/ipc.types' {
+  interface TerminalAttachResult {
+    displayMode?: TerminalDisplayMode
+  }
+  interface TerminalStatus {
+    displayMode?: TerminalDisplayMode
+  }
+}
 import { LIVE_ONLY_LAST_SEQ } from '@/lib/terminal-live-cursor'
 import {
   type GitStatus,
@@ -335,6 +346,8 @@ export interface TerminalState {
   ptyIdIndex: Map<string, string>
   /** Secret-free cleanup-only records keyed by the retained host terminal id. */
   cleanupRecoveries: Record<string, TerminalCleanupRecovery>
+  /** Authoritative display mode ('desktop' | 'phone') per live PTY id, surviving view unmounts. */
+  displayModeByPtyId: Record<string, TerminalDisplayMode>
 
   // Actions
   selectTerminal: (id: string) => void
@@ -416,6 +429,9 @@ export interface TerminalState {
   consumeDetachedOutput: (ptyId: string) => string
   setRendererAttached: (ptyId: string, attached: boolean) => void
   setTerminalHealthStatus: (id: string, status: TerminalHealthStatus) => void
+  setTerminalDisplayMode: (ptyId: string, mode: TerminalDisplayMode | undefined) => void
+  clearTerminalDisplayMode: (ptyId: string) => void
+  ensureDisplayModeListener: () => void
   setTerminalResumeCursor: (id: string, cursor: number) => void
   setTerminalHidden: (id: string, isHidden: boolean) => void
   setTerminalNeedsAttention: (id: string, value: boolean) => void
@@ -440,6 +456,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   recentTerminalIds: [],
   ptyIdIndex: new Map(),
   cleanupRecoveries: {},
+  displayModeByPtyId: {},
 
   selectTerminal: (id: string): void => {
     set((state) => {
@@ -608,14 +625,24 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       )
       if (owned.length === 0) return state
       const nextIndex = new Map(state.ptyIdIndex)
+      let nextDisplayModes = state.displayModeByPtyId
       for (const terminal of owned) {
-        if (terminal.ptyId) nextIndex.delete(terminal.ptyId)
+        if (terminal.ptyId) {
+          nextIndex.delete(terminal.ptyId)
+          if (terminal.ptyId in nextDisplayModes) {
+            if (nextDisplayModes === state.displayModeByPtyId) {
+              nextDisplayModes = { ...state.displayModeByPtyId }
+            }
+            delete nextDisplayModes[terminal.ptyId]
+          }
+        }
       }
       return {
         terminals: state.terminals.filter(
           (terminal) => terminal.quickTerminalId !== quickTerminalId
         ),
-        ptyIdIndex: nextIndex
+        ptyIdIndex: nextIndex,
+        displayModeByPtyId: nextDisplayModes
       }
     })
   },
@@ -628,14 +655,21 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     const projectTerminals = remaining.filter((t) => t.projectId === projectId)
 
     const newIndex = new Map(ptyIdIndex)
+    const { displayModeByPtyId } = get()
+    let nextDisplayModes = displayModeByPtyId
     if (closedTerminal?.ptyId) {
       disposeCachedTerminal(closedTerminal.ptyId)
       newIndex.delete(closedTerminal.ptyId)
+      if (closedTerminal.ptyId in nextDisplayModes) {
+        nextDisplayModes = { ...nextDisplayModes }
+        delete nextDisplayModes[closedTerminal.ptyId]
+      }
     }
 
     set({
       terminals: remaining,
       ptyIdIndex: newIndex,
+      displayModeByPtyId: nextDisplayModes,
       activeTerminalId:
         activeTerminalId === id && projectTerminals.length > 0
           ? projectTerminals[0].id
@@ -776,6 +810,11 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         set((state) => {
           const cleanupRecoveries = { ...state.cleanupRecoveries }
           delete cleanupRecoveries[terminalId]
+          let displayModeByPtyId = state.displayModeByPtyId
+          if (terminalId in displayModeByPtyId) {
+            displayModeByPtyId = { ...displayModeByPtyId }
+            delete displayModeByPtyId[terminalId]
+          }
           const ptyIdIndex = new Map(state.ptyIdIndex)
           ptyIdIndex.delete(terminalId)
           const terminals = state.terminals.filter((terminal) => terminal.ptyId !== terminalId)
@@ -786,6 +825,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
           )
           return {
             cleanupRecoveries,
+            displayModeByPtyId,
             ptyIdIndex,
             terminals,
             activeTerminalId: removedIds.has(state.activeTerminalId) ? '' : state.activeTerminalId
@@ -911,9 +951,20 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         if (terminal.ptyId) nextIndex.set(terminal.ptyId, terminal.id)
       }
 
+      let nextDisplayModes = state.displayModeByPtyId
+      if (grant?.terminal.displayMode) {
+        if (nextDisplayModes[descriptor.terminalId] !== grant.terminal.displayMode) {
+          nextDisplayModes = {
+            ...nextDisplayModes,
+            [descriptor.terminalId]: grant.terminal.displayMode
+          }
+        }
+      }
+
       return {
         terminals,
         ptyIdIndex: nextIndex,
+        displayModeByPtyId: nextDisplayModes,
         activeTerminalId:
           state.activeTerminalId === byPty?.id || state.activeTerminalId === byRecord?.id
             ? recordId
@@ -1077,6 +1128,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       get().setTerminalClaim(ptyId, claim)
       get().setTerminalHealthStatus(current.id, 'running')
       get().setTerminalResumeCursor(current.id, result.data.terminal.latestSeq)
+      if (result.data.terminal.displayMode) {
+        get().setTerminalDisplayMode(ptyId, result.data.terminal.displayMode)
+      }
       return { status: 'acquired', claim }
     })()
 
@@ -1520,9 +1574,49 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   },
 
   setTerminalHealthStatus: (id: string, status: TerminalHealthStatus): void => {
-    set((state) => ({
-      terminals: state.terminals.map((t) => (t.id === id ? { ...t, healthStatus: status } : t))
-    }))
+    set((state) => {
+      const target = state.terminals.find((t) => t.id === id)
+      let displayModeByPtyId = state.displayModeByPtyId
+      if (
+        (status === 'exited' || status === 'crashed') &&
+        target?.ptyId &&
+        target.ptyId in displayModeByPtyId
+      ) {
+        displayModeByPtyId = { ...displayModeByPtyId }
+        delete displayModeByPtyId[target.ptyId]
+      }
+      return {
+        terminals: state.terminals.map((t) => (t.id === id ? { ...t, healthStatus: status } : t)),
+        displayModeByPtyId
+      }
+    })
+  },
+
+  setTerminalDisplayMode: (ptyId: string, mode: TerminalDisplayMode | undefined): void => {
+    if (!ptyId) return
+    set((state) => {
+      if (mode === undefined) {
+        if (!(ptyId in state.displayModeByPtyId)) return state
+        const next = { ...state.displayModeByPtyId }
+        delete next[ptyId]
+        return { displayModeByPtyId: next }
+      }
+      if (state.displayModeByPtyId[ptyId] === mode) return state
+      return {
+        displayModeByPtyId: {
+          ...state.displayModeByPtyId,
+          [ptyId]: mode
+        }
+      }
+    })
+  },
+
+  clearTerminalDisplayMode: (ptyId: string): void => {
+    get().setTerminalDisplayMode(ptyId, undefined)
+  },
+
+  ensureDisplayModeListener: (): void => {
+    ensureDisplayModeListener()
   },
 
   /**
@@ -1772,6 +1866,11 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     set((state) => {
       const newIndex = new Map(state.ptyIdIndex)
       newIndex.delete(ptyId)
+      let displayModeByPtyId = state.displayModeByPtyId
+      if (ptyId in displayModeByPtyId) {
+        displayModeByPtyId = { ...displayModeByPtyId }
+        delete displayModeByPtyId[ptyId]
+      }
       return {
         terminals: state.terminals.map((t) =>
           // CAP-3: the claim is bound to the PTY — dropping the ptyId drops
@@ -1780,7 +1879,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
             ? { ...t, ptyId: undefined, claim: undefined, resumeCursor: undefined }
             : t
         ),
-        ptyIdIndex: newIndex
+        ptyIdIndex: newIndex,
+        displayModeByPtyId
       }
     })
   },
@@ -1883,11 +1983,63 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   }
 }))
 
+const DISPLAY_MODE_SYNC_SYMBOL = Symbol.for('se.terminalDisplayModeSync')
+;(globalThis as Record<symbol, unknown>)[DISPLAY_MODE_SYNC_SYMBOL] = (
+  ptyId: string,
+  mode: TerminalDisplayMode
+): void => {
+  useTerminalStore.getState().setTerminalDisplayMode(ptyId, mode)
+}
+
 let terminalListenersInitialized = false
+let displayModeUnsubscribe: (() => void) | null = null
+let displayModeSubscriberFn: TerminalApi['onDisplayModeChanged'] | null = null
+let displayModeExitUnsubscribe: (() => void) | null = null
+let displayModeExitSubscriberFn: TerminalApi['onExit'] | null = null
+
+/**
+ * Install a process-wide singleton listener for `display_mode_changed` and
+ * PTY exit cleanup so display mode state survives across project/tab/route
+ * switches when individual `ConnectedTerminal` instances unmount.
+ */
+export function ensureDisplayModeListener(): void {
+  const subscribeDisplayMode = terminalApi.onDisplayModeChanged
+  if (subscribeDisplayMode && (!displayModeUnsubscribe || displayModeSubscriberFn !== subscribeDisplayMode)) {
+    displayModeUnsubscribe?.()
+    displayModeSubscriberFn = subscribeDisplayMode
+    displayModeUnsubscribe = subscribeDisplayMode((event) => {
+      if (!event?.terminalId) return
+      useTerminalStore.getState().setTerminalDisplayMode(event.terminalId, event.mode)
+    })
+  }
+  const subscribeExit = terminalApi.onExit
+  if (subscribeExit && (!displayModeExitUnsubscribe || displayModeExitSubscriberFn !== subscribeExit)) {
+    displayModeExitUnsubscribe?.()
+    displayModeExitSubscriberFn = subscribeExit
+    displayModeExitUnsubscribe = subscribeExit((ptyId) => {
+      if (!ptyId) return
+      useTerminalStore.getState().clearTerminalDisplayMode(ptyId)
+    })
+  }
+}
+
+export function resetDisplayModeListenerForTest(): void {
+  displayModeUnsubscribe?.()
+  displayModeUnsubscribe = null
+  displayModeSubscriberFn = null
+  displayModeExitUnsubscribe?.()
+  displayModeExitUnsubscribe = null
+  displayModeExitSubscriberFn = null
+}
 
 function applyTerminalCoreRestarted(payload: TerminalCoreRestartedEvent): void {
   const live = new Set(payload.liveTerminalIds)
   const store = useTerminalStore.getState()
+  for (const ptyId of Object.keys(store.displayModeByPtyId)) {
+    if (!live.has(ptyId)) {
+      store.clearTerminalDisplayMode(ptyId)
+    }
+  }
   for (const terminal of store.terminals) {
     const ptyId = terminal.ptyId
     if (!ptyId || live.has(ptyId)) continue
@@ -1896,10 +2048,11 @@ function applyTerminalCoreRestarted(payload: TerminalCoreRestartedEvent): void {
 }
 
 /**
- * Subscribe the store to desktop Terminal Core restart events. Idempotent:
- * a second call is a no-op until the returned teardown runs.
+ * Subscribe the store to desktop Terminal Core restart and display-mode events.
+ * Idempotent: a second call is a no-op until the returned teardown runs.
  */
 export function initTerminalEventListeners(): () => void {
+  ensureDisplayModeListener()
   if (terminalListenersInitialized) {
     return () => {
       /* already initialized elsewhere; the owning caller tears down */

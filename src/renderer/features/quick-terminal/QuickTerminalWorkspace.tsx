@@ -9,9 +9,11 @@ import { TAB_STRIP_CLASS, tabCloseButtonClass, tabToneClass } from '@/components
 import { flushEditorContent } from '@/lib/editor-content-flush'
 import { releaseShownFile } from '@/lib/file-open-target'
 import { logFrontendError } from '@/lib/log-api'
+import { isTerminalRunning } from '@/lib/terminal-board'
 import { cn } from '@/lib/utils'
 import { useEditorStore } from '@/stores/editor-store'
 import { matchesShortcut, useKeyboardShortcutsStore } from '@/stores/keyboard-shortcuts-store'
+import { useTerminalStore } from '@/stores/terminal-store'
 import { QuickTerminalFilePreview } from './QuickTerminalFilePreview'
 import { QuickTerminalView } from './QuickTerminalView'
 import { claimQuickTabClose } from './quick-tab-close'
@@ -74,9 +76,30 @@ export function QuickTerminalWorkspace({
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loadAttempt, setLoadAttempt] = useState(0)
   const initialRecord = useRef(record)
+  const didAutoFocusRunningTabRef = useRef(false)
   useEffect(() => {
     void load(initialRecord.current)
   }, [load])
+  useEffect(() => {
+    if (didAutoFocusRunningTabRef.current || !layout) return
+    didAutoFocusRunningTabRef.current = true
+    if (layout.tabs.length <= 1) return
+    const terminalStore = useTerminalStore.getState()
+    const isRunningTab = (tab: QuickWorkspaceTab | undefined): boolean => {
+      if (!tab || tab.type !== 'terminal' || !tab.terminalId) return false
+      const terminal = terminalStore.findTerminalByPtyId(tab.terminalId)
+      return Boolean(terminal && isTerminalRunning(terminal))
+    }
+    const currentActive = layout.tabs.find((tab) => tab.id === layout.activeTabId)
+    if (isRunningTab(currentActive)) return
+    const runningTab = layout.tabs.find((tab) => isRunningTab(tab))
+    if (!runningTab) return
+    update(record.id, (previous) => ({
+      ...previous,
+      activeTabId: runningTab.id,
+      lastTerminalTabId: runningTab.id
+    }))
+  }, [layout, record.id, update])
   const activePath = activeTab?.type === 'editor' ? activeTab.filePath : null
   // biome-ignore lint/correctness/useExhaustiveDependencies: loadAttempt retries the same file path
   useEffect(() => {

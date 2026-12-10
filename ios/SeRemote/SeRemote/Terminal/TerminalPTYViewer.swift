@@ -120,25 +120,41 @@ final class TerminalPTYViewer {
     /// until this runs. Replay resumes at the tracked cursor, not seq 0.
     func reattachAfterReconnect(claim: String?) async {
         guard !isClosed, !hasExited, !isLiveOnCurrentConnection else { return }
+        let resolvedClaim = (claim?.isEmpty == false ? claim : nil) ?? claimProvider?()
+        var attemptGeneration = socket.connectionGeneration
         do {
-            if let claim, !claim.isEmpty {
-                try await attach(claim: claim)
-            } else {
-                let reply = try await socket.watch(terminalId: terminalId, lastSeq: lastSeq)
-                guard !isClosed else {
-                    await socket.detach(terminalId: terminalId)
-                    return
+            try await TerminalSocket.retryOnceOnTransportFailure(
+                operation: { [self] in
+                    guard !self.isClosed, !self.hasExited else { return }
+                    attemptGeneration = self.socket.connectionGeneration
+                    if !self.socket.isConnected {
+                        try await self.ensureConnected?()
+                        attemptGeneration = self.socket.connectionGeneration
+                    }
+                    if let resolvedClaim, !resolvedClaim.isEmpty {
+                        try await self.attach(claim: resolvedClaim)
+                    } else {
+                        let reply = try await self.socket.watch(terminalId: self.terminalId, lastSeq: self.lastSeq)
+                        guard !self.isClosed else {
+                            await self.socket.detach(terminalId: self.terminalId)
+                            return
+                        }
+                        if let replyCols = reply.cols, replyCols > 1 { self.cols = replyCols }
+                        if let replyRows = reply.rows, replyRows > 1 { self.rows = replyRows }
+                        if let seq = reply.latestSeq {
+                            self.lastSeq = max(self.lastSeq, seq)
+                        }
+                        self.isAttached = true
+                        self.attachedGeneration = self.socket.connectionGeneration
+                        self.errorMessage = nil
+                        HostLog.session.info("Re-watched standalone host PTY after reconnect")
+                    }
+                },
+                onRetry: { [self] error in
+                    HostLog.session.info("Standalone PTY re-authorization hit transient transport error (\(error.localizedDescription, privacy: .public)); reconnecting and retrying once")
+                    self.socket.resetForRetryIfGenerationMatches(attemptGeneration)
                 }
-                if let replyCols = reply.cols, replyCols > 1 { cols = replyCols }
-                if let replyRows = reply.rows, replyRows > 1 { rows = replyRows }
-                if let seq = reply.latestSeq {
-                    lastSeq = max(lastSeq, seq)
-                }
-                isAttached = true
-                attachedGeneration = socket.connectionGeneration
-                errorMessage = nil
-                HostLog.session.info("Re-watched standalone host PTY after reconnect")
-            }
+            )
         } catch {
             guard !isClosed else { return }
             errorMessage = error.localizedDescription

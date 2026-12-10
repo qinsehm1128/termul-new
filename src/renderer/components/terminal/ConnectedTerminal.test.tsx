@@ -374,6 +374,18 @@ const mockTerminalStoreState = {
   consumeDetachedOutput: vi.fn(() => ''),
   setRendererAttached: vi.fn(),
   setTerminalHealthStatus: vi.fn(),
+  displayModeByPtyId: {} as Record<string, 'desktop' | 'phone'>,
+  setTerminalDisplayMode: vi.fn((ptyId: string, mode: 'desktop' | 'phone' | undefined) => {
+    if (mode === undefined) {
+      delete mockTerminalStoreState.displayModeByPtyId[ptyId]
+    } else {
+      mockTerminalStoreState.displayModeByPtyId[ptyId] = mode
+    }
+  }),
+  clearTerminalDisplayMode: vi.fn((ptyId: string) => {
+    delete mockTerminalStoreState.displayModeByPtyId[ptyId]
+  }),
+  ensureDisplayModeListener: vi.fn(),
   setTerminalResumeCursor: vi.fn(),
   setTerminalHidden: vi.fn(),
   updateTerminalActivity: vi.fn(),
@@ -555,6 +567,10 @@ describe('ConnectedTerminal', () => {
     mockTerminalStoreState.consumeDetachedOutput.mockReset()
     mockTerminalStoreState.consumeDetachedOutput.mockReturnValue('')
     mockTerminalStoreState.cleanupRecoveries = {}
+    mockTerminalStoreState.displayModeByPtyId = {}
+    mockTerminalStoreState.setTerminalDisplayMode.mockClear()
+    mockTerminalStoreState.clearTerminalDisplayMode.mockClear()
+    mockTerminalStoreState.ensureDisplayModeListener.mockClear()
     mockTerminalStoreState.recordTerminalCleanupFailure.mockReset()
     mockTerminalStoreState.recordTerminalCleanupFailure.mockImplementation((result) => {
       if (result.success) return null
@@ -932,6 +948,53 @@ describe('ConnectedTerminal', () => {
     await new Promise((resolve) => setTimeout(resolve, 50))
 
     expect(mockResyncRendererInputModes).not.toHaveBeenCalled()
+  })
+
+  it('keeps the phone-takeover banner across unmount and remount and restores desktop size on resume click', async () => {
+    let emitDisplayMode: ((event: { terminalId: string; mode: string }) => void) | undefined
+    vi.mocked(terminalApi).onDisplayModeChanged?.mockImplementation((handler: never) => {
+      emitDisplayMode = handler as never
+      return vi.fn()
+    })
+    vi.mocked(terminalApi).setDisplayMode?.mockResolvedValue({
+      success: true,
+      data: { mode: 'desktop', cols: 120, rows: 36 }
+    })
+
+    const first = render(<ConnectedTerminal terminalId="terminal-remount-banner" />)
+    await vi.waitFor(() => {
+      expect(emitDisplayMode).toBeDefined()
+      expect(mockTerminalInstance.onData).toHaveBeenCalled()
+    })
+
+    // Phone takes control -> global store records 'phone' and banner appears.
+    await act(async () => {
+      emitDisplayMode?.({ terminalId: 'terminal-remount-banner', mode: 'phone' })
+    })
+    expect(mockTerminalStoreState.displayModeByPtyId['terminal-remount-banner']).toBe('phone')
+    expect(first.container.querySelector('[role="status"]')).not.toBeNull()
+
+    // User switches project/tab/route: ConnectedTerminal unmounts and later remounts.
+    first.unmount()
+
+    const remounted = render(<ConnectedTerminal terminalId="terminal-remount-banner" />)
+    const resumeButton = await remounted.findByRole('button', { name: 'Use this computer' })
+    expect(remounted.container.querySelector('[role="status"]')).not.toBeNull()
+
+    vi.mocked(terminalApi).resize.mockClear()
+    fireEvent.click(resumeButton)
+
+    await vi.waitFor(() => {
+      expect(vi.mocked(terminalApi).setDisplayMode).toHaveBeenCalledWith(
+        'terminal-remount-banner',
+        'desktop',
+        { force: true }
+      )
+    })
+    await vi.waitFor(() => {
+      expect(mockTerminalStoreState.displayModeByPtyId['terminal-remount-banner']).toBe('desktop')
+      expect(remounted.queryByRole('button', { name: 'Use this computer' })).toBeNull()
+    })
   })
 
   it.each([

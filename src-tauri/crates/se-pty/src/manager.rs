@@ -755,6 +755,8 @@ pub struct TerminalAttachResult {
     pub gap: bool,
     #[serde(default)]
     pub terminal_screen_engine: crate::screen::TerminalScreenEngine,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_mode: Option<TerminalDisplayMode>,
 }
 
 /// Cold-renderer resume request. Unknown fields are rejected so this path can
@@ -4194,6 +4196,7 @@ impl PtyManager {
             rows: *instance.rows.read(),
             latest_seq: replay.latest_seq,
             gap: replay.gap,
+            display_mode: Some(instance.display_mode()),
         }
     }
 
@@ -7448,6 +7451,7 @@ mod tests {
             rows: 32,
             latest_seq: 87,
             gap: false,
+            display_mode: None,
         };
 
         let value: serde_json::Value = serde_json::to_value(&result).unwrap();
@@ -7497,6 +7501,7 @@ mod tests {
                 rows: 32,
                 latest_seq: 87,
                 gap: false,
+                display_mode: None,
             },
             claim: "one-time-claim".to_string(),
         };
@@ -7522,6 +7527,26 @@ mod tests {
         );
         assert!(!terminal.contains_key("claim"));
         assert_eq!(object["claim"], "one-time-claim");
+    }
+
+    #[test]
+    fn test_terminal_attach_result_serializes_display_mode_when_present() {
+        let result = TerminalAttachResult {
+            terminal_screen_engine: Default::default(),
+            id: "terminal-phone-0".to_string(),
+            shell: "zsh".to_string(),
+            cwd: "/work".to_string(),
+            pid: 77,
+            cols: 40,
+            rows: 18,
+            latest_seq: 12,
+            gap: false,
+            display_mode: Some(TerminalDisplayMode::Phone),
+        };
+        let value: serde_json::Value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["displayMode"], "phone");
+        let decoded: TerminalAttachResult = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.display_mode, Some(TerminalDisplayMode::Phone));
     }
 
     // ========== Git Bash resolution tests ==========

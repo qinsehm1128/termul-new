@@ -344,4 +344,117 @@ struct ReconnectAuthorizationTests {
             #expect(TerminalStore.isRecoverableWriteFailure(error) == true)
         }
     }
+
+    // MARK: - Transport retry classification & single reconnect retry
+
+    @Test("Retryable transport classifier accepts only transient transport errors and rejects auth/IPC errors")
+    func retryableTransportClassifier() {
+        #expect(TerminalSocket.isRetryableTransportError(HostError.network("The terminal host did not respond. Try again.")) == true)
+        #expect(TerminalSocket.isRetryableTransportError(HostError.network("Disconnected from the host.")) == true)
+        #expect(TerminalSocket.isRetryableTransportError(TerminalFrameNotSent(message: "closed")) == true)
+        #expect(TerminalSocket.isRetryableTransportError(SeQuicTransport.TransportError.notReady) == true)
+        #expect(TerminalSocket.isRetryableTransportError(SeQuicTransport.TransportError.streamClosed) == true)
+        #expect(TerminalSocket.isRetryableTransportError(SeQuicTransport.TransportError.timeout("ping")) == true)
+        #expect(TerminalSocket.isRetryableTransportError(URLError(.networkConnectionLost)) == true)
+        #expect(TerminalSocket.isRetryableTransportError(URLError(.timedOut)) == true)
+
+        // Terminal auth / permission / IPC / cancellation errors must NEVER retry.
+        #expect(TerminalSocket.isRetryableTransportError(HostError.deviceRevoked) == false)
+        #expect(TerminalSocket.isRetryableTransportError(HostError.forbidden("terminal.read")) == false)
+        #expect(TerminalSocket.isRetryableTransportError(HostError.rePairingRequired("rotated")) == false)
+        #expect(TerminalSocket.isRetryableTransportError(HostError.ipc("Unauthorized", "UNAUTHORIZED")) == false)
+        #expect(TerminalSocket.isRetryableTransportError(HostError.ipc("Missing", "TERMINAL_NOT_FOUND")) == false)
+        #expect(TerminalSocket.isRetryableTransportError(HostError.ipc("Invalid", "VALIDATION_ERROR")) == false)
+        #expect(TerminalSocket.isRetryableTransportError(HostError.unexpected("bad url")) == false)
+        #expect(TerminalSocket.isRetryableTransportError(TerminalWriteUnconfirmed()) == false)
+        #expect(TerminalSocket.isRetryableTransportError(CancellationError()) == false)
+        #expect(TerminalSocket.isRetryableTransportError(SeQuicTransport.TransportError.pinRejected) == false)
+        #expect(TerminalSocket.isRetryableTransportError(SeQuicTransport.TransportError.cancelled) == false)
+        #expect(TerminalSocket.isRetryableTransportError(URLError(.cancelled)) == false)
+    }
+
+    @Test("Transient transport failure triggers one reconnect and succeeds on retry")
+    func retryOnceRecoversAfterSingleTransportDrop() async throws {
+        var attempts = 0
+        var retries = 0
+
+        let value = try await TerminalSocket.retryOnceOnTransportFailure(
+            operation: {
+                attempts += 1
+                if attempts == 1 {
+                    throw HostError.network("The terminal host did not respond. Try again.")
+                }
+                return "recovered"
+            },
+            onRetry: { _ in
+                retries += 1
+            }
+        )
+
+        #expect(value == "recovered")
+        #expect(attempts == 2)
+        #expect(retries == 1)
+    }
+
+    @Test("Repeated transport failure stops after one retry and surfaces the second error")
+    func retryOnceStopsAfterSecondFailure() async {
+        var attempts = 0
+        var retries = 0
+
+        do {
+            _ = try await TerminalSocket.retryOnceOnTransportFailure(
+                operation: { () async throws -> String in
+                    attempts += 1
+                    throw HostError.network("attempt-\(attempts)")
+                },
+                onRetry: { _ in
+                    retries += 1
+                }
+            )
+            Issue.record("expected second failure to throw")
+        } catch let error as HostError {
+            if case .network(let message) = error {
+                #expect(message == "attempt-2")
+            } else {
+                Issue.record("expected HostError.network")
+            }
+        } catch {
+            Issue.record("unexpected error type: \(error)")
+        }
+
+        #expect(attempts == 2)
+        #expect(retries == 1)
+    }
+
+    @Test("Revoked, forbidden, re-pairing, and IPC errors never trigger a transport retry")
+    func nonRetryableErrorsFailImmediatelyWithoutRetry() async {
+        let nonRetryable: [Error] = [
+            HostError.deviceRevoked,
+            HostError.forbidden("terminal.read"),
+            HostError.rePairingRequired("rotated"),
+            HostError.ipc("Unauthorized", "UNAUTHORIZED"),
+            HostError.ipc("Missing", "TERMINAL_NOT_FOUND"),
+        ]
+
+        for sample in nonRetryable {
+            var attempts = 0
+            var retries = 0
+            do {
+                _ = try await TerminalSocket.retryOnceOnTransportFailure(
+                    operation: { () async throws -> Int in
+                        attempts += 1
+                        throw sample
+                    },
+                    onRetry: { _ in
+                        retries += 1
+                    }
+                )
+                Issue.record("expected error to propagate")
+            } catch {
+                // Expected.
+            }
+            #expect(attempts == 1)
+            #expect(retries == 0)
+        }
+    }
 }

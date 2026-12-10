@@ -464,6 +464,16 @@ export function createTauriTerminalApi(): TerminalApi {
     return { ...result, data: { ...result.data, gap: true } }
   }
 
+const DISPLAY_MODE_SYNC_SYMBOL = Symbol.for('se.terminalDisplayModeSync')
+
+function syncHostDisplayMode(ptyId: string, mode: TerminalDisplayMode | undefined): void {
+  if (!ptyId || (mode !== 'desktop' && mode !== 'phone')) return
+  const observer = (globalThis as Record<symbol, unknown>)[DISPLAY_MODE_SYNC_SYMBOL]
+  if (typeof observer === 'function') {
+    ;(observer as (id: string, m: TerminalDisplayMode) => void)(ptyId, mode)
+  }
+}
+
   const attachTerminal = async (
     terminalId: string,
     claim: string,
@@ -484,6 +494,11 @@ export function createTauriTerminalApi(): TerminalApi {
     if (!result.success) {
       onData.onmessage = () => {}
       if (handoff.handedOff) unmuteSpawnOutput(terminalId)
+    } else {
+      syncHostDisplayMode(
+        result.data.id,
+        (result.data as TerminalAttachResult & { displayMode?: TerminalDisplayMode }).displayMode
+      )
     }
     return withDeliveredCoverage(result, terminalId, handoff.handedOff)
   }
@@ -630,7 +645,16 @@ export function createTauriTerminalApi(): TerminalApi {
     },
 
     async list(): Promise<IpcResult<TerminalStatus[]>> {
-      return invokeIpc<TerminalStatus[]>(IPC_COMMANDS.LIST)
+      const result = await invokeIpc<TerminalStatus[]>(IPC_COMMANDS.LIST)
+      if (result.success) {
+        for (const terminal of result.data) {
+          syncHostDisplayMode(
+            terminal.id,
+            (terminal as TerminalStatus & { displayMode?: TerminalDisplayMode }).displayMode
+          )
+        }
+      }
+      return result
     },
 
     /**
@@ -676,6 +700,11 @@ export function createTauriTerminalApi(): TerminalApi {
         }
       }
 
+      syncHostDisplayMode(
+        resumed.data.terminal.id,
+        (resumed.data.terminal as TerminalAttachResult & { displayMode?: TerminalDisplayMode })
+          .displayMode
+      )
       return resumed
     },
 
@@ -700,6 +729,11 @@ export function createTauriTerminalApi(): TerminalApi {
       if (!result.success) {
         onData.onmessage = () => {}
         if (handoff.handedOff) unmuteSpawnOutput(terminalId)
+      } else {
+        syncHostDisplayMode(
+          result.data.id,
+          (result.data as TerminalAttachResult & { displayMode?: TerminalDisplayMode }).displayMode
+        )
       }
       return withDeliveredCoverage(result, terminalId, handoff.handedOff)
     },
@@ -757,12 +791,16 @@ export function createTauriTerminalApi(): TerminalApi {
       mode: TerminalDisplayMode,
       options: TerminalDisplayModeOptions = {}
     ): Promise<IpcResult<TerminalDisplayModeState>> {
-      return invokeIpc<TerminalDisplayModeState>(IPC_COMMANDS.SET_DISPLAY_MODE, {
+      const result = await invokeIpc<TerminalDisplayModeState>(IPC_COMMANDS.SET_DISPLAY_MODE, {
         terminalId,
         mode,
         cols: options.cols,
         rows: options.rows
       })
+      if (result.success && result.data?.mode) {
+        syncHostDisplayMode(terminalId, result.data.mode)
+      }
+      return result
     },
 
     onDisplayModeChanged(callback: (event: TerminalDisplayModeChangedEvent) => void): () => void {

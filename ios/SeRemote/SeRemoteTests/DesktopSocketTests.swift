@@ -155,4 +155,115 @@ struct DesktopSocketTests {
         #expect(idle?.queueMs == 0)
         #expect(idle?.trendMs == 0)
     }
+
+    @Test func transientReconnectAndTabSwitchKeepDesiredControlAndAutoResume() {
+        let socket = DesktopSocket()
+        socket.setPreviewVisible(true)
+        socket.setPreviewInfo(DesktopInfo(
+            supported: true, viewEnabled: true, controlEnabled: true,
+            permissions: .init(screenRecording: true, accessibility: true),
+            displays: [], codecs: ["jpeg"], streamFeatures: nil, desktopCapsVersion: 1,
+            hostState: nil, wakeTarget: nil))
+        socket.setPreviewState(.streaming)
+
+        let arm = socket.applyUserControlRequest(true, canEnableControl: true)
+        #expect(arm == .activateControl(autoResumed: false))
+        #expect(socket.desiredControlActive)
+        #expect(socket.controlActive)
+
+        // Simulate transient reconnect (.streaming -> .reconnecting -> .streaming).
+        socket.suspendControl()
+        socket.setPreviewState(.reconnecting)
+        let duringReconnect = socket.reconcileControlPersistence(.init(
+            canEnableControl: false,
+            controlActive: socket.controlActive,
+            deviceAllowsControl: true,
+            hostControlEnabled: socket.controlEnabled,
+            accessibilityGranted: socket.info?.permissions.accessibility ?? false,
+            connectionState: socket.state,
+            hostBlocksFrames: false,
+            issue: socket.issue
+        ), reason: "reconnect")
+        #expect(duringReconnect == .none)
+        #expect(!socket.controlActive)
+        #expect(socket.desiredControlActive)
+
+        socket.setPreviewState(.streaming)
+        let afterReconnect = socket.reconcileControlPersistence(.init(
+            canEnableControl: true,
+            controlActive: socket.controlActive,
+            deviceAllowsControl: true,
+            hostControlEnabled: socket.controlEnabled,
+            accessibilityGranted: socket.info?.permissions.accessibility ?? false,
+            connectionState: socket.state,
+            hostBlocksFrames: false,
+            issue: socket.issue
+        ), reason: "reconnect_restored")
+        #expect(afterReconnect == .activateControl(autoResumed: true))
+        #expect(socket.controlActive)
+        #expect(socket.desiredControlActive)
+
+        // Simulate switching to another tab (setVisible(false)) and returning.
+        socket.setVisible(false)
+        #expect(!socket.controlActive)
+        #expect(socket.desiredControlActive)
+
+        socket.setVisible(true)
+        let afterTabReturn = socket.reconcileControlPersistence(.init(
+            canEnableControl: true,
+            controlActive: socket.controlActive,
+            deviceAllowsControl: true,
+            hostControlEnabled: socket.controlEnabled,
+            accessibilityGranted: socket.info?.permissions.accessibility ?? false,
+            connectionState: socket.state,
+            hostBlocksFrames: false,
+            issue: socket.issue
+        ), reason: "tab_return")
+        #expect(afterTabReturn == .activateControl(autoResumed: true))
+        #expect(socket.controlActive)
+        #expect(socket.desiredControlActive)
+    }
+
+    @Test func explicitWatchCloseAndRevokeClearDesiredControlPermanently() {
+        let socket = DesktopSocket()
+        socket.setPreviewVisible(true)
+        socket.setPreviewInfo(DesktopInfo(
+            supported: true, viewEnabled: true, controlEnabled: true,
+            permissions: .init(screenRecording: true, accessibility: true),
+            displays: [], codecs: ["jpeg"], streamFeatures: nil, desktopCapsVersion: 1,
+            hostState: nil, wakeTarget: nil))
+        socket.setPreviewState(.streaming)
+
+        #expect(socket.applyUserControlRequest(true, canEnableControl: true) == .activateControl(autoResumed: false))
+        #expect(socket.controlActive)
+        #expect(socket.desiredControlActive)
+
+        // Explicit Watch tap clears desiredControlActive and stops auto-resume.
+        #expect(socket.applyUserControlRequest(false, canEnableControl: true) == .relinquishControl)
+        #expect(!socket.controlActive)
+        #expect(!socket.desiredControlActive)
+        #expect(socket.reconcileControlPersistence(.init(
+            canEnableControl: true,
+            controlActive: socket.controlActive,
+            connectionState: socket.state
+        ), reason: "after_watch") == .none)
+        #expect(!socket.controlActive)
+
+        // Re-arm then host blocks frames: must clear desiredControlActive.
+        #expect(socket.applyUserControlRequest(true, canEnableControl: true) == .activateControl(autoResumed: false))
+        #expect(socket.reconcileControlPersistence(.init(
+            canEnableControl: false,
+            controlActive: socket.controlActive,
+            connectionState: socket.state,
+            hostBlocksFrames: true
+        ), reason: "host_locked") == .relinquishControl)
+        #expect(!socket.controlActive)
+        #expect(!socket.desiredControlActive)
+
+        // Re-arm then revoke: must clear desiredControlActive.
+        #expect(socket.applyUserControlRequest(true, canEnableControl: true) == .activateControl(autoResumed: false))
+        socket.revoke()
+        #expect(!socket.controlActive)
+        #expect(!socket.desiredControlActive)
+    }
 }

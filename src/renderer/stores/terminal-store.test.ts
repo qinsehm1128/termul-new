@@ -8,7 +8,9 @@ vi.mock('@/lib/terminal-api', () => ({
     terminate: vi.fn(async () => ({ success: true, data: undefined })),
     spawn: vi.fn(),
     resume: vi.fn(),
-    onCoreRestarted: vi.fn(() => () => {})
+    onCoreRestarted: vi.fn(() => () => {}),
+    onDisplayModeChanged: vi.fn(() => () => {}),
+    onExit: vi.fn(() => () => {})
   }
 }))
 
@@ -21,9 +23,11 @@ import { logFrontendError } from '@/lib/log-api'
 import { useProjectStore } from './project-store'
 import { useSessionWorkspaceSyncStore } from './session-workspace-sync-store'
 import {
+  ensureDisplayModeListener,
   HIDDEN_BUFFER_TRUNCATION_DELAY,
   initTerminalEventListeners,
   MAX_TRANSCRIPT_CHARS,
+  resetDisplayModeListenerForTest,
   TRANSCRIPT_COMMIT_INTERVAL_MS,
   TRUNCATED_BUFFER_SIZE,
   useTerminalStore
@@ -54,8 +58,10 @@ describe('terminal-store', () => {
       activeTerminalId: 't1',
       recentTerminalIds: [],
       ptyIdIndex: new Map(),
-      cleanupRecoveries: {}
+      cleanupRecoveries: {},
+      displayModeByPtyId: {}
     })
+    resetDisplayModeListenerForTest()
     vi.mocked(terminalApi.closeView).mockReset()
     vi.mocked(terminalApi.closeView).mockResolvedValue({ success: true, data: undefined })
     vi.mocked(terminalApi.terminate).mockReset()
@@ -64,6 +70,10 @@ describe('terminal-store', () => {
     vi.mocked(terminalApi.resume).mockReset()
     vi.mocked(terminalApi.onCoreRestarted!).mockReset()
     vi.mocked(terminalApi.onCoreRestarted!).mockImplementation(() => () => {})
+    vi.mocked(terminalApi.onDisplayModeChanged!).mockReset()
+    vi.mocked(terminalApi.onDisplayModeChanged!).mockImplementation(() => () => {})
+    vi.mocked(terminalApi.onExit!).mockReset()
+    vi.mocked(terminalApi.onExit!).mockImplementation(() => () => {})
     vi.mocked(logFrontendError).mockClear()
   })
 
@@ -2102,6 +2112,82 @@ describe('terminal-store', () => {
       expect(updated?.healthStatus).toBe('running')
       expect(useTerminalStore.getState().ptyIdIndex.get('pty-fresh')).toBe('disc-term')
       expect(useTerminalStore.getState().ptyIdIndex.has('pty-old')).toBe(false)
+    })
+  })
+
+  describe('displayModeByPtyId global persistence', () => {
+    it('tracks display mode changes globally via singleton listener and cleans up on exit or close', () => {
+      let emitDisplayMode:
+        | ((event: { terminalId: string; mode: 'desktop' | 'phone'; cols: number; rows: number }) => void)
+        | undefined
+      let emitExit: ((ptyId: string, code: number) => void) | undefined
+      vi.mocked(terminalApi.onDisplayModeChanged!).mockImplementation((cb) => {
+        emitDisplayMode = cb
+        return vi.fn()
+      })
+      vi.mocked(terminalApi.onExit!).mockImplementation((cb) => {
+        emitExit = cb
+        return vi.fn()
+      })
+
+      ensureDisplayModeListener()
+      ensureDisplayModeListener()
+      expect(terminalApi.onDisplayModeChanged).toHaveBeenCalledTimes(1)
+
+      emitDisplayMode?.({ terminalId: 'pty-bg', mode: 'phone', cols: 42, rows: 16 })
+      expect(useTerminalStore.getState().displayModeByPtyId['pty-bg']).toBe('phone')
+
+      emitDisplayMode?.({ terminalId: 'pty-bg', mode: 'desktop', cols: 120, rows: 36 })
+      expect(useTerminalStore.getState().displayModeByPtyId['pty-bg']).toBe('desktop')
+
+      // PTY exit removes the key completely.
+      emitExit?.('pty-bg', 0)
+      expect(useTerminalStore.getState().displayModeByPtyId['pty-bg']).toBeUndefined()
+
+      // Closing a terminal also clears its display mode key.
+      useTerminalStore.getState().setTerminalPtyId('t1', 'pty-t1')
+      useTerminalStore.getState().setTerminalDisplayMode('pty-t1', 'phone')
+      expect(useTerminalStore.getState().displayModeByPtyId['pty-t1']).toBe('phone')
+      useTerminalStore.getState().closeTerminal('t1', '1')
+      expect(useTerminalStore.getState().displayModeByPtyId['pty-t1']).toBeUndefined()
+    })
+
+    it('hydrates displayMode from host resume grants and clears dead PTYs on core restart', () => {
+      let emitCoreRestarted: ((payload: { liveTerminalIds: string[] }) => void) | undefined
+      vi.mocked(terminalApi.onCoreRestarted!).mockImplementation((cb) => {
+        emitCoreRestarted = cb
+        return vi.fn()
+      })
+
+      const teardown = initTerminalEventListeners()
+      useTerminalStore.getState().hydrateTerminalResource(
+        {
+          kind: 'terminal',
+          terminalId: 'pty-parked-resume',
+          terminalRecordId: 'rec-parked',
+          conversationId: '018f7a1c-1b4d-7c8a-9f01-0123456789ab'
+        },
+        {
+          claim: 'claim-1',
+          terminal: {
+            id: 'pty-parked-resume',
+            shell: 'zsh',
+            cwd: '/work',
+            pid: 99,
+            cols: 40,
+            rows: 18,
+            latestSeq: 12,
+            gap: false,
+            displayMode: 'phone'
+          }
+        },
+        '1'
+      )
+      expect(useTerminalStore.getState().displayModeByPtyId['pty-parked-resume']).toBe('phone')
+
+      emitCoreRestarted?.({ liveTerminalIds: [] })
+      expect(useTerminalStore.getState().displayModeByPtyId['pty-parked-resume']).toBeUndefined()
+      teardown()
     })
   })
 })
