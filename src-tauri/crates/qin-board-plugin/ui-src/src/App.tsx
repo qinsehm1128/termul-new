@@ -31,6 +31,7 @@ import {
   createOrgTopologyStore,
   mergeOrgNodesIntoBoardReply,
   orgNodeToBoardSession,
+  shouldOverlayOrgSnapshot,
   useOrgTopology,
   type OrgTopologyStore
 } from '@qb/core/org-store'
@@ -646,7 +647,9 @@ export function App() {
       const rawReply = await api.listBoard()
       if (disposedRef.current) return
       const orgSnap = orgStoreRef.current?.getState()
-      const reply = orgSnap?.hasSnapshot ? mergeOrgNodesIntoBoardReply(rawReply, orgSnap) || rawReply : rawReply
+      const reply = shouldOverlayOrgSnapshot(orgSnap)
+        ? mergeOrgNodesIntoBoardReply(rawReply, orgSnap!) || rawReply
+        : rawReply
       setProblem(null)
       setLastRefresh(Date.now())
       hasBoardDataRef.current = true

@@ -17,6 +17,7 @@ import {
   mergeOrgNodesIntoBoardReply,
   normalizeAutoAttachTier,
   selectOrgActionCaller,
+  shouldOverlayOrgSnapshot,
   sortCallbackEdges
 } from '../org-store'
 import type { Transport } from '../transport'
@@ -850,5 +851,145 @@ describe('org-store protocol, resync, projections & action routing', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('R2 RV-001/002/003/006: polling fallback gate, standalone multi-terminal caller auth, id=0 resync race, and Manual_Terminal child nesting', async () => {
+    // R2 RV-001: error state never overlays stale orgSnap onto list_board fallback
+    expect(shouldOverlayOrgSnapshot({ hasSnapshot: true, status: 'ready' })).toBe(true)
+    expect(shouldOverlayOrgSnapshot({ hasSnapshot: true, status: 'resyncing' })).toBe(true)
+    expect(shouldOverlayOrgSnapshot({ hasSnapshot: true, status: 'error' })).toBe(false)
+    expect(shouldOverlayOrgSnapshot({ hasSnapshot: true, status: 'unsupported' })).toBe(false)
+
+    // R2 RV-002: without an L0 Commander, acting on manual-B while active in manual-A MUST select manual-B
+    const standaloneState = {
+      status: 'ready' as const,
+      hasSnapshot: true,
+      error: null,
+      rev: 1,
+      generatedAtMs: 1000,
+      nodes: [
+        makeNode({ session_id: 'manual-A', tier: 'Manual_Terminal', state: 'idle' }),
+        makeNode({ session_id: 'manual-B', tier: 'Manual_Terminal', state: 'waiting_approval' })
+      ],
+      edges: [],
+      actionQueue: [
+        makeAction({ action_id: 'p-b', kind: 'permission', session_id: 'manual-B', parent_session_id: null }),
+        makeAction({ action_id: 'a-b', kind: 'ask', session_id: 'manual-B', parent_session_id: null })
+      ],
+      resolvingActionIds: []
+    }
+    expect(
+      selectOrgActionCaller(
+        standaloneState,
+        { action_id: 'p-b', kind: 'permission', session_id: 'manual-B', decision: 'approve' },
+        'manual-A'
+      ).sessionId
+    ).toBe('manual-B')
+    expect(
+      selectOrgActionCaller(
+        standaloneState,
+        { action_id: 'a-b', kind: 'ask', session_id: 'manual-B', decision: 'answer', message: 'ok' },
+        'manual-A'
+      ).sessionId
+    ).toBe('manual-B')
+    expect(
+      selectOrgActionCaller(
+        standaloneState,
+        { action_id: 'steer-b', kind: 'steer', session_id: 'manual-B', decision: 'steer', message: 'hi' },
+        'manual-A'
+      ).sessionId
+    ).toBe('manual-B')
+
+    // Multi-commander relayed managed-window permission selects exact action.parent_session_id (`cmd-2`)
+    const multiCmdState = {
+      status: 'ready' as const,
+      hasSnapshot: true,
+      error: null,
+      rev: 1,
+      generatedAtMs: 1000,
+      nodes: [
+        makeNode({ session_id: 'cmd-1', tier: 'L0_Commander', state: 'idle' }),
+        makeNode({ session_id: 'cmd-2', tier: 'L0_Commander', state: 'idle' }),
+        makeNode({ session_id: 'win-2', tier: 'Manual_Terminal', state: 'waiting_approval' })
+      ],
+      edges: [],
+      actionQueue: [
+        makeAction({ action_id: 'relayed-2', kind: 'permission', session_id: 'win-2', parent_session_id: 'cmd-2' })
+      ],
+      resolvingActionIds: []
+    }
+    expect(
+      selectOrgActionCaller(
+        multiCmdState,
+        { action_id: 'relayed-2', kind: 'permission', session_id: 'win-2', decision: 'approve' },
+        'cmd-1'
+      ).sessionId
+    ).toBe('cmd-2')
+
+    // R2 RV-006: L2_Subagent spawned by a Manual_Terminal nests under that terminal in manualTerminals
+    const nestedTree = buildOrgTree(
+      [
+        makeNode({ session_id: 'manual-A', tier: 'Manual_Terminal', state: 'streaming', title: 'term-A' }),
+        makeNode({ session_id: 'sub-of-manual', parent_session_id: 'manual-A', tier: 'L2_Subagent', state: 'streaming', title: 'helper' })
+      ],
+      []
+    )
+    expect(nestedTree.commandRoots).toHaveLength(0)
+    expect(nestedTree.manualTerminals).toHaveLength(1)
+    expect(nestedTree.manualTerminals[0].children.map((c) => c.node.session_id)).toEqual(['sub-of-manual'])
+
+    // R2 RV-003: in-flight resync rejection does NOT demote healthy 'ready' state restored by an unsolicited id=0 snapshot
+    let rejectPendingSubscribe!: () => void
+    let callNum = 0
+    const fake = createFakeTransport({
+      onSend(chan, frame, emit) {
+        if (chan === CONTROL_CHAN && frame.req === 'subscribe_org_topology') {
+          callNum += 1
+          if (callNum === 1) {
+            emit(chan, {
+              v: 1,
+              reply_to: frame.id,
+              ev: 'org_topology_snapshot',
+              rev: 1,
+              generated_at_ms: 1000,
+              nodes: [makeNode({ session_id: 'cmd-1', tier: 'L0_Commander' })],
+              edges: [],
+              action_queue: []
+            })
+            return
+          }
+          rejectPendingSubscribe = () =>
+            emit(chan, { v: 1, reply_to: frame.id, ev: 'error', code: 'internal', message: 'late timeout' })
+        }
+      }
+    })
+    const api = createApi(fake.transport)
+    const store = createOrgTopologyStore({ api, transport: fake.transport })
+    store.start()
+    await vi.waitFor(() => expect(store.getState().rev).toBe(1))
+
+    // Start resync #2; before it fails, an unsolicited id=0 snapshot restores healthy rev=9
+    const resyncPromise = store.resync('delta_gap')
+    await vi.waitFor(() => expect(callNum).toBe(2))
+    fake.emitFrame(CONTROL_CHAN, {
+      v: 1,
+      id: 0,
+      ev: 'org_topology_snapshot',
+      rev: 9,
+      generated_at_ms: 2000,
+      nodes: [makeNode({ session_id: 'cmd-1', tier: 'L0_Commander', title: 'Fresh' })],
+      edges: [],
+      action_queue: []
+    })
+    expect(store.getState().status).toBe('ready')
+    expect(store.getState().rev).toBe(9)
+
+    // Now the stale resync #2 rejects -> status MUST stay 'ready' without error demotion
+    rejectPendingSubscribe()
+    await resyncPromise
+    expect(store.getState().status).toBe('ready')
+    expect(store.getState().rev).toBe(9)
+    expect(store.getState().error).toBeNull()
+    store.dispose()
   })
 })

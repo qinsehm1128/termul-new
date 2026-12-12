@@ -437,9 +437,6 @@ export function buildOrgTree(
   }
 
   commandNodes.sort(compareCommand)
-  const commandById = new Map<string, OrgTopologyNode>()
-  for (const n of commandNodes) commandById.set(n.session_id, n)
-
   const primaryCommander = commandNodes.find((n) => n.tier === 'L0_Commander') || null
 
   const childrenByParent = new Map<string, OrgTopologyNode[]>()
@@ -451,7 +448,7 @@ export function buildOrgTree(
     while (cur) {
       if (seen.has(cur)) return true
       seen.add(cur)
-      const parent = commandById.get(cur)
+      const parent = nodeById.get(cur)
       cur = parent?.parent_session_id || null
     }
     return false
@@ -462,7 +459,7 @@ export function buildOrgTree(
     if (!parentId && n.tier === 'L1_Officer' && primaryCommander && primaryCommander.session_id !== n.session_id) {
       parentId = primaryCommander.session_id
     }
-    if (parentId && parentId !== n.session_id && commandById.has(parentId) && !createsCycle(n.session_id, parentId)) {
+    if (parentId && parentId !== n.session_id && nodeById.has(parentId) && !createsCycle(n.session_id, parentId)) {
       const list = childrenByParent.get(parentId) || []
       list.push(n)
       childrenByParent.set(parentId, list)
@@ -492,13 +489,7 @@ export function buildOrgTree(
       }
       return a.session_id.localeCompare(b.session_id)
     })
-    .map((node) => ({
-      node,
-      depth: 0,
-      children: [],
-      lease: null,
-      pendingActionCount: pendingCountBySid.get(node.session_id) || 0
-    }))
+    .map((node) => buildBranch(node, 0))
 
   return {
     commandRoots,
@@ -724,14 +715,18 @@ export function selectOrgActionCaller(
   const parentSid = actionParentSid || nodeById.get(req.session_id)?.parent_session_id || null
   const active = activeSessionId?.trim() || null
   const activeNode = active ? nodeById.get(active) || null : null
-  const activeIsCommander = !!(active && commander && active === commander.session_id)
+  const activeIsCommander = !!(active && nodeById.get(active)?.tier === 'L0_Commander')
   const isChildSession = (sid: string | null | undefined) =>
     !!(sid && nodeById.get(sid)?.tier === 'L2_Subagent')
   const isChildAction = req.kind === 'child_permission' || req.kind === 'child_budget'
   const isDirectPermission = req.kind === 'permission'
 
   let chosen: string | null = null
-  if (activeIsCommander) {
+  if (isDirectPermission && actionParentSid && !isChildSession(actionParentSid)) {
+    // Managed-window relayed permissions carry `action.parent_session_id = cmd_sid`
+    // and daemon strictly requires `caller_sid == cmd_sid` (even if another commander is active).
+    chosen = actionParentSid
+  } else if (activeIsCommander) {
     chosen = active
   } else if (isChildAction) {
     if (active && parentSid && active === parentSid && active !== req.session_id) {
@@ -744,12 +739,9 @@ export function selectOrgActionCaller(
       chosen = active
     }
   } else if (isDirectPermission) {
-    // Managed-window relayed permissions carry `action.parent_session_id = cmd_sid`
-    // and daemon requires `caller_sid == cmd_sid` (never the target window).
-    // Direct SafetySystem permissions also forbid `L2_Subagent` callers.
-    if (actionParentSid && !isChildSession(actionParentSid)) {
-      chosen = actionParentSid
-    } else if (active && active === parentSid && !isChildSession(active)) {
+    // Direct SafetySystem permissions forbid `L2_Subagent` callers and require
+    // caller to be the target owner, its parent, or an L0 Commander.
+    if (active && active === parentSid && !isChildSession(active)) {
       chosen = active
     } else if (active && active === req.session_id && !isChildSession(active)) {
       chosen = active
@@ -757,12 +749,13 @@ export function selectOrgActionCaller(
       chosen = parentSid
     } else if (commander) {
       chosen = commander.session_id
-    } else if (active && !isChildSession(active)) {
-      chosen = active
     } else if (!isChildSession(req.session_id)) {
       chosen = req.session_id || null
+    } else if (active && !isChildSession(active)) {
+      chosen = active
     }
   } else {
+    // `ask`, `steer`, `abort`: daemon authorizes target self, direct parent, or L0 Commander.
     if (active && (active === parentSid || active === req.session_id)) {
       chosen = active
     } else if (parentSid) {
@@ -770,7 +763,7 @@ export function selectOrgActionCaller(
     } else if (commander) {
       chosen = commander.session_id
     } else {
-      chosen = active || req.session_id || null
+      chosen = req.session_id || active || null
     }
   }
 
@@ -830,6 +823,12 @@ export function orgNodeToBoardSession(
   }
 }
 
+export function shouldOverlayOrgSnapshot(
+  state: Pick<OrgTopologyState, 'hasSnapshot' | 'status'> | null | undefined
+): boolean {
+  return !!(state?.hasSnapshot && (state.status === 'ready' || state.status === 'resyncing'))
+}
+
 /**
  * Overlays live org topology nodes onto the latest `BoardReply` so board views,
  * active session badges, and commander monitors update immediately from push
@@ -874,6 +873,7 @@ export function createOrgTopologyStore(deps: {
   let inFlightResync: Promise<void> | null = null
   let resyncQueued = false
   let resyncGen = 0
+  let appliedPushSeq = 0
   let retryAttempt = 0
   let retryTimer: number | null = null
 
@@ -921,6 +921,7 @@ export function createOrgTopologyStore(deps: {
     }
     clearRetryTimer()
     const myGen = ++resyncGen
+    const startPushSeq = appliedPushSeq
     setState({
       ...state,
       status: state.hasSnapshot ? 'resyncing' : 'subscribing',
@@ -941,6 +942,11 @@ export function createOrgTopologyStore(deps: {
             status: 'unsupported',
             error: null
           })
+          return
+        }
+        // If an unsolicited id=0 snapshot or valid delta already restored `'ready'`
+        // while this resync was in flight, do not demote the healthy stream back to `'error'`.
+        if (appliedPushSeq !== startPushSeq && state.status === 'ready') {
           return
         }
         // Keep cached nodes/edges/actionQueue intact so UI never blanks, but
@@ -969,6 +975,7 @@ export function createOrgTopologyStore(deps: {
     const ev = frame.ev
     if (ev === 'org_topology_snapshot') {
       // Unsolicited `id=0` lagged resync snapshot replaces local state atomically.
+      appliedPushSeq += 1
       clearRetryTimer()
       retryAttempt = 0
       setState(applyOrgSnapshot(state, frame as unknown as OrgTopologySnapshotFrame))
@@ -979,6 +986,7 @@ export function createOrgTopologyStore(deps: {
       if (needsResync) {
         void resync('delta_gap')
       } else if (next !== state) {
+        appliedPushSeq += 1
         clearRetryTimer()
         retryAttempt = 0
         setState(next)

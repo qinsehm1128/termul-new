@@ -13,7 +13,6 @@ import {
 } from 'lucide-react'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  actionRequestedBudget,
   autoAttachBadgeMeta,
   edgesForNode,
   formatElapsedMs,
@@ -22,6 +21,7 @@ import {
 } from '@qb/core/org-store'
 import type { OrgTopologyNode, ResolveOrgActionRequest, TodoItem } from '@qb/core/types'
 import { basename, cn, errorMessage, shortId, stateInfo } from '@qb/core/utils'
+import { OrgActionCard } from './OrgTopologyPanel'
 import { TodoTreeList } from './TodoTreeList'
 
 interface PeekMessage {
@@ -82,10 +82,29 @@ export function NodeInspectDrawer({
 
   const [commandMode, setCommandMode] = useState<'steer' | 'follow_up'>('steer')
   const [commandText, setCommandText] = useState('')
-  const [askDrafts, setAskDrafts] = useState<Record<string, string>>({})
+  const [clockNow, setClockNow] = useState(() => Date.now())
   const [sending, setSending] = useState(false)
   const [confirmAbort, setConfirmAbort] = useState(false)
   const [aborting, setAborting] = useState(false)
+
+  const hasNodeActions = nodeActions.length > 0
+  useEffect(() => {
+    if (!hasNodeActions) return
+    setClockNow(Date.now())
+    const timer = window.setInterval(() => setClockNow(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [hasNodeActions])
+
+  const handleResolveAction = useCallback(
+    async (req: ResolveOrgActionRequest) => {
+      try {
+        await onResolveAction(req)
+      } catch (err) {
+        onNotice?.(`操作失败：${errorMessage(err)}`)
+      }
+    },
+    [onResolveAction, onNotice]
+  )
 
   const reqGenRef = useRef(0)
   const unmountedRef = useRef(false)
@@ -337,111 +356,17 @@ export function NodeInspectDrawer({
           {nodeActions.length > 0 ? (
             <section className="space-y-1.5">
               <div className="text-[11px] font-semibold text-destructive">挂起审批 ({nodeActions.length})</div>
-              {nodeActions.map((act) => {
-                const busy = resolvingSet.has(act.action_id)
-                const budget = actionRequestedBudget(act)
-                const askText = askDrafts[act.action_id] || ''
-                return (
-                  <div
-                    key={act.action_id}
-                    className="space-y-1.5 rounded-lg border border-destructive/45 bg-destructive/5 px-2.5 py-2 text-[11.5px]"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        {act.tool_name ? (
-                          <span className="mr-1.5 font-mono font-semibold text-primary">{act.tool_name}</span>
-                        ) : null}
-                        <span>{act.summary}</span>
-                      </div>
-                      {act.kind !== 'ask' ? (
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void onResolveAction({
-                                action_id: act.action_id,
-                                kind: act.kind,
-                                session_id: act.session_id,
-                                decision: 'deny'
-                              }).catch((err) => onNotice?.(`操作失败：${errorMessage(err)}`))
-                            }
-                            className="rounded-md border border-border bg-secondary/70 px-2 py-0.5 text-[11px] hover:bg-secondary disabled:opacity-45"
-                          >
-                            拒绝
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void onResolveAction(
-                                act.kind === 'child_budget'
-                                  ? {
-                                      action_id: act.action_id,
-                                      kind: act.kind,
-                                      session_id: act.session_id,
-                                      decision: 'approve',
-                                      ...(budget.toolSteps ? { tool_steps: budget.toolSteps } : {}),
-                                      ...(budget.stallMinutes ? { stall_minutes: budget.stallMinutes } : {})
-                                    }
-                                  : {
-                                      action_id: act.action_id,
-                                      kind: act.kind,
-                                      session_id: act.session_id,
-                                      decision: 'approve',
-                                      scope: 'once'
-                                    }
-                              ).catch((err) => onNotice?.(`操作失败：${errorMessage(err)}`))
-                            }
-                            className="rounded-md bg-primary px-2 py-0.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-45"
-                          >
-                            {act.kind === 'child_budget' ? '批准预算' : '批准'}
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                    {act.kind === 'ask' ? (
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          type="text"
-                          value={askText}
-                          disabled={busy}
-                          onChange={(e) =>
-                            setAskDrafts((prev) => ({ ...prev, [act.action_id]: e.target.value }))
-                          }
-                          placeholder="输入回复…"
-                          aria-label={`回复 ${act.summary}`}
-                          className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px] text-foreground outline-none focus:border-primary"
-                        />
-                        <button
-                          type="button"
-                          disabled={busy || !askText.trim()}
-                          onClick={() =>
-                            void onResolveAction({
-                              action_id: act.action_id,
-                              kind: act.kind,
-                              session_id: act.session_id,
-                              decision: 'answer',
-                              message: askText.trim()
-                            })
-                              .then(() =>
-                                setAskDrafts((prev) => {
-                                  const next = { ...prev }
-                                  delete next[act.action_id]
-                                  return next
-                                })
-                              )
-                              .catch((err) => onNotice?.(`回复失败：${errorMessage(err)}`))
-                          }
-                          className="rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-45"
-                        >
-                          回复
-                        </button>
-                      </div>
-                    ) : null}
-                  </div>
-                )
-              })}
+              {nodeActions.map((act) => (
+                <OrgActionCard
+                  key={act.action_id}
+                  item={act}
+                  nodeName={title}
+                  nowMs={clockNow}
+                  resolving={resolvingSet.has(act.action_id)}
+                  onResolve={handleResolveAction}
+                  onInspectNode={onSelectNode}
+                />
+              ))}
             </section>
           ) : null}
 

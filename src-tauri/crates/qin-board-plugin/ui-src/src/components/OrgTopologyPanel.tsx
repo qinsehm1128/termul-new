@@ -18,7 +18,7 @@ import {
   Wallet,
   X
 } from 'lucide-react'
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   actionRequestedBudget,
   autoAttachBadgeMeta,
@@ -97,7 +97,7 @@ function branchHasMatch(branch: OrgTreeNode, filter: NodeFilter): boolean {
   return branch.children.some((c) => branchHasMatch(c, filter))
 }
 
-function ActionCard({
+export function OrgActionCard({
   item,
   nodeName,
   nowMs,
@@ -667,10 +667,21 @@ export function OrgTopologyPanel({
     return { all: state.nodes.length, running, blocked }
   }, [state.nodes])
 
+  const todoReqGenRef = useRef<Record<string, number>>({})
+  const unmountedRef = useRef(false)
+  useEffect(() => {
+    unmountedRef.current = false
+    return () => {
+      unmountedRef.current = true
+    }
+  }, [])
+
   const handleToggleTodos = useCallback(
     (sessionId: string) => {
       const nextOpen = !expandedTodos[sessionId]
       setExpandedTodos((prev) => ({ ...prev, [sessionId]: nextOpen }))
+      const myGen = (todoReqGenRef.current[sessionId] || 0) + 1
+      todoReqGenRef.current[sessionId] = myGen
       if (!nextOpen) return
       setTodoCache((cache) => ({
         ...cache,
@@ -678,12 +689,14 @@ export function OrgTopologyPanel({
       }))
       void onLoadNodeTodos(sessionId)
         .then((items) => {
+          if (unmountedRef.current || todoReqGenRef.current[sessionId] !== myGen) return
           setTodoCache((cache) => ({
             ...cache,
             [sessionId]: { items, loading: false, error: null }
           }))
         })
         .catch((err) => {
+          if (unmountedRef.current || todoReqGenRef.current[sessionId] !== myGen) return
           setTodoCache((cache) => ({
             ...cache,
             [sessionId]: { items: cache[sessionId]?.items ?? null, loading: false, error: errorMessage(err) }
@@ -733,7 +746,7 @@ export function OrgTopologyPanel({
           </div>
           <div className="space-y-2">
             {state.actionQueue.map((item) => (
-              <ActionCard
+              <OrgActionCard
                 key={item.action_id}
                 item={item}
                 nodeName={labelFor(item.session_id)}

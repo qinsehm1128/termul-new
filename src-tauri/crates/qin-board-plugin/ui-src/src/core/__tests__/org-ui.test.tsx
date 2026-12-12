@@ -443,10 +443,10 @@ describe('Wave 4 3-layer progressive disclosure UI', () => {
     expect(screen.queryByText('STALE-OVERWRITE')).toBeNull()
     expect(screen.getByText('output-for-ses-cmd')).toBeTruthy()
 
-    // Inline ask reply inside drawer works for ses-cmd
-    const askInput = screen.getByLabelText('回复 请选择发布分支')
+    // Inline ask reply inside drawer works for ses-cmd (shared OrgActionCard with Enter support)
+    const askInput = screen.getByLabelText('回复 Hub 总控')
     fireEvent.change(askInput, { target: { value: 'main' } })
-    fireEvent.click(screen.getByText('回复'))
+    fireEvent.keyDown(askInput, { key: 'Enter' })
     await waitFor(() =>
       expect(onResolveAction).toHaveBeenCalledWith({
         action_id: 'act-ask',
