@@ -287,14 +287,20 @@ describe('Wave 4 3-layer progressive disclosure UI', () => {
     fireEvent.click(screen.getByLabelText('折叠子任务'))
     expect(screen.queryByText('子任务：补齐单测')).toBeNull()
 
-    // ③ Callback subscriptions strictly ordered #1 before #2 + blackboard blind R2/3
+    // ③ Callback subscriptions grouped (commander first, then officer) + blackboard blind R2/3
     const subSection = screen.getByTestId('org-subscriptions')
     const items = subSection.querySelectorAll('[data-testid^="org-callback-"]')
     expect(items).toHaveLength(2)
-    expect(items[0].getAttribute('data-testid')).toBe('org-callback-1')
-    expect(items[1].getAttribute('data-testid')).toBe('org-callback-2')
+    expect(items[0].getAttribute('data-testid')).toBe('org-callback-wait:2')
+    expect(items[1].getAttribute('data-testid')).toBe('org-callback-wait:1')
     expect(screen.getByTestId('org-blackboards').textContent).toContain('blind')
     expect(screen.getByTestId('org-blackboards').textContent).toContain('R2/3')
+
+    // RV-009: Filtering to 'blocked' hides unmatched external terminal section header cleanly
+    fireEvent.click(screen.getByText(/卡住/))
+    expect(screen.queryByTestId('org-manual-terminals')).toBeNull()
+    fireEvent.click(screen.getByText(/全部/))
+    expect(screen.getByTestId('org-manual-terminals')).toBeTruthy()
 
     // Empty actionQueue hides P0 section completely (no space wasted)
     rerender(
@@ -367,6 +373,89 @@ describe('Wave 4 3-layer progressive disclosure UI', () => {
     fireEvent.click(screen.getByText('切换会话'))
     expect(onSwitchSession).toHaveBeenCalledWith(expect.objectContaining({ session_id: 'ses-sub-1' }))
     expect(onClose).toHaveBeenCalled()
+  })
+
+  it('RV-006: NodeInspectDrawer forwards child_budget params, supports ask replies, and discards stale manual refresh on node switch', async () => {
+    let resolveStalePeek!: (msgs: any[]) => void
+    let peekCount = 0
+    const onPeekNode = vi.fn((sid: string) => {
+      peekCount += 1
+      if (sid === 'ses-off-1' && peekCount === 2) {
+        return new Promise<any[]>((resolve) => {
+          resolveStalePeek = resolve
+        })
+      }
+      return Promise.resolve([{ role: 'assistant', content: `output-for-${sid}` }])
+    })
+    const onResolveAction = vi.fn(async () => {})
+
+    const { rerender } = render(
+      <NodeInspectDrawer
+        nodeId="ses-off-1"
+        state={makeFixtureState()}
+        activeSessionId="ses-cmd"
+        onClose={vi.fn()}
+        onSelectNode={vi.fn()}
+        onSwitchSession={vi.fn()}
+        onPeekNode={onPeekNode}
+        onLoadNodeTodos={vi.fn(async () => [])}
+        onSteerNode={vi.fn(async () => {})}
+        onAbortNode={vi.fn(async () => {})}
+        onResolveAction={onResolveAction}
+      />
+    )
+    await waitFor(() => expect(screen.getByText('output-for-ses-off-1')).toBeTruthy())
+
+    // Approve child_budget inside drawer forwards tool_steps & stall_minutes without scope
+    fireEvent.click(screen.getByText('批准预算'))
+    await waitFor(() =>
+      expect(onResolveAction).toHaveBeenCalledWith({
+        action_id: 'act-budget',
+        kind: 'child_budget',
+        session_id: 'ses-off-1',
+        decision: 'approve',
+        tool_steps: 30,
+        stall_minutes: 15
+      })
+    )
+
+    // Start a manual refresh for ses-off-1, then switch drawer to ses-cmd BEFORE it resolves
+    fireEvent.click(screen.getByLabelText('刷新尾流'))
+    rerender(
+      <NodeInspectDrawer
+        nodeId="ses-cmd"
+        state={makeFixtureState()}
+        activeSessionId="ses-cmd"
+        onClose={vi.fn()}
+        onSelectNode={vi.fn()}
+        onSwitchSession={vi.fn()}
+        onPeekNode={onPeekNode}
+        onLoadNodeTodos={vi.fn(async () => [])}
+        onSteerNode={vi.fn(async () => {})}
+        onAbortNode={vi.fn(async () => {})}
+        onResolveAction={onResolveAction}
+      />
+    )
+    await waitFor(() => expect(screen.getByText('output-for-ses-cmd')).toBeTruthy())
+    // Late stale response from ses-off-1 must NOT overwrite ses-cmd's drawer
+    resolveStalePeek([{ role: 'assistant', content: 'STALE-OVERWRITE' }])
+    await Promise.resolve()
+    expect(screen.queryByText('STALE-OVERWRITE')).toBeNull()
+    expect(screen.getByText('output-for-ses-cmd')).toBeTruthy()
+
+    // Inline ask reply inside drawer works for ses-cmd
+    const askInput = screen.getByLabelText('回复 请选择发布分支')
+    fireEvent.change(askInput, { target: { value: 'main' } })
+    fireEvent.click(screen.getByText('回复'))
+    await waitFor(() =>
+      expect(onResolveAction).toHaveBeenCalledWith({
+        action_id: 'act-ask',
+        kind: 'ask',
+        session_id: 'ses-cmd',
+        decision: 'answer',
+        message: 'main'
+      })
+    )
   })
 
   it('SidePanel places 拓扑 as first tab with urgent pending badge and renders collapsible parent-child TodoTab', () => {

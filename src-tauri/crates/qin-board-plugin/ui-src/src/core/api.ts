@@ -95,6 +95,7 @@ const SEND_ACCEPT_EVENTS = new Set([
 export function createApi(transport: Transport): ApiClient {
   let seq = 0
   let createSeq = 1
+  let orgActionSeq = 1
   const pending = new Map<
     number,
     { chan: string; resolve: (v: any) => void; reject: (e: any) => void; timer: number }
@@ -367,20 +368,13 @@ export function createApi(transport: Transport): ApiClient {
           code: 'invalid_request'
         })
       }
-      const chan = sessionChan(sid)
-      const wasOpen = transport.chanOpen(chan)
-      let openedTemporarily = false
-      if (!wasOpen) {
-        await transport.openChan(chan)
-        const attachBody: Record<string, unknown> = {
-          req: 'attach_session',
-          session_id: sid,
-          keep_headless_on_detach: true
-        }
-        if (opts?.workingDir) attachBody.working_dir = opts.workingDir
-        await request(chan, attachBody, 30000)
-        openedTemporarily = true
+      const sharedChan = sessionChan(sid)
+      const inFlightAttach = attaching.get(sid)
+      if (inFlightAttach) {
+        await inFlightAttach.catch(() => {})
       }
+      const reuseShared = transport.chanOpen(sharedChan) && !attaching.has(sid)
+      const chan = reuseShared ? sharedChan : `org-action:${orgActionSeq++}`
       const body: Record<string, unknown> = {
         req: 'resolve_org_action',
         action_id: req.action_id,
@@ -398,6 +392,16 @@ export function createApi(transport: Transport): ApiClient {
       if (req.reason && req.reason.trim()) body.reason = req.reason.trim()
       if (req.message && req.message.trim()) body.message = req.message.trim()
       try {
+        if (!reuseShared) {
+          await transport.openChan(chan)
+          const attachBody: Record<string, unknown> = {
+            req: 'attach_session',
+            session_id: sid,
+            keep_headless_on_detach: true
+          }
+          if (opts?.workingDir) attachBody.working_dir = opts.workingDir
+          await request(chan, attachBody, 30000)
+        }
         const reply = await request(chan, body, 15000)
         if (reply.ev !== 'org_action_resolved') {
           throw Object.assign(new Error(`意外回复：${reply.ev}`), { code: 'internal' })
@@ -409,7 +413,7 @@ export function createApi(transport: Transport): ApiClient {
           detail: typeof reply.detail === 'string' ? reply.detail : undefined
         }
       } finally {
-        if (openedTemporarily && !eventSubs.has(chan)) {
+        if (!reuseShared) {
           transport.closeChan(chan)
         }
       }

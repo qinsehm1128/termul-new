@@ -508,16 +508,25 @@ export function buildOrgTree(
   }
 }
 
-export function sortCallbackEdges(edges: OrgTopologyEdge[]): OrgTopologyEdge[] {
+export function sortCallbackEdges(
+  edges: OrgTopologyEdge[],
+  commanderSid?: string | null
+): OrgTopologyEdge[] {
   return edges
     .filter((e) => e.kind === 'task_lifetime' || e.kind === 'cross_window_req')
     .slice()
-    .sort(
-      (a, b) =>
-        edgeSeq(a) - edgeSeq(b) ||
+    .sort((a, b) => {
+      if (commanderSid) {
+        const aCmd = a.to_sid === commanderSid ? 0 : 1
+        const bCmd = b.to_sid === commanderSid ? 0 : 1
+        if (aCmd !== bCmd) return aCmd - bCmd
+      }
+      return (
         a.to_sid.localeCompare(b.to_sid) ||
+        edgeSeq(a) - edgeSeq(b) ||
         a.edge_id.localeCompare(b.edge_id)
-    )
+      )
+    })
 }
 
 export function extractWatchEdges(edges: OrgTopologyEdge[]): OrgTopologyEdge[] {
@@ -711,10 +720,15 @@ export function selectOrgActionCaller(
   const nodeById = new Map(state.nodes.map((n) => [n.session_id, n]))
   const commander = state.nodes.find((n) => n.tier === 'L0_Commander') || null
   const action = state.actionQueue.find((a) => a.action_id === req.action_id) || null
-  const parentSid = action?.parent_session_id || nodeById.get(req.session_id)?.parent_session_id || null
+  const actionParentSid = action?.parent_session_id || null
+  const parentSid = actionParentSid || nodeById.get(req.session_id)?.parent_session_id || null
   const active = activeSessionId?.trim() || null
+  const activeNode = active ? nodeById.get(active) || null : null
   const activeIsCommander = !!(active && commander && active === commander.session_id)
+  const isChildSession = (sid: string | null | undefined) =>
+    !!(sid && nodeById.get(sid)?.tier === 'L2_Subagent')
   const isChildAction = req.kind === 'child_permission' || req.kind === 'child_budget'
+  const isDirectPermission = req.kind === 'permission'
 
   let chosen: string | null = null
   if (activeIsCommander) {
@@ -726,8 +740,27 @@ export function selectOrgActionCaller(
       chosen = parentSid
     } else if (commander && commander.session_id !== req.session_id) {
       chosen = commander.session_id
-    } else if (active && active !== req.session_id) {
+    } else if (active && active !== req.session_id && !isChildSession(active)) {
       chosen = active
+    }
+  } else if (isDirectPermission) {
+    // Managed-window relayed permissions carry `action.parent_session_id = cmd_sid`
+    // and daemon requires `caller_sid == cmd_sid` (never the target window).
+    // Direct SafetySystem permissions also forbid `L2_Subagent` callers.
+    if (actionParentSid && !isChildSession(actionParentSid)) {
+      chosen = actionParentSid
+    } else if (active && active === parentSid && !isChildSession(active)) {
+      chosen = active
+    } else if (active && active === req.session_id && !isChildSession(active)) {
+      chosen = active
+    } else if (parentSid && !isChildSession(parentSid)) {
+      chosen = parentSid
+    } else if (commander) {
+      chosen = commander.session_id
+    } else if (active && !isChildSession(active)) {
+      chosen = active
+    } else if (!isChildSession(req.session_id)) {
+      chosen = req.session_id || null
     }
   } else {
     if (active && (active === parentSid || active === req.session_id)) {
@@ -739,6 +772,11 @@ export function selectOrgActionCaller(
     } else {
       chosen = active || req.session_id || null
     }
+  }
+
+  // Defensive check: direct permission can never use an L2_Subagent caller even if activeNode was missing earlier.
+  if (isDirectPermission && chosen && activeNode && chosen === active && activeNode.tier === 'L2_Subagent') {
+    chosen = commander?.session_id || null
   }
 
   return {
@@ -776,9 +814,11 @@ export function orgNodeToBoardSession(
     live: true,
     attached_clients: node.attached_clients,
     streaming_since_ms:
-      node.state === 'streaming' && node.elapsed_ms != null
-        ? Math.max(0, Date.now() - node.elapsed_ms)
-        : existing?.streaming_since_ms ?? null,
+      node.state === 'streaming'
+        ? node.elapsed_ms != null
+          ? Math.max(0, Date.now() - node.elapsed_ms)
+          : existing?.streaming_since_ms ?? null
+        : null,
     last_active_ms: existing?.last_active_ms ?? Date.now(),
     model: node.model ?? existing?.model ?? null,
     current_task: node.active_task ?? existing?.current_task ?? null,
@@ -834,6 +874,28 @@ export function createOrgTopologyStore(deps: {
   let inFlightResync: Promise<void> | null = null
   let resyncQueued = false
   let resyncGen = 0
+  let retryAttempt = 0
+  let retryTimer: number | null = null
+
+  const clearRetryTimer = () => {
+    if (retryTimer != null) {
+      window.clearTimeout(retryTimer)
+      retryTimer = null
+    }
+  }
+
+  const scheduleRetry = () => {
+    clearRetryTimer()
+    if (disposed || state.status === 'unsupported' || transport.state !== 'open') return
+    const delayMs = Math.min(1000 * 2 ** Math.min(retryAttempt, 5), 30_000)
+    retryAttempt += 1
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null
+      if (!disposed && state.status !== 'unsupported' && transport.state === 'open') {
+        void resync('retry_backoff')
+      }
+    }, delayMs)
+  }
 
   const emit = () => {
     listeners.forEach((fn) => {
@@ -857,6 +919,7 @@ export function createOrgTopologyStore(deps: {
       resyncQueued = true
       return inFlightResync
     }
+    clearRetryTimer()
     const myGen = ++resyncGen
     setState({
       ...state,
@@ -867,10 +930,12 @@ export function createOrgTopologyStore(deps: {
       try {
         const snap = await api.subscribeOrgTopology(state.hasSnapshot ? state.rev : undefined)
         if (disposed || myGen !== resyncGen) return
+        retryAttempt = 0
         setState(applyOrgSnapshot(state, snap))
       } catch (err) {
         if (disposed || myGen !== resyncGen) return
         if (isUpgradeError(err)) {
+          clearRetryTimer()
           setState({
             ...state,
             status: 'unsupported',
@@ -878,11 +943,15 @@ export function createOrgTopologyStore(deps: {
           })
           return
         }
+        // Keep cached nodes/edges/actionQueue intact so UI never blanks, but
+        // transition status to `'error'` so polling fallback engages while
+        // bounded exponential backoff recovers the push subscription.
         setState({
           ...state,
-          status: state.hasSnapshot ? 'ready' : 'error',
+          status: 'error',
           error: errorMessage(err)
         })
+        scheduleRetry()
       } finally {
         inFlightResync = null
         if (!disposed && resyncQueued && state.status !== 'unsupported') {
@@ -900,6 +969,8 @@ export function createOrgTopologyStore(deps: {
     const ev = frame.ev
     if (ev === 'org_topology_snapshot') {
       // Unsolicited `id=0` lagged resync snapshot replaces local state atomically.
+      clearRetryTimer()
+      retryAttempt = 0
       setState(applyOrgSnapshot(state, frame as unknown as OrgTopologySnapshotFrame))
       return
     }
@@ -908,6 +979,8 @@ export function createOrgTopologyStore(deps: {
       if (needsResync) {
         void resync('delta_gap')
       } else if (next !== state) {
+        clearRetryTimer()
+        retryAttempt = 0
         setState(next)
       }
     }
@@ -924,6 +997,7 @@ export function createOrgTopologyStore(deps: {
     cleanups.push(
       transport.on('connected', () => {
         if (disposed || state.status === 'unsupported') return
+        retryAttempt = 0
         void resync('connected')
       })
     )
@@ -985,6 +1059,7 @@ export function createOrgTopologyStore(deps: {
   const dispose = () => {
     disposed = true
     resyncGen += 1
+    clearRetryTimer()
     while (cleanups.length) {
       const fn = cleanups.pop()
       try {

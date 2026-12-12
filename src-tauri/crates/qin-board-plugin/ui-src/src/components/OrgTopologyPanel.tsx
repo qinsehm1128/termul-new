@@ -18,7 +18,7 @@ import {
   Wallet,
   X
 } from 'lucide-react'
-import React, { useCallback, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   actionRequestedBudget,
   autoAttachBadgeMeta,
@@ -100,18 +100,20 @@ function branchHasMatch(branch: OrgTreeNode, filter: NodeFilter): boolean {
 function ActionCard({
   item,
   nodeName,
+  nowMs,
   resolving,
   onResolve,
   onInspectNode
 }: {
   item: OrgActionQueueItem
   nodeName: string
+  nowMs: number
   resolving: boolean
   onResolve: (req: ResolveOrgActionRequest) => Promise<void>
   onInspectNode: (sessionId: string) => void
 }) {
   const budget = actionRequestedBudget(item)
-  const aging = formatAgingBadge(item.created_at_ms)
+  const aging = formatAgingBadge(item.created_at_ms, nowMs)
   const [answerText, setAnswerText] = useState('')
   const [selectedOptions, setSelectedOptions] = useState<Record<string, string>>({})
   const [toolSteps, setToolSteps] = useState(budget.toolSteps ?? 20)
@@ -620,15 +622,40 @@ export function OrgTopologyPanel({
   const [todoCache, setTodoCache] = useState<
     Record<string, { items: TodoItem[] | null; loading: boolean; error: string | null }>
   >({})
+  const [clockNow, setClockNow] = useState(() => Date.now())
+  const hasActions = state.actionQueue.length > 0
+
+  useEffect(() => {
+    if (!hasActions) return
+    setClockNow(Date.now())
+    const timer = window.setInterval(() => setClockNow(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [hasActions])
 
   const tree = useMemo(
     () => buildOrgTree(state.nodes, state.edges, state.actionQueue),
     [state.nodes, state.edges, state.actionQueue]
   )
-  const callbacks = useMemo(() => sortCallbackEdges(state.edges), [state.edges])
+  const commanderSid = useMemo(
+    () => state.nodes.find((n) => n.tier === 'L0_Commander')?.session_id ?? null,
+    [state.nodes]
+  )
+  const callbacks = useMemo(
+    () => sortCallbackEdges(state.edges, commanderSid),
+    [state.edges, commanderSid]
+  )
   const watchEdges = useMemo(() => extractWatchEdges(state.edges), [state.edges])
   const blackboards = useMemo(() => groupBlackboards(state.edges), [state.edges])
   const resolvingSet = useMemo(() => new Set(state.resolvingActionIds), [state.resolvingActionIds])
+
+  const visibleCommandRoots = useMemo(
+    () => tree.commandRoots.filter((root) => branchHasMatch(root, filter)),
+    [tree.commandRoots, filter]
+  )
+  const visibleManualTerminals = useMemo(
+    () => tree.manualTerminals.filter((branch) => branchHasMatch(branch, filter)),
+    [tree.manualTerminals, filter]
+  )
 
   const counts = useMemo(() => {
     let running = 0
@@ -642,31 +669,28 @@ export function OrgTopologyPanel({
 
   const handleToggleTodos = useCallback(
     (sessionId: string) => {
-      setExpandedTodos((prev) => {
-        const nextOpen = !prev[sessionId]
-        if (nextOpen) {
+      const nextOpen = !expandedTodos[sessionId]
+      setExpandedTodos((prev) => ({ ...prev, [sessionId]: nextOpen }))
+      if (!nextOpen) return
+      setTodoCache((cache) => ({
+        ...cache,
+        [sessionId]: { items: cache[sessionId]?.items ?? null, loading: true, error: null }
+      }))
+      void onLoadNodeTodos(sessionId)
+        .then((items) => {
           setTodoCache((cache) => ({
             ...cache,
-            [sessionId]: { items: cache[sessionId]?.items ?? null, loading: true, error: null }
+            [sessionId]: { items, loading: false, error: null }
           }))
-          void onLoadNodeTodos(sessionId)
-            .then((items) => {
-              setTodoCache((cache) => ({
-                ...cache,
-                [sessionId]: { items, loading: false, error: null }
-              }))
-            })
-            .catch((err) => {
-              setTodoCache((cache) => ({
-                ...cache,
-                [sessionId]: { items: cache[sessionId]?.items ?? null, loading: false, error: errorMessage(err) }
-              }))
-            })
-        }
-        return { ...prev, [sessionId]: nextOpen }
-      })
+        })
+        .catch((err) => {
+          setTodoCache((cache) => ({
+            ...cache,
+            [sessionId]: { items: cache[sessionId]?.items ?? null, loading: false, error: errorMessage(err) }
+          }))
+        })
     },
-    [onLoadNodeTodos]
+    [expandedTodos, onLoadNodeTodos]
   )
 
   const handleResolve = useCallback(
@@ -713,6 +737,7 @@ export function OrgTopologyPanel({
                 key={item.action_id}
                 item={item}
                 nodeName={labelFor(item.session_id)}
+                nowMs={clockNow}
                 resolving={resolvingSet.has(item.action_id)}
                 onResolve={handleResolve}
                 onInspectNode={onInspectNode}
@@ -772,9 +797,9 @@ export function OrgTopologyPanel({
           </div>
         ) : null}
 
-        {tree.commandRoots.length > 0 ? (
+        {visibleCommandRoots.length > 0 ? (
           <div className="space-y-1.5" data-testid="org-command-tree">
-            {tree.commandRoots.map((root) => (
+            {visibleCommandRoots.map((root) => (
               <OrgNodeRow
                 key={root.node.session_id}
                 branch={root}
@@ -792,20 +817,22 @@ export function OrgTopologyPanel({
             <Loader2 className="size-3.5 animate-spin text-primary" />
             <span>连接组织拓扑…</span>
           </div>
-        ) : (
-          <div className="py-4 text-center text-[11.5px] text-muted-foreground">暂无活跃指挥节点</div>
-        )}
+        ) : visibleManualTerminals.length === 0 ? (
+          <div className="py-4 text-center text-[11.5px] text-muted-foreground">
+            {filter === 'all' ? '暂无活跃指挥节点' : '当前筛选无匹配节点'}
+          </div>
+        ) : null}
 
         {/* 独立分组：外部手动终端窗 */}
-        {tree.manualTerminals.length > 0 ? (
+        {visibleManualTerminals.length > 0 ? (
           <div className="space-y-1.5 pt-1" data-testid="org-manual-terminals">
             <div className="flex items-center gap-1.5 px-0.5 text-[10.5px] font-medium text-muted-foreground">
               <Terminal className="size-3" />
               <span>外部手动终端窗</span>
-              <span className="font-mono text-[10px]">({tree.manualTerminals.length})</span>
+              <span className="font-mono text-[10px]">({visibleManualTerminals.length})</span>
             </div>
             <div className="space-y-1">
-              {tree.manualTerminals.map((branch) => (
+              {visibleManualTerminals.map((branch) => (
                 <OrgNodeRow
                   key={branch.node.session_id}
                   branch={branch}
@@ -842,7 +869,8 @@ export function OrgTopologyPanel({
                   return (
                     <li
                       key={edge.edge_id}
-                      data-testid={`org-callback-${edge.seq}`}
+                      data-testid={`org-callback-${edge.edge_id}`}
+                      data-callback-seq={edge.seq}
                       className="rounded-lg border border-border/45 bg-background/45 px-2 py-1.5 text-[11px]"
                     >
                       <div className="flex items-center gap-1.5">

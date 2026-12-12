@@ -643,8 +643,10 @@ export function App() {
     const api = apiRef.current
     if (!api) return
     try {
-      const reply = await api.listBoard()
+      const rawReply = await api.listBoard()
       if (disposedRef.current) return
+      const orgSnap = orgStoreRef.current?.getState()
+      const reply = orgSnap?.hasSnapshot ? mergeOrgNodesIntoBoardReply(rawReply, orgSnap) || rawReply : rawReply
       setProblem(null)
       setLastRefresh(Date.now())
       hasBoardDataRef.current = true
@@ -867,6 +869,7 @@ export function App() {
       setLinkError(null)
       setTodos(null)
       setTodoError(null)
+      lastActiveTodoSigRef.current = ''
       setCanUndoRewind(false)
       setPage('chat')
 
@@ -983,7 +986,9 @@ export function App() {
 
         syncChatSnapshot()
         setLinkState('ready')
-        void todoRefresherRef.current?.sync('enter')
+        // One-shot Todo load on session enter; refresher still honors `isActive()`
+        // so zero periodic polling timer is scheduled when org push is active.
+        void todoRefresherRef.current?.trigger('enter')
       } catch (error) {
         if (myGen !== chatGenRef.current) return
         setLinkState('error')
@@ -1420,9 +1425,9 @@ export function App() {
     if (orgState.status === 'ready' || orgState.status === 'resyncing') {
       boardRefresherRef.current?.sync('org_push')
       todoRefresherRef.current?.sync('org_push')
-    } else if (orgState.status === 'unsupported') {
-      boardRefresherRef.current?.sync('org_unsupported')
-      todoRefresherRef.current?.sync('org_unsupported')
+    } else if (orgState.status === 'unsupported' || orgState.status === 'error') {
+      boardRefresherRef.current?.sync(orgState.status === 'error' ? 'org_error' : 'org_unsupported')
+      todoRefresherRef.current?.sync(orgState.status === 'error' ? 'org_error' : 'org_unsupported')
       return
     }
     if (orgState.status !== 'ready' || !orgState.hasSnapshot) return

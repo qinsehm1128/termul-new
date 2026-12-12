@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  actionRequestedBudget,
   autoAttachBadgeMeta,
   edgesForNode,
   formatElapsedMs,
@@ -81,37 +82,54 @@ export function NodeInspectDrawer({
 
   const [commandMode, setCommandMode] = useState<'steer' | 'follow_up'>('steer')
   const [commandText, setCommandText] = useState('')
+  const [askDrafts, setAskDrafts] = useState<Record<string, string>>({})
   const [sending, setSending] = useState(false)
   const [confirmAbort, setConfirmAbort] = useState(false)
   const [aborting, setAborting] = useState(false)
 
+  const reqGenRef = useRef(0)
+  const unmountedRef = useRef(false)
+  useEffect(() => {
+    unmountedRef.current = false
+    return () => {
+      unmountedRef.current = true
+      reqGenRef.current += 1
+    }
+  }, [])
+
   const loadDetails = useCallback(() => {
-    let cancelled = false
+    const myGen = ++reqGenRef.current
+    const targetId = nodeId
     setPeekLoading(true)
     setPeekError(null)
-    void onPeekNode(nodeId, 20)
+    void onPeekNode(targetId, 20)
       .then((msgs) => {
-        if (!cancelled) setPeekMessages(Array.isArray(msgs) ? msgs : [])
+        if (!unmountedRef.current && reqGenRef.current === myGen) {
+          setPeekMessages(Array.isArray(msgs) ? msgs : [])
+        }
       })
       .catch((err) => {
-        if (!cancelled) setPeekError(errorMessage(err))
+        if (!unmountedRef.current && reqGenRef.current === myGen) {
+          setPeekError(errorMessage(err))
+        }
       })
       .finally(() => {
-        if (!cancelled) setPeekLoading(false)
+        if (!unmountedRef.current && reqGenRef.current === myGen) {
+          setPeekLoading(false)
+        }
       })
-    void onLoadNodeTodos(nodeId)
+    void onLoadNodeTodos(targetId)
       .then((items) => {
-        if (!cancelled) {
+        if (!unmountedRef.current && reqGenRef.current === myGen) {
           setTodos(items)
           setTodoError(null)
         }
       })
       .catch((err) => {
-        if (!cancelled) setTodoError(errorMessage(err))
+        if (!unmountedRef.current && reqGenRef.current === myGen) {
+          setTodoError(errorMessage(err))
+        }
       })
-    return () => {
-      cancelled = true
-    }
   }, [nodeId, onPeekNode, onLoadNodeTodos])
 
   const nodeFingerprint = node
@@ -121,8 +139,13 @@ export function NodeInspectDrawer({
 
   useEffect(() => {
     setConfirmAbort(false)
+    setCommandText('')
+    setPeekMessages([])
+    setPeekError(null)
+    setTodos(null)
+    setTodoError(null)
     lastLoadedRef.current = { nodeId, fp: nodeFingerprint }
-    return loadDetails()
+    loadDetails()
     // Initial load or target node switch; delta-driven refreshes are handled below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadDetails, nodeId])
@@ -134,7 +157,7 @@ export function NodeInspectDrawer({
       return
     }
     lastLoadedRef.current = { nodeId, fp: nodeFingerprint }
-    return loadDetails()
+    loadDetails()
   }, [liveFollow, nodeId, nodeFingerprint, loadDetails])
 
   useEffect(() => {
@@ -316,49 +339,103 @@ export function NodeInspectDrawer({
               <div className="text-[11px] font-semibold text-destructive">挂起审批 ({nodeActions.length})</div>
               {nodeActions.map((act) => {
                 const busy = resolvingSet.has(act.action_id)
+                const budget = actionRequestedBudget(act)
+                const askText = askDrafts[act.action_id] || ''
                 return (
                   <div
                     key={act.action_id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/45 bg-destructive/5 px-2.5 py-2 text-[11.5px]"
+                    className="space-y-1.5 rounded-lg border border-destructive/45 bg-destructive/5 px-2.5 py-2 text-[11.5px]"
                   >
-                    <div className="min-w-0 flex-1">
-                      {act.tool_name ? (
-                        <span className="mr-1.5 font-mono font-semibold text-primary">{act.tool_name}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        {act.tool_name ? (
+                          <span className="mr-1.5 font-mono font-semibold text-primary">{act.tool_name}</span>
+                        ) : null}
+                        <span>{act.summary}</span>
+                      </div>
+                      {act.kind !== 'ask' ? (
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void onResolveAction({
+                                action_id: act.action_id,
+                                kind: act.kind,
+                                session_id: act.session_id,
+                                decision: 'deny'
+                              }).catch((err) => onNotice?.(`操作失败：${errorMessage(err)}`))
+                            }
+                            className="rounded-md border border-border bg-secondary/70 px-2 py-0.5 text-[11px] hover:bg-secondary disabled:opacity-45"
+                          >
+                            拒绝
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void onResolveAction(
+                                act.kind === 'child_budget'
+                                  ? {
+                                      action_id: act.action_id,
+                                      kind: act.kind,
+                                      session_id: act.session_id,
+                                      decision: 'approve',
+                                      ...(budget.toolSteps ? { tool_steps: budget.toolSteps } : {}),
+                                      ...(budget.stallMinutes ? { stall_minutes: budget.stallMinutes } : {})
+                                    }
+                                  : {
+                                      action_id: act.action_id,
+                                      kind: act.kind,
+                                      session_id: act.session_id,
+                                      decision: 'approve',
+                                      scope: 'once'
+                                    }
+                              ).catch((err) => onNotice?.(`操作失败：${errorMessage(err)}`))
+                            }
+                            className="rounded-md bg-primary px-2 py-0.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-45"
+                          >
+                            {act.kind === 'child_budget' ? '批准预算' : '批准'}
+                          </button>
+                        </div>
                       ) : null}
-                      <span>{act.summary}</span>
                     </div>
-                    {act.kind !== 'ask' ? (
-                      <div className="flex shrink-0 items-center gap-1.5">
+                    {act.kind === 'ask' ? (
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={askText}
+                          disabled={busy}
+                          onChange={(e) =>
+                            setAskDrafts((prev) => ({ ...prev, [act.action_id]: e.target.value }))
+                          }
+                          placeholder="输入回复…"
+                          aria-label={`回复 ${act.summary}`}
+                          className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11.5px] text-foreground outline-none focus:border-primary"
+                        />
                         <button
                           type="button"
-                          disabled={busy}
+                          disabled={busy || !askText.trim()}
                           onClick={() =>
                             void onResolveAction({
                               action_id: act.action_id,
                               kind: act.kind,
                               session_id: act.session_id,
-                              decision: 'deny'
-                            }).catch((err) => onNotice?.(`操作失败：${errorMessage(err)}`))
+                              decision: 'answer',
+                              message: askText.trim()
+                            })
+                              .then(() =>
+                                setAskDrafts((prev) => {
+                                  const next = { ...prev }
+                                  delete next[act.action_id]
+                                  return next
+                                })
+                              )
+                              .catch((err) => onNotice?.(`回复失败：${errorMessage(err)}`))
                           }
-                          className="rounded-md border border-border bg-secondary/70 px-2 py-0.5 text-[11px] hover:bg-secondary disabled:opacity-45"
+                          className="rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-45"
                         >
-                          拒绝
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void onResolveAction({
-                              action_id: act.action_id,
-                              kind: act.kind,
-                              session_id: act.session_id,
-                              decision: 'approve',
-                              scope: 'once'
-                            }).catch((err) => onNotice?.(`操作失败：${errorMessage(err)}`))
-                          }
-                          className="rounded-md bg-primary px-2 py-0.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-45"
-                        >
-                          批准
+                          回复
                         </button>
                       </div>
                     ) : null}

@@ -92,16 +92,22 @@ export function OrgCapsule({
       {hasPending ? (
         <span
           data-testid="org-capsule-pending"
+          data-aging-tone={summary.agingTone}
           className={cn(
-            'inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-destructive-foreground',
+            'inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none',
             summary.agingTone === 'urgent'
-              ? 'bg-destructive shadow-sm'
+              ? 'bg-destructive text-destructive-foreground shadow-sm ring-1 ring-destructive/50'
               : summary.agingTone === 'warm'
-                ? 'bg-destructive/90'
-                : 'bg-destructive/85'
+                ? 'bg-orange-600 text-white'
+                : 'bg-[var(--qb-wait)] text-black/90'
           )}
         >
-          <span className="inline-block size-1.5 rounded-full bg-white/95" />
+          <span
+            className={cn(
+              'inline-block size-1.5 rounded-full',
+              summary.agingTone === 'normal' ? 'bg-black/75' : 'bg-white/95'
+            )}
+          />
           <span>{compact ? summary.pendingActionCount : `${summary.pendingActionCount} 待拍板`}</span>
         </span>
       ) : hasDirty ? (

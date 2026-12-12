@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { CONTROL_CHAN, createApi } from '../api'
+import { createRefresher } from '../refresh'
 import {
   applyOrgDelta,
   applyOrgSnapshot,
@@ -467,7 +468,8 @@ describe('org-store protocol, resync, projections & action routing', () => {
     expect(resolveFrame?.chan).toBe('s:ses-cmd')
     expect(fake.sent.some((s) => s.frame.req === 'attach_session')).toBe(false)
 
-    // Case 2: active session is child itself -> fail-closed selector picks parent (`ses-off`), attaches with keep_headless_on_detach, then closes temporary channel!
+    // Case 2: active session is child itself -> fail-closed selector picks parent (`ses-off`),
+    // opens an isolated ephemeral `org-action:*` channel with keep_headless_on_detach, then closes it!
     const caller = selectOrgActionCaller(
       store.getState(),
       { action_id: 'act-perm-2', kind: 'child_budget', session_id: 'ses-sub', decision: 'approve' },
@@ -484,11 +486,174 @@ describe('org-store protocol, resync, projections & action routing', () => {
       stall_minutes: 10
     })
     expect(res2.ok).toBe(true)
-    const tempAttach = fake.sent.find((s) => s.chan === 's:ses-off' && s.frame.req === 'attach_session')
+    const tempAttach = fake.sent.find(
+      (s) => s.chan.startsWith('org-action:') && s.frame.req === 'attach_session'
+    )
     expect(tempAttach?.frame.keep_headless_on_detach).toBe(true)
-    expect(fake.closed).toContain('s:ses-off')
+    expect(tempAttach?.frame.session_id).toBe('ses-off')
+    expect(fake.closed).toContain(tempAttach?.chan)
+    expect(fake.openChans.has('s:ses-off')).toBe(false)
 
     store.dispose()
+  })
+
+  it('RV-001: isolates concurrent resolveOrgAction calls and never leaks s:<sid> when attach_session fails', async () => {
+    let failAttach = true
+    const fake = createFakeTransport({
+      onSend(chan, frame, emit) {
+        if (frame.req === 'attach_session') {
+          if (failAttach) {
+            emit(chan, { v: 1, reply_to: frame.id, ev: 'error', code: 'internal', message: 'attach failed' })
+          } else {
+            emit(chan, { v: 1, reply_to: frame.id, ev: 'attached', session: { session_id: frame.session_id, status: 'idle' } })
+          }
+          return
+        }
+        if (frame.req === 'resolve_org_action') {
+          emit(chan, {
+            v: 1,
+            reply_to: frame.id,
+            ev: 'org_action_resolved',
+            action_id: frame.action_id,
+            ok: true
+          })
+        }
+      }
+    })
+    const api = createApi(fake.transport)
+
+    await expect(
+      api.resolveOrgAction('ses-off', {
+        action_id: 'act-fail',
+        kind: 'child_permission',
+        session_id: 'ses-sub',
+        decision: 'approve'
+      })
+    ).rejects.toThrow('attach failed')
+    // Ephemeral channel was closed in finally; shared `s:ses-off` was never opened/leaked
+    expect(fake.openChans.size).toBe(0)
+    expect(fake.closed.some((c) => c.startsWith('org-action:'))).toBe(true)
+
+    // Subsequent concurrent calls succeed on distinct isolated ephemeral channels without racing each other
+    failAttach = false
+    const [r1, r2] = await Promise.all([
+      api.resolveOrgAction('ses-off', {
+        action_id: 'act-c1',
+        kind: 'child_permission',
+        session_id: 'ses-sub',
+        decision: 'approve'
+      }),
+      api.resolveOrgAction('ses-off', {
+        action_id: 'act-c2',
+        kind: 'child_permission',
+        session_id: 'ses-sub',
+        decision: 'deny'
+      })
+    ])
+    expect(r1.ok).toBe(true)
+    expect(r2.ok).toBe(true)
+    const actionChans = new Set(
+      fake.sent.filter((s) => s.frame.req === 'resolve_org_action').map((s) => s.chan)
+    )
+    expect(actionChans.size).toBe(2)
+    expect(fake.openChans.size).toBe(0)
+  })
+
+  it('RV-002: selects commander for managed-window relayed permission and never picks L2_Subagent for direct permission', () => {
+    const state = {
+      status: 'ready' as const,
+      hasSnapshot: true,
+      error: null,
+      rev: 3,
+      generatedAtMs: 1000,
+      nodes: [
+        makeNode({ session_id: 'ses-cmd', tier: 'L0_Commander', state: 'idle' }),
+        makeNode({ session_id: 'ses-win', tier: 'Manual_Terminal', state: 'waiting_approval' }),
+        makeNode({ session_id: 'ses-sub', parent_session_id: 'ses-cmd', tier: 'L2_Subagent', state: 'waiting_approval' })
+      ],
+      edges: [],
+      actionQueue: [
+        makeAction({
+          action_id: 'act-relayed-win',
+          kind: 'permission',
+          session_id: 'ses-win',
+          parent_session_id: 'ses-cmd'
+        }),
+        makeAction({
+          action_id: 'act-direct-sub',
+          kind: 'permission',
+          session_id: 'ses-sub',
+          parent_session_id: null
+        })
+      ],
+      resolvingActionIds: []
+    }
+
+    // Active chat IS the managed window (`ses-win`) -> MUST choose `ses-cmd`, not `ses-win`
+    expect(
+      selectOrgActionCaller(
+        state,
+        { action_id: 'act-relayed-win', kind: 'permission', session_id: 'ses-win', decision: 'approve' },
+        'ses-win'
+      ).sessionId
+    ).toBe('ses-cmd')
+
+    // Active chat IS an L2_Subagent (`ses-sub`) -> MUST NOT choose `ses-sub` for direct permission
+    expect(
+      selectOrgActionCaller(
+        state,
+        { action_id: 'act-direct-sub', kind: 'permission', session_id: 'ses-sub', decision: 'approve' },
+        'ses-sub'
+      ).sessionId
+    ).toBe('ses-cmd')
+  })
+
+  it('RV-003: post-snapshot resync failure transitions status to error, preserves cached nodes, and recovers via backoff retry', async () => {
+    vi.useFakeTimers()
+    try {
+      let attempt = 0
+      const fake = createFakeTransport({
+        onSend(chan, frame, emit) {
+          if (chan === CONTROL_CHAN && frame.req === 'subscribe_org_topology') {
+            attempt += 1
+            if (attempt === 2) {
+              emit(chan, { v: 1, reply_to: frame.id, ev: 'error', code: 'internal', message: 'daemon busy' })
+              return
+            }
+            emit(chan, {
+              v: 1,
+              reply_to: frame.id,
+              ev: 'org_topology_snapshot',
+              rev: attempt * 10,
+              generated_at_ms: attempt * 1000,
+              nodes: [makeNode({ session_id: 'ses-cmd', tier: 'L0_Commander', title: `Hub-${attempt}` })],
+              edges: [],
+              action_queue: []
+            })
+          }
+        }
+      })
+      const api = createApi(fake.transport)
+      const store = createOrgTopologyStore({ api, transport: fake.transport })
+      store.start()
+      await vi.waitFor(() => expect(store.getState().rev).toBe(10))
+
+      // Trigger post-snapshot resync that fails (attempt 2)
+      await store.resync('delta_gap')
+      expect(store.getState().status).toBe('error')
+      expect(store.getState().hasSnapshot).toBe(true)
+      expect(store.getState().nodes[0].title).toBe('Hub-1')
+
+      // Advance backoff timer (1s) -> automatic retry succeeds (attempt 3)
+      await vi.advanceTimersByTimeAsync(1100)
+      await vi.waitFor(() => expect(store.getState().status).toBe('ready'))
+      expect(store.getState().rev).toBe(30)
+      expect(store.getState().nodes[0].title).toBe('Hub-3')
+
+      store.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('builds L0->L1->L2 tree with repo leases, separate Manual_Terminal group, ordered callback chains, blackboards, and Todo parent tree', () => {
@@ -567,9 +732,13 @@ describe('org-store protocol, resync, projections & action routing', () => {
     // Manual terminals separated, dirty contention pinned first
     expect(tree.manualTerminals.map((m) => m.node.session_id)).toEqual(['ses-term-dirty', 'ses-term-clean'])
 
-    // Callback edges sorted strictly by seq: #1 -> #2 -> #3
-    const callbacks = sortCallbackEdges(edges)
-    expect(callbacks.map((e) => e.seq)).toEqual([1, 2, 3])
+    // Callback edges grouped by subscriber (commander first), then seq ascending
+    const callbacks = sortCallbackEdges(edges, 'ses-cmd')
+    expect(callbacks.map((e) => `${e.to_sid}#${e.seq}`)).toEqual([
+      'ses-cmd#2',
+      'ses-off-1#1',
+      'ses-off-1#3'
+    ])
     expect(extractWatchEdges(edges)).toHaveLength(1)
 
     // Blackboard grouped with members ordered by seq
@@ -637,7 +806,7 @@ describe('org-store protocol, resync, projections & action routing', () => {
         generated_at_ms: 100,
         sessions: [
           { session_id: 'ses-old-hist', kind: 'root', state: 'idle', live: false, title: 'Old' },
-          { session_id: 'ses-cmd', kind: 'root', state: 'idle', live: true, title: 'OldHub' }
+          { session_id: 'ses-cmd', kind: 'root', state: 'streaming', live: true, streaming_since_ms: 99_000, title: 'OldHub' }
         ]
       },
       {
@@ -646,13 +815,40 @@ describe('org-store protocol, resync, projections & action routing', () => {
         error: null,
         rev: 2,
         generatedAtMs: 500,
-        nodes: [makeNode({ session_id: 'ses-cmd', tier: 'L0_Commander', state: 'streaming', title: 'Hub' })],
+        nodes: [makeNode({ session_id: 'ses-cmd', tier: 'L0_Commander', state: 'idle', title: 'Hub' })],
         edges: [],
         actionQueue: [],
         resolvingActionIds: []
       }
     )
-    expect(mergedBoard?.sessions.find((s) => s.session_id === 'ses-cmd')?.state).toBe('streaming')
+    expect(mergedBoard?.sessions.find((s) => s.session_id === 'ses-cmd')?.state).toBe('idle')
+    // RV-007: leaving streaming clears stale streaming_since_ms
+    expect(mergedBoard?.sessions.find((s) => s.session_id === 'ses-cmd')?.streaming_since_ms).toBeNull()
     expect(mergedBoard?.sessions.find((s) => s.session_id === 'ses-old-hist')?.live).toBe(false)
+  })
+
+  it('RV-004: refresher trigger("enter") hydrates once under active org push without scheduling periodic polling', async () => {
+    vi.useFakeTimers()
+    try {
+      let loads = 0
+      const refresher = createRefresher({
+        intervalMs: 10_000,
+        isActive: () => false, // org push active disables periodic polling
+        load: async () => {
+          loads += 1
+        }
+      })
+      refresher.sync('enter')
+      expect(loads).toBe(0)
+
+      await refresher.trigger('enter')
+      expect(loads).toBe(1)
+
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(loads).toBe(1)
+      refresher.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
