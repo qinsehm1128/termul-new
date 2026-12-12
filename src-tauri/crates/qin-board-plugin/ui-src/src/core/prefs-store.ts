@@ -25,7 +25,7 @@ export function defaultBoardNonPetPrefs(defaultTodoOpen: boolean): BoardNonPetPr
     commander: { ...DEFAULT_COMMANDER_CONFIG },
     commanderId: null,
     notifications: { ...DEFAULT_NOTIFICATION_PREFS },
-    panelTab: 'todo',
+    panelTab: 'org',
     panelWidth: DEFAULT_PANEL_WIDTH,
     chatWidth: 'normal'
   }
@@ -43,12 +43,14 @@ export function normalizeBoardNonPetPrefs(raw: unknown, defaultTodoOpen: boolean
     commanderId: typeof v.commanderId === 'string' && v.commanderId ? v.commanderId : null,
     notifications: normalizeNotificationPrefs(v.notifications),
     panelTab:
+      v.panelTab === 'org' ||
       v.panelTab === 'outline' ||
       v.panelTab === 'bookmarks' ||
+      v.panelTab === 'todo' ||
       v.panelTab === 'files' ||
       v.panelTab === 'changes'
         ? (v.panelTab as PanelTab)
-        : 'todo',
+        : 'org',
     panelWidth: clampBoardPanelWidth(v.panelWidth),
     chatWidth: v.chatWidth === 'wide' || v.chatWidth === 'full' ? v.chatWidth : 'normal'
   }

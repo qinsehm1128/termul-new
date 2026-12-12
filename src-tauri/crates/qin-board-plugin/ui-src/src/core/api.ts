@@ -3,13 +3,17 @@ import type {
   AskAnswerPayload,
   BoardReply,
   ModelsCatalog,
+  OrgActionResolvedFrame,
+  OrgTopologySnapshotFrame,
   PermissionMode,
+  ResolveOrgActionRequest,
   RuntimeInfo,
   SlashCatalogItem,
   TodoItem
 } from './types'
 
-const CONTROL = 'control'
+export const CONTROL_CHAN = 'control'
+const CONTROL = CONTROL_CHAN
 const DEFAULT_TIMEOUT_MS = 15000
 
 export interface CreateSessionOptions {
@@ -32,6 +36,12 @@ export interface ApiClient {
   sessionChan: (sessionId: string) => string
   onEvents: (chan: string, fn: (frame: any) => void) => () => void
   listBoard: (limit?: number) => Promise<BoardReply>
+  subscribeOrgTopology: (cursorRev?: number) => Promise<OrgTopologySnapshotFrame>
+  resolveOrgAction: (
+    callerSessionId: string,
+    req: ResolveOrgActionRequest,
+    opts?: { workingDir?: string | null }
+  ) => Promise<OrgActionResolvedFrame>
   getTodos: (sessionId: string) => Promise<TodoItem[]>
   peek: (sessionId: string, limit?: number) => Promise<any[]>
   listCatalogModels: () => Promise<ModelsCatalog>
@@ -326,6 +336,82 @@ export function createApi(transport: Transport): ApiClient {
       return {
         generated_at_ms: reply.generated_at_ms,
         sessions: Array.isArray(reply.sessions) ? reply.sessions : []
+      }
+    },
+    async subscribeOrgTopology(cursorRev) {
+      const chan = await control()
+      const body: Record<string, unknown> = { req: 'subscribe_org_topology' }
+      if (typeof cursorRev === 'number' && Number.isFinite(cursorRev) && cursorRev >= 0) {
+        body.cursor_rev = Math.floor(cursorRev)
+      }
+      const reply = await request(chan, body, 15000)
+      if (reply.ev !== 'org_topology_snapshot') {
+        throw Object.assign(new Error(`意外回复：${reply.ev}`), { code: 'internal' })
+      }
+      return {
+        ev: 'org_topology_snapshot',
+        rev: typeof reply.rev === 'number' && Number.isFinite(reply.rev) ? reply.rev : 0,
+        generated_at_ms:
+          typeof reply.generated_at_ms === 'number' && Number.isFinite(reply.generated_at_ms)
+            ? reply.generated_at_ms
+            : Date.now(),
+        nodes: Array.isArray(reply.nodes) ? reply.nodes : [],
+        edges: Array.isArray(reply.edges) ? reply.edges : [],
+        action_queue: Array.isArray(reply.action_queue) ? reply.action_queue : []
+      }
+    },
+    async resolveOrgAction(callerSessionId, req, opts) {
+      const sid = callerSessionId.trim()
+      if (!sid) {
+        throw Object.assign(new Error('缺少已附着的调度会话，无法执行组织控制动作'), {
+          code: 'invalid_request'
+        })
+      }
+      const chan = sessionChan(sid)
+      const wasOpen = transport.chanOpen(chan)
+      let openedTemporarily = false
+      if (!wasOpen) {
+        await transport.openChan(chan)
+        const attachBody: Record<string, unknown> = {
+          req: 'attach_session',
+          session_id: sid,
+          keep_headless_on_detach: true
+        }
+        if (opts?.workingDir) attachBody.working_dir = opts.workingDir
+        await request(chan, attachBody, 30000)
+        openedTemporarily = true
+      }
+      const body: Record<string, unknown> = {
+        req: 'resolve_org_action',
+        action_id: req.action_id,
+        kind: req.kind,
+        session_id: req.session_id,
+        decision: req.decision
+      }
+      if (req.scope) body.scope = req.scope
+      if (typeof req.tool_steps === 'number' && Number.isFinite(req.tool_steps) && req.tool_steps > 0) {
+        body.tool_steps = Math.floor(req.tool_steps)
+      }
+      if (typeof req.stall_minutes === 'number' && Number.isFinite(req.stall_minutes) && req.stall_minutes > 0) {
+        body.stall_minutes = Math.floor(req.stall_minutes)
+      }
+      if (req.reason && req.reason.trim()) body.reason = req.reason.trim()
+      if (req.message && req.message.trim()) body.message = req.message.trim()
+      try {
+        const reply = await request(chan, body, 15000)
+        if (reply.ev !== 'org_action_resolved') {
+          throw Object.assign(new Error(`意外回复：${reply.ev}`), { code: 'internal' })
+        }
+        return {
+          ev: 'org_action_resolved',
+          action_id: typeof reply.action_id === 'string' ? reply.action_id : req.action_id,
+          ok: Boolean(reply.ok),
+          detail: typeof reply.detail === 'string' ? reply.detail : undefined
+        }
+      } finally {
+        if (openedTemporarily && !eventSubs.has(chan)) {
+          transport.closeChan(chan)
+        }
       }
     },
     async getTodos(sessionId) {

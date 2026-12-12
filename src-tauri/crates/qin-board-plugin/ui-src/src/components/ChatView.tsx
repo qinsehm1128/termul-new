@@ -46,6 +46,7 @@ import {
   searchEntries
 } from '@qb/core/chat-nav'
 import { type FilesApi, relativeToRoot } from '@qb/core/files'
+import { computeOrgSummary, type OrgTopologyState } from '@qb/core/org-store'
 import { isRemoteProxyLocation } from '@qb/core/transport'
 import type {
   AskAnswerPayload,
@@ -54,7 +55,9 @@ import type {
   ChatWidth,
   MessageBookmark,
   ModelRouteInfo,
+  OrgTopologyNode,
   PermissionMode,
+  ResolveOrgActionRequest,
   SendPayload,
   SlashCatalogItem,
   TodoItem
@@ -62,6 +65,8 @@ import type {
 import { triggerCopyResumeCommand } from '@qb/core/resume-command'
 import { basename, cn, errorMessage, stateInfo } from '@qb/core/utils'
 import { CopyResumeButton } from './CopyResumeButton'
+import { NodeInspectDrawer } from './NodeInspectDrawer'
+import { OrgCapsule } from './OrgCapsule'
 import { AskCard } from './ai/AskCard'
 import { ChainOfThought } from './ai/ChainOfThought'
 import { MessageItem } from './ai/MessageItem'
@@ -239,7 +244,15 @@ export function ChatView({
   onClear,
   onRename,
   canUndoRewind = false,
-  externalDraft = null
+  externalDraft = null,
+  orgState,
+  onResyncOrg,
+  onResolveOrgAction,
+  onPeekOrgNode,
+  onLoadOrgNodeTodos,
+  onSteerOrgNode,
+  onAbortOrgNode,
+  onSwitchToOrgNode
 }: {
   meta: BoardSession
   chatState: ChatState
@@ -291,6 +304,14 @@ export function ChatView({
   onRename: () => void
   canUndoRewind?: boolean
   externalDraft?: import('@qb/core/types').ExternalDraft | null
+  orgState?: OrgTopologyState | null
+  onResyncOrg?: () => void
+  onResolveOrgAction?: (req: ResolveOrgActionRequest) => Promise<void>
+  onPeekOrgNode?: (sessionId: string, limit?: number) => Promise<any[]>
+  onLoadOrgNodeTodos?: (sessionId: string) => Promise<TodoItem[]>
+  onSteerOrgNode?: (sessionId: string, mode: 'steer' | 'follow_up', message: string) => Promise<void>
+  onAbortOrgNode?: (sessionId: string, reason?: string) => Promise<void>
+  onSwitchToOrgNode?: (node: OrgTopologyNode) => void
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const transcriptRef = useRef<HTMLDivElement | null>(null)
@@ -298,6 +319,7 @@ export function ChatView({
   const [follow, setFollow] = useState(true)
   const followRef = useRef(true)
   const [preview, setPreview] = useState<PreviewTarget | null>(null)
+  const [inspectNodeId, setInspectNodeId] = useState<string | null>(null)
   const [lightbox, setLightbox] = useState<MediaLightboxTarget | null>(null)
   // Live width while dragging; persisted only on release to avoid a storage write per frame.
   const [dragWidth, setDragWidth] = useState<number | null>(null)
@@ -612,16 +634,16 @@ export function ChatView({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
-        if (preview || lightbox) return
+        if (preview || lightbox || inspectNodeId) return
         e.preventDefault()
         openSearch()
         return
       }
-      handleScopedSelectAll(e, transcriptRef.current, { blocked: !!(preview || lightbox) })
+      handleScopedSelectAll(e, transcriptRef.current, { blocked: !!(preview || lightbox || inspectNodeId) })
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [openSearch, preview, lightbox])
+  }, [openSearch, preview, lightbox, inspectNodeId])
 
   const workspaceImageCtx = useMemo(() => ({ root, api: filesApi }), [root, filesApi])
 
@@ -658,7 +680,9 @@ export function ChatView({
   }, [title, chatState.items, onNotice])
 
   const effectiveDotTone = connTone === 'fail' ? 'fail' : connTone === 'wait' ? 'wait' : info.tone
-  const drawerBadgeCount = activeTodoCount + bookmarks.length
+  const orgSummary = useMemo(() => (orgState ? computeOrgSummary(orgState) : null), [orgState])
+  const pendingOrgActions = orgSummary?.pendingActionCount || 0
+  const drawerBadgeCount = pendingOrgActions > 0 ? pendingOrgActions : activeTodoCount + bookmarks.length
 
   return (
     <main className="flex min-h-0 flex-1 overflow-hidden">
@@ -713,6 +737,15 @@ export function ChatView({
               </button>
             ) : null}
 
+            {orgState ? (
+              <OrgCapsule
+                state={orgState}
+                open={todoOpen && panelTab === 'org'}
+                compact
+                onClick={() => toggleSideTab('org')}
+              />
+            ) : null}
+
             <button
               type="button"
               onClick={() => (searchOpen ? closeSearch() : openSearch())}
@@ -739,12 +772,19 @@ export function ChatView({
                   : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
               )}
               aria-expanded={todoOpen}
-              title="侧栏：大纲 / 标记 / Todo / 文件 / 变更"
+              title="侧栏：拓扑 / 大纲 / 标记 / Todo / 文件 / 变更"
               aria-label="侧栏"
             >
               <PanelRight className="size-4" />
               {drawerBadgeCount > 0 ? (
-                <span className="absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-primary px-0.5 font-mono text-[9px] font-semibold text-primary-foreground">
+                <span
+                  className={cn(
+                    'absolute right-0.5 top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-0.5 font-mono text-[9px] font-semibold',
+                    pendingOrgActions > 0
+                      ? 'bg-destructive text-destructive-foreground'
+                      : 'bg-primary text-primary-foreground'
+                  )}
+                >
                   {drawerBadgeCount > 99 ? '99' : drawerBadgeCount}
                 </span>
               ) : null}
@@ -877,6 +917,14 @@ export function ChatView({
             </div>
 
             <div className="flex items-center gap-2">
+              {orgState ? (
+                <OrgCapsule
+                  state={orgState}
+                  open={todoOpen && panelTab === 'org'}
+                  onClick={() => toggleSideTab('org')}
+                />
+              ) : null}
+
               <span className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
                 <span
                   className={cn(
@@ -1005,11 +1053,15 @@ export function ChatView({
                     : 'border-border/70 bg-secondary/40 text-muted-foreground hover:text-foreground'
                 )}
                 aria-expanded={todoOpen}
-                title="侧栏：大纲 / 标记 / Todo / 文件 / 变更"
+                title="侧栏：拓扑 / 大纲 / 标记 / Todo / 文件 / 变更"
               >
                 <PanelRight className="size-3.5" />
                 <span>侧栏</span>
-                {activeTodoCount > 0 ? (
+                {pendingOrgActions > 0 ? (
+                  <span className="rounded-full bg-destructive px-1.5 font-mono text-[10px] font-semibold text-destructive-foreground">
+                    {pendingOrgActions}
+                  </span>
+                ) : activeTodoCount > 0 ? (
                   <span className="rounded-full bg-primary/20 px-1.5 text-[10px] font-mono text-primary">
                     {activeTodoCount}
                   </span>
@@ -1428,8 +1480,39 @@ export function ChatView({
             onOpen={setPreview}
             onJumpToMessage={(msgKey) => jumpToMessage(msgKey, { closeMobilePanel: true })}
             onRemoveBookmark={onRemoveBookmark}
+            orgState={orgState}
+            activeSessionId={meta.session_id}
+            onResyncOrg={onResyncOrg}
+            onResolveOrgAction={onResolveOrgAction}
+            onInspectNode={setInspectNodeId}
+            onLoadNodeTodos={onLoadOrgNodeTodos}
+            onNotice={onNotice}
           />
         </>
+      ) : null}
+
+      {inspectNodeId &&
+      orgState &&
+      onPeekOrgNode &&
+      onLoadOrgNodeTodos &&
+      onSteerOrgNode &&
+      onAbortOrgNode &&
+      onResolveOrgAction &&
+      onSwitchToOrgNode ? (
+        <NodeInspectDrawer
+          nodeId={inspectNodeId}
+          state={orgState}
+          activeSessionId={meta.session_id}
+          onClose={() => setInspectNodeId(null)}
+          onSelectNode={setInspectNodeId}
+          onSwitchSession={onSwitchToOrgNode}
+          onPeekNode={onPeekOrgNode}
+          onLoadNodeTodos={onLoadOrgNodeTodos}
+          onSteerNode={onSteerOrgNode}
+          onAbortNode={onAbortOrgNode}
+          onResolveAction={onResolveOrgAction}
+          onNotice={onNotice}
+        />
       ) : null}
 
       {preview ? (

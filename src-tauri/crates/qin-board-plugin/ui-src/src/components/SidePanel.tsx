@@ -2,9 +2,7 @@ import {
   ArrowUpDown,
   Bookmark,
   Check,
-  CheckCircle2,
   ChevronRight,
-  Circle,
   Copy,
   ExternalLink,
   File,
@@ -19,11 +17,11 @@ import {
   Loader2,
   Lock,
   MessageSquarePlus,
+  Network,
   Paperclip,
   RefreshCw,
   Search,
-  X,
-  XCircle
+  X
 } from 'lucide-react'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -42,10 +40,19 @@ import {
   type SearchHit,
   formatBytes
 } from '@qb/core/files'
-import { PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, type PanelTab, type TodoItem } from '@qb/core/types'
+import { computeOrgSummary, type OrgTopologyState } from '@qb/core/org-store'
+import {
+  PANEL_MAX_WIDTH,
+  PANEL_MIN_WIDTH,
+  type PanelTab,
+  type ResolveOrgActionRequest,
+  type TodoItem
+} from '@qb/core/types'
 import { cn, errorMessage } from '@qb/core/utils'
 import { MarkdownRenderer } from './ai/MarkdownRenderer'
 import type { MediaLightboxTarget } from './ai/MediaLightbox'
+import { OrgTopologyPanel } from './OrgTopologyPanel'
+import { TodoTreeList } from './TodoTreeList'
 
 export { PANEL_MAX_WIDTH, PANEL_MIN_WIDTH }
 export type { PanelTab }
@@ -55,8 +62,6 @@ export interface PreviewTarget {
   line?: number | null
   mode: 'file' | 'diff'
 }
-
-const TODO_ORDER: Record<string, number> = { in_progress: 0, pending: 1, completed: 2, cancelled: 3 }
 
 const GIT_TONE: Record<string, { letter: string; className: string }> = {
   modified: { letter: 'M', className: 'text-[var(--qb-wait)]' },
@@ -68,50 +73,7 @@ const GIT_TONE: Record<string, { letter: string; className: string }> = {
 }
 
 function TodoTab({ todos, error }: { todos: TodoItem[] | null; error: string | null }) {
-  const sorted = useMemo(
-    () => (todos || []).slice().sort((a, b) => (TODO_ORDER[a.status] ?? 9) - (TODO_ORDER[b.status] ?? 9)),
-    [todos]
-  )
-  const done = sorted.filter((t) => t.status === 'completed').length
-  const total = sorted.length
-  const pct = total > 0 ? Math.round((done / total) * 100) : 0
-  if (error) return <div className="p-3 text-[12px] text-destructive">{error}</div>
-  if (!total) return <div className="py-10 text-center text-[12px] text-muted-foreground">暂无任务项</div>
-  return (
-    <div className="space-y-2.5 p-3">
-      <div className="flex items-center gap-2">
-        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-secondary">
-          <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${pct}%` }} />
-        </div>
-        <span className="font-mono text-[11px] text-muted-foreground">
-          {done}/{total}
-        </span>
-      </div>
-      <ol className="space-y-2">
-        {sorted.map((t, idx) => (
-          <li
-            key={t.id || idx}
-            className={cn(
-              'flex items-start gap-2 rounded-lg border border-border/50 bg-background/40 px-2.5 py-2 text-[12px] leading-snug',
-              t.status === 'completed' && 'opacity-65 line-through',
-              t.status === 'in_progress' && 'border-primary/45 bg-primary/5'
-            )}
-          >
-            {t.status === 'in_progress' ? (
-              <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-[var(--qb-run)]" />
-            ) : t.status === 'completed' ? (
-              <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-primary" />
-            ) : t.status === 'cancelled' ? (
-              <XCircle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-            ) : (
-              <Circle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-            )}
-            <span className="min-w-0 flex-1 break-words">{t.content}</span>
-          </li>
-        ))}
-      </ol>
-    </div>
-  )
+  return <TodoTreeList todos={todos} error={error} />
 }
 
 type DirState = { entries: DirEntry[] | null; error: string | null; truncated: boolean }
@@ -612,7 +574,14 @@ export function SidePanel({
   onClose,
   onOpen,
   onJumpToMessage,
-  onRemoveBookmark
+  onRemoveBookmark,
+  orgState,
+  activeSessionId,
+  onResyncOrg,
+  onResolveOrgAction,
+  onInspectNode,
+  onLoadNodeTodos,
+  onNotice
 }: {
   tab: PanelTab
   width: number
@@ -631,6 +600,13 @@ export function SidePanel({
   onOpen: (target: PreviewTarget) => void
   onJumpToMessage: (msgKey: string) => void
   onRemoveBookmark: (msgKey: string) => void
+  orgState?: OrgTopologyState | null
+  activeSessionId?: string | null
+  onResyncOrg?: () => void
+  onResolveOrgAction?: (req: ResolveOrgActionRequest) => Promise<void>
+  onInspectNode?: (sessionId: string) => void
+  onLoadNodeTodos?: (sessionId: string) => Promise<TodoItem[]>
+  onNotice?: (message: string) => void
 }) {
   const [localRefresh, setLocalRefresh] = useState(0)
   const key = refreshKey + localRefresh
@@ -655,7 +631,22 @@ export function SidePanel({
     dragRef.current = null
   }
 
-  const tabs: Array<{ id: PanelTab; label: string; icon: React.ReactNode; badge?: number }> = [
+  const orgSummary = useMemo(() => (orgState ? computeOrgSummary(orgState) : null), [orgState])
+  const showOrgTab = !!orgState && orgState.status !== 'unsupported'
+  const effectiveTab: PanelTab = !showOrgTab && tab === 'org' ? 'todo' : tab
+
+  const tabs: Array<{ id: PanelTab; label: string; icon: React.ReactNode; badge?: number; urgent?: boolean }> = [
+    ...(showOrgTab
+      ? [
+          {
+            id: 'org' as const,
+            label: '拓扑',
+            icon: <Network className="size-3.5" />,
+            badge: (orgSummary?.pendingActionCount || 0) > 0 ? orgSummary!.pendingActionCount : orgSummary?.runningCount,
+            urgent: (orgSummary?.pendingActionCount || 0) > 0
+          }
+        ]
+      : []),
     { id: 'outline', label: '大纲', icon: <ListTree className="size-3.5" />, badge: sendNodes.length },
     { id: 'bookmarks', label: '标记', icon: <Bookmark className="size-3.5" />, badge: bookmarks.length },
     { id: 'todo', label: 'Todo', icon: <ListTodo className="size-3.5" />, badge: activeTodoCount },
@@ -691,17 +682,26 @@ export function SidePanel({
               key={t.id}
               type="button"
               role="tab"
-              aria-selected={tab === t.id}
+              aria-selected={effectiveTab === t.id}
               onClick={() => onTab(t.id)}
               className={cn(
                 'inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11.5px] transition-colors',
-                tab === t.id ? 'bg-secondary font-medium text-foreground' : 'text-muted-foreground hover:text-foreground'
+                effectiveTab === t.id ? 'bg-secondary font-medium text-foreground' : 'text-muted-foreground hover:text-foreground'
               )}
             >
               {t.icon}
               <span>{t.label}</span>
               {t.badge ? (
-                <span className="rounded-full bg-primary/20 px-1.5 font-mono text-[10px] text-primary">{t.badge}</span>
+                <span
+                  className={cn(
+                    'rounded-full px-1.5 font-mono text-[10px]',
+                    t.urgent
+                      ? 'bg-destructive font-semibold text-destructive-foreground'
+                      : 'bg-primary/20 text-primary'
+                  )}
+                >
+                  {t.badge}
+                </span>
               ) : null}
             </button>
           ))}
@@ -729,20 +729,30 @@ export function SidePanel({
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-        {tab === 'outline' ? (
+        {effectiveTab === 'org' && orgState && onResyncOrg && onResolveOrgAction && onInspectNode && onLoadNodeTodos ? (
+          <OrgTopologyPanel
+            state={orgState}
+            activeSessionId={activeSessionId}
+            onResync={onResyncOrg}
+            onResolveAction={onResolveOrgAction}
+            onInspectNode={onInspectNode}
+            onLoadNodeTodos={onLoadNodeTodos}
+            onNotice={onNotice}
+          />
+        ) : effectiveTab === 'outline' ? (
           <OutlineTab nodes={sendNodes} activeMsgKey={activeMsgKey} onJump={onJumpToMessage} />
-        ) : tab === 'bookmarks' ? (
+        ) : effectiveTab === 'bookmarks' ? (
           <BookmarksTab
             bookmarks={bookmarks}
             activeMsgKey={activeMsgKey}
             onJump={onJumpToMessage}
             onRemove={onRemoveBookmark}
           />
-        ) : tab === 'todo' ? (
+        ) : effectiveTab === 'todo' ? (
           <TodoTab todos={todos} error={todoError} />
         ) : !root || !api ? (
           <div className="py-10 text-center text-[12px] text-muted-foreground">会话没有工作目录</div>
-        ) : tab === 'files' ? (
+        ) : effectiveTab === 'files' ? (
           <FilesTab root={root} api={api} onOpen={onOpen} refreshKey={key} />
         ) : (
           <ChangesTab root={root} api={api} onOpen={onOpen} refreshKey={key} />

@@ -28,6 +28,13 @@ import {
   type NotificationPrefs
 } from '@qb/core/notifications'
 import {
+  createOrgTopologyStore,
+  mergeOrgNodesIntoBoardReply,
+  orgNodeToBoardSession,
+  useOrgTopology,
+  type OrgTopologyStore
+} from '@qb/core/org-store'
+import {
   DEFAULT_PET_PREFS,
   isPetViewMode,
   resolveCommanderPetState,
@@ -60,7 +67,9 @@ import {
   type ConnectionState,
   type MessageBookmark,
   type ModelRouteInfo,
+  type OrgTopologyNode,
   type PermissionMode,
+  type ResolveOrgActionRequest,
   type SendPayload,
   type SlashCatalogItem,
   type TodoItem
@@ -134,6 +143,7 @@ export function App() {
   const [page, setPage] = useState<'board' | 'chat'>('board')
   const [connState, setConnState] = useState<ConnectionState>('idle')
   const [boardData, setBoardData] = useState<BoardReply | null>(null)
+  const boardDataRef = useRef<BoardReply | null>(null)
   const hasBoardDataRef = useRef(false)
   const [problem, setProblem] = useState<{ kind: string; text?: string | null } | null>({
     kind: 'connecting',
@@ -150,7 +160,7 @@ export function App() {
     commanderId: null,
     notifications: { ...DEFAULT_NOTIFICATION_PREFS },
     pet: { ...DEFAULT_PET_PREFS },
-    panelTab: 'todo',
+    panelTab: 'org',
     panelWidth: DEFAULT_PANEL_WIDTH,
     chatWidth: 'normal'
   })
@@ -188,6 +198,10 @@ export function App() {
   const disposedRef = useRef(false)
   const transportRef = useRef<Transport | null>(null)
   const apiRef = useRef<ApiClient | null>(null)
+  const orgStoreRef = useRef<OrgTopologyStore | null>(null)
+  const [orgStore, setOrgStore] = useState<OrgTopologyStore | null>(null)
+  const orgState = useOrgTopology(orgStore)
+  const lastActiveTodoSigRef = useRef<string>('')
   const boardRefresherRef = useRef<Refresher | null>(null)
   const todoRefresherRef = useRef<Refresher | null>(null)
   const chatModelRef = useRef<ChatModel>(createChatModel())
@@ -634,6 +648,7 @@ export function App() {
       setProblem(null)
       setLastRefresh(Date.now())
       hasBoardDataRef.current = true
+      boardDataRef.current = reply
       setBoardData(reply)
 
       // Collect seen models from sessions as fallback hints
@@ -1100,14 +1115,26 @@ export function App() {
 
     const transport = createTransport({ invoke: (cmd, args) => se.invoke(cmd, args) })
     const api = createApi(transport)
+    const orgTopology = createOrgTopologyStore({ api, transport })
     transportRef.current = transport
     apiRef.current = api
+    orgStoreRef.current = orgTopology
+    setOrgStore(orgTopology)
     setFilesApi(createFilesApi(transport))
+
+    // When Wave 3 org_topology push stream is active (`ready` / `resyncing`),
+    // legacy 10s/4s periodic polling is completely disabled; refresher remains
+    // solely for initial one-shot hydration, manual refresh, or legacy daemon fallback.
+    const isOrgPushActive = () => {
+      const st = orgTopology.getState().status
+      return st === 'ready' || st === 'resyncing'
+    }
 
     const boardRefresher = createRefresher({
       intervalMs: petOnlyMode ? PET_BOARD_PERIOD_MS : BOARD_PERIOD_MS,
       isActive: () =>
         !disposedRef.current &&
+        !isOrgPushActive() &&
         (petOnlyMode ||
           pageRef.current === 'board' ||
           prefsRef.current.pet.enabled ||
@@ -1120,6 +1147,7 @@ export function App() {
       intervalMs: TODO_PERIOD_MS,
       isActive: () =>
         !disposedRef.current &&
+        !isOrgPushActive() &&
         !petOnlyMode &&
         pageRef.current === 'chat' &&
         document.visibilityState === 'visible' &&
@@ -1129,6 +1157,7 @@ export function App() {
     })
     boardRefresherRef.current = boardRefresher
     todoRefresherRef.current = todoRefresher
+    orgTopology.start()
 
     cleanups.push(
       transport.on('state', (st: ConnectionState, info: any) => {
@@ -1352,6 +1381,8 @@ export function App() {
 
     return () => {
       disposedRef.current = true
+      orgTopology.dispose()
+      orgStoreRef.current = null
       boardRefresher.dispose()
       todoRefresher.dispose()
       teardownCommanderObserver(true)
@@ -1380,6 +1411,57 @@ export function App() {
     syncPetPrefsFromStorage,
     teardownCommanderObserver
   ])
+
+  // Push-driven synchronization from `org_topology_snapshot` / `org_topology_delta`:
+  // stops legacy 10s/4s polling as soon as push stream is active, overlays live node
+  // states onto board/activeSession/commanderMonitor, and refreshes active Todos on change.
+  useEffect(() => {
+    if (disposedRef.current) return
+    if (orgState.status === 'ready' || orgState.status === 'resyncing') {
+      boardRefresherRef.current?.sync('org_push')
+      todoRefresherRef.current?.sync('org_push')
+    } else if (orgState.status === 'unsupported') {
+      boardRefresherRef.current?.sync('org_unsupported')
+      todoRefresherRef.current?.sync('org_unsupported')
+      return
+    }
+    if (orgState.status !== 'ready' || !orgState.hasSnapshot) return
+
+    setProblem(null)
+    setLastRefresh(orgState.generatedAtMs || Date.now())
+    hasBoardDataRef.current = true
+
+    const merged = mergeOrgNodesIntoBoardReply(boardDataRef.current, orgState)
+    if (merged) {
+      boardDataRef.current = merged
+      setBoardData(merged)
+      const cmdModel = buildModel(merged.sessions, {
+        filter: 'all',
+        commanderId: prefsRef.current.commanderId,
+        commanderDir: prefsRef.current.commander.workingDir
+      })
+      const cmdCard = cmdModel.commander
+      const { changed, signals } = commanderMonitorRef.current.applyBoardCard(cmdCard)
+      if (changed) setPetMonitorRev((n) => n + 1)
+      if (signals.length) handleMonitorSignals(signals)
+      syncCommanderObserver(cmdCard?.root || null)
+    }
+
+    const cur = activeSessionRef.current
+    if (cur) {
+      const liveNode = orgState.nodes.find((n) => n.session_id === cur.session_id)
+      if (liveNode) {
+        setActiveSession((prev) => (prev && prev.session_id === cur.session_id ? orgNodeToBoardSession(liveNode, prev) : prev))
+        const todoSig = `${cur.session_id}:${liveNode.todos_done}/${liveNode.todos_total}:${liveNode.active_task || ''}`
+        if (todoSig !== lastActiveTodoSigRef.current) {
+          lastActiveTodoSigRef.current = todoSig
+          if (!petOnlyMode && pageRef.current === 'chat') {
+            void loadTodosForActive()
+          }
+        }
+      }
+    }
+  }, [orgState, petOnlyMode, handleMonitorSignals, syncCommanderObserver, loadTodosForActive])
 
   const boardModel = useMemo(
     () =>
@@ -1847,6 +1929,98 @@ export function App() {
     void transportRef.current?.start()
   }, [se, notify])
 
+  const handleResyncOrg = useCallback(() => {
+    void orgStoreRef.current?.resync('manual')
+  }, [])
+
+  const handleResolveOrgAction = useCallback(async (req: ResolveOrgActionRequest) => {
+    const store = orgStoreRef.current
+    if (!store) throw new Error('组织拓扑通道未就绪')
+    await store.resolveAction(req, {
+      activeSessionId: activeSessionRef.current?.session_id ?? null,
+      activeWorkingDir: activeSessionRef.current?.working_dir ?? null
+    })
+  }, [])
+
+  const handlePeekOrgNode = useCallback(async (sessionId: string, limit = 20) => {
+    const api = apiRef.current
+    if (!api) throw new Error('服务未连接')
+    return await api.peek(sessionId, limit)
+  }, [])
+
+  const handleLoadOrgNodeTodos = useCallback(async (sessionId: string) => {
+    const api = apiRef.current
+    if (!api) throw new Error('服务未连接')
+    return await api.getTodos(sessionId)
+  }, [])
+
+  const handleSteerOrgNode = useCallback(
+    async (sessionId: string, mode: 'steer' | 'follow_up', message: string) => {
+      const api = apiRef.current
+      const tr = transportRef.current
+      const store = orgStoreRef.current
+      if (!api) throw new Error('服务未连接')
+      // Active/attached follow_up queues directly on the session channel; steer and
+      // detached remote nodes route through authenticated `resolve_org_action`.
+      if (
+        mode === 'follow_up' &&
+        (activeSessionRef.current?.session_id === sessionId || tr?.chanOpen(api.sessionChan(sessionId)))
+      ) {
+        await api.softInterrupt(sessionId, message, false)
+        return
+      }
+      if (store && store.getState().status !== 'unsupported') {
+        await store.resolveAction(
+          {
+            action_id: `${mode}-${Date.now()}`,
+            kind: mode,
+            session_id: sessionId,
+            decision: 'steer',
+            message
+          },
+          {
+            activeSessionId: activeSessionRef.current?.session_id ?? null,
+            activeWorkingDir: activeSessionRef.current?.working_dir ?? null
+          }
+        )
+        return
+      }
+      await api.softInterrupt(sessionId, message, mode === 'steer')
+    },
+    []
+  )
+
+  const handleAbortOrgNode = useCallback(async (sessionId: string, reason?: string) => {
+    const api = apiRef.current
+    const store = orgStoreRef.current
+    if (!api) throw new Error('服务未连接')
+    if (store && store.getState().status !== 'unsupported') {
+      await store.resolveAction(
+        {
+          action_id: `abort-${Date.now()}`,
+          kind: 'abort',
+          session_id: sessionId,
+          decision: 'abort',
+          reason
+        },
+        {
+          activeSessionId: activeSessionRef.current?.session_id ?? null,
+          activeWorkingDir: activeSessionRef.current?.working_dir ?? null
+        }
+      )
+      return
+    }
+    await api.cancel(sessionId)
+  }, [])
+
+  const handleSwitchToOrgNode = useCallback(
+    (node: OrgTopologyNode) => {
+      const existing = boardData?.sessions.find((s) => s.session_id === node.session_id) || null
+      openSession(orgNodeToBoardSession(node, existing))
+    },
+    [boardData, openSession]
+  )
+
   const handleRefresh = useCallback(() => {
     const tr = transportRef.current
     if (!tr) return
@@ -1858,6 +2032,7 @@ export function App() {
       void tr.reconnectNow()
       return
     }
+    void orgStoreRef.current?.resync('manual')
     if (pageRef.current === 'board') {
       void boardRefresherRef.current?.trigger('manual')
       void refreshCatalogModels()
@@ -2246,6 +2421,14 @@ export function App() {
             onCompact={() => void handleCompact()}
             onClear={() => void handleClear()}
             onRename={() => void handleRename()}
+            orgState={orgState}
+            onResyncOrg={handleResyncOrg}
+            onResolveOrgAction={handleResolveOrgAction}
+            onPeekOrgNode={handlePeekOrgNode}
+            onLoadOrgNodeTodos={handleLoadOrgNodeTodos}
+            onSteerOrgNode={handleSteerOrgNode}
+            onAbortOrgNode={handleAbortOrgNode}
+            onSwitchToOrgNode={handleSwitchToOrgNode}
           />
         </React.Suspense>
       )}

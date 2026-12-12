@@ -1,0 +1,448 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import React from 'react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { NodeInspectDrawer } from '../../components/NodeInspectDrawer'
+import { OrgCapsule } from '../../components/OrgCapsule'
+import { OrgTopologyPanel } from '../../components/OrgTopologyPanel'
+import { SidePanel } from '../../components/SidePanel'
+import type { OrgTopologyState } from '../org-store'
+import type { OrgActionQueueItem, OrgTopologyEdge, OrgTopologyNode } from '../types'
+
+afterEach(() => {
+  cleanup()
+})
+
+function makeNode(overrides: Partial<OrgTopologyNode> & { session_id: string }): OrgTopologyNode {
+  return {
+    parent_session_id: null,
+    tier: 'L2_Subagent',
+    state: 'idle',
+    title: null,
+    role: null,
+    model: null,
+    cwd: null,
+    todos_done: 0,
+    todos_total: 0,
+    active_task: null,
+    elapsed_ms: null,
+    budget_pct: null,
+    escalation_tier: null,
+    shared_dirty_contention: false,
+    attached_clients: 0,
+    output_tail: null,
+    ...overrides
+  }
+}
+
+function makeEdge(
+  overrides: Partial<OrgTopologyEdge> & { edge_id: string; kind: string; from_sid: string; to_sid: string }
+): OrgTopologyEdge {
+  return {
+    seq: 1,
+    state: 'active',
+    meta: {},
+    ...overrides
+  }
+}
+
+function makeAction(
+  overrides: Partial<OrgActionQueueItem> & { action_id: string; session_id: string }
+): OrgActionQueueItem {
+  return {
+    kind: 'child_permission',
+    parent_session_id: 'ses-cmd',
+    summary: '执行 git push',
+    tool_name: 'bash',
+    created_at_ms: Date.now() - 240_000,
+    ...overrides
+  }
+}
+
+function makeFixtureState(overrides?: Partial<OrgTopologyState>): OrgTopologyState {
+  return {
+    status: 'ready',
+    hasSnapshot: true,
+    error: null,
+    rev: 12,
+    generatedAtMs: Date.now(),
+    nodes: [
+      makeNode({
+        session_id: 'ses-cmd',
+        tier: 'L0_Commander',
+        state: 'streaming',
+        title: 'Hub 总控',
+        active_task: '统筹 Wave 4',
+        elapsed_ms: 120_000
+      }),
+      makeNode({
+        session_id: 'ses-off-1',
+        parent_session_id: 'ses-cmd',
+        tier: 'L1_Officer',
+        state: 'streaming',
+        title: 'auth-officer',
+        role: 'auth',
+        cwd: '/repo/erp-api',
+        active_task: '鉴权重构',
+        budget_pct: 68,
+        todos_done: 1,
+        todos_total: 2,
+        elapsed_ms: 90_000
+      }),
+      makeNode({
+        session_id: 'ses-sub-1',
+        parent_session_id: 'ses-off-1',
+        tier: 'L2_Subagent',
+        state: 'waiting_approval',
+        title: 'auth-test',
+        active_task: '等待命令审批',
+        output_tail: 'running cargo test auth...'
+      }),
+      makeNode({
+        session_id: 'ses-term-1',
+        tier: 'Manual_Terminal',
+        state: 'streaming',
+        title: 'fe-build',
+        active_task: 'vite build',
+        escalation_tier: 'auto_assist',
+        shared_dirty_contention: true
+      }),
+      makeNode({
+        session_id: 'ses-term-2',
+        tier: 'Manual_Terminal',
+        state: 'idle',
+        title: 'ops-ssh',
+        escalation_tier: 'UserDetached',
+        shared_dirty_contention: false
+      })
+    ],
+    edges: [
+      makeEdge({
+        edge_id: 'wait:2',
+        kind: 'cross_window_req',
+        from_sid: 'ses-off-1',
+        to_sid: 'ses-cmd',
+        seq: 2,
+        meta: { preview: '汇总鉴权重构结果' }
+      }),
+      makeEdge({
+        edge_id: 'wait:1',
+        kind: 'task_lifetime',
+        from_sid: 'ses-sub-1',
+        to_sid: 'ses-off-1',
+        seq: 1,
+        meta: { preview: '跑完单测回调' }
+      }),
+      makeEdge({
+        edge_id: 'lease:/repo/erp-api',
+        kind: 'repo_lease',
+        from_sid: 'repo:/repo/erp-api',
+        to_sid: 'ses-off-1',
+        seq: 1,
+        meta: { repo_root: '/repo/erp-api', domain: 'auth', officer_id: 'off-1' }
+      }),
+      makeEdge({
+        edge_id: 'bb:ses-cmd:design:ses-off-1',
+        kind: 'blackboard_member',
+        from_sid: 'ses-off-1',
+        to_sid: 'ses-cmd',
+        seq: 1,
+        state: 'open',
+        meta: { board_key: 'design', round: 2, max_rounds: 3, visibility: 'blind' }
+      })
+    ],
+    actionQueue: [
+      makeAction({
+        action_id: 'act-perm',
+        kind: 'child_permission',
+        session_id: 'ses-sub-1',
+        tool_name: 'bash',
+        summary: 'DROP INDEX idx_old'
+      }),
+      makeAction({
+        action_id: 'act-budget',
+        kind: 'child_budget',
+        session_id: 'ses-off-1',
+        tool_name: null,
+        summary: '申请增加工具步数',
+        requested_tool_steps: 30,
+        requested_stall_minutes: 15
+      }),
+      makeAction({
+        action_id: 'act-ask',
+        kind: 'ask',
+        session_id: 'ses-cmd',
+        tool_name: 'ask',
+        summary: '请选择发布分支'
+      })
+    ],
+    resolvingActionIds: [],
+    ...overrides
+  }
+}
+
+describe('Wave 4 3-layer progressive disclosure UI', () => {
+  it('OrgCapsule reflects running/external counts, red pending badge, and click toggle', () => {
+    const onClick = vi.fn()
+    const state = makeFixtureState()
+    const { rerender } = render(<OrgCapsule state={state} open={false} onClick={onClick} />)
+
+    const btn = screen.getByTestId('org-capsule')
+    expect(btn.textContent).toContain('3')
+    expect(btn.textContent).toContain('运行')
+    expect(btn.textContent).toContain('2')
+    expect(btn.textContent).toContain('外部')
+    expect(screen.getByTestId('org-capsule-pending').textContent).toContain('3 待拍板')
+
+    fireEvent.click(btn)
+    expect(onClick).toHaveBeenCalledTimes(1)
+
+    // Without pending actions, red badge disappears cleanly
+    rerender(<OrgCapsule state={makeFixtureState({ actionQueue: [] })} open={true} onClick={onClick} />)
+    expect(screen.queryByTestId('org-capsule-pending')).toBeNull()
+
+    // Unsupported daemon hides capsule completely
+    rerender(<OrgCapsule state={makeFixtureState({ status: 'unsupported' })} open={false} onClick={onClick} />)
+    expect(screen.queryByTestId('org-capsule')).toBeNull()
+  })
+
+  it('OrgTopologyPanel handles 1-click approve/budget/ask, command tree + manual terminals, Todo parent folding, and ordered callbacks', async () => {
+    const onResolveAction = vi.fn(async () => {})
+    const onInspectNode = vi.fn()
+    const onLoadNodeTodos = vi.fn(async () => [
+      { id: 't1', content: '父任务：改造鉴权', status: 'in_progress' },
+      { id: 't1.1', parent: 't1', content: '子任务：补齐单测', status: 'pending' }
+    ])
+
+    const state = makeFixtureState()
+    const { rerender } = render(
+      <OrgTopologyPanel
+        state={state}
+        activeSessionId="ses-cmd"
+        onResync={vi.fn()}
+        onResolveAction={onResolveAction}
+        onInspectNode={onInspectNode}
+        onLoadNodeTodos={onLoadNodeTodos}
+      />
+    )
+
+    // ① P0 ActionQueue rendered at top
+    expect(screen.getByTestId('org-action-queue')).toBeTruthy()
+    // 1-click approve permission
+    const permCard = screen.getByTestId('org-action-act-perm')
+    fireEvent.click(within(permCard).getByText('批准'))
+    await waitFor(() =>
+      expect(onResolveAction).toHaveBeenCalledWith({
+        action_id: 'act-perm',
+        kind: 'child_permission',
+        session_id: 'ses-sub-1',
+        decision: 'approve',
+        scope: 'once'
+      })
+    )
+
+    // 1-click approve budget with requested defaults (30 steps, 15 min)
+    const budgetCard = screen.getByTestId('org-action-act-budget')
+    fireEvent.click(within(budgetCard).getByText('批准预算'))
+    await waitFor(() =>
+      expect(onResolveAction).toHaveBeenCalledWith({
+        action_id: 'act-budget',
+        kind: 'child_budget',
+        session_id: 'ses-off-1',
+        decision: 'approve',
+        tool_steps: 30,
+        stall_minutes: 15
+      })
+    )
+
+    // 1-click reply to ask
+    const askCard = screen.getByTestId('org-action-act-ask')
+    const askInput = askCard.querySelector('input[type="text"]') as HTMLInputElement
+    fireEvent.change(askInput, { target: { value: 'dev 分支' } })
+    fireEvent.click(within(askCard).getByText('回复'))
+    await waitFor(() =>
+      expect(onResolveAction).toHaveBeenCalledWith({
+        action_id: 'act-ask',
+        kind: 'ask',
+        session_id: 'ses-cmd',
+        decision: 'answer',
+        message: 'dev 分支'
+      })
+    )
+
+    // ② Command tree shows L0 -> L1 (with erp-api repo + 68% budget) -> L2
+    const offRow = screen.getByTestId('org-node-ses-off-1')
+    expect(offRow.textContent).toContain('erp-api')
+    expect(offRow.textContent).toContain('68%')
+
+    // Manual terminals show AutoAttach badge + dirty contention warning
+    expect(screen.getByTestId('org-auto-badge-ses-term-1').textContent).toContain('AutoAssist')
+    expect(screen.getByTestId('org-dirty-ses-term-1').textContent).toContain('脏树冲突')
+    expect(screen.getByTestId('org-auto-badge-ses-term-2').textContent).toContain('UserDetached')
+
+    // Expand node Todo tree and fold child item
+    const toggleTodoBtn = screen.getByLabelText('展开 auth-officer 的 Todo 树')
+    fireEvent.click(toggleTodoBtn)
+    await waitFor(() => expect(screen.getByText('子任务：补齐单测')).toBeTruthy())
+    fireEvent.click(screen.getByLabelText('折叠子任务'))
+    expect(screen.queryByText('子任务：补齐单测')).toBeNull()
+
+    // ③ Callback subscriptions strictly ordered #1 before #2 + blackboard blind R2/3
+    const subSection = screen.getByTestId('org-subscriptions')
+    const items = subSection.querySelectorAll('[data-testid^="org-callback-"]')
+    expect(items).toHaveLength(2)
+    expect(items[0].getAttribute('data-testid')).toBe('org-callback-1')
+    expect(items[1].getAttribute('data-testid')).toBe('org-callback-2')
+    expect(screen.getByTestId('org-blackboards').textContent).toContain('blind')
+    expect(screen.getByTestId('org-blackboards').textContent).toContain('R2/3')
+
+    // Empty actionQueue hides P0 section completely (no space wasted)
+    rerender(
+      <OrgTopologyPanel
+        state={makeFixtureState({ actionQueue: [] })}
+        activeSessionId="ses-cmd"
+        onResync={vi.fn()}
+        onResolveAction={onResolveAction}
+        onInspectNode={onInspectNode}
+        onLoadNodeTodos={onLoadNodeTodos}
+      />
+    )
+    expect(screen.queryByTestId('org-action-queue')).toBeNull()
+  })
+
+  it('NodeInspectDrawer loads peek/todos once, supports steer/follow_up, 2-step abort, and session switch', async () => {
+    const onPeekNode = vi.fn(async () => [{ role: 'assistant', content: '已完成 80% 鉴权测试' }])
+    const onLoadNodeTodos = vi.fn(async () => [
+      { id: '1', content: '执行回归测试', status: 'in_progress' }
+    ])
+    const onSteerNode = vi.fn(async () => {})
+    const onAbortNode = vi.fn(async () => {})
+    const onSwitchSession = vi.fn()
+    const onClose = vi.fn()
+
+    render(
+      <NodeInspectDrawer
+        nodeId="ses-sub-1"
+        state={makeFixtureState()}
+        activeSessionId="ses-cmd"
+        onClose={onClose}
+        onSelectNode={vi.fn()}
+        onSwitchSession={onSwitchSession}
+        onPeekNode={onPeekNode}
+        onLoadNodeTodos={onLoadNodeTodos}
+        onSteerNode={onSteerNode}
+        onAbortNode={onAbortNode}
+        onResolveAction={vi.fn(async () => {})}
+      />
+    )
+
+    await waitFor(() => expect(screen.getByText('已完成 80% 鉴权测试')).toBeTruthy())
+    expect(onPeekNode).toHaveBeenCalledTimes(1)
+    expect(screen.getByText('running cargo test auth...')).toBeTruthy()
+    expect(screen.getByText('执行回归测试')).toBeTruthy()
+
+    // Steer command
+    const input = screen.getByPlaceholderText(/向 auth-test 发送即时插话指令/)
+    fireEvent.change(input, { target: { value: '优先修复 token 过期用例' } })
+    fireEvent.click(screen.getByText('发送'))
+    await waitFor(() =>
+      expect(onSteerNode).toHaveBeenCalledWith('ses-sub-1', 'steer', '优先修复 token 过期用例')
+    )
+
+    // Switch to follow_up mode and send
+    fireEvent.click(screen.getByText('排队 follow_up'))
+    fireEvent.change(input, { target: { value: '跑完补文档' } })
+    fireEvent.click(screen.getByText('发送'))
+    await waitFor(() =>
+      expect(onSteerNode).toHaveBeenCalledWith('ses-sub-1', 'follow_up', '跑完补文档')
+    )
+
+    // 2-step abort confirmation
+    fireEvent.click(screen.getByText('中止子树'))
+    expect(onAbortNode).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('确认中止'))
+    await waitFor(() => expect(onAbortNode).toHaveBeenCalledWith('ses-sub-1', expect.any(String)))
+
+    // Switch session button
+    fireEvent.click(screen.getByText('切换会话'))
+    expect(onSwitchSession).toHaveBeenCalledWith(expect.objectContaining({ session_id: 'ses-sub-1' }))
+    expect(onClose).toHaveBeenCalled()
+  })
+
+  it('SidePanel places 拓扑 as first tab with urgent pending badge and renders collapsible parent-child TodoTab', () => {
+    const onTab = vi.fn()
+    const state = makeFixtureState()
+    const { rerender } = render(
+      <SidePanel
+        tab="org"
+        width={340}
+        root="/repo/erp-api"
+        api={null}
+        todos={[
+          { id: 'p1', content: '顶层里程碑', status: 'in_progress' },
+          { id: 'p1.1', parent: 'p1', content: '叶子校验', status: 'pending' }
+        ]}
+        todoError={null}
+        activeTodoCount={2}
+        sendNodes={[]}
+        bookmarks={[]}
+        activeMsgKey={null}
+        refreshKey={0}
+        onTab={onTab}
+        onResize={vi.fn()}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onJumpToMessage={vi.fn()}
+        onRemoveBookmark={vi.fn()}
+        orgState={state}
+        activeSessionId="ses-cmd"
+        onResyncOrg={vi.fn()}
+        onResolveOrgAction={vi.fn(async () => {})}
+        onInspectNode={vi.fn()}
+        onLoadNodeTodos={vi.fn(async () => [])}
+      />
+    )
+
+    const tabs = screen.getAllByRole('tab')
+    expect(tabs[0].textContent).toContain('拓扑')
+    expect(tabs[0].textContent).toContain('3')
+    expect(tabs[0].getAttribute('aria-selected')).toBe('true')
+    expect(screen.getByTestId('org-action-queue')).toBeTruthy()
+
+    // Switching to Todo tab renders collapsible parent-child todo tree
+    rerender(
+      <SidePanel
+        tab="todo"
+        width={340}
+        root="/repo/erp-api"
+        api={null}
+        todos={[
+          { id: 'p1', content: '顶层里程碑', status: 'in_progress' },
+          { id: 'p1.1', parent: 'p1', content: '叶子校验', status: 'pending' }
+        ]}
+        todoError={null}
+        activeTodoCount={2}
+        sendNodes={[]}
+        bookmarks={[]}
+        activeMsgKey={null}
+        refreshKey={0}
+        onTab={onTab}
+        onResize={vi.fn()}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onJumpToMessage={vi.fn()}
+        onRemoveBookmark={vi.fn()}
+        orgState={state}
+        activeSessionId="ses-cmd"
+        onResyncOrg={vi.fn()}
+        onResolveOrgAction={vi.fn(async () => {})}
+        onInspectNode={vi.fn()}
+        onLoadNodeTodos={vi.fn(async () => [])}
+      />
+    )
+    expect(screen.getByText('顶层里程碑')).toBeTruthy()
+    expect(screen.getByText('叶子校验')).toBeTruthy()
+    fireEvent.click(screen.getByLabelText('折叠子任务'))
+    expect(screen.queryByText('叶子校验')).toBeNull()
+  })
+})
