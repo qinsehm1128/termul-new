@@ -14,6 +14,7 @@ import {
   APP_SETTINGS_KEY,
   DEFAULT_APP_SETTINGS,
   isUiLanguagePreference,
+  normalizeFloatingBallGlow,
   normalizeSidebarFontSize,
   normalizeUiContrast
 } from '@/types/settings'
@@ -219,6 +220,21 @@ export function useAppSettingsLoader(): void {
         const uiContrast = normalizeUiContrast(settings.uiContrast)
         if (uiContrast !== settings.uiContrast) {
           settings = { ...settings, uiContrast: uiContrast ?? DEFAULT_APP_SETTINGS.uiContrast }
+          shouldPersistSettings = true
+        }
+        if (typeof settings.floatingBallVisible !== 'boolean') {
+          settings = {
+            ...settings,
+            floatingBallVisible: DEFAULT_APP_SETTINGS.floatingBallVisible
+          }
+          shouldPersistSettings = true
+        }
+        const floatingBallGlow = normalizeFloatingBallGlow(settings.floatingBallGlow)
+        if (floatingBallGlow !== settings.floatingBallGlow) {
+          settings = {
+            ...settings,
+            floatingBallGlow: floatingBallGlow ?? DEFAULT_APP_SETTINGS.floatingBallGlow
+          }
           shouldPersistSettings = true
         }
 

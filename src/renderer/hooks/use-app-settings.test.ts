@@ -291,6 +291,25 @@ describe('use-app-settings', () => {
     })
   })
 
+  it('normalizes invalid floating ball preferences back to defaults and persists them', async () => {
+    mockPersistenceRead.mockResolvedValueOnce({
+      success: true,
+      data: { ...DEFAULT_APP_SETTINGS, floatingBallVisible: 'yes', floatingBallGlow: 180 }
+    })
+
+    renderHook(() => useAppSettingsLoader())
+
+    await waitFor(() => {
+      expect(mockPersistenceWriteDebounced).toHaveBeenCalledWith(
+        APP_SETTINGS_KEY,
+        expect.objectContaining({
+          floatingBallVisible: true,
+          floatingBallGlow: DEFAULT_APP_SETTINGS.floatingBallGlow
+        })
+      )
+    })
+  })
+
   it('persists terminal renderer migration from canvas to dom', async () => {
     mockPersistenceRead.mockResolvedValueOnce({
       success: true,

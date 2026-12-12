@@ -645,6 +645,8 @@ const ALLOWED_SETTINGS_KEYS = new Set<keyof AppSettings>([
   'uiZoomLevel',
   'sidebarFontSize',
   'uiContrast',
+  'floatingBallVisible',
+  'floatingBallGlow',
   'uiLanguage',
   'editorAutoSave',
   'editorAutoSaveDelayMs',

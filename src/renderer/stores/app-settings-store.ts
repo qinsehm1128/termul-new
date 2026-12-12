@@ -84,6 +84,10 @@ export const useUiZoomLevel = () => useAppSettingsStore((state) => state.setting
 export const useSidebarFontSize = () =>
   useAppSettingsStore((state) => state.settings.sidebarFontSize)
 export const useUiContrast = () => useAppSettingsStore((state) => state.settings.uiContrast)
+export const useFloatingBallVisible = () =>
+  useAppSettingsStore((state) => state.settings.floatingBallVisible)
+export const useFloatingBallGlow = () =>
+  useAppSettingsStore((state) => state.settings.floatingBallGlow)
 export const useUiLanguage = () => useAppSettingsStore((state) => state.settings.uiLanguage)
 export const useAcpTurnTimeout = () =>
   useAppSettingsStore((state) => state.settings.acpTurnTimeoutSecs)

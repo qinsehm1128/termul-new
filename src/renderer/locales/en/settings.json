@@ -154,6 +154,10 @@
     "sidebarFontSizeHint": "Text size of the project list; the file tree stays 2px larger. The rest of the interface and the terminal are unchanged.",
     "uiContrast": "Text contrast",
     "uiContrastHint": "0% keeps each theme's look but never lets sidebar and secondary text fade below a readable level. Drag right to brighten all interface text. Terminal colors are unchanged.",
+    "floatingBallVisible": "Floating ball",
+    "floatingBallVisibleHint": "Show or hide the collapsed floating utility ball.",
+    "floatingBallGlow": "Floating ball glow",
+    "floatingBallGlowHint": "Adjust floating ball brightness and luminous glow intensity (0–100%).",
     "resetToDefault": "Reset to default"
   },
   "editor": {

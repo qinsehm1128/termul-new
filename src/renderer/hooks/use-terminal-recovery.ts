@@ -1,9 +1,14 @@
 import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
+import { quickTerminalApi } from '@/features/quick-terminal/quick-terminal-api'
 import { useQuickTerminalStore } from '@/features/quick-terminal/quick-terminal-store'
 import { runtimeT } from '@/i18n/runtime'
 import { logFrontendError } from '@/lib/log-api'
-import { adoptLiveTerminalsOnBoot, recoverTerminalWorkspace } from '@/lib/terminal-recovery'
+import {
+  adoptLiveTerminalsOnBoot,
+  recoverTerminalWorkspace,
+  syncLiveQuickTerminalsFromHost
+} from '@/lib/terminal-recovery'
 import { useProjectStore } from '@/stores/project-store'
 
 const recoveryT = (key: string, fallback: string, values?: Record<string, number>) =>
@@ -83,7 +88,7 @@ export function useTerminalRecovery(): { recover: () => void; recovering: boolea
 
 let bootAdoptionStarted = false
 
-/** Take back every project's running terminals once, when the renderer starts. */
+/** Take back every project's and quick terminal's running shells once on boot. */
 export function useAdoptLiveTerminalsOnBoot(): void {
   const projectsLoaded = useProjectStore((state) => state.isLoaded)
   useEffect(() => {
@@ -97,4 +102,11 @@ export function useAdoptLiveTerminalsOnBoot(): void {
       })
     })
   }, [projectsLoaded])
+
+  useEffect(() => {
+    if (typeof quickTerminalApi.onChanged !== 'function') return undefined
+    return quickTerminalApi.onChanged(() => {
+      void syncLiveQuickTerminalsFromHost()
+    })
+  }, [])
 }

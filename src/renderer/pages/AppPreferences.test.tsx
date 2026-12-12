@@ -332,6 +332,24 @@ describe('AppPreferences settings controls', () => {
     })
   })
 
+  it('configures floating ball visibility and glow intensity from Appearance preferences', async () => {
+    renderPage()
+
+    const glow = await screen.findByLabelText('Floating ball glow')
+    expect(glow).toHaveAttribute('type', 'range')
+    fireEvent.change(glow, { target: { value: '90' } })
+    await waitFor(() => {
+      expect(useAppSettingsStore.getState().settings.floatingBallGlow).toBe(90)
+    })
+
+    const toggle = screen.getByLabelText('Floating ball')
+    fireEvent.click(toggle)
+    await waitFor(() => {
+      expect(useAppSettingsStore.getState().settings.floatingBallVisible).toBe(false)
+      expect(glow).toBeDisabled()
+    })
+  })
+
   it('keeps logs for the chosen days and tells the host at once', async () => {
     const tauriWindow = window as unknown as { __TAURI_INTERNALS__?: unknown }
     tauriWindow.__TAURI_INTERNALS__ = {}

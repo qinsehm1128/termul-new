@@ -157,6 +157,19 @@ describe('quick terminal store', () => {
     expect(quickTerminalName({ ...record, title: undefined })).toBe('p1')
     expect(quickTerminalName(record)).toBe('build')
   })
+
+  it('syncs the adopted terminal display name when a quick terminal is renamed', async () => {
+    api.open.mockResolvedValue(opened('pty-1', true))
+    await useQuickTerminalStore.getState().open(id, 80, 24)
+    api.rename.mockResolvedValue({
+      success: true,
+      data: { ...record, title: 'release check', updatedAtUtc: '2026-09-29T02:00:00.000Z' }
+    })
+
+    await useQuickTerminalStore.getState().rename(id, 'release check')
+
+    expect(useTerminalStore.getState().findTerminalByPtyId('pty-1')?.name).toBe('release check')
+  })
   it('registers new shells without claims, preserves siblings, closes one versus all', async () => {
     const host = {
       ...record,

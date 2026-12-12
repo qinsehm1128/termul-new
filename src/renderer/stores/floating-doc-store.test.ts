@@ -3,6 +3,8 @@ import { type EditorFileState, useEditorStore } from '@/stores/editor-store'
 import {
   clampBallPosition,
   FLOATING_BALL_MARGIN,
+  FLOATING_BALL_SIZE,
+  rehydrateFloatingDocStorageForTests,
   resetFloatingDocStoreForTests,
   useFloatingDocStore
 } from '@/stores/floating-doc-store'
@@ -203,6 +205,64 @@ describe('floating document store', () => {
     const clamped = clampBallPosition({ x: 5000, y: -20 }, { width: 400, height: 300 })
     expect(clamped.x).toBe(400 - 44 - FLOATING_BALL_MARGIN)
     expect(clamped.y).toBe(FLOATING_BALL_MARGIN)
+  })
+
+  it('preserves edge-anchored ball position across a smaller startup viewport and window restore resize', () => {
+    const originalWidth = window.innerWidth
+    const originalHeight = window.innerHeight
+    const setViewport = (width: number, height: number): void => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: width })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: height })
+    }
+    try {
+      // User drags ball to the right edge near the bottom on a large 1728x1080 window.
+      setViewport(1728, 1080)
+      const expectedRightX = 1728 - FLOATING_BALL_SIZE - FLOATING_BALL_MARGIN
+      useFloatingDocStore.getState().setBallPosition({ x: expectedRightX, y: 820 })
+
+      // On restart, Tauri initially boots at 1200x800 before useWindowState expands the window.
+      setViewport(1200, 800)
+      rehydrateFloatingDocStorageForTests()
+      expect(useFloatingDocStore.getState().ballPosition?.x).toBe(
+        1200 - FLOATING_BALL_SIZE - FLOATING_BALL_MARGIN
+      )
+
+      // Window state restores to 1728x1080 and triggers reconcileViewport().
+      setViewport(1728, 1080)
+      useFloatingDocStore.getState().reconcileViewport()
+
+      const restored = useFloatingDocStore.getState().ballPosition
+      expect(restored?.x).toBe(expectedRightX)
+      expect(Math.abs((restored?.y ?? 0) - 820)).toBeLessThanOrEqual(2)
+    } finally {
+      setViewport(originalWidth, originalHeight)
+    }
+  })
+
+  it('recovers a legacy ball-position-only entry when the window expands after startup', () => {
+    const originalWidth = window.innerWidth
+    const originalHeight = window.innerHeight
+    const setViewport = (width: number, height: number): void => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: width })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: height })
+    }
+    try {
+      window.localStorage.setItem(
+        'floating-doc-preview/ball-position',
+        JSON.stringify({ x: 1676, y: 820 })
+      )
+      setViewport(1200, 800)
+      rehydrateFloatingDocStorageForTests()
+      expect(useFloatingDocStore.getState().ballPosition?.x).toBe(
+        1200 - FLOATING_BALL_SIZE - FLOATING_BALL_MARGIN
+      )
+
+      setViewport(1728, 1080)
+      useFloatingDocStore.getState().reconcileViewport()
+      expect(useFloatingDocStore.getState().ballPosition).toEqual({ x: 1676, y: 820 })
+    } finally {
+      setViewport(originalWidth, originalHeight)
+    }
   })
 
   it('moves a document into a workspace tab', async () => {

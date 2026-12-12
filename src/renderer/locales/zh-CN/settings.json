@@ -154,6 +154,10 @@
     "sidebarFontSizeHint": "项目列表的文字大小，文件树始终比它大 2px。不影响其他界面和终端。",
     "uiContrast": "文字对比度",
     "uiContrastHint": "0%：保留主题原有风格，但侧边栏和次要文字不会淡到难以阅读。往右拖动整体文字更亮更清晰。不影响终端颜色。",
+    "floatingBallVisible": "悬浮球",
+    "floatingBallVisibleHint": "显示或隐藏页面边缘的快捷悬浮球。",
+    "floatingBallGlow": "悬浮球亮度与光晕",
+    "floatingBallGlowHint": "调节悬浮球的亮度与外发光强度（0–100%）。",
     "resetToDefault": "恢复默认"
   },
   "editor": {

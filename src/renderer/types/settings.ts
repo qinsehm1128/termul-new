@@ -91,6 +91,19 @@ export function normalizeUiContrast(value: unknown): number | null {
   return value >= UI_CONTRAST_MIN && value <= UI_CONTRAST_MAX ? value : null
 }
 
+/** Floating ball glow / brightness intensity (0–100%). */
+export const FLOATING_BALL_GLOW_DEFAULT = 65
+export const FLOATING_BALL_GLOW_MIN = 0
+export const FLOATING_BALL_GLOW_MAX = 100
+export const FLOATING_BALL_GLOW_STEP = 5
+
+/** A persisted floating-ball glow level as a valid 0–100 integer, or null when unusable. */
+export function normalizeFloatingBallGlow(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  const rounded = Math.round(value)
+  return rounded >= FLOATING_BALL_GLOW_MIN && rounded <= FLOATING_BALL_GLOW_MAX ? rounded : null
+}
+
 // Application-wide settings
 export interface AppSettings {
   terminalFontFamily: string
@@ -161,6 +174,10 @@ export interface AppSettings {
   sidebarFontSize: number
   /** Contrast of UI text against its surface, 0–100. Terminals are unaffected. */
   uiContrast: number
+  /** Show the collapsed floating utility ball even when no floating doc/terminal is open. */
+  floatingBallVisible: boolean
+  /** Floating ball brightness and luminous glow intensity, 0–100. */
+  floatingBallGlow: number
   /** User-selected interface language, or follow the operating system. */
   uiLanguage: UiLanguagePreference
   /** ACP turn hard-cap timeout in seconds, or null = use the env var / Rust
@@ -441,6 +458,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   uiZoomLevel: UI_ZOOM_DEFAULT,
   sidebarFontSize: SIDEBAR_FONT_SIZE_DEFAULT,
   uiContrast: UI_CONTRAST_DEFAULT,
+  floatingBallVisible: true,
+  floatingBallGlow: FLOATING_BALL_GLOW_DEFAULT,
   uiLanguage: 'system',
   acpTurnTimeoutSecs: null,
   editorAutoSave: false,

@@ -100,6 +100,8 @@ import {
   useEditorAutoSaveDelayMs,
   useExternalFileDefaultProjectId,
   useExternalFileOpenTarget,
+  useFloatingBallGlow,
+  useFloatingBallVisible,
   useLogRetentionDays,
   useMaxTerminalsPerProject,
   useOrphanDetectionEnabled,
@@ -138,6 +140,10 @@ import {
   DEFAULT_APP_SETTINGS,
   type DocumentOpenTarget,
   EDITOR_AUTO_SAVE_DELAY_OPTIONS,
+  FLOATING_BALL_GLOW_DEFAULT,
+  FLOATING_BALL_GLOW_MAX,
+  FLOATING_BALL_GLOW_MIN,
+  FLOATING_BALL_GLOW_STEP,
   FONT_FAMILY_OPTIONS,
   type KeyboardShortcut,
   LOG_RETENTION_OPTIONS,
@@ -237,6 +243,18 @@ const APP_PREF_SEARCH_DEFS = [
     labelKey: 'appearance.uiContrast',
     descriptionKey: 'appearance.uiContrastHint',
     keywords: ['contrast', 'readability', 'dim', 'brightness', 'accessibility']
+  },
+  {
+    categoryId: 'appearance',
+    labelKey: 'appearance.floatingBallVisible',
+    descriptionKey: 'appearance.floatingBallVisibleHint',
+    keywords: ['floating ball', 'orb', 'quick terminal', '悬浮球']
+  },
+  {
+    categoryId: 'appearance',
+    labelKey: 'appearance.floatingBallGlow',
+    descriptionKey: 'appearance.floatingBallGlowHint',
+    keywords: ['floating ball', 'glow', 'brightness', 'orb', '悬浮球', '发光', '亮度']
   },
   {
     categoryId: 'appearance',
@@ -986,6 +1004,8 @@ export default function AppPreferences(): React.JSX.Element {
   const uiZoomLevel = useUiZoomLevel()
   const sidebarFontSize = useSidebarFontSize()
   const uiContrast = useUiContrast()
+  const floatingBallVisible = useFloatingBallVisible()
+  const floatingBallGlow = useFloatingBallGlow()
   const languagePreference = useUiLanguage()
   const bufferSize = useTerminalBufferSize()
   const terminalRenderer = useTerminalRenderer()
@@ -1145,6 +1165,14 @@ export default function AppPreferences(): React.JSX.Element {
 
   const handleUiContrastChange = (value: number) => {
     updateSetting('uiContrast', value)
+  }
+
+  const handleFloatingBallVisibleChange = (checked: boolean) => {
+    updateSetting('floatingBallVisible', checked)
+  }
+
+  const handleFloatingBallGlowChange = (value: number) => {
+    updateSetting('floatingBallGlow', value)
   }
 
   const handleLanguageChange = (value: string) => {
@@ -1450,6 +1478,50 @@ export default function AppPreferences(): React.JSX.Element {
                       onClick={() => handleUiContrastChange(UI_CONTRAST_DEFAULT)}
                       className="text-xs text-primary hover:underline disabled:opacity-45"
                       disabled={uiContrast === UI_CONTRAST_DEFAULT}
+                    >
+                      {tSettings('appearance.resetToDefault')}
+                    </button>
+                  </div>
+                </SettingsRow>
+
+                <SettingsRow
+                  label={tSettings('appearance.floatingBallVisible')}
+                  htmlFor="floating-ball-visible"
+                >
+                  <Switch
+                    id="floating-ball-visible"
+                    checked={floatingBallVisible}
+                    aria-label={tSettings('appearance.floatingBallVisible')}
+                    onCheckedChange={(checked) => handleFloatingBallVisibleChange(checked)}
+                  />
+                </SettingsRow>
+
+                <SettingsRow
+                  label={tSettings('appearance.floatingBallGlow')}
+                  htmlFor="floating-ball-glow"
+                >
+                  <div className="flex items-center gap-3">
+                    <input
+                      id="floating-ball-glow"
+                      type="range"
+                      min={FLOATING_BALL_GLOW_MIN}
+                      max={FLOATING_BALL_GLOW_MAX}
+                      step={FLOATING_BALL_GLOW_STEP}
+                      value={floatingBallGlow}
+                      disabled={!floatingBallVisible}
+                      onChange={(e) => handleFloatingBallGlowChange(Number(e.target.value))}
+                      className="h-2 w-32 cursor-pointer appearance-none rounded-lg bg-secondary accent-primary disabled:cursor-not-allowed disabled:opacity-45"
+                    />
+                    <span className="w-12 text-right font-mono tabular-nums text-xs text-muted-foreground">
+                      {floatingBallGlow}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleFloatingBallGlowChange(FLOATING_BALL_GLOW_DEFAULT)}
+                      className="text-xs text-primary hover:underline disabled:opacity-45"
+                      disabled={
+                        !floatingBallVisible || floatingBallGlow === FLOATING_BALL_GLOW_DEFAULT
+                      }
                     >
                       {tSettings('appearance.resetToDefault')}
                     </button>

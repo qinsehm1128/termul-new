@@ -17,7 +17,7 @@ interface QuickTerminalState {
   records: QuickTerminalRecord[]
   loaded: boolean
   loadError: string | null
-  load: () => Promise<void>
+  load: () => Promise<boolean>
   create: (target: QuickTerminalTarget) => Promise<IpcResult<QuickTerminalRecord>>
   /**
    * Show the quick terminal's shell: reuse the live PTY or let the host start
@@ -108,6 +108,7 @@ function inEntryOrder<T>(id: string, action: () => Promise<T>): Promise<T> {
 }
 let recordsRevision = 0
 let listRequest = 0
+let lastCommittedListRequest = 0
 
 export const useQuickTerminalStore = create<QuickTerminalState>((set, get) => ({
   records: [],
@@ -118,14 +119,19 @@ export const useQuickTerminalStore = create<QuickTerminalState>((set, get) => ({
     const request = ++listRequest
     const revision = recordsRevision
     const result = await quickTerminalApi.list()
-    if (request !== listRequest || revision !== recordsRevision) return
     logFailure('list', result)
-    if (result.success) {
+    if (!result.success) {
+      if (request === listRequest) {
+        set({ loaded: true, loadError: failureMessage(result, result.code ?? 'error') })
+      }
+      return false
+    }
+    if (revision === recordsRevision && request > lastCommittedListRequest) {
+      lastCommittedListRequest = request
       set({ records: result.data ?? [], loaded: true, loadError: null })
       for (const record of result.data ?? []) useQuickWorkspaceStore.getState().reconcile(record)
-    } else {
-      set({ loaded: true, loadError: failureMessage(result, result.code ?? 'error') })
     }
+    return true
   },
 
   create: async (target) => {
@@ -198,7 +204,16 @@ export const useQuickTerminalStore = create<QuickTerminalState>((set, get) => ({
     const result = await quickTerminalApi.rename(id, title)
     logFailure('rename', result)
     const record = result.success ? result.data : undefined
-    if (record) set({ records: upsert(get().records, record) })
+    if (record) {
+      set({ records: upsert(get().records, record) })
+      const nextName = quickTerminalName(record)
+      const terminalStore = useTerminalStore.getState()
+      for (const terminal of terminalStore.terminals) {
+        if (terminal.quickTerminalId === id && terminal.name !== nextName) {
+          terminalStore.renameTerminal(terminal.id, nextName)
+        }
+      }
+    }
     return result
   },
 
@@ -237,5 +252,6 @@ export function resetQuickTerminalStore(): void {
   entryOperations.clear()
   recordsRevision = 0
   listRequest = 0
+  lastCommittedListRequest = 0
   useQuickTerminalStore.setState({ records: [], loaded: false, loadError: null })
 }

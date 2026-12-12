@@ -51,6 +51,7 @@ import { openerApi } from '@/lib/tauri-opener-api'
 import { isTauriContext } from '@/lib/tauri-runtime'
 import { cn } from '@/lib/utils'
 import { getDefaultCwdForProject } from '@/lib/worktree-context'
+import { useFloatingBallGlow, useFloatingBallVisible } from '@/stores/app-settings-store'
 import { type EditorFileState, useEditorStore } from '@/stores/editor-store'
 import {
   clampBallPosition,
@@ -169,7 +170,10 @@ export function FloatingDocPreview(): React.JSX.Element {
   const activeItem = useFloatingDocStore((state) => state.activeItem)
   const mode = useFloatingDocStore((state) => state.mode)
   const ballPosition = useFloatingDocStore((state) => state.ballPosition)
+  const viewportVersion = useFloatingDocStore((state) => state.viewportVersion)
   const rect = useFloatingDocStore((state) => state.rect)
+  const floatingBallVisible = useFloatingBallVisible()
+  const floatingBallGlow = useFloatingBallGlow()
   const openFiles = useEditorStore((state) => state.openFiles)
 
   const activeProjectId = useProjectStore((state) => state.activeProjectId)
@@ -214,6 +218,7 @@ export function FloatingDocPreview(): React.JSX.Element {
   const setMode = useFloatingDocStore((state) => state.setMode)
   const toggleFullscreen = useFloatingDocStore((state) => state.toggleFullscreen)
   const setBallPosition = useFloatingDocStore((state) => state.setBallPosition)
+  const reconcileViewport = useFloatingDocStore((state) => state.reconcileViewport)
   const setRect = useFloatingDocStore((state) => state.setRect)
   const resetRect = useFloatingDocStore((state) => state.resetRect)
   const moveToWorkspaceTab = useFloatingDocStore((state) => state.moveToWorkspaceTab)
@@ -393,12 +398,13 @@ export function FloatingDocPreview(): React.JSX.Element {
   useEffect(() => {
     if (typeof window === 'undefined') return
     const handleResize = (): void => {
-      if (ballPosition) setBallPosition(ballPosition)
-      setRect(useFloatingDocStore.getState().rect)
+      reconcileViewport()
     }
+    // Sync once after mount in case Tauri restored window bounds after store init.
+    reconcileViewport()
     window.addEventListener('resize', handleResize)
     return () => window.removeEventListener('resize', handleResize)
-  }, [ballPosition, setBallPosition, setRect])
+  }, [reconcileViewport])
 
   // Cmd/Ctrl+S saves the previewed document while focus is inside the window.
   useEffect(() => {
@@ -581,9 +587,26 @@ export function FloatingDocPreview(): React.JSX.Element {
 
   const isCollapsed = mode === 'collapsed'
   const isFullscreen = mode === 'fullscreen'
+  const shouldShowBall = isCollapsed && (floatingBallVisible || totalCount > 0)
   const shouldMountWindow = !isCollapsed || terminalTabs.length > 0
+  const glowRatio = Math.min(1, Math.max(0, floatingBallGlow / 100))
+  const ballHaloOpacity = Number((glowRatio * 0.42).toFixed(3))
+  const ballGlowShadow =
+    glowRatio > 0
+      ? `0 0 ${Math.round(10 + glowRatio * 18)}px hsl(var(--primary) / ${(0.18 + glowRatio * 0.54).toFixed(2)}), 0 4px 14px hsl(var(--background) / 0.65), inset 0 1px 1px hsl(var(--primary-foreground) / ${(0.16 + glowRatio * 0.34).toFixed(2)})`
+      : '0 4px 14px hsl(var(--background) / 0.65), inset 0 1px 1px hsl(var(--primary-foreground) / 0.14)'
+  const ballSurfaceBackground = `radial-gradient(circle at 30% 25%, hsl(var(--primary) / ${(0.12 + glowRatio * 0.36).toFixed(2)}), hsl(var(--card) / 0.96) 72%)`
+  const ballBorderColor = `hsl(var(--primary) / ${(0.35 + glowRatio * 0.55).toFixed(2)})`
+  const iconGlowFilter =
+    glowRatio > 0
+      ? `drop-shadow(0 0 ${Math.round(3 + glowRatio * 6)}px hsl(var(--primary) / ${(0.25 + glowRatio * 0.55).toFixed(2)}))`
+      : undefined
   const effectiveRect = liveRect ?? rect
-  const ballPoint = dragPoint ?? ballPosition ?? defaultBallPoint()
+  // Reading viewportVersion ensures an undragged default ball re-evaluates on window resize.
+  const ballPoint =
+    viewportVersion >= 0
+      ? (dragPoint ?? ballPosition ?? defaultBallPoint())
+      : (dragPoint ?? ballPosition ?? defaultBallPoint())
 
   const ballAriaLabel =
     totalCount > 0
@@ -609,7 +632,7 @@ export function FloatingDocPreview(): React.JSX.Element {
 
   return (
     <>
-      {isCollapsed ? (
+      {shouldShowBall ? (
         <div
           ref={!shouldMountWindow ? rootRef : undefined}
           data-testid="floating-doc-root"
@@ -623,9 +646,18 @@ export function FloatingDocPreview(): React.JSX.Element {
           }}
         >
           <div className="group relative">
+            {glowRatio > 0 ? (
+              <span
+                aria-hidden="true"
+                data-testid="floating-doc-ball-halo"
+                className="pointer-events-none absolute -inset-1 -z-10 rounded-full bg-primary blur-md transition-opacity duration-200"
+                style={{ opacity: ballHaloOpacity }}
+              />
+            ) : null}
             <button
               type="button"
               data-testid="floating-doc-ball"
+              data-glow-level={floatingBallGlow}
               aria-label={ballAriaLabel}
               title={ballTitle}
               onPointerDown={handleBallPointerDown}
@@ -642,10 +674,20 @@ export function FloatingDocPreview(): React.JSX.Element {
                 if (!ballDragRef.current) handleActivateBall()
               }}
               onDoubleClick={() => handleActivateBall()}
-              className="relative flex h-11 w-11 cursor-grab touch-none items-center justify-center rounded-full border border-border bg-sidebar text-sidebar-foreground shadow-lg transition-transform hover:scale-105 active:cursor-grabbing"
-              style={{ width: FLOATING_BALL_SIZE, height: FLOATING_BALL_SIZE }}
+              className="relative flex h-11 w-11 cursor-grab touch-none items-center justify-center rounded-full border border-primary/65 bg-card/95 text-primary ring-1 ring-primary/30 transition-[transform,box-shadow,border-color] duration-200 hover:scale-105 hover:border-primary active:cursor-grabbing"
+              style={{
+                width: FLOATING_BALL_SIZE,
+                height: FLOATING_BALL_SIZE,
+                backgroundImage: ballSurfaceBackground,
+                borderColor: ballBorderColor,
+                boxShadow: ballGlowShadow
+              }}
             >
-              {resolvedActiveDocPath ? <FileText size={18} /> : <Terminal size={18} />}
+              {resolvedActiveDocPath ? (
+                <FileText size={19} strokeWidth={2.2} style={{ filter: iconGlowFilter }} />
+              ) : (
+                <Terminal size={19} strokeWidth={2.2} style={{ filter: iconGlowFilter }} />
+              )}
               <BallBadge count={totalCount} dirty={dirtyCount > 0} />
             </button>
             {totalCount > 0 ? (

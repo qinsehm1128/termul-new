@@ -21,6 +21,11 @@ export interface FloatingDocPoint {
   y: number
 }
 
+export interface FloatingBallAnchor {
+  edge: 'left' | 'right'
+  yRatio: number
+}
+
 export interface FloatingDocRect {
   x: number
   y: number
@@ -39,9 +44,7 @@ export interface FloatingTerminalTab {
   exited: boolean
 }
 
-export type FloatingActiveItem =
-  | { kind: 'doc'; path: string }
-  | { kind: 'terminal'; id: string }
+export type FloatingActiveItem = { kind: 'doc'; path: string } | { kind: 'terminal'; id: string }
 
 export interface OpenDocumentOptions {
   line?: number
@@ -69,9 +72,12 @@ export const FLOATING_DOC_MIN_WIDTH = 380
 export const FLOATING_DOC_MIN_HEIGHT = 260
 
 const BALL_POSITION_STORAGE_KEY = 'floating-doc-preview/ball-position'
+const BALL_ANCHOR_STORAGE_KEY = 'floating-doc-preview/ball-anchor'
 const WINDOW_RECT_STORAGE_KEY = 'floating-doc-preview/window-rect'
 
 let terminalTabSeq = 1
+let rawStoredBallPosition: FloatingDocPoint | null = null
+let rawStoredRect: FloatingDocRect | null = null
 
 interface ViewportSize {
   width: number
@@ -117,11 +123,17 @@ export function clampFloatingRect(
   const maxHeight = Math.max(FLOATING_DOC_MIN_HEIGHT, viewport.height - margin * 2)
   const width = Math.min(
     maxWidth,
-    Math.max(FLOATING_DOC_MIN_WIDTH, Math.round(Number.isFinite(rect.width) ? rect.width : FLOATING_DOC_DEFAULT_WIDTH))
+    Math.max(
+      FLOATING_DOC_MIN_WIDTH,
+      Math.round(Number.isFinite(rect.width) ? rect.width : FLOATING_DOC_DEFAULT_WIDTH)
+    )
   )
   const height = Math.min(
     maxHeight,
-    Math.max(FLOATING_DOC_MIN_HEIGHT, Math.round(Number.isFinite(rect.height) ? rect.height : FLOATING_DOC_DEFAULT_HEIGHT))
+    Math.max(
+      FLOATING_DOC_MIN_HEIGHT,
+      Math.round(Number.isFinite(rect.height) ? rect.height : FLOATING_DOC_DEFAULT_HEIGHT)
+    )
   )
   const maxX = Math.max(margin, viewport.width - width - margin)
   const maxY = Math.max(margin, viewport.height - Math.min(height, 44) - margin)
@@ -135,7 +147,67 @@ export function clampFloatingRect(
   }
 }
 
-function readStoredBallPosition(): FloatingDocPoint | null {
+export function ballAnchorFromPosition(
+  position: FloatingDocPoint,
+  viewport: ViewportSize = currentViewport(),
+  size: number = FLOATING_BALL_SIZE,
+  margin: number = FLOATING_BALL_MARGIN
+): FloatingBallAnchor {
+  const clamped = clampBallPosition(position, viewport, size, margin)
+  const edge: 'left' | 'right' = clamped.x + size / 2 < viewport.width / 2 ? 'left' : 'right'
+  const usableHeight = Math.max(1, viewport.height - size - margin * 2)
+  const yRatio = Math.min(1, Math.max(0, (clamped.y - margin) / usableHeight))
+  return { edge, yRatio }
+}
+
+export function resolveBallPositionFromAnchor(
+  anchor: FloatingBallAnchor,
+  viewport: ViewportSize = currentViewport(),
+  size: number = FLOATING_BALL_SIZE,
+  margin: number = FLOATING_BALL_MARGIN
+): FloatingDocPoint {
+  const x = anchor.edge === 'left' ? margin : Math.max(margin, viewport.width - size - margin)
+  const usableHeight = Math.max(0, viewport.height - size - margin * 2)
+  const ratio = Number.isFinite(anchor.yRatio) ? Math.min(1, Math.max(0, anchor.yRatio)) : 0.85
+  const y = Math.round(margin + ratio * usableHeight)
+  return clampBallPosition({ x, y }, viewport, size, margin)
+}
+
+function readStoredBallAnchor(): FloatingBallAnchor | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.localStorage.getItem(BALL_ANCHOR_STORAGE_KEY)
+    if (!raw) return null
+    const parsed: unknown = JSON.parse(raw)
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      ((parsed as FloatingBallAnchor).edge !== 'left' &&
+        (parsed as FloatingBallAnchor).edge !== 'right') ||
+      typeof (parsed as FloatingBallAnchor).yRatio !== 'number' ||
+      !Number.isFinite((parsed as FloatingBallAnchor).yRatio)
+    ) {
+      return null
+    }
+    return {
+      edge: (parsed as FloatingBallAnchor).edge,
+      yRatio: Math.min(1, Math.max(0, (parsed as FloatingBallAnchor).yRatio))
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeStoredBallAnchor(anchor: FloatingBallAnchor): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(BALL_ANCHOR_STORAGE_KEY, JSON.stringify(anchor))
+  } catch {
+    // A full or disabled storage must not break dragging.
+  }
+}
+
+function readRawStoredBallPosition(): FloatingDocPoint | null {
   if (typeof window === 'undefined') return null
   try {
     const raw = window.localStorage.getItem(BALL_POSITION_STORAGE_KEY)
@@ -145,14 +217,25 @@ function readStoredBallPosition(): FloatingDocPoint | null {
       !parsed ||
       typeof parsed !== 'object' ||
       typeof (parsed as FloatingDocPoint).x !== 'number' ||
-      typeof (parsed as FloatingDocPoint).y !== 'number'
+      typeof (parsed as FloatingDocPoint).y !== 'number' ||
+      !Number.isFinite((parsed as FloatingDocPoint).x) ||
+      !Number.isFinite((parsed as FloatingDocPoint).y)
     ) {
       return null
     }
-    return clampBallPosition(parsed as FloatingDocPoint)
+    return { x: (parsed as FloatingDocPoint).x, y: (parsed as FloatingDocPoint).y }
   } catch {
     return null
   }
+}
+
+function readStoredBallPosition(anchor: FloatingBallAnchor | null): FloatingDocPoint | null {
+  if (anchor) {
+    return resolveBallPositionFromAnchor(anchor)
+  }
+  const raw = readRawStoredBallPosition()
+  rawStoredBallPosition = raw
+  return raw ? clampBallPosition(raw) : null
 }
 
 function writeStoredBallPosition(position: FloatingDocPoint): void {
@@ -166,8 +249,14 @@ function writeStoredBallPosition(position: FloatingDocPoint): void {
 
 function defaultRect(): FloatingDocRect {
   const viewport = currentViewport()
-  const width = Math.min(FLOATING_DOC_DEFAULT_WIDTH, Math.max(FLOATING_DOC_MIN_WIDTH, viewport.width - 32))
-  const height = Math.min(FLOATING_DOC_DEFAULT_HEIGHT, Math.max(FLOATING_DOC_MIN_HEIGHT, viewport.height - 32))
+  const width = Math.min(
+    FLOATING_DOC_DEFAULT_WIDTH,
+    Math.max(FLOATING_DOC_MIN_WIDTH, viewport.width - 32)
+  )
+  const height = Math.min(
+    FLOATING_DOC_DEFAULT_HEIGHT,
+    Math.max(FLOATING_DOC_MIN_HEIGHT, viewport.height - 32)
+  )
   return {
     x: Math.max(FLOATING_BALL_MARGIN, Math.round((viewport.width - width) / 2)),
     y: Math.max(FLOATING_BALL_MARGIN, Math.round((viewport.height - height) / 2)),
@@ -192,6 +281,7 @@ function readStoredRect(): FloatingDocRect {
     ) {
       return defaultRect()
     }
+    rawStoredRect = parsed as FloatingDocRect
     return clampFloatingRect(parsed as FloatingDocRect)
   } catch {
     return defaultRect()
@@ -243,6 +333,8 @@ export interface FloatingDocState {
   activeItem: FloatingActiveItem | null
   mode: FloatingDocMode
   ballPosition: FloatingDocPoint | null
+  ballAnchor: FloatingBallAnchor | null
+  viewportVersion: number
   rect: FloatingDocRect
 
   /**
@@ -269,11 +361,15 @@ export interface FloatingDocState {
   toggleCollapse: () => void
   toggleFullscreen: () => void
   setBallPosition: (position: FloatingDocPoint) => void
+  /** Re-project persisted ball/window bounds to the latest viewport without overwriting storage. */
+  reconcileViewport: () => void
   setRect: (rect: FloatingDocRect) => void
   resetRect: () => void
   /** Move a preview document into the workspace tab strip instead. */
   moveToWorkspaceTab: (path: string) => void
 }
+
+const initialBallAnchor = readStoredBallAnchor()
 
 export const useFloatingDocStore = create<FloatingDocState>((set, get) => ({
   docPaths: [],
@@ -281,7 +377,9 @@ export const useFloatingDocStore = create<FloatingDocState>((set, get) => ({
   terminalTabs: [],
   activeItem: null,
   mode: 'collapsed',
-  ballPosition: readStoredBallPosition(),
+  ballPosition: readStoredBallPosition(initialBallAnchor),
+  ballAnchor: initialBallAnchor,
+  viewportVersion: 0,
   rect: readStoredRect(),
 
   openDocument: async (path, options = {}): Promise<void> => {
@@ -452,9 +550,7 @@ export const useFloatingDocStore = create<FloatingDocState>((set, get) => ({
     }
     set((state) => ({
       terminalTabs: state.terminalTabs.map((tab) =>
-        tab.id === id
-          ? { ...tab, ptyId: null, exited: false, sessionKey: tab.sessionKey + 1 }
-          : tab
+        tab.id === id ? { ...tab, ptyId: null, exited: false, sessionKey: tab.sessionKey + 1 } : tab
       )
     }))
   },
@@ -524,19 +620,45 @@ export const useFloatingDocStore = create<FloatingDocState>((set, get) => ({
   },
 
   setBallPosition: (position): void => {
-    const clamped = clampBallPosition(position)
-    set({ ballPosition: clamped })
+    const viewport = currentViewport()
+    const clamped = clampBallPosition(position, viewport)
+    const anchor = ballAnchorFromPosition(clamped, viewport)
+    rawStoredBallPosition = clamped
+    set({ ballPosition: clamped, ballAnchor: anchor })
     writeStoredBallPosition(clamped)
+    writeStoredBallAnchor(anchor)
+  },
+
+  reconcileViewport: (): void => {
+    const viewport = currentViewport()
+    set((state) => {
+      let nextBallPosition = state.ballPosition
+      if (state.ballAnchor) {
+        nextBallPosition = resolveBallPositionFromAnchor(state.ballAnchor, viewport)
+      } else if (rawStoredBallPosition) {
+        nextBallPosition = clampBallPosition(rawStoredBallPosition, viewport)
+      } else if (state.ballPosition) {
+        nextBallPosition = clampBallPosition(state.ballPosition, viewport)
+      }
+      const nextRect = clampFloatingRect(rawStoredRect ?? state.rect, viewport)
+      return {
+        ballPosition: nextBallPosition,
+        rect: nextRect,
+        viewportVersion: state.viewportVersion + 1
+      }
+    })
   },
 
   setRect: (rect): void => {
     const clamped = clampFloatingRect(rect)
+    rawStoredRect = clamped
     set({ rect: clamped })
     writeStoredRect(clamped)
   },
 
   resetRect: (): void => {
     const next = defaultRect()
+    rawStoredRect = null
     set({ rect: next })
     if (typeof window !== 'undefined') {
       try {
@@ -572,9 +694,12 @@ export const useFloatingDocStore = create<FloatingDocState>((set, get) => ({
 /** Reset helper for tests: no documents/terminals, defaults, no stored position. */
 export function resetFloatingDocStoreForTests(): void {
   terminalTabSeq = 1
+  rawStoredBallPosition = null
+  rawStoredRect = null
   if (typeof window !== 'undefined') {
     try {
       window.localStorage.removeItem(BALL_POSITION_STORAGE_KEY)
+      window.localStorage.removeItem(BALL_ANCHOR_STORAGE_KEY)
       window.localStorage.removeItem(WINDOW_RECT_STORAGE_KEY)
     } catch {
       // Ignore storage errors in tests.
@@ -587,6 +712,21 @@ export function resetFloatingDocStoreForTests(): void {
     activeItem: null,
     mode: 'collapsed',
     ballPosition: null,
+    ballAnchor: null,
+    viewportVersion: 0,
     rect: defaultRect()
+  })
+}
+
+/** Re-hydrate ball/rect state from localStorage for tests simulating an app restart. */
+export function rehydrateFloatingDocStorageForTests(): void {
+  const anchor = readStoredBallAnchor()
+  rawStoredBallPosition = null
+  rawStoredRect = null
+  useFloatingDocStore.setState({
+    ballAnchor: anchor,
+    ballPosition: readStoredBallPosition(anchor),
+    rect: readStoredRect(),
+    viewportVersion: 0
   })
 }

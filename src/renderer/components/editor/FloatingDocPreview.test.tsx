@@ -1,5 +1,6 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useAppSettingsStore } from '@/stores/app-settings-store'
 import { type EditorFileState, useEditorStore } from '@/stores/editor-store'
 import { resetFloatingDocStoreForTests, useFloatingDocStore } from '@/stores/floating-doc-store'
 import { useProjectStore } from '@/stores/project-store'
@@ -205,6 +206,7 @@ afterEach(() => {
   cleanup()
   useEditorStore.setState({ saveFile: originalSaveFile })
   useFloatingDocStore.setState({ mode: 'collapsed' })
+  useAppSettingsStore.getState().resetToDefaults()
 })
 
 describe('FloatingDocPreview', () => {
@@ -502,5 +504,57 @@ describe('FloatingDocPreview', () => {
       message: expect.stringContaining('operation=reveal code=FILE_LOCATION_FAILED')
     })
     expect(JSON.stringify(mocks.logError.mock.calls)).not.toContain('/Users/qs/private/secret.md')
+  })
+
+  it('renders a brighter glowing ball and keeps it anchored to its edge across startup resize', () => {
+    const originalWidth = window.innerWidth
+    const originalHeight = window.innerHeight
+    const setViewport = (width: number, height: number): void => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: width })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: height })
+    }
+    try {
+      setViewport(1728, 1080)
+      useFloatingDocStore.getState().setBallPosition({ x: 1676, y: 820 })
+
+      // Simulate restart at smaller 1200x800 startup viewport.
+      setViewport(1200, 800)
+      useFloatingDocStore.getState().reconcileViewport()
+      render(<FloatingDocPreview />)
+
+      const ball = screen.getByTestId('floating-doc-ball')
+      expect(ball.className).toContain('border-primary')
+      expect(ball.className).toContain('text-primary')
+
+      // Window expands back to 1728x1080 — ball must return to the right edge, not stay mid-screen.
+      act(() => {
+        setViewport(1728, 1080)
+        window.dispatchEvent(new Event('resize'))
+      })
+      const root = screen.getByTestId('floating-doc-root')
+      expect(root.style.left).toBe('1676px')
+    } finally {
+      setViewport(originalWidth, originalHeight)
+    }
+  })
+
+  it('respects floatingBallVisible and floatingBallGlow preferences in real time', () => {
+    useAppSettingsStore.getState().updateSetting('floatingBallGlow', 0)
+    const { rerender } = render(<FloatingDocPreview />)
+    expect(screen.getByTestId('floating-doc-ball')).toHaveAttribute('data-glow-level', '0')
+    expect(screen.queryByTestId('floating-doc-ball-halo')).not.toBeInTheDocument()
+
+    act(() => {
+      useAppSettingsStore.getState().updateSetting('floatingBallGlow', 100)
+    })
+    rerender(<FloatingDocPreview />)
+    expect(screen.getByTestId('floating-doc-ball')).toHaveAttribute('data-glow-level', '100')
+    expect(screen.getByTestId('floating-doc-ball-halo')).toBeInTheDocument()
+
+    act(() => {
+      useAppSettingsStore.getState().updateSetting('floatingBallVisible', false)
+    })
+    rerender(<FloatingDocPreview />)
+    expect(screen.queryByTestId('floating-doc-ball')).not.toBeInTheDocument()
   })
 })

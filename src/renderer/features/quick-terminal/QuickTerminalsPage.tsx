@@ -46,6 +46,7 @@ import { claimFileOpens } from '@/lib/file-open-target'
 import { formatRelativeTime } from '@/lib/git-time'
 import { isTauriContext } from '@/lib/tauri-runtime'
 import { isTerminalRunning } from '@/lib/terminal-board'
+import { syncLiveQuickTerminalsFromHost } from '@/lib/terminal-recovery'
 import { matchesShortcut, useKeyboardShortcutsStore } from '@/stores/keyboard-shortcuts-store'
 import { useProjectStore } from '@/stores/project-store'
 import { useTerminalStore } from '@/stores/terminal-store'
@@ -122,10 +123,7 @@ export default function QuickTerminalsPage(): React.JSX.Element {
       .map((terminal) => terminal.quickTerminalId)
       .join('\n')
   )
-  const running = useMemo(
-    () => new Set(runningKey ? runningKey.split('\n') : []),
-    [runningKey]
-  )
+  const running = useMemo(() => new Set(runningKey ? runningKey.split('\n') : []), [runningKey])
   const [query, setQuery] = useState('')
   const [renaming, setRenaming] = useState<QuickTerminalRecord | null>(null)
   const [renameValue, setRenameValue] = useState('')
@@ -136,8 +134,11 @@ export default function QuickTerminalsPage(): React.JSX.Element {
   })
 
   useEffect(() => {
-    void load()
-    return quickTerminalApi.onChanged(() => void load())
+    const refresh = (): void => {
+      void load().then(() => syncLiveQuickTerminalsFromHost())
+    }
+    refresh()
+    return quickTerminalApi.onChanged(refresh)
   }, [load])
 
   const openProjects = useMemo(
