@@ -223,7 +223,7 @@ struct SettingsScreen: View {
     }
 
     private var versionLine: String {
-        let base = "SeRemote v0.19.10 · \(ShellPairingAppInfo.version()) (\(ShellPairingAppInfo.build()))"
+        let base = "SeRemote v0.19.11 · \(ShellPairingAppInfo.version()) (\(ShellPairingAppInfo.build()))"
         if let compiledAt = Self.binaryBuildTimestamp() {
             return "\(base) · 编译 \(compiledAt)"
         }
