@@ -55,7 +55,116 @@ export interface TodoItem {
   id?: string
   content: string
   status: 'pending' | 'in_progress' | 'completed' | 'cancelled' | string
-  priority?: string
+  priority?: string | null
+  assigned_to?: string | null
+  parent?: string | null
+  group?: string | null
+  blocked_by?: string[]
+}
+
+export type OrgNodeTier = 'L0_Commander' | 'L1_Officer' | 'L2_Subagent' | 'Manual_Terminal'
+export type OrgNodeState = 'streaming' | 'idle' | 'waiting_approval' | 'blocked' | 'sleeping'
+export type AutoAttachTier =
+  | 'SilentCold'
+  | 'AutoObserve'
+  | 'AutoAssist'
+  | 'AutoManaged'
+  | 'UserDetached'
+
+export interface OrgTopologyNode {
+  session_id: string
+  parent_session_id: string | null
+  tier: OrgNodeTier | string
+  state: OrgNodeState | string
+  title: string | null
+  role: string | null
+  model: string | null
+  cwd: string | null
+  todos_done: number
+  todos_total: number
+  active_task: string | null
+  elapsed_ms: number | null
+  budget_pct: number | null
+  escalation_tier?: AutoAttachTier | string | null
+  shared_dirty_contention: boolean
+  attached_clients: number
+  output_tail: string | null
+}
+
+export type OrgEdgeKind =
+  | 'task_lifetime'
+  | 'cross_window_req'
+  | 'repo_lease'
+  | 'proactive_watch'
+  | 'blackboard_member'
+
+export interface OrgTopologyEdge {
+  edge_id: string
+  kind: OrgEdgeKind | string
+  from_sid: string
+  to_sid: string
+  seq: number
+  state: string
+  meta: Record<string, unknown>
+}
+
+export type OrgActionKind = 'permission' | 'child_permission' | 'child_budget' | 'ask'
+
+export interface OrgActionQueueItem {
+  action_id: string
+  kind: OrgActionKind | string
+  session_id: string
+  parent_session_id: string | null
+  summary: string
+  tool_name: string | null
+  requested_tool_steps?: number
+  requested_stall_minutes?: number
+  requested_budget?: { tool_steps?: number; stall_minutes?: number }
+  questions?: AskQuestionItem[]
+  created_at_ms: number
+}
+
+export interface OrgTopologySnapshotFrame {
+  ev: 'org_topology_snapshot'
+  rev: number
+  generated_at_ms: number
+  nodes: OrgTopologyNode[]
+  edges: OrgTopologyEdge[]
+  action_queue: OrgActionQueueItem[]
+}
+
+export interface OrgTopologyDeltaFrame {
+  ev: 'org_topology_delta'
+  rev: number
+  base_rev: number
+  generated_at_ms: number
+  upsert_nodes?: OrgTopologyNode[]
+  remove_node_ids?: string[]
+  upsert_edges?: OrgTopologyEdge[]
+  remove_edge_ids?: string[]
+  upsert_actions?: OrgActionQueueItem[]
+  remove_action_ids?: string[]
+}
+
+export type OrgActionDecision = 'approve' | 'deny' | 'answer' | 'steer' | 'abort'
+
+export interface ResolveOrgActionRequest {
+  action_id: string
+  kind: OrgActionKind | string
+  session_id: string
+  decision: OrgActionDecision | string
+  scope?: 'once' | 'run' | string
+  tool_steps?: number
+  stall_minutes?: number
+  reason?: string
+  message?: string
+}
+
+export interface OrgActionResolvedFrame {
+  ev: 'org_action_resolved'
+  action_id: string
+  ok: boolean
+  detail?: string
 }
 
 export interface ModelRouteInfo {
@@ -89,7 +198,7 @@ export interface CommanderConfig {
   workingDir: string | null
 }
 
-export type PanelTab = 'outline' | 'bookmarks' | 'todo' | 'files' | 'changes'
+export type PanelTab = 'org' | 'outline' | 'bookmarks' | 'todo' | 'files' | 'changes'
 
 export const PANEL_MIN_WIDTH = 240
 export const PANEL_MAX_WIDTH = 760
