@@ -30,6 +30,23 @@
         }
       }
     },
+    "NSCameraUsageDescription" : {
+      "comment" : "Privacy - Camera Usage Description",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se uses the camera to scan the desktop remote-access QR code."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se 使用相机扫描桌面远程访问二维码。"
+          }
+        }
+      }
+    },
     "NSLocalNetworkUsageDescription" : {
       "comment" : "Privacy - Local Network Usage Description",
       "localizations" : {
@@ -47,19 +64,26 @@
         }
       }
     },
-    "NSCameraUsageDescription" : {
-      "comment" : "Privacy - Camera Usage Description",
+    "NSMicrophoneUsageDescription" : {
+      "comment" : "Privacy - Microphone Usage Description",
+      "extractionState" : "extracted_with_value",
       "localizations" : {
         "en" : {
           "stringUnit" : {
-            "state" : "translated",
-            "value" : "Se uses the camera to scan the desktop remote-access QR code."
+            "state" : "new",
+            "value" : "Dictates text to your Mac using on-device speech recognition. Audio never leaves this iPhone for recognition."
           }
-        },
-        "zh-Hans" : {
+        }
+      }
+    },
+    "NSSpeechRecognitionUsageDescription" : {
+      "comment" : "Privacy - Speech Recognition Usage Description",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
           "stringUnit" : {
-            "state" : "translated",
-            "value" : "Se 使用相机扫描桌面远程访问二维码。"
+            "state" : "new",
+            "value" : "Converts your speech to text on this iPhone so you can send it to your Mac. Recognition never leaves the device."
           }
         }
       }

@@ -127,3 +127,5 @@ VERIFICATION_CHECKLIST.md
 # workspace-directory rules above would otherwise hide them from git, leaving
 # the sha256 manifest guarding files that were never committed.
 !/src-tauri/tests/fixtures/legacy-brand/fake-user-repo/.termul/
+# qin-code project-local state
+/.qin-code/
