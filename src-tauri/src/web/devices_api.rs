@@ -1,4 +1,5 @@
 //! Local-operator device administration; the shared service is used by Tauri and HTTP.
+use super::quic_bridge::QuicHostHandle;
 use super::{
     auth::{self, RemoteAccessAuthority, RemoteAuthError, RemoteRouteClass},
     devices::{
@@ -14,7 +15,6 @@ use axum::{
     routing::{get, patch, post},
     Extension, Json, Router,
 };
-use super::quic_bridge::QuicHostHandle;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -78,7 +78,9 @@ pub(crate) fn descriptor_json_with_endpoints(
     serde_json::to_value(hybrid).unwrap_or_else(|_| serde_json::json!({}))
 }
 
-fn hybrid_descriptor_for_handle(handle: &QuicHostHandle) -> se_transport::HybridTransportDescriptor {
+fn hybrid_descriptor_for_handle(
+    handle: &QuicHostHandle,
+) -> se_transport::HybridTransportDescriptor {
     let descriptor = handle.descriptor();
     let endpoints = crate::remote::host::advertised_transport_endpoints(
         &descriptor,
@@ -117,7 +119,8 @@ pub fn list_service(authority: &RemoteAccessAuthority) -> Result<DeviceList, Rem
     for device in &mut list.devices {
         device.connection_count = registry.device_connection_count(&device.id) as usize;
         if device.revoked_at.is_none() {
-            device.path_observation = super::quic_bridge::device_path_observation(authority, &device.id);
+            device.path_observation =
+                super::quic_bridge::device_path_observation(authority, &device.id);
         }
     }
     Ok(list)
@@ -179,7 +182,9 @@ async fn pair(
     let peer = peer
         .map(|Extension(axum::extract::ConnectInfo(address))| address.ip())
         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-    let mut response = authority.pair_device_for_peer(request, peer).map_err(DeviceApiError)?;
+    let mut response = authority
+        .pair_device_for_peer(request, peer)
+        .map_err(DeviceApiError)?;
     if let Some(handle) = resolve_quic_handle(quic) {
         response.transport = Some(hybrid_descriptor_for_handle(&handle));
     }
@@ -575,9 +580,12 @@ mod transport_tests {
             .await
             .unwrap();
         assert_eq!(authenticated.status(), StatusCode::OK);
-        let body: serde_json::Value =
-            serde_json::from_slice(&to_bytes(authenticated.into_body(), usize::MAX).await.unwrap())
-                .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(authenticated.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(body["success"], true);
         assert_eq!(body["data"]["quicPort"], 9443);
         assert_eq!(body["data"]["alpn"], "se-wire/1");
@@ -598,7 +606,8 @@ mod transport_tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
         assert!(body["hostId"].is_string());
         assert_eq!(body["transport"]["quicPort"], 9555);
         assert_eq!(body["transport"]["mode"], "direct");
@@ -655,7 +664,10 @@ mod transport_tests {
         assert_eq!(paired_json["transport"]["quicPort"], 8443);
         assert_eq!(paired_json["transport"]["quicHost"], "45.119.99.93");
         assert_eq!(
-            paired_json["transport"]["candidates"].as_array().unwrap().len(),
+            paired_json["transport"]["candidates"]
+                .as_array()
+                .unwrap()
+                .len(),
             2
         );
         assert_eq!(paired_json["transport"]["candidates"][0]["kind"], "lan");
@@ -672,15 +684,23 @@ mod transport_tests {
             .unwrap();
         assert_eq!(transport_resp.status(), StatusCode::OK);
         let transport_json: serde_json::Value = serde_json::from_slice(
-            &to_bytes(transport_resp.into_body(), usize::MAX).await.unwrap(),
+            &to_bytes(transport_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(
-            transport_json["data"]["candidates"].as_array().unwrap().len(),
+            transport_json["data"]["candidates"]
+                .as_array()
+                .unwrap()
+                .len(),
             2
         );
         assert_eq!(
-            transport_json["transport"]["candidates"].as_array().unwrap().len(),
+            transport_json["transport"]["candidates"]
+                .as_array()
+                .unwrap()
+                .len(),
             2
         );
 
@@ -782,7 +802,13 @@ mod transport_tests {
             "http://100.64.0.9:59048",
             "https://relay.example.com"
         ]);
-        assert_eq!(paired_json["transport"]["endpoints"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            paired_json["transport"]["endpoints"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
         assert_eq!(paired_json["transport"]["endpoints"][0]["kind"], "lan");
         assert_eq!(paired_json["transport"]["endpoints"][1]["kind"], "tailnet");
         assert_eq!(paired_json["transport"]["endpoints"][2]["kind"], "relay");
@@ -799,10 +825,18 @@ mod transport_tests {
             .unwrap();
         assert_eq!(transport_resp.status(), StatusCode::OK);
         let transport_json: serde_json::Value = serde_json::from_slice(
-            &to_bytes(transport_resp.into_body(), usize::MAX).await.unwrap(),
+            &to_bytes(transport_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
         )
         .unwrap();
-        assert_eq!(transport_json["data"]["endpoints"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            transport_json["data"]["endpoints"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
         assert_eq!(transport_json["data"]["endpoints"][0]["kind"], "lan");
         assert_eq!(transport_json["data"]["endpoints"][1]["kind"], "tailnet");
         assert_eq!(transport_json["data"]["endpoints"][2]["kind"], "relay");

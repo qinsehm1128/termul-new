@@ -558,7 +558,11 @@ mod imp {
                 CFRelease(lock_key);
             }
             CFRelease(session);
-            if on_console { locked } else { None }
+            if on_console {
+                locked
+            } else {
+                None
+            }
         }
     }
 

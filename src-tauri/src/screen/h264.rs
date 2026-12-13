@@ -367,44 +367,42 @@ impl H264Encoder {
 /// or on non-macOS targets.
 pub fn ltr_supported(codec: VideoCodec) -> bool {
     #[cfg(not(target_os = "macos"))]
-        {
-            let _ = codec;
-            false
+    {
+        let _ = codec;
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if ltr_disabled_by_env() {
+            return false;
         }
-        #[cfg(target_os = "macos")]
-        {
-            if ltr_disabled_by_env() {
-                return false;
+        // Probed once per codec: the answer is fixed for the process, and
+        // `info`/`start` ask on every request.
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<[Option<bool>; 2]>> =
+            std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new([None; 2]));
+        let index = match codec {
+            VideoCodec::H264 => 0usize,
+            VideoCodec::Hevc => 1usize,
+        };
+        if let Ok(guard) = cache.lock() {
+            if let Some(supported) = guard[index] {
+                return supported;
             }
-            // Probed once per codec: the answer is fixed for the process, and
-            // `info`/`start` ask on every request.
-            static CACHE: std::sync::OnceLock<std::sync::Mutex<[Option<bool>; 2]>> =
-                std::sync::OnceLock::new();
-            let cache = CACHE.get_or_init(|| std::sync::Mutex::new([None; 2]));
-            let index = match codec {
-                VideoCodec::H264 => 0usize,
-                VideoCodec::Hevc => 1usize,
-            };
-            if let Ok(guard) = cache.lock() {
-                if let Some(supported) = guard[index] {
-                    return supported;
-                }
-            }
-            let supported = macos::probe_ltr(codec);
-            if let Ok(mut guard) = cache.lock() {
-                guard[index] = Some(supported);
-            }
-            supported
         }
+        let supported = macos::probe_ltr(codec);
+        if let Ok(mut guard) = cache.lock() {
+            guard[index] = Some(supported);
+        }
+        supported
+    }
 }
 
 /// `SE_DESKTOP_LTR=0` disables long-term references (the rollback switch).
 /// Read once; the process does not re-read it on a live stream.
 fn ltr_disabled_by_env() -> bool {
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DISABLED.get_or_init(|| {
-        std::env::var("SE_DESKTOP_LTR").is_ok_and(|value| value.trim() == "0")
-    })
+    *DISABLED.get_or_init(|| std::env::var("SE_DESKTOP_LTR").is_ok_and(|value| value.trim() == "0"))
 }
 
 /// RGB A row copy used by [`macos`]; pure so it is testable with a synthetic
@@ -898,11 +896,7 @@ mod macos {
             if self.low_latency && super::ltr_supported(self.codec) {
                 if let Some(Symbol(enable_ltr)) = enable_ltr_key() {
                     let status = unsafe {
-                        VTSessionSetProperty(
-                            self.session,
-                            enable_ltr as CFTypeRef,
-                            boolean(true),
-                        )
+                        VTSessionSetProperty(self.session, enable_ltr as CFTypeRef, boolean(true))
                     };
                     if status == 0 {
                         self.ltr_enabled = true;
@@ -1033,7 +1027,14 @@ mod macos {
             acked: &[u64],
         ) -> Result<Option<EncodedH264>, H264Error> {
             let pixel_buffer = copy_to_pixel_buffer(image, width, height)?;
-            self.encode_buffer(pixel_buffer.as_ptr(), width, height, force_keyframe, force_ltr_refresh, acked)
+            self.encode_buffer(
+                pixel_buffer.as_ptr(),
+                width,
+                height,
+                force_keyframe,
+                force_ltr_refresh,
+                acked,
+            )
         }
 
         /// Zero-copy path: ScreenCaptureKit hands us a retained BGRA
@@ -1049,9 +1050,18 @@ mod macos {
             let width = objc2_core_video::CVPixelBufferGetWidth(unsafe { &*pixel_buffer }) as u32;
             let height = objc2_core_video::CVPixelBufferGetHeight(unsafe { &*pixel_buffer }) as u32;
             if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
-                return Err(H264Error::Rejected("invalid_pixel_buffer_dimensions".into()));
+                return Err(H264Error::Rejected(
+                    "invalid_pixel_buffer_dimensions".into(),
+                ));
             }
-            self.encode_buffer(pixel_buffer, width, height, force_keyframe, force_ltr_refresh, acked)
+            self.encode_buffer(
+                pixel_buffer,
+                width,
+                height,
+                force_keyframe,
+                force_ltr_refresh,
+                acked,
+            )
         }
 
         fn encode_buffer(
@@ -1210,7 +1220,10 @@ mod macos {
         if keys.is_empty() {
             return None;
         }
-        Some(CFDictionary::from_slices(keys.as_slice(), values.as_slice()))
+        Some(CFDictionary::from_slices(
+            keys.as_slice(),
+            values.as_slice(),
+        ))
     }
 
     fn copy_to_pixel_buffer(
@@ -1377,9 +1390,8 @@ mod macos {
             return None;
         }
         let mut token = 0i64;
-        let ok = unsafe {
-            CFNumberGetValue(value, K_CF_NUMBER_SINT64, (&mut token as *mut i64).cast())
-        };
+        let ok =
+            unsafe { CFNumberGetValue(value, K_CF_NUMBER_SINT64, (&mut token as *mut i64).cast()) };
         (ok != 0 && token >= 0).then_some(token as u64)
     }
 
@@ -1576,9 +1588,7 @@ mod macos {
             );
             return false;
         }
-        let contains = unsafe {
-            CFDictionaryContainsKey(supported, enable_ltr as CFTypeRef) != 0
-        };
+        let contains = unsafe { CFDictionaryContainsKey(supported, enable_ltr as CFTypeRef) != 0 };
         if !encoder_id.is_null() {
             unsafe { CFRelease(encoder_id) };
         }
@@ -1806,9 +1816,8 @@ mod tests {
             return;
         }
         let (width, height) = (640, 360);
-        let mut encoder =
-            H264Encoder::new_with_codec(VideoCodec::Hevc, width, height, 2_000, 30)
-                .expect("create HEVC encoder");
+        let mut encoder = H264Encoder::new_with_codec(VideoCodec::Hevc, width, height, 2_000, 30)
+            .expect("create HEVC encoder");
         let encoded = encoder
             .encode(&synthetic(width, height, 0), true, false, &[])
             .expect("encode HEVC keyframe")
@@ -1841,10 +1850,7 @@ mod tests {
         };
         let packet = super::super::codec::encode_h264_frame(&frame).expect("valid HEVC frame");
         let decoded = super::super::codec::decode_h264_frame(&packet).expect("round-trips");
-        assert_eq!(
-            decoded.codec(),
-            super::super::codec::StreamCodec::Hevc
-        );
+        assert_eq!(decoded.codec(), super::super::codec::StreamCodec::Hevc);
         assert_eq!(decoded.header.ps.len(), 3);
 
         // A follow-up frame must still encode after the IDR.
@@ -1896,7 +1902,11 @@ mod tests {
     }
 
     fn fill_pixel_buffer(width: u32, height: u32) -> TestPixelBuffer {
-        use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA};
+        use objc2_core_video::{
+            kCVPixelFormatType_32BGRA, CVPixelBuffer, CVPixelBufferGetBaseAddress,
+            CVPixelBufferGetBytesPerRow, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+            CVPixelBufferUnlockBaseAddress,
+        };
         use std::ptr::NonNull;
         let mut raw: *mut CVPixelBuffer = std::ptr::null_mut();
         let status = unsafe {
@@ -1912,7 +1922,10 @@ mod tests {
         assert_eq!(status, 0, "CVPixelBufferCreate");
         let buffer = TestPixelBuffer(raw);
         let view = unsafe { &*raw };
-        assert_eq!(unsafe { CVPixelBufferLockBaseAddress(view, CVPixelBufferLockFlags(0)) }, 0);
+        assert_eq!(
+            unsafe { CVPixelBufferLockBaseAddress(view, CVPixelBufferLockFlags(0)) },
+            0
+        );
         let base = CVPixelBufferGetBaseAddress(view) as *mut u8;
         let stride = CVPixelBufferGetBytesPerRow(view);
         for y in 0..height as usize {
@@ -1926,7 +1939,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(unsafe { CVPixelBufferUnlockBaseAddress(view, CVPixelBufferLockFlags(0)) }, 0);
+        assert_eq!(
+            unsafe { CVPixelBufferUnlockBaseAddress(view, CVPixelBufferLockFlags(0)) },
+            0
+        );
         buffer
     }
 
@@ -2097,7 +2113,12 @@ mod tests {
         let mut acked = Vec::new();
         for tick in 0..20u32 {
             let frame = encoder
-                .encode(&ltr_synthetic(640, 360, tick), tick == 0, tick == 10, &acked)
+                .encode(
+                    &ltr_synthetic(640, 360, tick),
+                    tick == 0,
+                    tick == 10,
+                    &acked,
+                )
                 .expect("encode")
                 .expect("frame produced");
             assert!(frame.ltr_token.is_none(), "no token without EnableLTR");
@@ -2122,7 +2143,12 @@ mod tests {
                 // The low-latency rate controller may skip a frame (None):
                 // that contributes zero bytes, which is what the budget means.
                 let Some(frame) = encoder
-                    .encode(&ltr_synthetic(width, height, tick_base + step), false, false, &[])
+                    .encode(
+                        &ltr_synthetic(width, height, tick_base + step),
+                        false,
+                        false,
+                        &[],
+                    )
                     .expect("encode")
                 else {
                     continue;

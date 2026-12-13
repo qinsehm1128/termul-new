@@ -748,9 +748,7 @@ pub(crate) fn parse_branch_pr_status_json(raw: &str) -> Result<BranchPrStatus, S
         .and_then(Value::as_u64)
         .ok_or_else(|| "Missing PR number in gh output".to_string())?;
     let ci = summarize_ci_checks(val.get("statusCheckRollup"));
-    let auto_merge_enabled = val
-        .get("autoMergeRequest")
-        .is_some_and(|v| !v.is_null());
+    let auto_merge_enabled = val.get("autoMergeRequest").is_some_and(|v| !v.is_null());
 
     Ok(BranchPrStatus {
         number,

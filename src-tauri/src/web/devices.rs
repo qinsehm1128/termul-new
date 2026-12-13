@@ -545,8 +545,7 @@ impl RemoteAccessAuthority {
         })?;
         // A scope change can bypass the Desktop recheck between polls. Never
         // hold the registry mutex while taking the disconnect-policy mutex.
-        crate::remote::desktop_disconnect_policy::DisconnectPolicy::global()
-            .cancel_pending();
+        crate::remote::desktop_disconnect_policy::DisconnectPolicy::global().cancel_pending();
         Ok(())
     }
     pub fn revoke_device(&self, id: &str) -> Result<(), RemoteAuthError> {

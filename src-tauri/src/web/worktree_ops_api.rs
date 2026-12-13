@@ -54,8 +54,7 @@ use crate::worktree::config::{
     TrustEvaluation, WorktreeTrustStore,
 };
 use crate::worktree::ports::{
-    kill_port, probe_port_url, scan_listening_ports, KillPortResult, ListeningPort,
-    PortProbeResult,
+    kill_port, probe_port_url, scan_listening_ports, KillPortResult, ListeningPort, PortProbeResult,
 };
 
 type RouteErr<T> = (StatusCode, Json<IpcBody<T>>);
@@ -81,7 +80,10 @@ pub fn routes() -> Router<AppState> {
         .route("/agent-accounts", get(accounts_list).post(accounts_add))
         .route("/agent-accounts/remove", post(accounts_remove))
         .route("/agent-accounts/active", post(accounts_set_active))
-        .route("/agent-accounts/rate-limit", post(accounts_mark_rate_limited))
+        .route(
+            "/agent-accounts/rate-limit",
+            post(accounts_mark_rate_limited),
+        )
         .route("/agent-accounts/rotate", post(accounts_rotate))
         // P1-9: Environment doctor
         .route("/doctor/run", post(doctor_run))
@@ -285,7 +287,9 @@ pub struct GlobalMemorySearchResponse {
 // Boundary & Auth Helpers
 // ============================================================================
 
-fn check_write_provenance<T>(provenance: Option<Extension<IngressProvenance>>) -> Result<(), RouteErr<T>> {
+fn check_write_provenance<T>(
+    provenance: Option<Extension<IngressProvenance>>,
+) -> Result<(), RouteErr<T>> {
     if let Some(Extension(prov)) = provenance {
         if let Some(forbidden) = check_local_only::<T>(prov) {
             return Err((StatusCode::OK, Json(forbidden)));
@@ -340,18 +344,17 @@ fn authorized_memory_roots(
 
     if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
         let path = PathBuf::from(req);
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-        {
+        if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err("projectRoot must be absolute and must not contain '..'".to_string());
         }
         let ok = allowed
             .iter()
             .any(|root| !root.as_os_str().is_empty() && (path == *root || path.starts_with(root)));
         if !ok {
-            return Err(format!("{} is not a registered project root", path.display()));
+            return Err(format!(
+                "{} is not a registered project root",
+                path.display()
+            ));
         }
         return Ok(vec![path]);
     }
@@ -512,11 +515,15 @@ pub async fn cleanup_scan(
     State(state): State<AppState>,
     Json(req): Json<CleanupScanRequest>,
 ) -> impl IntoResponse {
-    let project_path =
-        match resolve_authorized_path::<CleanupScanReport>(&req.project_path, &state, None, false) {
-            Ok(p) => p,
-            Err(resp) => return resp,
-        };
+    let project_path = match resolve_authorized_path::<CleanupScanReport>(
+        &req.project_path,
+        &state,
+        None,
+        false,
+    ) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let options = req.options;
     let body = match spawn_blocking(move || scan_cleanup_candidates(&project_path, &options)).await
     {
@@ -668,17 +675,18 @@ pub async fn accounts_rotate(
         return resp;
     }
     let manager = AccountManager::default_manager();
-    let body = match spawn_blocking(move || {
-        manager.switch_next_available_account(req.provider, None)
-    })
-    .await
-    {
-        Ok(Ok(profile)) => IpcBody::ok(profile),
-        Ok(Err(msg)) => IpcBody::<Option<AgentAccountProfile>>::err(msg, "ACCOUNT_ROTATE_FAILED"),
-        Err(e) => {
-            IpcBody::<Option<AgentAccountProfile>>::err(e.to_string(), "ACCOUNT_ROTATE_FAILED")
-        }
-    };
+    let body =
+        match spawn_blocking(move || manager.switch_next_available_account(req.provider, None))
+            .await
+        {
+            Ok(Ok(profile)) => IpcBody::ok(profile),
+            Ok(Err(msg)) => {
+                IpcBody::<Option<AgentAccountProfile>>::err(msg, "ACCOUNT_ROTATE_FAILED")
+            }
+            Err(e) => {
+                IpcBody::<Option<AgentAccountProfile>>::err(e.to_string(), "ACCOUNT_ROTATE_FAILED")
+            }
+        };
     (StatusCode::OK, Json(body))
 }
 
@@ -748,10 +756,9 @@ pub async fn github_fetch_work_item(
     let url = req.url;
     let body = match spawn_blocking(move || fetch_work_item_metadata(&url, cwd.as_deref())).await {
         Ok(resp) => IpcBody::ok(resp),
-        Err(e) => IpcBody::<GhBridgeResponse<WorkItemMetadata>>::err(
-            e.to_string(),
-            "GH_WORK_ITEM_FAILED",
-        ),
+        Err(e) => {
+            IpcBody::<GhBridgeResponse<WorkItemMetadata>>::err(e.to_string(), "GH_WORK_ITEM_FAILED")
+        }
     };
     (StatusCode::OK, Json(body))
 }
@@ -805,10 +812,9 @@ pub async fn github_toggle_auto_merge(
     .await
     {
         Ok(resp) => IpcBody::ok(resp),
-        Err(e) => IpcBody::<GhBridgeResponse<AutoMergeResult>>::err(
-            e.to_string(),
-            "GH_AUTO_MERGE_FAILED",
-        ),
+        Err(e) => {
+            IpcBody::<GhBridgeResponse<AutoMergeResult>>::err(e.to_string(), "GH_AUTO_MERGE_FAILED")
+        }
     };
     (StatusCode::OK, Json(body))
 }

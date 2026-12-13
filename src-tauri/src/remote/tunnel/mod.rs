@@ -10,8 +10,8 @@ pub mod cloudflare_named;
 pub mod commands;
 pub mod config;
 pub mod frp;
-pub mod se_relay;
 mod process;
+pub mod se_relay;
 mod sidecar;
 pub mod ssh_reverse;
 

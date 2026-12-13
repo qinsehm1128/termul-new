@@ -24,7 +24,11 @@ pub fn discover_wake_target() -> Option<WakeTarget> {
         // Desktop info may be polled frequently. Do not log interface details.
         log::debug!(
             "op=desktop_wake_target code={}",
-            if target.is_some() { "OK" } else { "WAKE_NOT_AVAILABLE" }
+            if target.is_some() {
+                "OK"
+            } else {
+                "WAKE_NOT_AVAILABLE"
+            }
         );
         target
     }
@@ -38,9 +42,8 @@ pub fn discover_wake_target() -> Option<WakeTarget> {
 fn physical_interface(name: &[u8]) -> bool {
     // macOS Ethernet/Wi-Fi devices are en0, en1, ... . Reject loopback,
     // point-to-point tunnels, AWDL, bridges, VLANs and software Ethernet.
-    name.strip_prefix(b"en").is_some_and(|suffix| {
-        !suffix.is_empty() && suffix.iter().all(u8::is_ascii_digit)
-    })
+    name.strip_prefix(b"en")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.iter().all(u8::is_ascii_digit))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -124,11 +127,14 @@ mod macos {
                         }
                     }
                     libc::AF_INET => {
-                        if let (Some(ip), Some(mask)) = (
-                            ipv4(record.ifa_addr, false),
-                            ipv4(record.ifa_netmask, true),
-                        ) {
-                            interfaces.entry(name.to_vec()).or_default().ipv4.push((ip, mask));
+                        if let (Some(ip), Some(mask)) =
+                            (ipv4(record.ifa_addr, false), ipv4(record.ifa_netmask, true))
+                        {
+                            interfaces
+                                .entry(name.to_vec())
+                                .or_default()
+                                .ipv4
+                                .push((ip, mask));
                         }
                     }
                     _ => {}
@@ -209,7 +215,17 @@ mod tests {
     fn physical_names_exclude_tunnels_bridges_and_peer_networks() {
         assert!(physical_interface(b"en0"));
         assert!(physical_interface(b"en12"));
-        for name in ["utun0", "lo0", "awdl0", "llw0", "bridge100", "vlan0", "feth0", "en", "en2.1"] {
+        for name in [
+            "utun0",
+            "lo0",
+            "awdl0",
+            "llw0",
+            "bridge100",
+            "vlan0",
+            "feth0",
+            "en",
+            "en2.1",
+        ] {
             assert!(!physical_interface(name.as_bytes()));
         }
     }
@@ -217,20 +233,33 @@ mod tests {
     #[test]
     fn serializes_frozen_wake_target_wire_keys() {
         let target = candidate(MAC, IP, MASK).unwrap();
-        assert_eq!(serde_json::to_value(target).unwrap(), serde_json::json!({
-            "macAddress": "02:1a:01:96:00:ff",
-            "lanIPv4": "192.168.32.17",
-            "prefixLength": 22,
-            "udpPort": 9,
-        }));
+        assert_eq!(
+            serde_json::to_value(target).unwrap(),
+            serde_json::json!({
+                "macAddress": "02:1a:01:96:00:ff",
+                "lanIPv4": "192.168.32.17",
+                "prefixLength": 22,
+                "udpPort": 9,
+            })
+        );
     }
 
     #[test]
     fn rejects_unusable_addresses_and_non_broadcast_subnets() {
-        for ip in [Ipv4Addr::LOCALHOST, Ipv4Addr::new(169, 254, 1, 1), Ipv4Addr::new(192, 168, 32, 0), Ipv4Addr::new(192, 168, 35, 255)] {
+        for ip in [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(169, 254, 1, 1),
+            Ipv4Addr::new(192, 168, 32, 0),
+            Ipv4Addr::new(192, 168, 35, 255),
+        ] {
             assert!(candidate(MAC, ip, MASK).is_none());
         }
-        for mask in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, Ipv4Addr::new(255, 255, 255, 254), Ipv4Addr::new(255, 254, 255, 0)] {
+        for mask in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(255, 255, 255, 254),
+            Ipv4Addr::new(255, 254, 255, 0),
+        ] {
             assert!(candidate(MAC, IP, mask).is_none());
         }
         for mac in [[0; 6], [0xff; 6], [1, 0, 0, 0, 0, 1]] {
@@ -242,7 +271,10 @@ mod tests {
     #[test]
     #[ignore = "requires an active physical macOS LAN; does not send any packets"]
     fn native_lan_discovery_without_sending_packets() {
-        assert!(discover_wake_target().is_some(), "no active physical LAN WoL target");
+        assert!(
+            discover_wake_target().is_some(),
+            "no active physical LAN WoL target"
+        );
     }
 
     #[cfg(not(target_os = "macos"))]

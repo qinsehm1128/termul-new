@@ -7,8 +7,8 @@
 //! verified host identities and immutable installed adapter snapshots.
 
 pub mod commands;
-pub mod identity_store;
 pub mod identity_gc;
+pub mod identity_store;
 mod live;
 mod parse;
 /// Vendor store roots and the per-project folder encoders. `pub(crate)` so the

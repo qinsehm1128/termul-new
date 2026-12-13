@@ -139,7 +139,10 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
                 }
                 !pieces.any(|param| {
                     let trimmed = param.trim().to_ascii_lowercase();
-                    trimmed == "q=0" || trimmed == "q=0.0" || trimmed == "q=0.00" || trimmed == "q=0.000"
+                    trimmed == "q=0"
+                        || trimmed == "q=0.0"
+                        || trimmed == "q=0.00"
+                        || trimmed == "q=0.000"
                 })
             })
         })
@@ -484,11 +487,15 @@ mod tests {
             true,
         );
         assert_eq!(
-            resp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
             Some("gzip")
         );
         assert_eq!(
-            resp.headers().get(header::VARY).and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
             Some("Accept-Encoding")
         );
         let compressed = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
@@ -508,7 +515,10 @@ mod tests {
         );
         assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
         assert_eq!(
-            plain.headers().get(header::VARY).and_then(|v| v.to_str().ok()),
+            plain
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
             Some("Accept-Encoding")
         );
         let raw = to_bytes(plain.into_body(), 1024 * 1024).await.unwrap();

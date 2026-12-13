@@ -74,10 +74,7 @@ pub fn scan_system_hotkeys() -> Vec<SystemHotkeyConflict> {
 pub fn parse_symbolic_hotkeys_json(json_str: &str) -> Result<Vec<SystemHotkeyConflict>, String> {
     let root: Value =
         serde_json::from_str(json_str).map_err(|e| format!("Invalid symbolichotkeys JSON: {e}"))?;
-    let Some(hotkeys) = root
-        .get("AppleSymbolicHotKeys")
-        .and_then(Value::as_object)
-    else {
+    let Some(hotkeys) = root.get("AppleSymbolicHotKeys").and_then(Value::as_object) else {
         return Ok(Vec::new());
     };
 
@@ -96,9 +93,7 @@ pub fn parse_symbolic_hotkeys_json(json_str: &str) -> Result<Vec<SystemHotkeyCon
         }
 
         let desktop_num = id - DESKTOP_SWITCH_HOTKEY_START + 1;
-        let params = entry
-            .pointer("/value/parameters")
-            .and_then(Value::as_array);
+        let params = entry.pointer("/value/parameters").and_then(Value::as_array);
 
         let chord = match params {
             Some(arr) if arr.len() >= 3 => {
@@ -137,8 +132,7 @@ fn format_chord(ascii: u64, keycode: u64, modifiers: u64, desktop_num: u32) -> S
         parts.push("meta");
     }
 
-    let key_label = decode_macos_key(ascii, keycode)
-        .unwrap_or_else(|| desktop_num.to_string());
+    let key_label = decode_macos_key(ascii, keycode).unwrap_or_else(|| desktop_num.to_string());
 
     if parts.is_empty() {
         key_label

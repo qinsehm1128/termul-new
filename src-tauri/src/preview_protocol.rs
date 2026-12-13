@@ -112,8 +112,7 @@ pub(crate) fn is_denied_sensitive_path(canonical: &Path) -> bool {
     for pair in components.windows(2) {
         let a = pair[0].as_str();
         let b = pair[1].as_str();
-        if (a == ".config" && (b == "gcloud" || b == "gh"))
-            || (a == "library" && b == "keychains")
+        if (a == ".config" && (b == "gcloud" || b == "gh")) || (a == "library" && b == "keychains")
         {
             return true;
         }
@@ -244,8 +243,8 @@ pub fn respond(request: Request<Vec<u8>>) -> Response<Vec<u8>> {
 #[cfg(target_os = "macos")]
 fn resolve_macos_default_browser_bundle_id() -> Option<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let plist =
-        home.join("Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist");
+    let plist = home
+        .join("Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist");
     if !plist.exists() {
         return None;
     }

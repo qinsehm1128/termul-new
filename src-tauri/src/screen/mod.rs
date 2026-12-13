@@ -5,8 +5,8 @@
 //! coordinates at its boundary. No pixels or input text are written to logs.
 #![allow(dead_code, unused_imports)] // Consumed by the separately delivered host adapters.
 
-mod codec;
 pub(crate) mod audio;
+mod codec;
 pub(crate) mod cursor;
 mod h264;
 pub(crate) mod host_state;
@@ -546,20 +546,17 @@ mod tests {
         // Degenerate geometry never fabricates a scale.
         assert_eq!(oriented_pixel_geometry(0.0, 1080.0, 1920, 1080), None);
         assert_eq!(oriented_pixel_geometry(1920.0, 1080.0, 0, 1080), None);
-        assert_eq!(
-            oriented_pixel_geometry(f64::NAN, 1080.0, 1920, 1080),
-            None
-        );
+        assert_eq!(oriented_pixel_geometry(f64::NAN, 1080.0, 1920, 1080), None);
     }
 
     #[test]
     fn clipboard_limit_counts_utf8_bytes_not_characters() {
-        assert!(clipboard_payload_within_limit(&"a".repeat(
-            MAX_CLIPBOARD_BYTES
-        )));
-        assert!(!clipboard_payload_within_limit(&"a".repeat(
-            MAX_CLIPBOARD_BYTES + 1
-        )));
+        assert!(clipboard_payload_within_limit(
+            &"a".repeat(MAX_CLIPBOARD_BYTES)
+        ));
+        assert!(!clipboard_payload_within_limit(
+            &"a".repeat(MAX_CLIPBOARD_BYTES + 1)
+        ));
         // "é" is two UTF-8 bytes, so this exceeds the byte cap while staying
         // below it in character count.
         let multibyte = "é".repeat(MAX_CLIPBOARD_BYTES / 2 + 1);

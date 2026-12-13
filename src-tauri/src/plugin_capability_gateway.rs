@@ -2387,10 +2387,12 @@ pub async fn plugin_host_authorize_renderer_op(
     gateway: State<'_, PluginHostGatewayState>,
     payload: AuthorizeRendererOpRequest,
 ) -> Result<IpcResult<AuthorizeRendererOpReply>, String> {
-    Ok(match authorize_renderer_op_inner(gateway.inner(), payload) {
-        Ok(reply) => IpcResult::success(reply),
-        Err(err) => err.into_ipc(),
-    })
+    Ok(
+        match authorize_renderer_op_inner(gateway.inner(), payload) {
+            Ok(reply) => IpcResult::success(reply),
+            Err(err) => err.into_ipc(),
+        },
+    )
 }
 
 pub fn authorize_renderer_op_inner(

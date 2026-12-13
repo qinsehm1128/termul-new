@@ -52,6 +52,7 @@ pub struct WebHostServices {
     /// Core); `/plugins*` then degrade to `PLUGIN_CORE_UNAVAILABLE`.
     pub plugins: Option<crate::core::PluginServiceHandle>,
 }
+mod desktop_caps;
 pub mod operation_policy;
 pub mod permissions;
 pub mod plugins_api;
@@ -60,7 +61,6 @@ pub mod projects_api;
 pub mod quic_bridge;
 pub mod quick_terminal_api;
 pub mod remote_attachments_api;
-mod desktop_caps;
 pub mod remote_desktop;
 pub mod router;
 pub mod scheduled_tasks_api;

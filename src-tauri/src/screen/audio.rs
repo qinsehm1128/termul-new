@@ -80,7 +80,12 @@ impl AudioSequencer {
 
     /// Stamps one packet from the capture. Packets that exceed the wire limit
     /// are dropped here rather than corrupting the datagram path.
-    pub(crate) fn stamp(&mut self, sample_time: u64, discontinuity: bool, opus: Vec<u8>) -> Option<AudioPacket> {
+    pub(crate) fn stamp(
+        &mut self,
+        sample_time: u64,
+        discontinuity: bool,
+        opus: Vec<u8>,
+    ) -> Option<AudioPacket> {
         if opus.is_empty() || opus.len() > se_transport::MAX_DESKTOP_OPUS_BYTES {
             return None;
         }
@@ -101,7 +106,11 @@ impl AudioSequencer {
 /// Pure: the stable code for `set_audio` before anything touches capture.
 /// Order matters: an unknown request is the client's fault; a capability that
 /// was never negotiated or switched off locally is refused with its own code.
-pub(crate) fn set_audio_gate(negotiated_opus: bool, opt_in: bool, encoder: bool) -> Result<(), &'static str> {
+pub(crate) fn set_audio_gate(
+    negotiated_opus: bool,
+    opt_in: bool,
+    encoder: bool,
+) -> Result<(), &'static str> {
     if !negotiated_opus {
         Err("INVALID_REQUEST")
     } else if !opt_in {
@@ -204,7 +213,13 @@ pub(crate) mod native {
         }
 
         /// Pushes one planar stereo block; `left`/`right` hold `frames` samples each.
-        pub(crate) fn push_planar(&mut self, left: &[f32], right: &[f32], frames: u32, sample_time: u64) -> i32 {
+        pub(crate) fn push_planar(
+            &mut self,
+            left: &[f32],
+            right: &[f32],
+            frames: u32,
+            sample_time: u64,
+        ) -> i32 {
             debug_assert_eq!(left.len() >= frames as usize, true);
             debug_assert_eq!(right.len() >= frames as usize, true);
             // AudioBufferList is a variable-length struct: `buffers[1]` is followed
@@ -229,7 +244,14 @@ pub(crate) mod native {
                     },
                 ],
             };
-            unsafe { se_opus_encoder_push(self.handle, &list as *const StereoList as *const AudioBufferList, frames, sample_time) }
+            unsafe {
+                se_opus_encoder_push(
+                    self.handle,
+                    &list as *const StereoList as *const AudioBufferList,
+                    frames,
+                    sample_time,
+                )
+            }
         }
 
         /// Pulls the next encoded packet, if the encoder has one ready.
@@ -282,15 +304,32 @@ pub(crate) mod tests {
 
     #[test]
     fn audio_header_roundtrips_epoch_seq_and_flags() {
-        let bytes = se_transport::encode_desktop_audio(7, 9, 0x0102_0304_0506_0708, true, &[1, 2, 3]).unwrap();
+        let bytes =
+            se_transport::encode_desktop_audio(7, 9, 0x0102_0304_0506_0708, true, &[1, 2, 3])
+                .unwrap();
         assert_eq!(bytes.len(), se_transport::DESKTOP_AUDIO_HEADER_LEN + 3);
         let decoded = se_transport::decode_desktop_audio(&bytes).unwrap();
-        assert_eq!((decoded.epoch, decoded.seq, decoded.sample_time, decoded.discontinuity), (7, 9, 0x0102_0304_0506_0708, true));
+        assert_eq!(
+            (
+                decoded.epoch,
+                decoded.seq,
+                decoded.sample_time,
+                decoded.discontinuity
+            ),
+            (7, 9, 0x0102_0304_0506_0708, true)
+        );
         // Unknown flag bits and oversized payloads are rejected, never decoded loosely.
         let mut bad = bytes.to_vec();
         bad[17] = 0x82;
         assert!(se_transport::decode_desktop_audio(&bad).is_none());
-        assert!(se_transport::encode_desktop_audio(1, 1, 1, false, &vec![0; se_transport::MAX_DESKTOP_OPUS_BYTES + 1]).is_none());
+        assert!(se_transport::encode_desktop_audio(
+            1,
+            1,
+            1,
+            false,
+            &vec![0; se_transport::MAX_DESKTOP_OPUS_BYTES + 1]
+        )
+        .is_none());
     }
 
     #[test]
@@ -300,15 +339,23 @@ pub(crate) mod tests {
         let first = sequencer.stamp(100, false, vec![1]).unwrap();
         assert_eq!((first.epoch, first.seq, first.discontinuity), (1, 0, true));
         let second = sequencer.stamp(1060, false, vec![2]).unwrap();
-        assert_eq!((second.epoch, second.seq, second.discontinuity), (1, 1, false));
+        assert_eq!(
+            (second.epoch, second.seq, second.discontinuity),
+            (1, 1, false)
+        );
         let gap = sequencer.stamp(2120, true, vec![3]).unwrap();
         assert!(gap.discontinuity);
         assert!(sequencer.stamp(0, false, Vec::new()).is_none());
-        assert!(sequencer.stamp(0, false, vec![0; se_transport::MAX_DESKTOP_OPUS_BYTES + 1]).is_none());
+        assert!(sequencer
+            .stamp(0, false, vec![0; se_transport::MAX_DESKTOP_OPUS_BYTES + 1])
+            .is_none());
         // A restart bumps the epoch and resets seq: the client flushes on epoch change.
         assert_eq!(sequencer.restart(), 2);
         let restarted = sequencer.stamp(9999, false, vec![4]).unwrap();
-        assert_eq!((restarted.epoch, restarted.seq, restarted.discontinuity), (2, 0, true));
+        assert_eq!(
+            (restarted.epoch, restarted.seq, restarted.discontinuity),
+            (2, 0, true)
+        );
     }
 
     #[test]
@@ -332,7 +379,9 @@ pub(crate) mod tests {
         let mut encoder = match Encoder::new(&planar_stereo_description()) {
             Ok(encoder) => encoder,
             Err(status) => {
-                eprintln!("desktop_audio_real_encoder_skip reason=encoder_init_failed osstatus={status}");
+                eprintln!(
+                    "desktop_audio_real_encoder_skip reason=encoder_init_failed osstatus={status}"
+                );
                 return;
             }
         };
@@ -342,19 +391,36 @@ pub(crate) mod tests {
         let mut packets = Vec::new();
         for block in 0..blocks {
             let (left, right) = tone_block(block * FRAME_SAMPLES, FRAME_SAMPLES);
-            let rc = encoder.push_planar(&left, &right, FRAME_SAMPLES, u64::from(block) * u64::from(FRAME_SAMPLES));
+            let rc = encoder.push_planar(
+                &left,
+                &right,
+                FRAME_SAMPLES,
+                u64::from(block) * u64::from(FRAME_SAMPLES),
+            );
             assert_eq!(rc, 0, "push failed with bridge code {rc}");
             while let Some((opus, sample_time, discontinuity)) = encoder.next_packet() {
                 packets.push((opus.len(), sample_time, discontinuity));
             }
         }
         let sizes: Vec<usize> = packets.iter().map(|(size, _, _)| *size).collect();
-        eprintln!("desktop_audio_real_encoder packets={} min={} max={} first_sizes={:?}",
-            sizes.len(), sizes.iter().min().copied().unwrap_or(0), sizes.iter().max().copied().unwrap_or(0), &sizes[..sizes.len().min(8)]);
+        eprintln!(
+            "desktop_audio_real_encoder packets={} min={} max={} first_sizes={:?}",
+            sizes.len(),
+            sizes.iter().min().copied().unwrap_or(0),
+            sizes.iter().max().copied().unwrap_or(0),
+            &sizes[..sizes.len().min(8)]
+        );
         // Encoder priming may hold back the first block; everything after is one packet per block.
-        assert!(packets.len() >= 49, "expected one packet per 960-frame block, got {}", packets.len());
+        assert!(
+            packets.len() >= 49,
+            "expected one packet per 960-frame block, got {}",
+            packets.len()
+        );
         for (size, _, _) in &packets {
-            assert!((40..=500).contains(size), "opus packet size {size} outside plausible range");
+            assert!(
+                (40..=500).contains(size),
+                "opus packet size {size} outside plausible range"
+            );
         }
         // 960 frames = 20 ms: consecutive packets advance the sample clock by 960.
         for pair in packets.windows(2) {

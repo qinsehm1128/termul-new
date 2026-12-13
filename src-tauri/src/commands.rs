@@ -369,8 +369,7 @@ async fn install_core_output_forwarder(
 #[cfg(test)]
 mod pty_output_coalescer_tests {
     use super::{
-        CoalescePush, PtyOutputCoalescer, PTY_OUTPUT_COALESCE_MAX_BYTES,
-        PTY_OUTPUT_COALESCE_WINDOW,
+        CoalescePush, PtyOutputCoalescer, PTY_OUTPUT_COALESCE_MAX_BYTES, PTY_OUTPUT_COALESCE_WINDOW,
     };
     use std::time::Duration;
 
@@ -409,11 +408,20 @@ mod pty_output_coalescer_tests {
 
         // Follow-up chunks arriving inside the 4ms burst window are coalesced.
         let t1 = t0 + Duration::from_millis(1);
-        assert_eq!(coalescer.push(b"second-".to_vec(), t1), CoalescePush::Buffered);
-        assert_eq!(coalescer.flush_deadline(), Some(t1 + PTY_OUTPUT_COALESCE_WINDOW));
+        assert_eq!(
+            coalescer.push(b"second-".to_vec(), t1),
+            CoalescePush::Buffered
+        );
+        assert_eq!(
+            coalescer.flush_deadline(),
+            Some(t1 + PTY_OUTPUT_COALESCE_WINDOW)
+        );
 
         let t2 = t0 + Duration::from_millis(2);
-        assert_eq!(coalescer.push(b"third".to_vec(), t2), CoalescePush::Buffered);
+        assert_eq!(
+            coalescer.push(b"third".to_vec(), t2),
+            CoalescePush::Buffered
+        );
 
         let flushed = coalescer.flush(t1 + PTY_OUTPUT_COALESCE_WINDOW);
         assert_eq!(flushed, Some(b"second-third".to_vec()));
@@ -451,7 +459,10 @@ mod pty_output_coalescer_tests {
         let t3 = t0 + Duration::from_millis(3);
         let mut expected = chunk_b;
         expected.extend_from_slice(&chunk_c);
-        assert_eq!(coalescer.push(chunk_c, t3), CoalescePush::FlushOne(expected));
+        assert_eq!(
+            coalescer.push(chunk_c, t3),
+            CoalescePush::FlushOne(expected)
+        );
         assert!(coalescer.flush_deadline().is_none());
     }
 }
@@ -5321,9 +5332,12 @@ pub async fn remote_server_start(
                 Ok(tunnel) => {
                     let probe_url = tunnel.url.clone();
                     let provider = tunnel.provider.as_str().to_string();
-                    if let Err(e) =
-                        remote_state.attach_tunnel_as(tunnel.url, tunnel.child, tunnel.relay, &provider)
-                    {
+                    if let Err(e) = remote_state.attach_tunnel_as(
+                        tunnel.url,
+                        tunnel.child,
+                        tunnel.relay,
+                        &provider,
+                    ) {
                         if matches!(
                             publish_mode,
                             remote::PublishMode::Lan | remote::PublishMode::Hybrid
@@ -5426,9 +5440,9 @@ fn listener_port_plan(
         return Some(port);
     }
     match publish_mode {
-        remote::PublishMode::Lan
-        | remote::PublishMode::Tailnet
-        | remote::PublishMode::Hybrid => remembered_lan_port.filter(|port| *port != 0),
+        remote::PublishMode::Lan | remote::PublishMode::Tailnet | remote::PublishMode::Hybrid => {
+            remembered_lan_port.filter(|port| *port != 0)
+        }
         remote::PublishMode::Tunnel => None,
     }
 }

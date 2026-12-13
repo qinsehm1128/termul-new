@@ -70,7 +70,10 @@ impl PendingExternalFiles {
     where
         I: IntoIterator<Item = String>,
     {
-        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let mut added = 0;
         for path in paths {
             if state.paths.len() >= MAX_PENDING_PATHS {
@@ -87,7 +90,10 @@ impl PendingExternalFiles {
     /// Atomically queue `paths` if the renderer has not called `take_all` yet,
     /// or hand back `Err(paths)` when the listener is already ready.
     pub fn push_unless_ready(&self, paths: Vec<String>) -> Result<usize, Vec<String>> {
-        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         if state.frontend_ready {
             return Err(paths);
         }
@@ -120,7 +126,10 @@ impl PendingExternalFiles {
     /// `dispatch_paths` emits instead of queueing.
     #[must_use]
     pub fn take_all(&self) -> Vec<String> {
-        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         state.frontend_ready = true;
         std::mem::take(&mut state.paths)
     }
@@ -128,7 +137,10 @@ impl PendingExternalFiles {
     /// Mark the renderer as listening without draining (used by tests and by
     /// callers that only assert the handshake).
     pub fn mark_frontend_ready(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         state.frontend_ready = true;
     }
 
@@ -201,7 +213,10 @@ pub fn paths_from_arg(argument: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
     if let Some(rest) = argument.strip_prefix("file://") {
         // `Url::parse` needs the scheme back; `file:///a` keeps three slashes.
         let normalized = format!("file://{rest}");
-        return match url::Url::parse(&normalized).ok().and_then(|url| url.to_file_path().ok()) {
+        return match url::Url::parse(&normalized)
+            .ok()
+            .and_then(|url| url.to_file_path().ok())
+        {
             Some(path) if path.is_file() => vec![path],
             Some(_) => Vec::new(),
             None => Vec::new(),
@@ -316,7 +331,9 @@ pub fn dispatch_paths(app: &AppHandle, paths: Vec<PathBuf>) -> usize {
 /// not leave the window in the background.
 pub fn focus_main_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
-        log::warn!("[external-open] operation=focus stable_code=MAIN_WINDOW_MISSING result=SKIPPED");
+        log::warn!(
+            "[external-open] operation=focus stable_code=MAIN_WINDOW_MISSING result=SKIPPED"
+        );
         return;
     };
     let _ = window.show();
@@ -411,7 +428,10 @@ mod tests {
     #[test]
     fn push_unless_ready_atomically_stops_queueing_after_take() {
         let pending = PendingExternalFiles::new();
-        assert_eq!(pending.push_unless_ready(vec!["/tmp/a.md".to_string()]), Ok(1));
+        assert_eq!(
+            pending.push_unless_ready(vec!["/tmp/a.md".to_string()]),
+            Ok(1)
+        );
         assert_eq!(pending.take_all(), vec!["/tmp/a.md"]);
         assert_eq!(
             pending.push_unless_ready(vec!["/tmp/b.md".to_string()]),
@@ -429,6 +449,9 @@ mod tests {
         fs::write(&dash_file, "x").expect("write");
 
         assert!(paths_from_arg(&sub.to_string_lossy(), None).is_empty());
-        assert_eq!(paths_from_arg("-notes.md", Some(dir.path())), vec![dash_file]);
+        assert_eq!(
+            paths_from_arg("-notes.md", Some(dir.path())),
+            vec![dash_file]
+        );
     }
 }

@@ -169,7 +169,9 @@ pub fn kill_port(pid: u32, port: u16) -> Result<KillPortResult, String> {
 
     // Verify (pid, port) pair against live listening sockets.
     let live = collect_raw_listeners();
-    let verified = live.iter().any(|entry| entry.pid == pid && entry.port == port);
+    let verified = live
+        .iter()
+        .any(|entry| entry.pid == pid && entry.port == port);
     if !verified {
         return Err(format!(
             "No verified listening socket found for PID {pid} on port {port}"
@@ -448,10 +450,7 @@ pub(crate) fn parse_lsof_table_output(stdout: &str) -> Vec<RawListener> {
 /// Parse an lsof network name such as `127.0.0.1:3000`, `[::1]:5173`, `*:8080`,
 /// or `localhost:4000 (LISTEN)`.
 pub(crate) fn parse_lsof_endpoint(raw: &str) -> Option<(String, u16)> {
-    let cleaned = raw
-        .split_whitespace()
-        .next()?
-        .trim_end_matches("(LISTEN)");
+    let cleaned = raw.split_whitespace().next()?.trim_end_matches("(LISTEN)");
     // Ignore established connections (`a->b`).
     if cleaned.contains("->") {
         return None;
@@ -597,15 +596,17 @@ pub(crate) fn assemble_listening_ports(
         let protocol = guess_protocol(item.port);
         let url = format_port_url(&protocol, item.port);
 
-        by_key.entry((item.port, item.pid)).or_insert(ListeningPort {
-            port: item.port,
-            pid: item.pid,
-            process_name: item.process_name.clone(),
-            cwd: own_cwd,
-            worktree_path: matched_worktree,
-            url,
-            protocol,
-        });
+        by_key
+            .entry((item.port, item.pid))
+            .or_insert(ListeningPort {
+                port: item.port,
+                pid: item.pid,
+                process_name: item.process_name.clone(),
+                cwd: own_cwd,
+                worktree_path: matched_worktree,
+                url,
+                protocol,
+            });
     }
 
     by_key.into_values().collect()
@@ -680,7 +681,9 @@ fn resolve_process_cwds(pids: &[u32]) -> HashMap<u32, String> {
 fn resolve_process_parents() -> HashMap<u32, u32> {
     #[cfg(unix)]
     {
-        let output = quiet_command("ps").args(["-ax", "-o", "pid=,ppid="]).output();
+        let output = quiet_command("ps")
+            .args(["-ax", "-o", "pid=,ppid="])
+            .output();
         match output {
             Ok(out) if out.status.success() => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
@@ -810,7 +813,10 @@ cargo    9999   qs   10u  IPv6 0x5678      0t0  TCP [::1]:8080 (LISTEN)
     fn parses_lsof_cwd_and_ps_parents() {
         let cwd_out = "p100\nn/Users/dev/project\np200\nn/Users/dev/other\n";
         let cwds = parse_lsof_cwd_output(cwd_out);
-        assert_eq!(cwds.get(&100).map(String::as_str), Some("/Users/dev/project"));
+        assert_eq!(
+            cwds.get(&100).map(String::as_str),
+            Some("/Users/dev/project")
+        );
         assert_eq!(cwds.get(&200).map(String::as_str), Some("/Users/dev/other"));
 
         let ps_out = "  100    50\n  200   100\n";
@@ -852,7 +858,10 @@ cargo    9999   qs   10u  IPv6 0x5678      0t0  TCP [::1]:8080 (LISTEN)
     #[test]
     fn parse_http_status_line_handles_valid_and_invalid_inputs() {
         assert_eq!(parse_http_status_line(b"HTTP/1.1 200 OK\r\n"), Some(200));
-        assert_eq!(parse_http_status_line(b"HTTP/1.0 404 Not Found\r\n"), Some(404));
+        assert_eq!(
+            parse_http_status_line(b"HTTP/1.0 404 Not Found\r\n"),
+            Some(404)
+        );
         assert_eq!(parse_http_status_line(b"SSH-2.0-OpenSSH\r\n"), None);
     }
 }

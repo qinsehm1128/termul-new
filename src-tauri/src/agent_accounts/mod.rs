@@ -40,7 +40,11 @@ impl AgentProvider {
     /// API-key env vars that override OAuth login when left in the environment.
     pub fn conflicting_api_key_vars(self) -> &'static [&'static str] {
         match self {
-            Self::Claude => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY"],
+            Self::Claude => &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_API_KEY",
+            ],
             Self::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY"],
         }
     }
@@ -253,9 +257,18 @@ impl AccountManager {
             return Ok(false);
         };
         let removed = data.accounts.remove(pos);
-        if data.active_by_provider.get(&removed.provider).map(String::as_str) == Some(account_id) {
+        if data
+            .active_by_provider
+            .get(&removed.provider)
+            .map(String::as_str)
+            == Some(account_id)
+        {
             data.active_by_provider.remove(&removed.provider);
-            if let Some(next) = data.accounts.iter().find(|a| a.provider == removed.provider) {
+            if let Some(next) = data
+                .accounts
+                .iter()
+                .find(|a| a.provider == removed.provider)
+            {
                 data.active_by_provider
                     .insert(removed.provider, next.id.clone());
             }
@@ -493,7 +506,10 @@ mod tests {
         assert!(Path::new(&work.config_dir).is_dir());
 
         let mut env = BTreeMap::new();
-        env.insert("ANTHROPIC_API_KEY".to_string(), "sk-ant-conflict".to_string());
+        env.insert(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-ant-conflict".to_string(),
+        );
         env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), "tok".to_string());
         env.insert("PATH".to_string(), "/usr/bin".to_string());
 
@@ -528,7 +544,10 @@ mod tests {
         env.insert("OPENAI_API_KEY".to_string(), "sk-keep".to_string());
 
         mgr.apply_account_env_patch(AgentProvider::Codex, &mut env);
-        assert_eq!(env.get("OPENAI_API_KEY").map(String::as_str), Some("sk-keep"));
+        assert_eq!(
+            env.get("OPENAI_API_KEY").map(String::as_str),
+            Some("sk-keep")
+        );
         assert_eq!(
             env.get("CODEX_HOME").map(String::as_str),
             Some(codex.config_dir.as_str())

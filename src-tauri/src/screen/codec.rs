@@ -780,7 +780,12 @@ mod tests {
         assert_eq!(header["recovery"], true);
         assert_eq!(header["ts"], 12_345);
         // The explicit wire shape: camel-free, short keys, no extra fields.
-        let mut keys = header.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        let mut keys = header
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
         keys.sort();
         assert_eq!(
             keys,
@@ -790,7 +795,10 @@ mod tests {
         // A header carrying only `ts` (delay ABR without LTR) still parses.
         let mut ts_only = h264_frame(true);
         ts_only.header.ts = Some(1);
-        assert_eq!(decode_h264_frame(&encode_h264_frame(&ts_only).unwrap()).unwrap(), ts_only);
+        assert_eq!(
+            decode_h264_frame(&encode_h264_frame(&ts_only).unwrap()).unwrap(),
+            ts_only
+        );
         // `deny_unknown_fields` still holds with the extension present.
         let json = br#"{"type":"h264","display":"1","seq":1,"w":2,"h":2,"key":false,"ps":[],"len":5,"ltr":7,"recovery":true,"ts":9,"extra":1}"#;
         let mut packet = (json.len() as u32).to_be_bytes().to_vec();
@@ -1037,7 +1045,8 @@ mod tests {
             Some(StreamCodec::H264)
         );
         // Unknown packet types fail loudly.
-        let json = br#"{"type":"av1","display":"1","seq":1,"w":2,"h":2,"key":false,"ps":[],"len":5}"#;
+        let json =
+            br#"{"type":"av1","display":"1","seq":1,"w":2,"h":2,"key":false,"ps":[],"len":5}"#;
         let mut packet = (json.len() as u32).to_be_bytes().to_vec();
         packet.extend_from_slice(json);
         packet.extend_from_slice(&avcc(&[&[0x41, 0x01, 0x02, 0x03, 0x04]]));

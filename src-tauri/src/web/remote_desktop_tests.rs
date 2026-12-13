@@ -355,7 +355,10 @@ async fn next_json(socket: &mut TestSocket) -> Value {
 }
 
 async fn write_json(socket: &mut TestSocket, value: Value) {
-    socket.send(WsMessage::Text(value.to_string().into())).await.unwrap();
+    socket
+        .send(WsMessage::Text(value.to_string().into()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -366,16 +369,30 @@ async fn v1_ws_caps_intersection_actions_and_connection_reset() {
     const ID: &str = "10000000-0000-4000-8000-000000000001";
     let visibility = json!({"type":"set_visibility","visible":false});
     write_json(&mut socket, visibility.clone()).await;
-    assert_eq!(next_json(&mut socket).await, json!({"type":"error","code":"INVALID_REQUEST"}));
+    assert_eq!(
+        next_json(&mut socket).await,
+        json!({"type":"error","code":"INVALID_REQUEST"})
+    );
     let caps = json!({"pathStats":true,"visibilityPause":true,"hostState":true,
         "audioCodecs":["opus"],"cursorModes":["separateV1"],"unlock":true,"dictation":true,"ignored":42});
-    write_json(&mut socket, json!({"type":"desktop_capabilities","requestId":ID,"version":2,"capabilities":caps})).await;
+    write_json(
+        &mut socket,
+        json!({"type":"desktop_capabilities","requestId":ID,"version":2,"capabilities":caps}),
+    )
+    .await;
     assert_eq!(next_json(&mut socket).await["code"], "INVALID_REQUEST");
-    write_json(&mut socket, json!({"type":"desktop_capabilities","requestId":ID,"version":1,"capabilities":caps})).await;
-    assert_eq!(next_json(&mut socket).await, json!({"type":"desktop_capabilities_ok","requestId":ID,"version":1,
+    write_json(
+        &mut socket,
+        json!({"type":"desktop_capabilities","requestId":ID,"version":1,"capabilities":caps}),
+    )
+    .await;
+    assert_eq!(
+        next_json(&mut socket).await,
+        json!({"type":"desktop_capabilities_ok","requestId":ID,"version":1,
         "capabilities":{"cursorModes":[],"systemKeys":[],"audioCodecs":[],"virtualDisplayModes":[],
         "hostState":true,"dictation":false,"unlock":false,"wakeOnLan":false,"clipboardImage":false,
-        "disconnectLock":false,"pathStats":true,"visibilityPause":true}}));
+        "disconnectLock":false,"pathStats":true,"visibilityPause":true}})
+    );
     let host = next_json(&mut socket).await;
     assert_eq!(host["type"], "host_state");
     assert!(host["revision"].is_u64());
@@ -386,15 +403,25 @@ async fn v1_ws_caps_intersection_actions_and_connection_reset() {
     assert!(path.get("rttUs").is_none());
 
     write_json(&mut socket, json!({"type":"desktop_unlock","requestId":ID,"lockRevision":1,"password":"sensitive-fixture"})).await;
-    assert_eq!(next_json(&mut socket).await, json!({"type":"desktop_action_result","requestId":ID,
-        "action":"desktop_unlock","ok":false,"code":"UNLOCK_OS_DENIED"}));
-    write_json(&mut socket, json!({"type":"copy_image_to_clipboard","requestId":ID,"pngBase64":"nope"})).await;
+    assert_eq!(
+        next_json(&mut socket).await,
+        json!({"type":"desktop_action_result","requestId":ID,
+        "action":"desktop_unlock","ok":false,"code":"UNLOCK_OS_DENIED"})
+    );
+    write_json(
+        &mut socket,
+        json!({"type":"copy_image_to_clipboard","requestId":ID,"pngBase64":"nope"}),
+    )
+    .await;
     assert_eq!(next_json(&mut socket).await["code"], "INVALID_REQUEST");
     socket.close(None).await.unwrap();
 
     let mut new_connection = connect_stream(addr, &paired.device_token).await;
     write_json(&mut new_connection, visibility).await;
-    assert_eq!(next_json(&mut new_connection).await["code"], "INVALID_REQUEST");
+    assert_eq!(
+        next_json(&mut new_connection).await["code"],
+        "INVALID_REQUEST"
+    );
     server.abort();
 }
 
@@ -402,19 +429,36 @@ async fn v1_ws_caps_intersection_actions_and_connection_reset() {
 async fn v1_virtual_display_view_only_never_gets_a_native_lease() {
     let (authority, paired) = paired_control_authority(&["screen.view"]).await;
     let service = DesktopService::for_tests(true, true);
-    service.update_settings(DesktopSettingsUpdate {
-        allow_virtual_display: Some(true), ..Default::default()
-    }).unwrap();
+    service
+        .update_settings(DesktopSettingsUpdate {
+            allow_virtual_display: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
     let (addr, server) = serve_stream_app(authority, service).await;
     let mut socket = connect_stream(addr, &paired.device_token).await;
     const ID: &str = "10000000-0000-4000-8000-000000000001";
-    write_json(&mut socket, json!({"type":"desktop_capabilities","requestId":ID,"version":1,
-        "capabilities":{"virtualDisplayModes":["fitPhone"]}})).await;
-    assert_eq!(next_json(&mut socket).await["capabilities"]["virtualDisplayModes"], json!([]));
-    write_json(&mut socket, json!({"type":"set_virtual_display","requestId":ID,
-        "mode":"fitPhone","moveWindows":true})).await;
-    assert_eq!(next_json(&mut socket).await, json!({"type":"virtual_display_state","requestId":ID,
-        "status":"unavailable","code":"FORBIDDEN"}));
+    write_json(
+        &mut socket,
+        json!({"type":"desktop_capabilities","requestId":ID,"version":1,
+        "capabilities":{"virtualDisplayModes":["fitPhone"]}}),
+    )
+    .await;
+    assert_eq!(
+        next_json(&mut socket).await["capabilities"]["virtualDisplayModes"],
+        json!([])
+    );
+    write_json(
+        &mut socket,
+        json!({"type":"set_virtual_display","requestId":ID,
+        "mode":"fitPhone","moveWindows":true}),
+    )
+    .await;
+    assert_eq!(
+        next_json(&mut socket).await,
+        json!({"type":"virtual_display_state","requestId":ID,
+        "status":"unavailable","code":"FORBIDDEN"})
+    );
     socket.close(None).await.unwrap();
     server.abort();
 }
@@ -424,12 +468,22 @@ async fn unnegotiated_websocket_matches_v01598_golden_transcript() {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let (authority, paired) = paired_control_authority(&["screen.view"]).await;
     let (addr, server) = serve_stream_app(authority, DesktopService::for_tests(true, false)).await;
-    let mut request = format!("ws://{addr}/remote/desktop/stream").into_client_request().unwrap();
-    request.headers_mut().insert("origin", "https://desktop.test".parse().unwrap());
+    let mut request = format!("ws://{addr}/remote/desktop/stream")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("origin", "https://desktop.test".parse().unwrap());
     let (mut socket, _) = connect_async(request).await.unwrap();
-    write_json(&mut socket, json!({"id":"auth","type":"authenticate","payload":{"token":paired.device_token}})).await;
-    assert_eq!(next_message(&mut socket).await,
-        WsMessage::Text(r#"{"id":"auth","type":"response","success":true,"payload":{}}"#.into()));
+    write_json(
+        &mut socket,
+        json!({"id":"auth","type":"authenticate","payload":{"token":paired.device_token}}),
+    )
+    .await;
+    assert_eq!(
+        next_message(&mut socket).await,
+        WsMessage::Text(r#"{"id":"auth","type":"response","success":true,"payload":{}}"#.into())
+    );
     let id = "10000000-0000-4000-8000-000000000001";
     // v0.15.98 rejected these at serde's unknown-variant boundary, i.e. no capability or v1 event.
     for mut value in [
@@ -442,27 +496,52 @@ async fn unnegotiated_websocket_matches_v01598_golden_transcript() {
         json!({"type":"set_disconnect_policy","mode":"none"}),
         json!({"type":"copy_image_to_clipboard","pngBase64":""}),
     ] {
-        if value["type"] != "set_visibility" { value["requestId"] = json!(id); }
-        if value["type"] == "desktop_unlock" { value["password"] = json!("REDACTION_SENTINEL_UNLOCK"); }
+        if value["type"] != "set_visibility" {
+            value["requestId"] = json!(id);
+        }
+        if value["type"] == "desktop_unlock" {
+            value["password"] = json!("REDACTION_SENTINEL_UNLOCK");
+        }
         write_json(&mut socket, value).await;
-        assert_eq!(next_message(&mut socket).await, WsMessage::Text(r#"{"code":"INVALID_REQUEST","type":"error"}"#.into()));
+        assert_eq!(
+            next_message(&mut socket).await,
+            WsMessage::Text(r#"{"code":"INVALID_REQUEST","type":"error"}"#.into())
+        );
     }
     if let Some(display) = first_display().await {
         let displays = screen::list_displays_async().await.unwrap();
         set_test_capture(fake_capture());
-        write_json(&mut socket, json!({"type":"start","display":display,"maxWidth":320})).await;
-        assert_eq!(next_json(&mut socket).await, json!({"type":"meta","displays":displays,"display":display,
-            "fps":3,"codec":"jpeg","bitrate":4000,"maxWidth":320,"cursorHidden":false,"features":[]}));
-        assert_eq!(next_json(&mut socket).await, json!({"type":"control_state","enabled":false,"active":false}));
+        write_json(
+            &mut socket,
+            json!({"type":"start","display":display,"maxWidth":320}),
+        )
+        .await;
+        assert_eq!(
+            next_json(&mut socket).await,
+            json!({"type":"meta","displays":displays,"display":display,
+            "fps":3,"codec":"jpeg","bitrate":4000,"maxWidth":320,"cursorHidden":false,"features":[]})
+        );
+        assert_eq!(
+            next_json(&mut socket).await,
+            json!({"type":"control_state","enabled":false,"active":false})
+        );
         let binary = next_binary(&mut socket).await;
-        assert_eq!(screen::decode_frame(&binary).unwrap().header.r#type, screen::FrameType::Key);
+        assert_eq!(
+            screen::decode_frame(&binary).unwrap().header.r#type,
+            screen::FrameType::Key
+        );
     } else {
         eprintln!("legacy golden: no display, verifying auth, unknown actions and close only");
     }
     write_json(&mut socket, json!({"type":"stop"})).await;
-    assert_eq!(next_json(&mut socket).await, json!({"type":"error","code":"DESKTOP_STOPPED","capability":"screen.view"}));
-    assert!(matches!(next_message(&mut socket).await, WsMessage::Close(Some(frame))
-        if u16::from(frame.code) == 1000 && frame.reason == "DESKTOP_STOPPED"));
+    assert_eq!(
+        next_json(&mut socket).await,
+        json!({"type":"error","code":"DESKTOP_STOPPED","capability":"screen.view"})
+    );
+    assert!(
+        matches!(next_message(&mut socket).await, WsMessage::Close(Some(frame))
+        if u16::from(frame.code) == 1000 && frame.reason == "DESKTOP_STOPPED")
+    );
     server.abort();
 }
 
@@ -490,8 +569,14 @@ async fn info_advertises_codecs_array() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["desktopCapsVersion"], 1);
     assert!(body["hostState"]["revision"].is_u64());
-    assert!(body.get("wakeTarget").is_none(), "external callers cannot receive interface details");
-    assert!(body.get("allowWakeOnLan").is_none(), "local consent settings are not sent to paired clients");
+    assert!(
+        body.get("wakeTarget").is_none(),
+        "external callers cannot receive interface details"
+    );
+    assert!(
+        body.get("allowWakeOnLan").is_none(),
+        "local consent settings are not sent to paired clients"
+    );
     let codecs = body["codecs"].as_array().expect("codecs must be an array");
     assert!(
         codecs.iter().any(|codec| codec == "jpeg"),
@@ -707,7 +792,10 @@ async fn serve_stream_app(
 
 async fn paired_control_authority(
     scopes: &[&str],
-) -> (Arc<RemoteAccessAuthority>, crate::web::devices::PairResponse) {
+) -> (
+    Arc<RemoteAccessAuthority>,
+    crate::web::devices::PairResponse,
+) {
     let authority = authority();
     let paired = pair(&authority);
     authority
@@ -765,8 +853,7 @@ async fn clipboard_requires_control_scope() {
         return;
     }
     let (authority, paired) = paired_control_authority(&["screen.view"]).await;
-    let (_addr, server) =
-        serve_stream_app(authority, DesktopService::for_tests(true, true)).await;
+    let (_addr, server) = serve_stream_app(authority, DesktopService::for_tests(true, true)).await;
     let mut socket = connect_stream(_addr, &paired.device_token).await;
     socket
         .send(WsMessage::Text(
@@ -790,10 +877,7 @@ async fn clipboard_requires_control_scope() {
         error,
         json!({"type":"error","code":"FORBIDDEN","capability":"screen.control"})
     );
-    socket
-        .send(WsMessage::Ping(vec![5].into()))
-        .await
-        .unwrap();
+    socket.send(WsMessage::Ping(vec![5].into())).await.unwrap();
     assert!(matches!(
         next_message(&mut socket).await,
         WsMessage::Pong(data) if data.as_ref() == [5]
@@ -813,10 +897,8 @@ async fn clipboard_round_trip_and_host_changes_push_sync() {
         eprintln!("skipping: this host has no display");
         return;
     };
-    let (authority, paired) =
-        paired_control_authority(&["screen.view", "screen.control"]).await;
-    let (addr, server) =
-        serve_stream_app(authority, DesktopService::for_tests(true, true)).await;
+    let (authority, paired) = paired_control_authority(&["screen.view", "screen.control"]).await;
+    let (addr, server) = serve_stream_app(authority, DesktopService::for_tests(true, true)).await;
     let mock = MockClipboard::new("host-initial");
     set_test_clipboard(Box::new(mock.clone()));
     set_test_capture(fake_capture());
@@ -867,10 +949,8 @@ async fn clipboard_oversized_payload_is_rejected() {
         eprintln!("skipping: desktop capture is unavailable in this test session");
         return;
     }
-    let (authority, paired) =
-        paired_control_authority(&["screen.view", "screen.control"]).await;
-    let (addr, server) =
-        serve_stream_app(authority, DesktopService::for_tests(true, true)).await;
+    let (authority, paired) = paired_control_authority(&["screen.view", "screen.control"]).await;
+    let (addr, server) = serve_stream_app(authority, DesktopService::for_tests(true, true)).await;
     let mock = MockClipboard::new("untouched");
     set_test_clipboard(Box::new(mock.clone()));
     let mut socket = connect_stream(addr, &paired.device_token).await;
@@ -889,10 +969,7 @@ async fn clipboard_oversized_payload_is_rejected() {
     };
     assert_eq!(error["code"], "INVALID_REQUEST");
     assert_eq!(mock.writes(), 0, "oversized text must never reach the host");
-    socket
-        .send(WsMessage::Ping(vec![6].into()))
-        .await
-        .unwrap();
+    socket.send(WsMessage::Ping(vec![6].into())).await.unwrap();
     assert!(matches!(
         next_message(&mut socket).await,
         WsMessage::Pong(data) if data.as_ref() == [6]
@@ -913,8 +990,7 @@ async fn reconfigure_updates_meta_and_keeps_the_stream_live() {
         return;
     };
     let (authority, paired) = paired_control_authority(&["screen.view"]).await;
-    let (addr, server) =
-        serve_stream_app(authority, DesktopService::for_tests(true, false)).await;
+    let (addr, server) = serve_stream_app(authority, DesktopService::for_tests(true, false)).await;
     set_test_capture(fake_capture());
     let mut socket = connect_stream(addr, &paired.device_token).await;
     start_stream(&mut socket, &display, 320).await;
@@ -961,18 +1037,20 @@ async fn switch_display_preserves_control_and_sends_extended_meta() {
         eprintln!("skipping: this host has no display");
         return;
     };
-    let (authority, paired) =
-        paired_control_authority(&["screen.view", "screen.control"]).await;
-    let (addr, server) =
-        serve_stream_app(authority, DesktopService::for_tests(true, true)).await;
+    let (authority, paired) = paired_control_authority(&["screen.view", "screen.control"]).await;
+    let (addr, server) = serve_stream_app(authority, DesktopService::for_tests(true, true)).await;
     set_test_capture(fake_capture());
     let mut socket = connect_stream(addr, &paired.device_token).await;
     let legacy_meta = start_stream(&mut socket, &display, 320).await;
     assert!(legacy_meta.get("cursorEpoch").is_none());
     let cursor_epoch = if cfg!(target_os = "macos") {
-        write_json(&mut socket, json!({"type":"desktop_capabilities","version":1,
+        write_json(
+            &mut socket,
+            json!({"type":"desktop_capabilities","version":1,
             "requestId":"10000000-0000-4000-8000-000000000001",
-            "capabilities":{"cursorModes":["positionReliableV1"]}})).await;
+            "capabilities":{"cursorModes":["positionReliableV1"]}}),
+        )
+        .await;
         // The initial legacy control_state may still be queued. No cursor
         // update from this epoch is allowed before the refreshed meta.
         let mut started = false;
@@ -989,14 +1067,26 @@ async fn switch_display_preserves_control_and_sends_extended_meta() {
                 other => panic!("unexpected message: {other:?}"),
             }
         }
-    } else { None };
+    } else {
+        None
+    };
 
-    write_json(&mut socket, json!({"type":"switch_display","display":display})).await;
+    write_json(
+        &mut socket,
+        json!({"type":"switch_display","display":display}),
+    )
+    .await;
     let meta = loop {
         let text = next_json(&mut socket).await;
-        if text["type"] == "meta" { break text; }
+        if text["type"] == "meta" {
+            break text;
+        }
         if text["type"] == "cursor_state" {
-            assert_eq!(text["epoch"].as_u64(), cursor_epoch, "new epoch preceded its metadata");
+            assert_eq!(
+                text["epoch"].as_u64(),
+                cursor_epoch,
+                "new epoch preceded its metadata"
+            );
         }
     };
     if let Some(previous) = cursor_epoch {
@@ -1047,14 +1137,21 @@ fn ltr_and_delay_fields_parse_and_default() {
         r#"{"type":"start","display":"1","features":["ltr","delayAbr"]}"#,
     )
     .expect("start with features parses");
-    assert!(matches!(new, ClientMessage::Start { ref features, .. } if features == &["ltr", "delayAbr"]));
+    assert!(
+        matches!(new, ClientMessage::Start { ref features, .. } if features == &["ltr", "delayAbr"])
+    );
 
     let stats = serde_json::from_str::<ClientMessage>(
         r#"{"type":"stats","ackedSeq":1,"lostFrames":0,"receivedFrames":1,"jitterMs":1,"rttMs":1,"ltrAcks":[5,6],"queueMs":30,"trendMs":-2}"#,
     )
     .expect("extended stats parse");
     match stats {
-        ClientMessage::Stats { ltr_acks, queue_ms, trend_ms, .. } => {
+        ClientMessage::Stats {
+            ltr_acks,
+            queue_ms,
+            trend_ms,
+            ..
+        } => {
             assert_eq!(ltr_acks, Some(vec![5, 6]));
             assert_eq!(queue_ms, Some(30));
             assert_eq!(trend_ms, Some(-2));
@@ -1079,7 +1176,13 @@ fn stats_message_parses_camel_case_and_never_requires_control() {
             rtt_ms,
             ..
         } => assert_eq!(
-            (*acked_seq, *lost_frames, *received_frames, *jitter_ms, *rtt_ms),
+            (
+                *acked_seq,
+                *lost_frames,
+                *received_frames,
+                *jitter_ms,
+                *rtt_ms
+            ),
             (42, 3, 97, 12, 80)
         ),
         _ => panic!("expected stats"),
@@ -1098,10 +1201,7 @@ fn stats_message_parses_camel_case_and_never_requires_control() {
         r#"{"type":"stats","ackedSeq":-1,"lostFrames":0,"receivedFrames":1,"jitterMs":0,"rttMs":0}"#,
         r#"{"type":"stats","ackedSeq":1,"lostFrames":0,"receivedFrames":1,"jitterMs":0,"rttMs":0,"extra":1}"#,
     ] {
-        assert!(
-            serde_json::from_str::<ClientMessage>(bad).is_err(),
-            "{bad}"
-        );
+        assert!(serde_json::from_str::<ClientMessage>(bad).is_err(), "{bad}");
     }
 }
 

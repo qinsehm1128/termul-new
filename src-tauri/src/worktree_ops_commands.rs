@@ -33,8 +33,7 @@ use crate::worktree::config::{
     build_setup_env_vars, load_project_config, RepoTrustRecord, WorktreeTrustStore,
 };
 use crate::worktree::ports::{
-    kill_port, probe_port_url, scan_listening_ports, KillPortResult, ListeningPort,
-    PortProbeResult,
+    kill_port, probe_port_url, scan_listening_ports, KillPortResult, ListeningPort, PortProbeResult,
 };
 
 #[derive(Debug, Serialize)]
@@ -281,11 +280,13 @@ pub async fn agent_accounts_add(
     input: AddAccountInput,
 ) -> Result<CmdBody<AgentAccountProfile>, String> {
     let manager = account_manager_for_app(&app);
-    Ok(match spawn_blocking(move || manager.add_account(input)).await {
-        Ok(Ok(profile)) => CmdBody::ok(profile),
-        Ok(Err(msg)) => CmdBody::err(msg, "ACCOUNT_ADD_FAILED"),
-        Err(e) => CmdBody::err(e.to_string(), "ACCOUNT_ADD_FAILED"),
-    })
+    Ok(
+        match spawn_blocking(move || manager.add_account(input)).await {
+            Ok(Ok(profile)) => CmdBody::ok(profile),
+            Ok(Err(msg)) => CmdBody::err(msg, "ACCOUNT_ADD_FAILED"),
+            Err(e) => CmdBody::err(e.to_string(), "ACCOUNT_ADD_FAILED"),
+        },
+    )
 }
 
 #[tauri::command]

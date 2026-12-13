@@ -13,12 +13,12 @@
 pub mod cloudflared;
 pub mod desktop;
 pub(crate) mod desktop_disconnect_policy;
-pub(crate) mod wake_target;
 pub mod host;
 pub mod intent;
 pub mod lan;
 pub mod tailnet;
 pub mod tunnel;
+pub(crate) mod wake_target;
 
 pub use host::{RemoteBindMode, RemoteServerState, RemoteStatus, TunnelRestartPolicy};
 pub use intent::{PublishMode, RemoteAccessIntent, RemoteAccessIntentStore};

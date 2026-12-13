@@ -206,10 +206,7 @@ impl HostApp {
 
         // Copy beside the payload and rename over it: readers see either the
         // old inode or the complete new one, never a half-written binary.
-        let temp = payload_dir.join(format!(
-            ".{executable_name}.{}.tmp",
-            std::process::id()
-        ));
+        let temp = payload_dir.join(format!(".{executable_name}.{}.tmp", std::process::id()));
         let result = fs::copy(executable, &temp)
             .and_then(|_| fs::rename(&temp, &payload))
             .and_then(|_| write_if_changed(&stamp, &fingerprint));
@@ -527,7 +524,10 @@ mod tests {
         std::os::unix::fs::symlink(&app_binary, &link).unwrap();
 
         assert_eq!(host.ensure(&app_binary).unwrap(), PayloadState::Refreshed);
-        assert_eq!(std::fs::read_link(&link).unwrap(), payload_of(&host, "se-manager"));
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            payload_of(&host, "se-manager")
+        );
         assert_ne!(std::fs::read_link(&link).unwrap(), app_binary);
     }
 

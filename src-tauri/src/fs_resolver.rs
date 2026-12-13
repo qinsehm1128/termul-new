@@ -137,8 +137,7 @@ pub fn resolve_existing_paths(
                 let remaining = TOTAL_SCAN_BUDGET.saturating_sub(request_started.elapsed());
                 let budget = remaining.min(SCAN_BUDGET);
                 for attempt in candidate_variants(&candidate) {
-                    if let Some(path) =
-                        suffix_scan(scan_root, &attempt, allowed.as_deref(), budget)
+                    if let Some(path) = suffix_scan(scan_root, &attempt, allowed.as_deref(), budget)
                     {
                         resolved = Some(path);
                         break;
@@ -254,9 +253,7 @@ fn normalize_root_slice(roots: &[PathBuf]) -> Vec<PathBuf> {
     roots
         .iter()
         .filter(|root| !root.as_os_str().is_empty())
-        .map(|root| {
-            std::fs::canonicalize(root).unwrap_or_else(|_| lexical_normalize(root))
-        })
+        .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| lexical_normalize(root)))
         .filter(|root| !root.as_os_str().is_empty() && root.is_absolute())
         .collect()
 }
@@ -419,8 +416,7 @@ fn suffix_scan(
                 continue;
             }
             if rel == suffix || rel.ends_with(&format!("/{suffix}")) {
-                let path = std::fs::canonicalize(entry.path())
-                    .unwrap_or_else(|_| entry.path());
+                let path = std::fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path());
                 if !within_boundary(&path, allowed) {
                     continue;
                 }
@@ -468,10 +464,8 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let file = write_file(dir.path(), "notes/todo.md");
 
-        let response = resolve_existing_paths(
-            request(&[&file.to_string_lossy()], &[dir.path()]),
-            None,
-        );
+        let response =
+            resolve_existing_paths(request(&[&file.to_string_lossy()], &[dir.path()]), None);
 
         assert_eq!(response.hits.len(), 1);
         assert_eq!(response.hits[0].candidate, file.to_string_lossy());
@@ -506,7 +500,10 @@ mod tests {
         let file = write_file(dir.path(), "src/lib/renderer.ts");
 
         let response = resolve_existing_paths(
-            request(&["a/src/lib/renderer.ts", "b/src/lib/renderer.ts"], &[dir.path()]),
+            request(
+                &["a/src/lib/renderer.ts", "b/src/lib/renderer.ts"],
+                &[dir.path()],
+            ),
             None,
         );
 
@@ -526,8 +523,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let file = write_file(dir.path(), "packages/app/src/lib/foo.ts");
 
-        let response =
-            resolve_existing_paths(request(&["lib/foo.ts"], &[dir.path()]), None);
+        let response = resolve_existing_paths(request(&["lib/foo.ts"], &[dir.path()]), None);
 
         assert_eq!(response.hits.len(), 1);
         assert_eq!(
@@ -542,8 +538,7 @@ mod tests {
         write_file(dir.path(), "packages/app/src/lib/foo.ts");
         write_file(dir.path(), "packages/web/src/lib/foo.ts");
 
-        let response =
-            resolve_existing_paths(request(&["lib/foo.ts"], &[dir.path()]), None);
+        let response = resolve_existing_paths(request(&["lib/foo.ts"], &[dir.path()]), None);
 
         assert!(
             response.hits.is_empty(),
@@ -562,7 +557,10 @@ mod tests {
 
         let response = resolve_existing_paths(
             request(
-                &[&outside_file.to_string_lossy(), &inside_file.to_string_lossy()],
+                &[
+                    &outside_file.to_string_lossy(),
+                    &inside_file.to_string_lossy(),
+                ],
                 &[allowed.path()],
             ),
             Some(&roots),
@@ -595,10 +593,8 @@ mod tests {
     #[test]
     fn ignores_candidates_that_do_not_exist() {
         let dir = TempDir::new().expect("temp dir");
-        let response = resolve_existing_paths(
-            request(&["missing.md", "--flag", ""], &[dir.path()]),
-            None,
-        );
+        let response =
+            resolve_existing_paths(request(&["missing.md", "--flag", ""], &[dir.path()]), None);
         assert!(response.hits.is_empty());
     }
 
@@ -607,10 +603,8 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let file = write_file(dir.path(), "src/app/main.ts");
 
-        let response = resolve_existing_paths(
-            request(&["src\\app\\main.ts:42:7"], &[dir.path()]),
-            None,
-        );
+        let response =
+            resolve_existing_paths(request(&["src\\app\\main.ts:42:7"], &[dir.path()]), None);
 
         assert_eq!(response.hits.len(), 1);
         assert_eq!(
@@ -636,7 +630,10 @@ mod tests {
             lexical_normalize(Path::new("/a/b/../c/./d.md")),
             PathBuf::from("/a/c/d.md")
         );
-        assert_eq!(lexical_normalize(Path::new("/a/./b")), PathBuf::from("/a/b"));
+        assert_eq!(
+            lexical_normalize(Path::new("/a/./b")),
+            PathBuf::from("/a/b")
+        );
     }
 
     #[test]
@@ -653,10 +650,8 @@ mod tests {
         let file = write_file(dir.path(), "secret.md");
         let raw = file.to_string_lossy().into_owned();
 
-        let response = resolve_existing_paths(
-            request(&[&raw], &[dir.path()]),
-            Some(&[PathBuf::new()]),
-        );
+        let response =
+            resolve_existing_paths(request(&[&raw], &[dir.path()]), Some(&[PathBuf::new()]));
 
         assert!(
             response.hits.is_empty(),
@@ -670,10 +665,8 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         write_file(dir.path(), "scripts/build.sh");
 
-        let response = resolve_existing_paths(
-            request(&["./scripts/build.sh:10"], &[dir.path()]),
-            None,
-        );
+        let response =
+            resolve_existing_paths(request(&["./scripts/build.sh:10"], &[dir.path()]), None);
 
         assert_eq!(response.hits.len(), 1);
         assert_eq!(response.hits[0].candidate, "./scripts/build.sh:10");

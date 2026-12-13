@@ -6,11 +6,7 @@ use se_plugin_protocol::{
     is_package_path, validate_web_close_request, PluginError, WebAssetReply, WebAssetRequest,
     WebCloseRequest, WebOpenReply, WEB_UI_CSP,
 };
-use std::{
-    collections::VecDeque,
-    io::Write as _,
-    sync::Mutex,
-};
+use std::{collections::VecDeque, io::Write as _, sync::Mutex};
 use tauri::http::{Method, Request, Response, StatusCode, Uri};
 
 /// Reserved within each session root; package bytes cannot replace the trusted bridge.
@@ -64,9 +60,7 @@ impl PluginUiSessions {
     pub fn contains(&self, plugin_id: &str, generation: &str, session_id: &str) -> bool {
         self.0.lock().is_ok_and(|sessions| {
             sessions.iter().any(|s| {
-                s.plugin_id == plugin_id
-                    && s.generation == generation
-                    && s.session_id == session_id
+                s.plugin_id == plugin_id && s.generation == generation && s.session_id == session_id
             })
         })
     }
@@ -1024,16 +1018,15 @@ mod tests {
         use std::io::Read as _;
 
         let sessions = sessions();
-        let path =
-            format!("{WEB_UI_PREFIX}{PLUGIN}/{GENERATION}/{SESSION}/ui/dist/assets/app.js");
+        let path = format!("{WEB_UI_PREFIX}{PLUGIN}/{GENERATION}/{SESSION}/ui/dist/assets/app.js");
         let plain = web_response_with("GET", &path, None, None, &sessions, js_asset).await;
         assert_eq!(plain.status(), StatusCode::OK);
         assert!(!plain.headers().contains_key("Content-Encoding"));
         assert_eq!(plain.headers()["Cache-Control"], STATIC_CACHE);
         assert_eq!(plain.body(), &large_js());
 
-        let gzip = web_response_with("GET", &path, Some("br, gzip"), None, &sessions, js_asset)
-            .await;
+        let gzip =
+            web_response_with("GET", &path, Some("br, gzip"), None, &sessions, js_asset).await;
         assert_eq!(gzip.status(), StatusCode::OK);
         assert_eq!(gzip.headers()["Content-Encoding"], "gzip");
         assert_eq!(gzip.headers()["Vary"], "Accept-Encoding");
@@ -1049,8 +1042,7 @@ mod tests {
     #[tokio::test]
     async fn plugin_protocol_web_static_assets_support_conditional_304() {
         let sessions = sessions();
-        let path =
-            format!("{WEB_UI_PREFIX}{PLUGIN}/{GENERATION}/{SESSION}/ui/dist/assets/app.js");
+        let path = format!("{WEB_UI_PREFIX}{PLUGIN}/{GENERATION}/{SESSION}/ui/dist/assets/app.js");
         let first = web_response_with("GET", &path, None, None, &sessions, js_asset).await;
         let etag = first.headers()["ETag"].to_str().unwrap().to_owned();
         assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
@@ -1064,23 +1056,15 @@ mod tests {
 
         // Weak validators and comma-separated lists are accepted.
         let weak_list = format!("W/{etag}, \"other\"");
-        let matched = web_response_with(
-            "GET",
-            &path,
-            None,
-            Some(&weak_list),
-            &sessions,
-            js_asset,
-        )
-        .await;
+        let matched =
+            web_response_with("GET", &path, None, Some(&weak_list), &sessions, js_asset).await;
         assert_eq!(matched.status(), StatusCode::NOT_MODIFIED);
 
         // A different subresource path (or generation) is a different validator.
-        let other = format!(
-            "{WEB_UI_PREFIX}{PLUGIN}/{GENERATION}/{SESSION}/ui/dist/assets/other.js"
-        );
-        let mismatch = web_response_with("GET", &other, None, Some(&etag), &sessions, js_asset)
-            .await;
+        let other =
+            format!("{WEB_UI_PREFIX}{PLUGIN}/{GENERATION}/{SESSION}/ui/dist/assets/other.js");
+        let mismatch =
+            web_response_with("GET", &other, None, Some(&etag), &sessions, js_asset).await;
         assert_eq!(mismatch.status(), StatusCode::OK);
         assert_ne!(mismatch.headers()["ETag"], etag.as_str());
     }
@@ -1090,8 +1074,7 @@ mod tests {
     #[tokio::test]
     async fn plugin_protocol_web_keeps_entry_and_shim_uncacheable() {
         let sessions = sessions();
-        let entry =
-            format!("{WEB_UI_PREFIX}{PLUGIN}/{GENERATION}/{SESSION}/ui/dist/index.html");
+        let entry = format!("{WEB_UI_PREFIX}{PLUGIN}/{GENERATION}/{SESSION}/ui/dist/index.html");
         let html = web_response_with("GET", &entry, Some("gzip"), None, &sessions, asset).await;
         assert_eq!(html.status(), StatusCode::OK);
         assert_eq!(html.headers()["Cache-Control"], NO_STORE);

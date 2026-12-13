@@ -331,7 +331,9 @@ fn classify_event(type_: &str, payload: &Value) -> CoalesceKind {
             match (
                 payload_str(payload, "agentId"),
                 payload_str(payload, "sessionId"),
-                payload.get("update").and_then(|u| payload_str(u, "toolCallId")),
+                payload
+                    .get("update")
+                    .and_then(|u| payload_str(u, "toolCallId")),
             ) {
                 (Some(agent), Some(session), Some(tool_call)) => CoalesceKind::Replaceable {
                     key: format!("tcu:{agent}:{session}:{tool_call}"),
@@ -342,7 +344,10 @@ fn classify_event(type_: &str, payload: &Value) -> CoalesceKind {
             }
         }
         "acp:plan_update" | "acp:commands_update" => {
-            match (payload_str(payload, "agentId"), payload_str(payload, "sessionId")) {
+            match (
+                payload_str(payload, "agentId"),
+                payload_str(payload, "sessionId"),
+            ) {
                 (Some(agent), Some(session)) => CoalesceKind::Replaceable {
                     key: format!("{type_}:{agent}:{session}"),
                 },
@@ -394,8 +399,10 @@ impl Coalescer {
                             let mut merged = chunk_text(&existing.payload).to_string();
                             merged.push_str(&incoming);
                             let cap_hit = merged.len() >= COALESCE_MAX_MERGED_TEXT_BYTES;
-                            if let Some(content) =
-                                existing.payload.get_mut("content").and_then(Value::as_object_mut)
+                            if let Some(content) = existing
+                                .payload
+                                .get_mut("content")
+                                .and_then(Value::as_object_mut)
                             {
                                 content.insert("text".to_string(), Value::String(merged));
                             }
@@ -2506,153 +2513,169 @@ pub fn broadcast_chat_history_changed(relay: &Arc<WsRelaySink>) {
 mod tests {
     use super::*;
 
-fn chunk(session: &str, role: &str, text: &str) -> Value {
-    json!({
-        "agentId": "agent-1",
-        "sessionId": session,
-        "role": role,
-        "content": { "type": "text", "text": text },
-    })
-}
+    fn chunk(session: &str, role: &str, text: &str) -> Value {
+        json!({
+            "agentId": "agent-1",
+            "sessionId": session,
+            "role": role,
+            "content": { "type": "text", "text": text },
+        })
+    }
 
-fn tool_update(session: &str, tool_call: &str, status: &str) -> Value {
-    json!({
-        "agentId": "agent-1",
-        "sessionId": session,
-        "update": { "toolCallId": tool_call, "status": status },
-    })
-}
+    fn tool_update(session: &str, tool_call: &str, status: &str) -> Value {
+        json!({
+            "agentId": "agent-1",
+            "sessionId": session,
+            "update": { "toolCallId": tool_call, "status": status },
+        })
+    }
 
-#[test]
-fn coalescer_merges_consecutive_text_deltas_for_same_session() {
-    let mut coalescer = Coalescer::default();
-    let (now, _) = coalescer.push("acp:message_chunk", chunk("s1", "agent", "Hello"));
-    assert!(now.is_empty(), "first delta buffers");
-    let (now, _) = coalescer.push("acp:message_chunk", chunk("s1", "agent", " wor"));
-    let (now2, _) = coalescer.push("acp:message_chunk", chunk("s1", "agent", "ld"));
-    assert!(now.is_empty() && now2.is_empty(), "deltas never emit immediately");
-    assert_eq!(coalescer.pending_len(), 1, "three deltas merged into one entry");
+    #[test]
+    fn coalescer_merges_consecutive_text_deltas_for_same_session() {
+        let mut coalescer = Coalescer::default();
+        let (now, _) = coalescer.push("acp:message_chunk", chunk("s1", "agent", "Hello"));
+        assert!(now.is_empty(), "first delta buffers");
+        let (now, _) = coalescer.push("acp:message_chunk", chunk("s1", "agent", " wor"));
+        let (now2, _) = coalescer.push("acp:message_chunk", chunk("s1", "agent", "ld"));
+        assert!(
+            now.is_empty() && now2.is_empty(),
+            "deltas never emit immediately"
+        );
+        assert_eq!(
+            coalescer.pending_len(),
+            1,
+            "three deltas merged into one entry"
+        );
 
-    let out = coalescer.drain_pending();
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].0, "acp:message_chunk");
-    assert_eq!(chunk_text(&out[0].1), "Hello world");
-}
+        let out = coalescer.drain_pending();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "acp:message_chunk");
+        assert_eq!(chunk_text(&out[0].1), "Hello world");
+    }
 
-#[test]
-fn coalescer_does_not_merge_across_sessions_or_roles() {
-    let mut coalescer = Coalescer::default();
-    let _ = coalescer.push("acp:message_chunk", chunk("s1", "agent", "a"));
-    let _ = coalescer.push("acp:message_chunk", chunk("s2", "agent", "b"));
-    let _ = coalescer.push("acp:message_chunk", chunk("s1", "thought", "t"));
-    assert_eq!(coalescer.pending_len(), 3, "distinct keys stay distinct");
-}
+    #[test]
+    fn coalescer_does_not_merge_across_sessions_or_roles() {
+        let mut coalescer = Coalescer::default();
+        let _ = coalescer.push("acp:message_chunk", chunk("s1", "agent", "a"));
+        let _ = coalescer.push("acp:message_chunk", chunk("s2", "agent", "b"));
+        let _ = coalescer.push("acp:message_chunk", chunk("s1", "thought", "t"));
+        assert_eq!(coalescer.pending_len(), 3, "distinct keys stay distinct");
+    }
 
-#[test]
-fn coalescer_non_text_content_is_reliable_not_merged() {
-    let mut coalescer = Coalescer::default();
-    let image = json!({
-        "agentId": "agent-1",
-        "sessionId": "s1",
-        "role": "agent",
-        "content": { "type": "image", "data": "…" },
-    });
-    let (now, _) = coalescer.push("acp:message_chunk", image);
-    assert_eq!(now.len(), 1, "non-text chunk emits immediately");
-    assert_eq!(coalescer.pending_len(), 0);
-}
+    #[test]
+    fn coalescer_non_text_content_is_reliable_not_merged() {
+        let mut coalescer = Coalescer::default();
+        let image = json!({
+            "agentId": "agent-1",
+            "sessionId": "s1",
+            "role": "agent",
+            "content": { "type": "image", "data": "…" },
+        });
+        let (now, _) = coalescer.push("acp:message_chunk", image);
+        assert_eq!(now.len(), 1, "non-text chunk emits immediately");
+        assert_eq!(coalescer.pending_len(), 0);
+    }
 
-#[test]
-fn coalescer_reliable_event_is_a_barrier_preserving_order() {
-    let mut coalescer = Coalescer::default();
-    let _ = coalescer.push("acp:message_chunk", chunk("s1", "agent", "before"));
-    let _ = coalescer.push("acp:plan_update", json!({
-        "agentId": "agent-1", "sessionId": "s1", "plan": [],
-    }));
-    let (now, _) = coalescer.push(
-        "acp:permission_request",
-        json!({"agentId": "agent-1", "sessionId": "s1", "requestId": "r1"}),
-    );
-    // Barrier: pending chunk THEN plan THEN the reliable event, in order.
-    assert_eq!(now.len(), 3);
-    assert_eq!(now[0].0, "acp:message_chunk");
-    assert_eq!(now[1].0, "acp:plan_update");
-    assert_eq!(now[2].0, "acp:permission_request");
-    assert_eq!(chunk_text(&now[0].1), "before");
-    assert_eq!(coalescer.pending_len(), 0);
-}
+    #[test]
+    fn coalescer_reliable_event_is_a_barrier_preserving_order() {
+        let mut coalescer = Coalescer::default();
+        let _ = coalescer.push("acp:message_chunk", chunk("s1", "agent", "before"));
+        let _ = coalescer.push(
+            "acp:plan_update",
+            json!({
+                "agentId": "agent-1", "sessionId": "s1", "plan": [],
+            }),
+        );
+        let (now, _) = coalescer.push(
+            "acp:permission_request",
+            json!({"agentId": "agent-1", "sessionId": "s1", "requestId": "r1"}),
+        );
+        // Barrier: pending chunk THEN plan THEN the reliable event, in order.
+        assert_eq!(now.len(), 3);
+        assert_eq!(now[0].0, "acp:message_chunk");
+        assert_eq!(now[1].0, "acp:plan_update");
+        assert_eq!(now[2].0, "acp:permission_request");
+        assert_eq!(chunk_text(&now[0].1), "before");
+        assert_eq!(coalescer.pending_len(), 0);
+    }
 
-#[test]
-fn coalescer_replaceable_updates_keep_latest_per_key() {
-    let mut coalescer = Coalescer::default();
-    let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "t1", "running"));
-    let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "t1", "completed"));
-    assert_eq!(coalescer.pending_len(), 1, "second update overwrites first");
-    let out = coalescer.drain_pending();
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].1["update"]["status"], "completed");
-}
+    #[test]
+    fn coalescer_replaceable_updates_keep_latest_per_key() {
+        let mut coalescer = Coalescer::default();
+        let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "t1", "running"));
+        let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "t1", "completed"));
+        assert_eq!(coalescer.pending_len(), 1, "second update overwrites first");
+        let out = coalescer.drain_pending();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1["update"]["status"], "completed");
+    }
 
-#[test]
-fn coalescer_tool_call_updates_for_distinct_calls_do_not_coalesce() {
-    let mut coalescer = Coalescer::default();
-    let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "t1", "running"));
-    let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "t2", "running"));
-    assert_eq!(coalescer.pending_len(), 2);
-}
+    #[test]
+    fn coalescer_tool_call_updates_for_distinct_calls_do_not_coalesce() {
+        let mut coalescer = Coalescer::default();
+        let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "t1", "running"));
+        let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "t2", "running"));
+        assert_eq!(coalescer.pending_len(), 2);
+    }
 
-#[test]
-fn coalescer_pending_cap_drops_oldest_lossy_event() {
-    let mut coalescer = Coalescer::default();
-    for idx in 0..COALESCE_MAX_PENDING_EVENTS {
+    #[test]
+    fn coalescer_pending_cap_drops_oldest_lossy_event() {
+        let mut coalescer = Coalescer::default();
+        for idx in 0..COALESCE_MAX_PENDING_EVENTS {
+            let _ = coalescer.push(
+                "acp:tool_call_update",
+                tool_update("s1", &format!("tool-{idx}"), "running"),
+            );
+        }
+        assert_eq!(coalescer.pending_len(), COALESCE_MAX_PENDING_EVENTS);
+        // One more distinct key must evict the oldest (tool-0), never grow.
         let _ = coalescer.push(
             "acp:tool_call_update",
-            tool_update("s1", &format!("tool-{idx}"), "running"),
+            tool_update("s1", "tool-extra", "running"),
         );
+        assert_eq!(coalescer.pending_len(), COALESCE_MAX_PENDING_EVENTS);
+        let out = coalescer.drain_pending();
+        let ids: Vec<&str> = out
+            .iter()
+            .filter_map(|(_, payload)| payload["update"]["toolCallId"].as_str())
+            .collect();
+        assert!(!ids.contains(&"tool-0"), "oldest lossy event was dropped");
+        assert!(ids.contains(&"tool-1"), "second-oldest survives");
+        assert!(ids.contains(&"tool-extra"), "newest survives");
     }
-    assert_eq!(coalescer.pending_len(), COALESCE_MAX_PENDING_EVENTS);
-    // One more distinct key must evict the oldest (tool-0), never grow.
-    let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "tool-extra", "running"));
-    assert_eq!(coalescer.pending_len(), COALESCE_MAX_PENDING_EVENTS);
-    let out = coalescer.drain_pending();
-    let ids: Vec<&str> = out
-        .iter()
-        .filter_map(|(_, payload)| payload["update"]["toolCallId"].as_str())
-        .collect();
-    assert!(!ids.contains(&"tool-0"), "oldest lossy event was dropped");
-    assert!(ids.contains(&"tool-1"), "second-oldest survives");
-    assert!(ids.contains(&"tool-extra"), "newest survives");
-}
 
-#[test]
-fn coalescer_positions_stay_consistent_after_cap_eviction() {
-    let mut coalescer = Coalescer::default();
-    for idx in 0..=COALESCE_MAX_PENDING_EVENTS {
+    #[test]
+    fn coalescer_positions_stay_consistent_after_cap_eviction() {
+        let mut coalescer = Coalescer::default();
+        for idx in 0..=COALESCE_MAX_PENDING_EVENTS {
+            let _ = coalescer.push(
+                "acp:tool_call_update",
+                tool_update("s1", &format!("tool-{idx}"), "running"),
+            );
+        }
+        // Update a mid-queue key after eviction — it must merge in place, not
+        // panic or duplicate, proving the reindexed positions map is correct.
         let _ = coalescer.push(
             "acp:tool_call_update",
-            tool_update("s1", &format!("tool-{idx}"), "running"),
+            tool_update("s1", "tool-5", "completed"),
         );
+        let out = coalescer.drain_pending();
+        let completions: Vec<&str> = out
+            .iter()
+            .filter(|(_, payload)| payload["update"]["status"] == "completed")
+            .filter_map(|(_, payload)| payload["update"]["toolCallId"].as_str())
+            .collect();
+        assert_eq!(completions, vec!["tool-5"]);
     }
-    // Update a mid-queue key after eviction — it must merge in place, not
-    // panic or duplicate, proving the reindexed positions map is correct.
-    let _ = coalescer.push("acp:tool_call_update", tool_update("s1", "tool-5", "completed"));
-    let out = coalescer.drain_pending();
-    let completions: Vec<&str> = out
-        .iter()
-        .filter(|(_, payload)| payload["update"]["status"] == "completed")
-        .filter_map(|(_, payload)| payload["update"]["toolCallId"].as_str())
-        .collect();
-    assert_eq!(completions, vec!["tool-5"]);
-}
 
-#[test]
-fn coalescer_merged_text_size_cap_requests_immediate_flush() {
-    let mut coalescer = Coalescer::default();
-    let big = "x".repeat(COALESCE_MAX_MERGED_TEXT_BYTES);
-    let _ = coalescer.push("acp:message_chunk", chunk("s1", "agent", &big));
-    let (_, flush_due) = coalescer.push("acp:message_chunk", chunk("s1", "agent", "y"));
-    assert!(flush_due, "merged chunk past 32KiB must flush immediately");
-}
+    #[test]
+    fn coalescer_merged_text_size_cap_requests_immediate_flush() {
+        let mut coalescer = Coalescer::default();
+        let big = "x".repeat(COALESCE_MAX_MERGED_TEXT_BYTES);
+        let _ = coalescer.push("acp:message_chunk", chunk("s1", "agent", &big));
+        let (_, flush_due) = coalescer.push("acp:message_chunk", chunk("s1", "agent", "y"));
+        assert!(flush_due, "merged chunk past 32KiB must flush immediately");
+    }
     use crate::acp::session_persistence::{
         now_millis, PersistedEventRecord, SessionPersistence, SessionRegistration,
         SESSION_SCHEMA_VERSION,

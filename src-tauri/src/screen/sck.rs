@@ -104,7 +104,9 @@ mod native {
             8 => ("desktop_sck_late_stop_completion", "OK"),
             9 => ("desktop_sck_late_stop_completion", "SCK_STOP_FAILED"),
             10 => {
-                log::info!("operation=desktop_sck_audio stable_code=AUDIO_QUEUE_OVERFLOW count={count}");
+                log::info!(
+                    "operation=desktop_sck_audio stable_code=AUDIO_QUEUE_OVERFLOW count={count}"
+                );
                 return;
             }
             _ => return,
@@ -271,11 +273,13 @@ mod native {
                     &mut discontinuity,
                 )
             } {
-                OK if length > 0 && length as usize <= MAX_AUDIO_BYTES => AudioPoll::Packet(AudioPacket {
-                    sample_time,
-                    discontinuity,
-                    opus: buffer[..length as usize].to_vec(),
-                }),
+                OK if length > 0 && length as usize <= MAX_AUDIO_BYTES => {
+                    AudioPoll::Packet(AudioPacket {
+                        sample_time,
+                        discontinuity,
+                        opus: buffer[..length as usize].to_vec(),
+                    })
+                }
                 NO_FRAME | OK => AudioPoll::Timeout,
                 _ => AudioPoll::Timeout,
             }
@@ -409,9 +413,9 @@ mod native {
     }
 }
 
-pub use native::{AudioPacket, AudioPoll, CapturedBuffer, Poll, SckCapture};
 #[cfg(all(target_os = "macos", not(sck_missing)))]
 pub use native::MAX_AUDIO_BYTES;
+pub use native::{AudioPacket, AudioPoll, CapturedBuffer, Poll, SckCapture};
 /// Largest Opus payload the bridge may hand back (wire limit).
 #[cfg(not(all(target_os = "macos", not(sck_missing))))]
 pub const MAX_AUDIO_BYTES: usize = se_transport::MAX_DESKTOP_OPUS_BYTES;

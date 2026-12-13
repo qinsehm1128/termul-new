@@ -24,15 +24,27 @@ pub(crate) struct Capabilities {
 impl Capabilities {
     pub fn intersection(self, offered: Self, datagrams: bool) -> Self {
         fn intersect(requested: Vec<String>, offered: Vec<String>) -> Vec<String> {
-            offered.into_iter().filter(|name| requested.contains(name)).collect()
+            offered
+                .into_iter()
+                .filter(|name| requested.contains(name))
+                .collect()
         }
         let mut cursor_modes = intersect(self.cursor_modes, offered.cursor_modes);
-        if !datagrams { cursor_modes.retain(|mode| mode != "separateV1"); }
+        if !datagrams {
+            cursor_modes.retain(|mode| mode != "separateV1");
+        }
         Self {
             cursor_modes,
             system_keys: intersect(self.system_keys, offered.system_keys),
-            audio_codecs: if datagrams { intersect(self.audio_codecs, offered.audio_codecs) } else { Vec::new() },
-            virtual_display_modes: intersect(self.virtual_display_modes, offered.virtual_display_modes),
+            audio_codecs: if datagrams {
+                intersect(self.audio_codecs, offered.audio_codecs)
+            } else {
+                Vec::new()
+            },
+            virtual_display_modes: intersect(
+                self.virtual_display_modes,
+                offered.virtual_display_modes,
+            ),
             host_state: self.host_state && offered.host_state,
             dictation: self.dictation && offered.dictation,
             unlock: false,
@@ -45,7 +57,9 @@ impl Capabilities {
     }
 
     pub fn reliable_cursor(&self) -> bool {
-        self.cursor_modes.iter().any(|mode| mode == "positionReliableV1")
+        self.cursor_modes
+            .iter()
+            .any(|mode| mode == "positionReliableV1")
     }
 
     /// True when the 0x17 cursor datagram was negotiated (datagram carrier only).
@@ -59,9 +73,15 @@ impl Capabilities {
     }
 }
 
-pub(crate) fn action_result(request_id: &str, action: &'static str, result: Result<Option<&'static str>, &'static str>) -> Value {
+pub(crate) fn action_result(
+    request_id: &str,
+    action: &'static str,
+    result: Result<Option<&'static str>, &'static str>,
+) -> Value {
     let mut value = json!({"type":"desktop_action_result","requestId":request_id,"action":action,"ok":result.is_ok()});
-    if let Ok(Some(code)) | Err(code) = result { value["code"] = json!(code); }
+    if let Ok(Some(code)) | Err(code) = result {
+        value["code"] = json!(code);
+    }
     value
 }
 
@@ -71,17 +91,24 @@ mod tests {
 
     #[test]
     fn caps_intersect_known_values_and_datagrams_require_trusted_carrier() {
-        let request = || serde_json::from_str::<Capabilities>(r#"{
+        let request = || {
+            serde_json::from_str::<Capabilities>(
+                r#"{
             "cursorModes":["separateV1","unknown","positionReliableV1","separateV1"],
             "audioCodecs":["opus"],"unlock":true,"pathStats":true,"future":42
-        }"#).unwrap();
+        }"#,
+            )
+            .unwrap()
+        };
         let mut offered = request();
         offered.cursor_modes = vec!["positionReliableV1".into(), "separateV1".into()];
         let ws = request().intersection(offered, false);
         assert_eq!(ws.cursor_modes, ["positionReliableV1"]);
         assert!(ws.audio_codecs.is_empty());
         assert!(!ws.unlock && ws.path_stats && !ws.host_state);
-        assert_eq!(action_result("r", "copy_image_to_clipboard", Ok(Some("clipboardOnly"))),
-            json!({"type":"desktop_action_result","requestId":"r","action":"copy_image_to_clipboard","ok":true,"code":"clipboardOnly"}));
+        assert_eq!(
+            action_result("r", "copy_image_to_clipboard", Ok(Some("clipboardOnly"))),
+            json!({"type":"desktop_action_result","requestId":"r","action":"copy_image_to_clipboard","ok":true,"code":"clipboardOnly"})
+        );
     }
 }

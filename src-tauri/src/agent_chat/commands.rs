@@ -42,9 +42,9 @@ pub async fn agent_chat_send(
     .await
     .unwrap_or_else(|_| Err(worker_unavailable()))
     .map_err(|error| {
-            error.log_detail();
-            error.code().to_string()
-        })
+        error.log_detail();
+        error.code().to_string()
+    })
 }
 
 #[tauri::command]
@@ -67,7 +67,10 @@ mod tests {
         for (error, code) in [
             (ChatError::NoHook, "AGENT_CHAT_NO_HOOK"),
             (ChatError::UnsupportedAgent, "UNSUPPORTED_AGENT_CHAT"),
-            (ChatError::Failed("worker detail".into()), "AGENT_CHAT_ERROR"),
+            (
+                ChatError::Failed("worker detail".into()),
+                "AGENT_CHAT_ERROR",
+            ),
         ] {
             assert_eq!(error.code(), code);
             assert_eq!(error.code().to_string(), code);

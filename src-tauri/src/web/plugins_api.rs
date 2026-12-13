@@ -593,7 +593,8 @@ async fn host_invoke(Json(request): Json<HostInvokeRequest>) -> Response {
         Ok(desc) => desc,
         Err(error) => {
             log_failure("plugin_host_invoke", error.code);
-            return Json(IpcBody::<HostInvokeReply>::err(error.message, error.code)).into_response();
+            return Json(IpcBody::<HostInvokeReply>::err(error.message, error.code))
+                .into_response();
         }
     };
     let params = request.params;
@@ -616,10 +617,7 @@ async fn host_invoke(Json(request): Json<HostInvokeRequest>) -> Response {
         None => {
             log_failure("plugin_host_invoke", "CAPABILITY_UNAVAILABLE");
             Json(IpcBody::<HostInvokeReply>::err(
-                format!(
-                    "Capability `{}` requires the desktop host runtime",
-                    desc.op
-                ),
+                format!("Capability `{}` requires the desktop host runtime", desc.op),
                 "CAPABILITY_UNAVAILABLE",
             ))
             .into_response()

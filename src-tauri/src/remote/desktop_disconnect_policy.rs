@@ -64,7 +64,11 @@ impl State {
         {
             return None;
         }
-        let pending = Arc::new(Pending { session_id, device_id, cancel: CancellationToken::new() });
+        let pending = Arc::new(Pending {
+            session_id,
+            device_id,
+            cancel: CancellationToken::new(),
+        });
         self.pending = Some(pending.clone());
         Some(pending)
     }
@@ -95,13 +99,18 @@ impl DisconnectPolicy {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| STORE_UNAVAILABLE),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
             Err(_) => Err(STORE_UNAVAILABLE),
-        }.inspect_err(|code| audit(code))?;
+        }
+        .inspect_err(|code| audit(code))?;
         state.path = Some(path);
         Ok(())
     }
 
     /// Caller checks `screen.control` and local consent before changing a mode.
-    pub fn set_mode(&self, device_id: &str, mode: DisconnectPolicyMode) -> Result<(), &'static str> {
+    pub fn set_mode(
+        &self,
+        device_id: &str,
+        mode: DisconnectPolicyMode,
+    ) -> Result<(), &'static str> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let Some(path) = state.path.clone() else {
             audit(STORE_UNAVAILABLE);
@@ -117,7 +126,10 @@ impl DisconnectPolicy {
             }
         }
         if mode == DisconnectPolicyMode::None
-            && state.pending.as_ref().is_some_and(|p| p.device_id == device_id)
+            && state
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.device_id == device_id)
         {
             state.cancel("POLICY_DISABLED");
         }
@@ -147,7 +159,11 @@ impl DisconnectPolicy {
     pub fn controller_removed(&self, session_id: u64) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.controllers.remove(&session_id);
-        if state.pending.as_ref().is_some_and(|p| p.session_id == session_id) {
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.session_id == session_id)
+        {
             state.cancel("CONTROLLER_REMOVED");
         }
     }
@@ -155,17 +171,27 @@ impl DisconnectPolicy {
     /// Reconnect/admission, host opt-out, stop and power transitions invalidate
     /// the current countdown. Live sessions are still tracked to exclude them.
     pub fn cancel_pending(&self) {
-        self.state.lock().unwrap_or_else(|error| error.into_inner()).cancel("HOST_CANCELLED");
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .cancel("HOST_CANCELLED");
     }
 
     pub fn revoke_device(&self, device_id: &str) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.controllers.retain(|_, id| id != device_id);
-        if state.pending.as_ref().is_some_and(|p| p.device_id == device_id) {
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.device_id == device_id)
+        {
             state.cancel("DEVICE_REVOKED");
         }
         if state.modes.remove(device_id).is_some()
-            && state.path.as_ref().is_some_and(|path| persist(path, &state.modes).is_err())
+            && state
+                .path
+                .as_ref()
+                .is_some_and(|path| persist(path, &state.modes).is_err())
         {
             // The registry must still revoke the identity; never restore the
             // in-memory mode or revive the cancelled countdown on a write error.
@@ -181,26 +207,44 @@ impl DisconnectPolicy {
         session_id: u64,
         recheck: impl Fn() -> bool + Send + 'static,
     ) {
-        let pending = self.state.lock().unwrap_or_else(|error| error.into_inner()).disconnect(session_id);
+        let pending = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .disconnect(session_id);
         let Some(pending) = pending else { return };
         let result = if !recheck() {
             Err("AUTHORIZATION_LOST")
         } else {
-            native::baseline().ok_or("LOCK_NOT_AVAILABLE").and_then(|baseline| {
-                native::displays_asleep()
-                    .then_some(baseline)
-                    .ok_or("LOCAL_ACTIVITY_OR_UNAVAILABLE")
-            })
+            native::baseline()
+                .ok_or("LOCK_NOT_AVAILABLE")
+                .and_then(|baseline| {
+                    native::displays_asleep()
+                        .then_some(baseline)
+                        .ok_or("LOCAL_ACTIVITY_OR_UNAVAILABLE")
+                })
         };
         let (Ok(baseline), Ok(runtime)) = (result, tokio::runtime::Handle::try_current()) else {
-            finish(&self.state, &pending, result.err().unwrap_or("LOCK_NOT_AVAILABLE"));
+            finish(
+                &self.state,
+                &pending,
+                result.err().unwrap_or("LOCK_NOT_AVAILABLE"),
+            );
             return;
         };
         let deadline = Instant::now() + GRACE;
         let state = self.state.clone();
         audit("SCHEDULED");
         runtime.spawn(async move {
-            let code = run_pending(&state, &pending, deadline, recheck, || native::quiet(baseline), || native::post(baseline)).await;
+            let code = run_pending(
+                &state,
+                &pending,
+                deadline,
+                recheck,
+                || native::quiet(baseline),
+                || native::post(baseline),
+            )
+            .await;
             if code == "LOCK_REQUESTED" {
                 // CGEventPost has no return status. Never report success from
                 // merely posting the shortcut, only from actual session state.
@@ -225,7 +269,11 @@ fn persist(path: &Path, modes: &BTreeMap<String, DisconnectPolicyMode>) -> io::R
 
 fn finish(state: &Mutex<State>, pending: &Arc<Pending>, code: &'static str) {
     let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-    if state.pending.as_ref().is_some_and(|current| Arc::ptr_eq(current, pending)) {
+    if state
+        .pending
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, pending))
+    {
         state.cancel(code);
     }
 }
@@ -258,7 +306,10 @@ async fn run_pending(
 
     let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
     if !state.controllers.is_empty()
-        || !state.pending.as_ref().is_some_and(|current| Arc::ptr_eq(current, pending))
+        || !state
+            .pending
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, pending))
     {
         return "CANCELLED";
     }
@@ -266,7 +317,12 @@ async fn run_pending(
     // The native function rechecks no activity and permission after allocating
     // both events, directly before posting.
     state.pending.take();
-    if post() { "LOCK_REQUESTED" } else { audit("LOCK_NOT_AVAILABLE"); "LOCK_NOT_AVAILABLE" }
+    if post() {
+        "LOCK_REQUESTED"
+    } else {
+        audit("LOCK_NOT_AVAILABLE");
+        "LOCK_NOT_AVAILABLE"
+    }
 }
 
 /// Prompt-free native capability check. Does not post the shortcut.
@@ -280,11 +336,21 @@ mod native {
     #[derive(Clone, Copy)]
     pub(super) struct Baseline;
 
-    pub(super) fn baseline() -> Option<Baseline> { None }
-    pub(super) fn displays_asleep() -> bool { false }
-    pub(super) fn quiet(_: Baseline) -> bool { false }
-    pub(super) fn post(_: Baseline) -> bool { false }
-    pub(super) fn is_locked() -> bool { false }
+    pub(super) fn baseline() -> Option<Baseline> {
+        None
+    }
+    pub(super) fn displays_asleep() -> bool {
+        false
+    }
+    pub(super) fn quiet(_: Baseline) -> bool {
+        false
+    }
+    pub(super) fn post(_: Baseline) -> bool {
+        false
+    }
+    pub(super) fn is_locked() -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -312,7 +378,8 @@ mod native {
         fn CGDisplayIsAsleep(display: u32) -> i32;
         fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
         fn CGEventSourceCreate(state: i32) -> *const c_void;
-        fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *const c_void;
+        fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool)
+            -> *const c_void;
         fn CGEventSetFlags(event: *const c_void, flags: u64);
         fn CGEventPost(tap: u32, event: *const c_void);
     }
@@ -382,13 +449,16 @@ mod native {
 
     fn can_post() -> bool {
         // SAFETY: prompt-free public TCC check, no ownership changes.
-        desktop_session_active() && desktop_input_authorized() && unsafe { CGPreflightPostEventAccess() }
+        desktop_session_active()
+            && desktop_input_authorized()
+            && unsafe { CGPreflightPostEventAccess() }
     }
 
     fn hid_idle(now: Baseline) -> Option<Duration> {
         // SAFETY: this read-only API queries Quartz's hardware input table,
         // not the combined state of synthetic event sources in the session.
-        let secs = unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT_EVENT) };
+        let secs =
+            unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT_EVENT) };
         let idle = Duration::try_from_secs_f64(secs).ok()?;
         // Defend against a broken/unavailable Quartz idle source.
         (idle <= now.since_boot + Duration::from_secs(1)).then_some(idle)
@@ -433,8 +503,12 @@ mod native {
             return false;
         }
         let now = Baseline::now();
-        let Some(awake) = now.uptime.checked_sub(baseline.uptime) else { return false };
-        let Some(elapsed) = now.since_boot.checked_sub(baseline.since_boot) else { return false };
+        let Some(awake) = now.uptime.checked_sub(baseline.uptime) else {
+            return false;
+        };
+        let Some(elapsed) = now.since_boot.checked_sub(baseline.since_boot) else {
+            return false;
+        };
         // The workspace power notification is the primary signal; clock drift
         // between monotonic and uptime catches a suspend during the countdown
         // even if the process only runs again after waking.
@@ -444,7 +518,9 @@ mod native {
     }
 
     pub(super) fn post(baseline: Baseline) -> bool {
-        let Some((down, up)) = shortcut() else { return false };
+        let Some((down, up)) = shortcut() else {
+            return false;
+        };
         if !can_post() || !quiet(baseline) {
             return false;
         }
@@ -474,8 +550,14 @@ mod native {
     #[ignore = "requires a local macOS GUI session; preflights only, does not post events"]
     fn native_preflight_without_locking() {
         let before = desktop_session_locked();
-        assert!(shortcut().is_some(), "cannot allocate the native Lock Screen shortcut");
-        assert!(hid_idle(Baseline::now()).is_some(), "Quartz HID idle signal unavailable");
+        assert!(
+            shortcut().is_some(),
+            "cannot allocate the native Lock Screen shortcut"
+        );
+        assert!(
+            hid_idle(Baseline::now()).is_some(),
+            "Quartz HID idle signal unavailable"
+        );
         eprintln!("LOCK_PREFLIGHT_ACTIVE_CONSOLE={}", before == Some(false));
         eprintln!("LOCK_PREFLIGHT_ACCESS_GRANTED={}", can_post());
         eprintln!("LOCK_PREFLIGHT_AVAILABLE={}", super::available());
@@ -490,7 +572,12 @@ mod tests {
 
     fn opted_in() -> DisconnectPolicy {
         let policy = DisconnectPolicy::default();
-        policy.state.lock().unwrap().modes.insert("phone".into(), DisconnectPolicyMode::Lock);
+        policy
+            .state
+            .lock()
+            .unwrap()
+            .modes
+            .insert("phone".into(), DisconnectPolicyMode::Lock);
         policy
     }
 
@@ -519,8 +606,12 @@ mod tests {
         let path = directory.path().join("disconnect-policy.json");
         let policy = DisconnectPolicy::default();
         policy.configure_store(path.clone()).unwrap();
-        policy.set_mode("phone", DisconnectPolicyMode::Lock).unwrap();
-        policy.set_mode("tablet", DisconnectPolicyMode::Lock).unwrap();
+        policy
+            .set_mode("phone", DisconnectPolicyMode::Lock)
+            .unwrap();
+        policy
+            .set_mode("tablet", DisconnectPolicyMode::Lock)
+            .unwrap();
         policy.revoke_device("tablet");
 
         let reopened = DisconnectPolicy::default();
@@ -529,11 +620,19 @@ mod tests {
         assert!(disconnect(&reopened, 1).is_none());
         reopened.controller_connected(2, "phone");
         let pending = disconnect(&reopened, 2).unwrap();
-        reopened.set_mode("phone", DisconnectPolicyMode::None).unwrap();
+        reopened
+            .set_mode("phone", DisconnectPolicyMode::None)
+            .unwrap();
         assert!(pending.cancel.is_cancelled());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "{}");
-        assert_eq!(serde_json::to_string(&DisconnectPolicyMode::None).unwrap(), r#""none""#);
-        assert_eq!(serde_json::from_str::<DisconnectPolicyMode>(r#""lock""#).unwrap(), DisconnectPolicyMode::Lock);
+        assert_eq!(
+            serde_json::to_string(&DisconnectPolicyMode::None).unwrap(),
+            r#""none""#
+        );
+        assert_eq!(
+            serde_json::from_str::<DisconnectPolicyMode>(r#""lock""#).unwrap(),
+            DisconnectPolicyMode::Lock
+        );
         assert!(serde_json::from_str::<DisconnectPolicyMode>(r#""sleep""#).is_err());
     }
 
@@ -567,10 +666,15 @@ mod tests {
     async fn waits_sixty_seconds_before_locking() {
         let policy = opted_in();
         let start = Instant::now();
-        let handle = schedule(&policy, || true, || true, move || {
-            assert_eq!(start.elapsed(), Duration::from_secs(60));
-            true
-        });
+        let handle = schedule(
+            &policy,
+            || true,
+            || true,
+            move || {
+                assert_eq!(start.elapsed(), Duration::from_secs(60));
+                true
+            },
+        );
         tokio::time::advance(Duration::from_secs(59)).await;
         assert!(!handle.is_finished());
         assert_eq!(handle.await.unwrap(), "LOCK_REQUESTED");
@@ -596,10 +700,15 @@ mod tests {
     async fn local_activity_or_unavailable_idle_cancels() {
         let policy = opted_in();
         let quiet = Arc::new(AtomicBool::new(true));
-        let handle = schedule(&policy, || true, {
-            let quiet = quiet.clone();
-            move || quiet.load(Ordering::Relaxed)
-        }, || panic!("must not post"));
+        let handle = schedule(
+            &policy,
+            || true,
+            {
+                let quiet = quiet.clone();
+                move || quiet.load(Ordering::Relaxed)
+            },
+            || panic!("must not post"),
+        );
         tokio::time::advance(Duration::from_secs(15)).await;
         quiet.store(false, Ordering::Relaxed);
         assert_eq!(handle.await.unwrap(), "LOCAL_ACTIVITY_OR_UNAVAILABLE");
@@ -609,10 +718,15 @@ mod tests {
     async fn display_on_or_unknown_cancels_even_without_hardware_activity() {
         let policy = opted_in();
         let displays_asleep = Arc::new(AtomicBool::new(true));
-        let handle = schedule(&policy, || true, {
-            let displays_asleep = Arc::clone(&displays_asleep);
-            move || displays_asleep.load(Ordering::Relaxed)
-        }, || panic!("must not post while display sleep is unconfirmed"));
+        let handle = schedule(
+            &policy,
+            || true,
+            {
+                let displays_asleep = Arc::clone(&displays_asleep);
+                move || displays_asleep.load(Ordering::Relaxed)
+            },
+            || panic!("must not post while display sleep is unconfirmed"),
+        );
         tokio::time::advance(Duration::from_secs(15)).await;
         displays_asleep.store(false, Ordering::Relaxed);
         assert_eq!(handle.await.unwrap(), "LOCAL_ACTIVITY_OR_UNAVAILABLE");
@@ -622,7 +736,12 @@ mod tests {
     async fn rechecks_live_authorization_at_final_gate() {
         let policy = opted_in();
         let start = Instant::now();
-        let handle = schedule(&policy, move || start.elapsed() < GRACE, || true, || panic!("must not post"));
+        let handle = schedule(
+            &policy,
+            move || start.elapsed() < GRACE,
+            || true,
+            || panic!("must not post"),
+        );
         assert_eq!(handle.await.unwrap(), "AUTHORIZATION_LOST");
     }
 }

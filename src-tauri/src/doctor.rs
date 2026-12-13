@@ -290,7 +290,10 @@ fn check_toolchain(tc: &InferredToolchain) -> DoctorCheck {
                 "'{}' not found on PATH (inferred from {})",
                 tc.binary, tc.marker_file
             ),
-            remediation: Some(format!("Install {} or add '{}' to PATH.", tc.label, tc.binary)),
+            remediation: Some(format!(
+                "Install {} or add '{}' to PATH.",
+                tc.label, tc.binary
+            )),
         },
     }
 }
@@ -365,7 +368,11 @@ fn check_agent_auth_present(binary: &str, home: &Path) -> bool {
                     .map(PathBuf::from)
                     .is_some_and(|d| d.join("auth.json").is_file())
         }
-        "pi" => home.join(".pi").is_dir() || env_non_empty("ANTHROPIC_API_KEY") || env_non_empty("OPENAI_API_KEY"),
+        "pi" => {
+            home.join(".pi").is_dir()
+                || env_non_empty("ANTHROPIC_API_KEY")
+                || env_non_empty("OPENAI_API_KEY")
+        }
         "qin-code" => home.join(".qin-code").is_dir(),
         _ => true,
     }
@@ -462,10 +469,10 @@ fn check_remote_relay(data_dir: &Path) -> DoctorCheck {
     let intent_cfg = data_dir.join("remote-access-intent.json");
     let has_config = tunnel_cfg.is_file() || intent_cfg.is_file();
 
-    let has_cloudflared = run_bounded("cloudflared", &["--version"], COMMAND_TIMEOUT)
-        .is_ok_and(|(ok, _)| ok);
-    let has_tailscale = run_bounded("tailscale", &["version"], COMMAND_TIMEOUT)
-        .is_ok_and(|(ok, _)| ok);
+    let has_cloudflared =
+        run_bounded("cloudflared", &["--version"], COMMAND_TIMEOUT).is_ok_and(|(ok, _)| ok);
+    let has_tailscale =
+        run_bounded("tailscale", &["version"], COMMAND_TIMEOUT).is_ok_and(|(ok, _)| ok);
 
     let mut providers = Vec::new();
     if has_cloudflared {
@@ -497,7 +504,10 @@ fn check_remote_relay(data_dir: &Path) -> DoctorCheck {
             category: "remote".to_string(),
             label: "Remote / Relay Config".to_string(),
             status: DoctorStatus::Pass,
-            detail: format!("Ready ({} available; remote access not yet enabled)", providers.join(", ")),
+            detail: format!(
+                "Ready ({} available; remote access not yet enabled)",
+                providers.join(", ")
+            ),
             remediation: None,
         }
     } else {
@@ -549,7 +559,10 @@ fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Result<(bool,
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("{program} timed out after {}ms", timeout.as_millis()));
+                    return Err(format!(
+                        "{program} timed out after {}ms",
+                        timeout.as_millis()
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }

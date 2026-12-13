@@ -41,7 +41,10 @@ impl From<Sample> for Quantized {
             u: (sample.u.clamp(0.0, 1.0) * f64::from(u16::MAX)).round() as u16,
             v: (sample.v.clamp(0.0, 1.0) * f64::from(u16::MAX)).round() as u16,
             visible: sample.visible,
-            shape: SHAPES.iter().position(|name| *name == sample.shape).unwrap_or(0) as u8,
+            shape: SHAPES
+                .iter()
+                .position(|name| *name == sample.shape)
+                .unwrap_or(0) as u8,
         }
     }
 }
@@ -70,7 +73,11 @@ fn system_shape() -> u8 {
             fn se_desktop_cursor_shape() -> u8;
         }
         let shape = unsafe { se_desktop_cursor_shape() };
-        if shape > 7 { 0 } else { shape }
+        if shape > 7 {
+            0
+        } else {
+            shape
+        }
     }
     #[cfg(not(all(target_os = "macos", not(sck_missing))))]
     {
@@ -83,9 +90,16 @@ pub(crate) fn sample(display: &str) -> Option<Sample> {
     {
         use std::ffi::c_void;
         #[repr(C)]
-        struct Point { x: f64, y: f64 }
+        struct Point {
+            x: f64,
+            y: f64,
+        }
         #[repr(C)]
-        struct Rect { origin: Point, width: f64, height: f64 }
+        struct Rect {
+            origin: Point,
+            width: f64,
+            height: f64,
+        }
         #[link(name = "CoreGraphics", kind = "framework")]
         extern "C" {
             fn CGEventCreate(source: *const c_void) -> *const c_void;
@@ -93,20 +107,35 @@ pub(crate) fn sample(display: &str) -> Option<Sample> {
             fn CGDisplayBounds(display: u32) -> Rect;
         }
         #[link(name = "CoreFoundation", kind = "framework")]
-        extern "C" { fn CFRelease(value: *const c_void); }
+        extern "C" {
+            fn CFRelease(value: *const c_void);
+        }
         let id = super::sck::parse_display_id(display)?;
         // The event is local-only, never posted; CoreGraphics owns the global geometry.
         unsafe {
             let event = CGEventCreate(std::ptr::null());
-            if event.is_null() { return None; }
+            if event.is_null() {
+                return None;
+            }
             let point = CGEventGetLocation(event);
             CFRelease(event);
             let bounds = CGDisplayBounds(id);
-            normalize(point.x, point.y, bounds.origin.x, bounds.origin.y, bounds.width, bounds.height, system_shape())
+            normalize(
+                point.x,
+                point.y,
+                bounds.origin.x,
+                bounds.origin.y,
+                bounds.width,
+                bounds.height,
+                system_shape(),
+            )
         }
     }
     #[cfg(not(target_os = "macos"))]
-    { let _ = display; None }
+    {
+        let _ = display;
+        None
+    }
 }
 
 /// How often the reliable `cursor_state` may be sent (T6: ≤15 Hz, latest only).
@@ -135,7 +164,9 @@ impl CursorGate {
             }
         }
         let changed = self.last.is_none_or(|(previous, _)| previous != quantized);
-        let refresh_due = self.last.is_some_and(|(_, at)| now_ms.saturating_sub(at) >= DATAGRAM_REFRESH_MS);
+        let refresh_due = self
+            .last
+            .is_some_and(|(_, at)| now_ms.saturating_sub(at) >= DATAGRAM_REFRESH_MS);
         if !changed && !refresh_due {
             return None;
         }
@@ -166,18 +197,36 @@ mod tests {
         // Anything outside the list is an arrow, never an arbitrary index.
         assert_eq!(shape_name(8), "arrow");
         assert_eq!(shape_name(255), "arrow");
-        let sample = Sample { u: 0.5, v: 0.25, visible: true, shape: "iBeam" };
+        let sample = Sample {
+            u: 0.5,
+            v: 0.25,
+            visible: true,
+            shape: "iBeam",
+        };
         let wire = Quantized::from(sample);
-        assert_eq!((wire.u, wire.v, wire.visible, wire.shape), (32768, 16384, true, 1));
+        assert_eq!(
+            (wire.u, wire.v, wire.visible, wire.shape),
+            (32768, 16384, true, 1)
+        );
         // Coordinates outside the display clamp to the wire range.
-        let clamped = Quantized::from(Sample { u: 1.7, v: -0.2, visible: false, shape: "arrow" });
+        let clamped = Quantized::from(Sample {
+            u: 1.7,
+            v: -0.2,
+            visible: false,
+            shape: "arrow",
+        });
         assert_eq!((clamped.u, clamped.v), (u16::MAX, 0));
     }
 
     /// RV-010: the 15-byte datagram carries exactly the quantized sample.
     #[test]
     fn cursor_datagram_encodes_quantized_sample_in_fifteen_bytes() {
-        let wire = Quantized::from(Sample { u: 0.5, v: 0.25, visible: true, shape: "pointingHand" });
+        let wire = Quantized::from(Sample {
+            u: 0.5,
+            v: 0.25,
+            visible: true,
+            shape: "pointingHand",
+        });
         let bytes = se_transport::encode_desktop_cursor(se_transport::DesktopCursor {
             epoch: 4,
             seq: 9,
@@ -195,7 +244,12 @@ mod tests {
     #[test]
     fn cursor_datagram_gate_is_change_driven_rate_limited_and_refreshed() {
         let mut gate = CursorGate::default();
-        let moved = |u: f64| Sample { u, v: 0.5, visible: true, shape: "arrow" };
+        let moved = |u: f64| Sample {
+            u,
+            v: 0.5,
+            visible: true,
+            shape: "arrow",
+        };
         // First sample always goes out.
         assert_eq!(gate.admit(moved(0.1), 0).map(|q| q.u), Some(6554));
         // Unchanged and inside the refresh window: nothing.
@@ -208,14 +262,22 @@ mod tests {
         assert!(gate.admit(moved(0.2), 200).is_none());
         assert_eq!(gate.admit(moved(0.2), 266).map(|q| q.u), Some(13107));
         // Visibility changes count as changes.
-        let hidden = Sample { u: 0.2, v: 0.5, visible: false, shape: "arrow" };
+        let hidden = Sample {
+            u: 0.2,
+            v: 0.5,
+            visible: false,
+            shape: "arrow",
+        };
         assert_eq!(gate.admit(hidden, 282).map(|q| q.visible), Some(false));
         // Never faster than 60 Hz even with constant motion.
         let mut fast = CursorGate::default();
         assert!(fast.admit(moved(0.0), 1000).is_some());
         for (i, dt) in [1u64, 2, 3, 5, 8, 10, 15].into_iter().enumerate() {
             let now = 1000 + dt;
-            assert!(fast.admit(moved(0.3 + i as f64 * 0.01), now).is_none(), "sent at +{dt} ms");
+            assert!(
+                fast.admit(moved(0.3 + i as f64 * 0.01), now).is_none(),
+                "sent at +{dt} ms"
+            );
         }
         assert!(fast.admit(moved(0.9), 1016).is_some());
     }

@@ -1452,10 +1452,12 @@ pub async fn resolve_paths(
             );
             return (
                 StatusCode::OK,
-                Json(IpcBody::<crate::fs_resolver::ResolveFilePathsResponse>::err(
-                    "no registered project root is available to resolve paths in",
-                    "OUTSIDE_PROJECT_ROOT",
-                )),
+                Json(
+                    IpcBody::<crate::fs_resolver::ResolveFilePathsResponse>::err(
+                        "no registered project root is available to resolve paths in",
+                        "OUTSIDE_PROJECT_ROOT",
+                    ),
+                ),
             );
         }
         (
@@ -1497,10 +1499,12 @@ pub async fn resolve_paths(
             );
             (
                 StatusCode::OK,
-                Json(IpcBody::<crate::fs_resolver::ResolveFilePathsResponse>::err(
-                    format!("path resolution task failed: {error}"),
-                    "RESOLVE_ERROR",
-                )),
+                Json(
+                    IpcBody::<crate::fs_resolver::ResolveFilePathsResponse>::err(
+                        format!("path resolution task failed: {error}"),
+                        "RESOLVE_ERROR",
+                    ),
+                ),
             )
         }
     }

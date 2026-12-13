@@ -444,7 +444,10 @@ pub fn build_setup_env_vars(
     // Orca compatibility environment variables
     env.insert("ORCA_ROOT_PATH".to_string(), root_path.to_string());
     env.insert("ORCA_WORKTREE_PATH".to_string(), worktree_path.to_string());
-    env.insert("ORCA_WORKSPACE_NAME".to_string(), workspace_name.to_string());
+    env.insert(
+        "ORCA_WORKSPACE_NAME".to_string(),
+        workspace_name.to_string(),
+    );
     // Credential guard policy
     env.insert(
         "TERMINAL_GIT_CREDENTIAL_GUARD_POLICY_ENV".to_string(),
@@ -753,7 +756,12 @@ fn split_flow_items(inner: &str) -> Vec<String> {
     items
 }
 
-fn read_scalar_or_block(lines: &[&str], idx: usize, val: &str, key_indent: usize) -> (String, usize) {
+fn read_scalar_or_block(
+    lines: &[&str],
+    idx: usize,
+    val: &str,
+    key_indent: usize,
+) -> (String, usize) {
     let is_literal = matches!(val, "|" | "|-" | "|+");
     let is_folded = matches!(val, ">" | ">-" | ">+");
     if !is_literal && !is_folded {
@@ -884,7 +892,10 @@ setupAgentStartupPolicy: wait-for-setup
         assert_eq!(cfg.scripts.initialize.as_deref(), Some("echo init"));
         assert_eq!(cfg.scripts.refresh.as_deref(), Some("git fetch --all"));
         assert_eq!(cfg.scripts.archive.as_deref(), Some("echo archiving"));
-        assert_eq!(cfg.worktree.shared_directories, vec!["node_modules", ".cache"]);
+        assert_eq!(
+            cfg.worktree.shared_directories,
+            vec!["node_modules", ".cache"]
+        );
         assert_eq!(cfg.worktree.include, vec![".env", ".env.local"]);
         assert_eq!(cfg.default_tabs, vec!["terminal", "claude"]);
         assert_eq!(cfg.commands.len(), 2);
@@ -911,7 +922,10 @@ setupAgentStartupPolicy: wait-for-setup
         let loaded = load_project_config(dir.path()).unwrap().expect("orca.yaml");
         assert_eq!(loaded.source_file, "orca.yaml");
         assert_eq!(loaded.config.scripts.setup.as_deref(), Some("pnpm install"));
-        assert_eq!(loaded.config.worktree.shared_directories, vec!["node_modules"]);
+        assert_eq!(
+            loaded.config.worktree.shared_directories,
+            vec!["node_modules"]
+        );
         assert!(loaded.has_executable_scripts);
 
         // Adding .se-manager.yaml overrides orca.yaml
@@ -982,7 +996,10 @@ setupAgentStartupPolicy: wait-for-setup
             env.get("SE_WORKTREE_PATH").map(String::as_str),
             Some("/repo/.se-manager/worktrees/feat")
         );
-        assert_eq!(env.get("SE_WORKSPACE_NAME").map(String::as_str), Some("feat"));
+        assert_eq!(
+            env.get("SE_WORKSPACE_NAME").map(String::as_str),
+            Some("feat")
+        );
         assert_eq!(env.get("ORCA_ROOT_PATH").map(String::as_str), Some("/repo"));
         assert_eq!(
             env.get("ORCA_WORKTREE_PATH").map(String::as_str),

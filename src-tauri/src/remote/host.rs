@@ -446,7 +446,10 @@ pub fn advertised_transport_endpoints(
     } else {
         None
     };
-    let tailnet = snapshot.tailnet.as_ref().or(snapshot.admitted_tailnet.as_ref());
+    let tailnet = snapshot
+        .tailnet
+        .as_ref()
+        .or(snapshot.admitted_tailnet.as_ref());
     build_advertised_endpoints(
         descriptor,
         local_quic_port,
@@ -1142,26 +1145,27 @@ impl RemoteServerState {
             // When bound to `0.0.0.0`, the HTTP listener also accepts traffic
             // on the Tailscale `utun*` interface. Admit the Tailnet Origin
             // non-fatally so hybrid clients can switch seamlessly to Tailnet.
-            let admitted_tailnet = crate::remote::tailnet::discover_tailnet()
-                .ok()
-                .and_then(|info| {
-                    let publish = TailnetPublish {
-                        ip_origin: crate::remote::tailnet::http_origin(
-                            &info.ipv4.to_string(),
-                            addr.port(),
-                        ),
-                        dns_origin: info
-                            .dns_name
-                            .as_deref()
-                            .map(|name| crate::remote::tailnet::http_origin(name, addr.port())),
-                        flavor: info.flavor,
-                    };
-                    if register_tailnet_origins(&self.authority, &publish) {
-                        Some(publish)
-                    } else {
-                        None
-                    }
-                });
+            let admitted_tailnet =
+                crate::remote::tailnet::discover_tailnet()
+                    .ok()
+                    .and_then(|info| {
+                        let publish = TailnetPublish {
+                            ip_origin: crate::remote::tailnet::http_origin(
+                                &info.ipv4.to_string(),
+                                addr.port(),
+                            ),
+                            dns_origin: info
+                                .dns_name
+                                .as_deref()
+                                .map(|name| crate::remote::tailnet::http_origin(name, addr.port())),
+                            flavor: info.flavor,
+                        };
+                        if register_tailnet_origins(&self.authority, &publish) {
+                            Some(publish)
+                        } else {
+                            None
+                        }
+                    });
             if let Some(server) = slot.as_mut() {
                 server.admitted_tailnet = admitted_tailnet;
                 server.lan_watchdog = Some(spawn_lan_origin_watchdog(
@@ -3352,7 +3356,10 @@ mod tests {
             full.tailnet_dns_url.as_deref(),
             Some("http://mac.tailnet.ts.net:59048")
         );
-        assert_eq!(full.tunnel_url.as_deref(), Some("https://relay.example.com"));
+        assert_eq!(
+            full.tunnel_url.as_deref(),
+            Some("https://relay.example.com")
+        );
         assert!(full
             .access_url
             .as_deref()

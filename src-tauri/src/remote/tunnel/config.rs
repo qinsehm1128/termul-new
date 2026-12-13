@@ -1183,5 +1183,4 @@ mod tests {
         assert_eq!(view.se_relay_spki_sha256.as_deref(), Some(pin.as_str()));
         assert_eq!(view.se_relay_deployed_version.as_deref(), Some("0.1.0"));
     }
-
 }

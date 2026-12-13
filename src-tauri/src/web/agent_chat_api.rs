@@ -194,7 +194,10 @@ mod tests {
         assert_eq!(unsupported.code.as_deref(), Some("UNSUPPORTED_AGENT_CHAT"));
         let failed = failure_body::<()>(crate::agent_chat::ChatError::Failed("detail".into()));
         assert_eq!(failed.code.as_deref(), Some("AGENT_CHAT_ERROR"));
-        assert_eq!(worker_failure::<()>().code.as_deref(), Some("AGENT_CHAT_ERROR"));
+        assert_eq!(
+            worker_failure::<()>().code.as_deref(),
+            Some("AGENT_CHAT_ERROR")
+        );
     }
 
     #[test]

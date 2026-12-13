@@ -490,7 +490,8 @@ impl InputController {
             let focus = super::macos_actions::Focus::current().ok_or("SYSTEM_ACTION_DENIED")?;
             Action::Dictation(text, focus)
         };
-        self.enqueue_with_reply(display, action, Some(reply)).map_err(|e| e.code())
+        self.enqueue_with_reply(display, action, Some(reply))
+            .map_err(|e| e.code())
     }
 
     pub fn text(&self, display: &str, text: &str) -> Result<(), ScreenError> {
@@ -998,7 +999,8 @@ mod native {
             }
             #[cfg(target_os = "macos")]
             Action::SystemKey(key) => emit(queue, snapshot, generation, request, 2, || {
-                super::super::macos_actions::perform(*key).then_some(())
+                super::super::macos_actions::perform(*key)
+                    .then_some(())
                     .ok_or_else(|| failed("system action refused"))
             }),
             #[cfg(target_os = "macos")]
@@ -1007,10 +1009,20 @@ mod native {
                 // batches below its 20-character native limit (max 16 UTF-16
                 // units here) and recheck focus before each actual emission.
                 let mut start = 0;
-                for end in text.char_indices().map(|(i, _)| i).skip(8).step_by(8).chain(std::iter::once(text.len())) {
+                for end in text
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .skip(8)
+                    .step_by(8)
+                    .chain(std::iter::once(text.len()))
+                {
                     emit(queue, snapshot, generation, request, 4, || {
-                        if !focus.still_current() { return Err(failed("dictation focus changed")); }
-                        enigo.text(&text[start..end]).map_err(|_| failed("native desktop input failed"))
+                        if !focus.still_current() {
+                            return Err(failed("dictation focus changed"));
+                        }
+                        enigo
+                            .text(&text[start..end])
+                            .map_err(|_| failed("native desktop input failed"))
                     })?;
                     start = end;
                 }
