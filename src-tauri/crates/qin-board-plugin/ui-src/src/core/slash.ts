@@ -143,7 +143,7 @@ function parseBackgroundTaskBlock(trimmed: string): DraftBlock | null {
     .slice(1)
     .map((l) => l.trim())
     .filter(Boolean)
-  const summary = oneLine(rest || bodyLines[0] || taskId, 82)
+  const summary = oneLine(unfenceUntrusted(rest || bodyLines[0] || taskId), 82)
   return {
     kind: 'data',
     subtype: 'background',
@@ -151,15 +151,16 @@ function parseBackgroundTaskBlock(trimmed: string): DraftBlock | null {
     summary,
     badge: taskId.slice(0, 12),
     meta: '',
-    detail: trimmed,
-    open: false
+    detail: unfenceUntrusted(trimmed),
+    open: false,
+    backgroundTrigger: 'silent_eligible'
   }
 }
 
 function parseLoopWakeBlock(trimmed: string): DraftBlock | null {
   const m = /^Loop wake\s+([^\s(]+)\s*\(([^)]+)\):\s*([\s\S]*)$/.exec(trimmed)
   if (!m && !trimmed.includes('[loop-delivery:')) return null
-  const cleaned = trimmed.replace(/\n?\[loop-delivery:[^\]]+\]\s*/g, '').trim()
+  const cleaned = unfenceUntrusted(trimmed.replace(/\n?\[loop-delivery:[^\]]+\]\s*/g, '')).trim()
   if (m) {
     const loopId = m[1]
     const step = m[2]
@@ -172,7 +173,8 @@ function parseLoopWakeBlock(trimmed: string): DraftBlock | null {
       badge: `${loopId} · ${step}`,
       meta: '',
       detail: cleaned,
-      open: false
+      open: false,
+      backgroundTrigger: 'silent_eligible'
     }
   }
   return {
@@ -183,7 +185,8 @@ function parseLoopWakeBlock(trimmed: string): DraftBlock | null {
     badge: 'loop',
     meta: '',
     detail: cleaned,
-    open: false
+    open: false,
+    backgroundTrigger: 'silent_eligible'
   }
 }
 
@@ -192,7 +195,7 @@ function parseDispatcherPermissionBlock(trimmed: string): DraftBlock | null {
   if (!m) return null
   const attrs = m[1] || ''
   const reqIdMatch = /request_id="([^"]+)"/.exec(attrs)
-  const body = m[2].trim()
+  const body = unfenceUntrusted(m[2]).trim()
   return {
     kind: 'data',
     subtype: 'permission',
@@ -201,12 +204,14 @@ function parseDispatcherPermissionBlock(trimmed: string): DraftBlock | null {
     badge: reqIdMatch ? reqIdMatch[1].slice(0, 14) : 'approval',
     meta: '',
     detail: body,
-    open: false
+    open: false,
+    backgroundTrigger: 'blocking'
   }
 }
 
 const WINDOW_OUTCOME_LABEL: Record<string, string> = {
   completed: '完成',
+  complete: '已完成',
   failed: '失败',
   error: '出错',
   cancelled: '已取消',
@@ -215,30 +220,63 @@ const WINDOW_OUTCOME_LABEL: Record<string, string> = {
 }
 
 /**
- * `[window-turn-complete] <name> [session:<id>] · outcome=<x> · turn=<n>` followed by
- * `Task:` / `Inspect:` lines: a peer window finished a turn and woke this session.
+ * `[window-turn-complete]` or `[window-task-complete]` followed by `Task:` / signal lines:
+ * a peer window finished a turn/task and woke this session.
  */
 function parseWindowTurnBlock(trimmed: string): DraftBlock | null {
   const lines = trimmed.split('\n')
-  const head = /^\[window-turn-([a-z_-]+)\]\s*(.*)$/.exec(lines[0]?.trim() || '')
+  const head = /^\[window-(turn|task)-([a-z_-]+)\]\s*(.*)$/.exec(lines[0]?.trim() || '')
   if (!head) return null
-  const event = head[1]
-  const rest = head[2]
-  const name = (/^([^\s[·]+)/.exec(rest)?.[1] || '').trim()
+  const scopeKind = head[1]
+  const event = head[2]
+  const rest = unfenceUntrusted(head[3])
+  const rawName = (/^([^\s[·]+)/.exec(rest)?.[1] || '').trim()
+  const name = scopeKind === 'task' ? shortSession(rawName) : rawName
   const outcome = /outcome=([\w-]+)/.exec(rest)?.[1] || ''
   const turn = /turn=(\d+)/.exec(rest)?.[1] || ''
-  const body = lines.slice(1).map((l) => l.trim()).filter(Boolean)
+  const body = lines.slice(1).map((l) => unfenceUntrusted(l).trim()).filter(Boolean)
   const task = body.find((l) => /^Task:/i.test(l))?.replace(/^Task:\s*/i, '') || ''
-  const outcomeText = WINDOW_OUTCOME_LABEL[outcome] || outcome || event
+  const outcomeText = WINDOW_OUTCOME_LABEL[outcome] || WINDOW_OUTCOME_LABEL[event] || outcome || event
+  const label =
+    scopeKind === 'task'
+      ? `后台通知${name ? ` · ${name}` : ''} ${outcomeText}`.trim()
+      : `窗口回合${outcomeText}${name ? ` · ${name}` : ''}`
   return {
     kind: 'data',
     subtype: 'workspace',
-    label: `窗口回合${outcomeText}${name ? ` · ${name}` : ''}`,
-    summary: oneLine(task || rest, 78),
+    label,
+    summary: oneLine(task || body[0] || rest, 78),
     badge: turn ? `turn ${turn}` : outcomeText,
     meta: '',
-    detail: trimmed,
-    open: false
+    detail: unfenceUntrusted(trimmed),
+    open: false,
+    backgroundTrigger: 'silent_eligible'
+  }
+}
+
+const AGENT_IDLE_RE =
+  /^Agent\s+"([^"]+)"\s*(?:\(([^)]*)\))?\s+stopped reporting activity\s*\(([^)]+)\)(?:[;,.]\s*([\s\S]*))?$/i
+
+/**
+ * Runtime idle heartbeat notice emitted when a subagent/teammate stops reporting activity:
+ * `Agent "name" (session_...) stopped reporting activity (idle 60s); inspect its captured output...`
+ */
+function parseAgentIdleNotice(trimmed: string): DraftBlock | null {
+  const m = AGENT_IDLE_RE.exec(trimmed)
+  if (!m) return null
+  const agentName = m[1].trim()
+  const sessionHint = (m[2] || '').trim()
+  const idleInfo = (m[3] || '').trim()
+  return {
+    kind: 'data',
+    subtype: 'runtime',
+    label: `代理心跳静默 · ${agentName}`,
+    summary: oneLine(idleInfo ? `${idleInfo} 无新活动` : '无新活动', 78),
+    badge: idleInfo || 'idle',
+    meta: sessionHint && sessionHint !== 'session_' ? shortSession(sessionHint) : '',
+    detail: unfenceUntrusted(trimmed),
+    open: false,
+    backgroundTrigger: 'silent_eligible'
   }
 }
 
@@ -305,12 +343,76 @@ function parseProactiveBlock(trimmed: string): DraftBlock | null {
   return {
     kind: 'data',
     subtype: 'proactive',
-    label: PROACTIVE_LABEL[tier] || '主动汇报',
+    label: PROACTIVE_LABEL[tier] || '主动摘要',
     summary: oneLine(headline || '巡检结果', 90),
     badge: itemCount ? `${itemCount} 项` : tier,
     meta: '',
     detail: `${headline}\n${sections.join('\n')}`.trim(),
-    open: tier === 'p0'
+    open: tier === 'p0',
+    backgroundTrigger: tier === 'p0' ? 'blocking' : 'silent_eligible'
+  }
+}
+
+/**
+ * Fallback parser for raw `<untrusted-window-signal>` digest / window-completion
+ * batches that arrive without a leading `[proactive-digest]` or `[window-task-*]` tag.
+ */
+function parseUntrustedSignalDigestBlock(trimmed: string): DraftBlock | null {
+  if (!trimmed.includes(UNTRUSTED_OPEN) && !trimmed.includes(UNTRUSTED_CLOSE)) return null
+  const unfenced = unfenceUntrusted(trimmed).trim()
+  if (!unfenced) return null
+
+  const entryRe = /(?:^|\s)-\s+([a-z0-9_-]+)\s*\(([^()]+)\):\s*/gi
+  const matches: Array<{ name: string; status: string; idx: number; end: number }> = []
+  let m: RegExpExecArray | null = null
+  while ((m = entryRe.exec(unfenced)) !== null) {
+    matches.push({ name: m[1], status: m[2], idx: m.index, end: m.index + m[0].length })
+  }
+
+  if (matches.length > 0) {
+    const sections: string[] = []
+    const prefix = unfenced.slice(0, matches[0].idx).trim()
+    if (prefix) sections.push(`• ${prefix}`)
+    for (let i = 0; i < matches.length; i += 1) {
+      const cur = matches[i]
+      const nextIdx = i + 1 < matches.length ? matches[i + 1].idx : unfenced.length
+      const content = unfenced.slice(cur.end, nextIdx).trim()
+      const handle = shortSession(cur.name)
+      const statusText = WINDOW_OUTCOME_LABEL[cur.status.toLowerCase()] || cur.status
+      sections.push(`• ${handle} (${statusText})\n  ${content}`)
+    }
+    const firstHandle = shortSession(matches[0].name)
+    const firstStatus = WINDOW_OUTCOME_LABEL[matches[0].status.toLowerCase()] || matches[0].status
+    const label =
+      matches.length === 1 ? `后台通知 · ${firstHandle} ${firstStatus}` : '定时汇总'
+    return {
+      kind: 'data',
+      subtype: 'proactive',
+      label,
+      summary: oneLine(
+        matches.length === 1
+          ? unfenced.slice(matches[0].end).trim() || `${firstHandle} ${firstStatus}`
+          : `${matches.map((item) => shortSession(item.name)).slice(0, 3).join('、')} 等 ${matches.length} 项更新`,
+        86
+      ),
+      badge: `${matches.length} 项`,
+      meta: '',
+      detail: sections.join('\n').trim(),
+      open: false,
+      backgroundTrigger: 'silent_eligible'
+    }
+  }
+
+  return {
+    kind: 'data',
+    subtype: 'proactive',
+    label: '定时汇总',
+    summary: oneLine(unfenced, 86),
+    badge: 'digest',
+    meta: '',
+    detail: unfenced,
+    open: false,
+    backgroundTrigger: 'silent_eligible'
   }
 }
 
@@ -343,9 +445,23 @@ const RUNTIME_NOTICE_RE = new RegExp(`^\\[(${RUNTIME_NOTICE_TAGS.join('|')})\\][
 /** Boundaries where an injected notice starts inside a user message. */
 const INJECTED_SPLIT_RE = new RegExp(
   '(?=\\[\\d{4}-\\d{2}-\\d{2}T[\\d:.+\\-Z]+\\]\\s*\\[(?:workspace|teammate):' +
-    '|\\n\\[teammate-complete\\]|\\n\\[window-turn-[a-z_-]+\\]|\\n\\[proactive-(?:p0|digest|ledger)\\]' +
+    '|\\n\\[teammate-complete\\]|\\n\\[window-(?:turn|task)-[a-z_-]+\\]|\\n\\[proactive-(?:p0|digest|ledger)\\]' +
+    '|\\nLoop wake\\s+[^\\s(]+\\s*\\([^)]+\\):' +
+    '|\\nAgent\\s+"[^"]+"\\s*(?:\\([^)]*\\))?\\s+stopped reporting activity\\s*\\(' +
     `|\\n\\[(?:${RUNTIME_NOTICE_TAGS.join('|')})\\])`
 )
+
+const SILENT_RUNTIME_TAGS = new Set([
+  'restart-recovery',
+  'teammate-restart',
+  'stall-sweep',
+  'stall-watchdog',
+  'spin-watchdog',
+  'orphan-stop',
+  'bg-started',
+  'bg-progress',
+  'bg-stalled'
+])
 
 function parseRuntimeNotice(trimmed: string): DraftBlock | null {
   const m = RUNTIME_NOTICE_RE.exec(trimmed)
@@ -363,7 +479,13 @@ function parseRuntimeNotice(trimmed: string): DraftBlock | null {
     badge: reason || attempt || '',
     meta: '',
     detail: body || tag,
-    open: false
+    open: false,
+    backgroundTrigger:
+      tag === 'window-waiting-input'
+        ? 'blocking'
+        : SILENT_RUNTIME_TAGS.has(tag)
+          ? 'silent_eligible'
+          : undefined
   }
 }
 
@@ -375,6 +497,8 @@ function parsePeerOrTeammate(segment: string): DraftBlock | null {
   if (proactive) return proactive
   const win = parseWindowTurnBlock(trimmed)
   if (win) return win
+  const idleAgent = parseAgentIdleNotice(trimmed)
+  if (idleAgent) return idleAgent
   const bg = parseBackgroundTaskBlock(trimmed)
   if (bg) return bg
   const disp = parseDispatcherPermissionBlock(trimmed)
@@ -382,7 +506,7 @@ function parsePeerOrTeammate(segment: string): DraftBlock | null {
   const loopWake = parseLoopWakeBlock(trimmed)
   if (loopWake) return loopWake
   if (trimmed.startsWith('[teammate-complete]')) {
-    const lines = trimmed.split('\n').slice(1).map((l) => l.trim())
+    const lines = trimmed.split('\n').slice(1).map((l) => unfenceUntrusted(l).trim())
     let dispatchId = ''
     const bodyLines: string[] = []
     let inBody = false
@@ -405,8 +529,9 @@ function parsePeerOrTeammate(segment: string): DraftBlock | null {
       summary: oneLine(head, 72),
       badge: dispatchId ? dispatchId.slice(0, 12) : '',
       meta: '',
-      detail: trimmed,
-      open: false
+      detail: unfenceUntrusted(trimmed),
+      open: false,
+      backgroundTrigger: 'silent_eligible'
     }
   }
   const m = /^\[(workspace|teammate):([a-z_]+)\](?:\s+from\s+([^\n]+))?\n([\s\S]*)$/.exec(trimmed)
@@ -428,7 +553,7 @@ function parsePeerOrTeammate(segment: string): DraftBlock | null {
       }
       break
     }
-    const body = restLines.slice(idx).join('\n').trim() || m[4].trim()
+    const body = unfenceUntrusted(restLines.slice(idx).join('\n').trim() || m[4].trim())
     return {
       kind: 'data',
       subtype: scope === 'workspace' ? 'workspace' : 'teammate',
@@ -437,9 +562,12 @@ function parsePeerOrTeammate(segment: string): DraftBlock | null {
       badge: kind,
       meta: '',
       detail: body,
-      open: false
+      open: false,
+      backgroundTrigger: kind === 'request' ? 'blocking' : 'silent_eligible'
     }
   }
+  const untrustedDigest = parseUntrustedSignalDigestBlock(trimmed)
+  if (untrustedDigest) return untrustedDigest
   return null
 }
 
@@ -476,7 +604,11 @@ export function extractMessageBlocks(role: string, rawText: string): DraftBlock[
         const ts = tsMatch ? tsMatch[1] : null
         const clean = trimmedSeg.replace(USER_TS_PREFIX, '').trim()
         if (!clean) continue
-        const blk = parsePeerOrTeammate(clean) || { kind: 'user', text: clean, pending: false }
+        const blk = parsePeerOrTeammate(clean) || {
+          kind: 'user',
+          text: unfenceUntrusted(clean),
+          pending: false
+        }
         if (ts) (blk as any).timestamp = ts
         out.push(blk)
       }
@@ -505,7 +637,7 @@ export function extractMessageBlocks(role: string, rawText: string): DraftBlock[
   if (!sysClean) return []
   const peer = parsePeerOrTeammate(sysClean)
   if (peer) return [peer]
-  return [{ kind: 'notice', text: sysClean, tone: 'muted' }]
+  return [{ kind: 'notice', text: unfenceUntrusted(sysClean), tone: 'muted' }]
 }
 
 export function parseSlashQuery(text: string): { head: string; arg: string; raw: string } | null {

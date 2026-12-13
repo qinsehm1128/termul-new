@@ -19,11 +19,13 @@ import {
   Zap
 } from 'lucide-react'
 import React, { memo, useCallback, useContext, useEffect, useState } from 'react'
-import { prettyMaybeJson } from '@qb/core/chat-model'
+import { prettyMaybeJson, type RawDisplayEntry } from '@qb/core/chat-model'
 import { formatMsgTime } from '@qb/core/chat-nav'
 import { splitTextWithFileRefs } from '@qb/core/files'
+import { unfenceUntrusted } from '@qb/core/slash'
 import type { ChatItem } from '@qb/core/types'
 import { cn } from '@qb/core/utils'
+import { ChainOfThought } from './ChainOfThought'
 import { HighlightText } from './HighlightText'
 import { FileChip, FileLinkContext, MarkdownRenderer } from './MarkdownRenderer'
 import { MediaLightboxContext } from './MediaLightbox'
@@ -173,7 +175,11 @@ function FoldDataCard({
             </div>
           ) : null}
           <pre className="max-h-72 overflow-auto rounded-md border border-border/50 bg-background/70 p-2.5 text-[11.5px] leading-relaxed whitespace-pre-wrap break-words">
-            <HighlightText text={prettyMaybeJson(item.detail)} query={searchQuery} active={activeSearchHit} />
+            <HighlightText
+              text={prettyMaybeJson(unfenceUntrusted(item.detail))}
+              query={searchQuery}
+              active={activeSearchHit}
+            />
           </pre>
         </Collapsible.Content>
       </Collapsible.Root>
@@ -448,4 +454,108 @@ export const MessageItem = memo(function MessageItem({
   }
 
   return null
+})
+
+export const SilentPatrolGroup = memo(function SilentPatrolGroup({
+  msgKey,
+  turnCount,
+  entries,
+  bookmarked,
+  highlighted,
+  searchQuery,
+  activeSearchHit,
+  onToggleBookmark
+}: {
+  msgKey?: string
+  turnCount: number
+  entries: RawDisplayEntry[]
+  bookmarked?: boolean
+  highlighted?: boolean
+  searchQuery?: string
+  activeSearchHit?: boolean
+  onToggleBookmark?: () => void
+}) {
+  const [open, setOpen] = useState(false)
+
+  useEffect(() => {
+    if (activeSearchHit) setOpen(true)
+  }, [activeSearchHit])
+
+  let latestTs: string | null = null
+  for (let i = entries.length - 1; i >= 0 && !latestTs; i -= 1) {
+    const sub = entries[i]
+    if (sub.kind === 'activity') {
+      for (let j = sub.items.length - 1; j >= 0; j -= 1) {
+        if (sub.items[j].timestamp) {
+          latestTs = sub.items[j].timestamp || null
+          break
+        }
+      }
+    } else if (sub.item.timestamp) {
+      latestTs = sub.item.timestamp
+    }
+  }
+  const timeText = formatMsgTime(latestTs)
+
+  return (
+    <div
+      data-msg-key={msgKey}
+      data-testid="silent-patrol-group"
+      className={cn('group/msg scroll-mt-16', highlighted && 'qb-msg-highlight')}
+    >
+      <Collapsible.Root
+        open={open}
+        onOpenChange={setOpen}
+        className={cn(
+          'my-0.5 overflow-hidden rounded-xl border border-border/40 bg-secondary/20 transition-colors',
+          open && 'border-border/65 bg-card/45',
+          bookmarked && 'border-primary/45'
+        )}
+      >
+        <div className="flex items-center">
+          <Collapsible.Trigger asChild>
+            <button
+              type="button"
+              className="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-left text-[11.5px] text-muted-foreground transition-colors hover:bg-secondary/35 hover:text-foreground"
+            >
+              <ChevronRight
+                className={cn('size-3 shrink-0 transition-transform', open && 'rotate-90')}
+              />
+              <Clock className="size-3 shrink-0 opacity-75" />
+              <span className="min-w-0 flex-1 truncate">
+                已折叠 {turnCount} 条后台静默巡检
+              </span>
+              {timeText ? (
+                <span className="shrink-0 font-mono text-[10px] opacity-70">{timeText}</span>
+              ) : null}
+            </button>
+          </Collapsible.Trigger>
+          {onToggleBookmark ? (
+            <div className="pr-1.5">
+              <BookmarkButton bookmarked={bookmarked} onClick={onToggleBookmark} compact />
+            </div>
+          ) : null}
+        </div>
+        <Collapsible.Content className="space-y-2 border-t border-border/40 px-2.5 py-2">
+          {entries.map((sub) =>
+            sub.kind === 'activity' ? (
+              <ChainOfThought
+                key={sub.key}
+                items={sub.items}
+                searchQuery={searchQuery}
+                activeSearchHit={activeSearchHit}
+              />
+            ) : (
+              <MessageItem
+                key={sub.key}
+                item={sub.item}
+                searchQuery={searchQuery}
+                activeSearchHit={activeSearchHit}
+              />
+            )
+          )}
+        </Collapsible.Content>
+      </Collapsible.Root>
+    </div>
+  )
 })

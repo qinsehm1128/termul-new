@@ -1321,13 +1321,20 @@ export async function recoverUninjectedSoftInterrupts(params: {
   }
 }
 
-type RawDisplayEntry =
+export type RawDisplayEntry =
   | { kind: 'item'; key: string; item: ChatItem }
   | { kind: 'activity'; key: string; items: Array<Extract<ChatItem, { kind: 'tool' | 'reasoning' }>> }
 
 export type DisplayEntry =
   | { kind: 'item'; key: string; msgKey: string; item: ChatItem }
   | { kind: 'activity'; key: string; msgKey: string; items: Array<Extract<ChatItem, { kind: 'tool' | 'reasoning' }>> }
+  | {
+      kind: 'silent_patrol'
+      key: string
+      msgKey: string
+      turnCount: number
+      entries: RawDisplayEntry[]
+    }
 
 /** Deterministic 32-bit FNV-1a hex hash for reload-stable message identities. */
 export function fnv1aHex(input: string): string {
@@ -1343,7 +1350,11 @@ function normalizeForMsgKey(text: string): string {
   return text.replace(/\s+/g, ' ').trim().slice(0, 512)
 }
 
-function computeEntrySignature(entry: RawDisplayEntry): string {
+function computeEntrySignature(entry: RawDisplayEntry | Omit<Extract<DisplayEntry, { kind: 'silent_patrol' }>, 'msgKey'>): string {
+  if (entry.kind === 'silent_patrol') {
+    const raw = entry.entries.map((sub) => computeEntrySignature(sub)).join('|')
+    return `patrol:${fnv1aHex(normalizeForMsgKey(`${entry.turnCount}:${raw}`))}`
+  }
   if (entry.kind === 'activity') {
     const firstCall = entry.items.find((it) => it.kind === 'tool' && it.callId)
     if (firstCall && firstCall.kind === 'tool' && firstCall.callId) {
@@ -1372,7 +1383,152 @@ function computeEntrySignature(entry: RawDisplayEntry): string {
   return `item:${item.id}`
 }
 
-/** Group consecutive reasoning + tool items into collapsible Chain-of-Thought cards with stable `msgKey`s. */
+function isSilentEligibleTrigger(entry: RawDisplayEntry | undefined): boolean {
+  return (
+    !!entry &&
+    entry.kind === 'item' &&
+    entry.item.kind === 'data' &&
+    entry.item.backgroundTrigger === 'silent_eligible'
+  )
+}
+
+function isBlockingEntry(entry: RawDisplayEntry | undefined): boolean {
+  if (!entry) return false
+  if (entry.kind === 'item') {
+    if (entry.item.kind === 'user') return true
+    if (entry.item.kind === 'data' && entry.item.backgroundTrigger === 'blocking') return true
+    if (entry.item.kind === 'notice' && entry.item.tone === 'error') return true
+    return false
+  }
+  return entry.items.some(
+    (it) =>
+      it.kind === 'tool' &&
+      (it.name === 'ask' || it.status === 'pending' || it.status === 'running')
+  )
+}
+
+function isUserFacingAssistant(entry: RawDisplayEntry | undefined): boolean {
+  if (!entry || entry.kind !== 'item' || entry.item.kind !== 'assistant') return false
+  return Boolean(entry.item.streaming || entry.item.text.trim() || entry.item.images?.length)
+}
+
+function isSettledSilentActivity(
+  entry: RawDisplayEntry | undefined,
+  opts: { requireNothingToDo: boolean }
+): boolean {
+  if (!entry || entry.kind !== 'activity') return false
+  let hasNothingToDo = false
+  for (const it of entry.items) {
+    if (it.kind === 'reasoning') {
+      if (!it.done) return false
+      continue
+    }
+    if (it.name === 'ask') return false
+    if (it.status === 'pending' || it.status === 'running' || it.status === 'error') return false
+    if (it.name === 'nothing_to_do') hasNothingToDo = true
+  }
+  return opts.requireNothingToDo ? hasNothingToDo : true
+}
+
+/**
+ * Collapses consecutive silent background patrol turns (background wake trigger +
+ * optional `nothing_to_do` / text-less tool activity, or standalone `nothing_to_do`
+ * patrol activity not following a human prompt) into one compact `silent_patrol`
+ * collapsible row. Human turns, visible assistant replies, in-progress turns, and
+ * blocking approval/question cards are strictly preserved.
+ */
+function collapseSilentPatrols(
+  raw: RawDisplayEntry[]
+): Array<RawDisplayEntry | Omit<Extract<DisplayEntry, { kind: 'silent_patrol' }>, 'msgKey'>> {
+  const out: Array<RawDisplayEntry | Omit<Extract<DisplayEntry, { kind: 'silent_patrol' }>, 'msgKey'>> = []
+  let patrolEntries: RawDisplayEntry[] = []
+  let patrolTurns = 0
+
+  const flushPatrol = () => {
+    if (!patrolEntries.length) return
+    // Keep a single standalone digest/task card with no tool activity (excluding
+    // runtime idle heartbeats) as its already-compact FoldDataCard instead of double-wrapping.
+    if (
+      patrolEntries.length === 1 &&
+      patrolEntries[0].kind === 'item' &&
+      patrolEntries[0].item.kind === 'data' &&
+      patrolEntries[0].item.subtype !== 'runtime'
+    ) {
+      out.push(patrolEntries[0])
+    } else {
+      out.push({
+        kind: 'silent_patrol',
+        key: `patrol-${patrolEntries[0].key}`,
+        turnCount: Math.max(1, patrolTurns),
+        entries: patrolEntries
+      })
+    }
+    patrolEntries = []
+    patrolTurns = 0
+  }
+
+  let i = 0
+  while (i < raw.length) {
+    const cur = raw[i]
+
+    // Case 1: Background wake trigger followed by zero visible assistant reply.
+    if (isSilentEligibleTrigger(cur)) {
+      let end = i + 1
+      let blocked = false
+      while (end < raw.length) {
+        const next = raw[end]
+        if (isSettledSilentActivity(next, { requireNothingToDo: false })) {
+          end += 1
+          continue
+        }
+        // Empty non-streaming assistant placeholder does not count as visible reply.
+        if (next.kind === 'item' && next.item.kind === 'assistant' && !isUserFacingAssistant(next)) {
+          end += 1
+          continue
+        }
+        if (isUserFacingAssistant(next) || (next.kind === 'activity' && isBlockingEntry(next))) {
+          blocked = true
+        } else if (next.kind === 'activity') {
+          // Activity had an error or unfinished tool: keep visible instead of hiding.
+          blocked = true
+        }
+        break
+      }
+      if (!blocked) {
+        for (let k = i; k < end; k += 1) patrolEntries.push(raw[k])
+        patrolTurns += 1
+        i = end
+        continue
+      }
+    }
+
+    // Case 2: Standalone settled `nothing_to_do` activity not replying to a human prompt
+    // or blocking notice, and with no visible assistant text following it.
+    if (isSettledSilentActivity(cur, { requireNothingToDo: true })) {
+      const prev = i > 0 ? raw[i - 1] : undefined
+      const next = i + 1 < raw.length ? raw[i + 1] : undefined
+      const afterHumanOrBlocking =
+        !!prev &&
+        ((prev.kind === 'item' && prev.item.kind === 'user') ||
+          (prev.kind === 'item' && prev.item.kind === 'data' && prev.item.backgroundTrigger === 'blocking'))
+      if (!afterHumanOrBlocking && !isUserFacingAssistant(next)) {
+        patrolEntries.push(cur)
+        patrolTurns += 1
+        i += 1
+        continue
+      }
+    }
+
+    flushPatrol()
+    out.push(cur)
+    i += 1
+  }
+
+  flushPatrol()
+  return out
+}
+
+/** Group consecutive reasoning + tool items into collapsible Chain-of-Thought cards and fold silent background patrol turns. */
 export function groupChatItems(items: ChatItem[]): DisplayEntry[] {
   const raw: RawDisplayEntry[] = []
   let buf: Array<Extract<ChatItem, { kind: 'tool' | 'reasoning' }>> = []
@@ -1390,8 +1546,9 @@ export function groupChatItems(items: ChatItem[]): DisplayEntry[] {
     }
   }
   flush()
+  const collapsed = collapseSilentPatrols(raw)
   const seen = new Map<string, number>()
-  return raw.map((entry) => {
+  return collapsed.map((entry) => {
     const sig = computeEntrySignature(entry)
     const occ = seen.get(sig) ?? 0
     seen.set(sig, occ + 1)

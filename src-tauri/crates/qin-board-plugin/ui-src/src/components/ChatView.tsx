@@ -69,7 +69,7 @@ import { NodeInspectDrawer } from './NodeInspectDrawer'
 import { OrgCapsule } from './OrgCapsule'
 import { AskCard } from './ai/AskCard'
 import { ChainOfThought } from './ai/ChainOfThought'
-import { MessageItem } from './ai/MessageItem'
+import { MessageItem, SilentPatrolGroup } from './ai/MessageItem'
 import { ExternalUrlContext, FileLinkContext, FileRevealContext, WorkspaceImageContext } from './ai/MarkdownRenderer'
 import { MediaLightboxContext, MediaLightboxModal, type MediaLightboxTarget } from './ai/MediaLightbox'
 import { PromptComposer } from './ai/PromptComposer'
@@ -1347,7 +1347,19 @@ export function ChatView({
               const entryQuery = isSearchHit ? searchQuery : undefined
               const isActiveHit = isSearchHit && activeSearchKey === entry.msgKey
               const toggleMark = () => onToggleBookmark(buildBookmarkFromEntry(entry))
-              return entry.kind === 'activity' ? (
+              return entry.kind === 'silent_patrol' ? (
+                <SilentPatrolGroup
+                  key={entry.key}
+                  msgKey={entry.msgKey}
+                  turnCount={entry.turnCount}
+                  entries={entry.entries}
+                  bookmarked={isMarked}
+                  highlighted={isHighlighted}
+                  searchQuery={entryQuery}
+                  activeSearchHit={isActiveHit}
+                  onToggleBookmark={toggleMark}
+                />
+              ) : entry.kind === 'activity' ? (
                 <ChainOfThought
                   key={entry.key}
                   msgKey={entry.msgKey}

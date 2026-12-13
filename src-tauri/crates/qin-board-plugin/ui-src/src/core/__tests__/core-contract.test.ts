@@ -1217,3 +1217,202 @@ describe('soft_interrupt anti-drop recovery & stop handling', () => {
     expect(model.getPendingSoftUsers()).toHaveLength(0)
   })
 })
+
+describe('silent background patrol folding and untrusted signal sanitization', () => {
+  it('folds raw <untrusted-window-signal> digest payloads and [window-task-complete] without leaking XML tags', () => {
+    const rawDigest = [
+      '板合入 main，14/14 资产齐全</untrusted-window-signal>',
+      '- session_peppy-seedling_1796349838335_6b91df9f776a5e7e (completed): <untrusted-window-signal>独立核验 `@milestone-validator` 已通过，v0.19.12 已发布</untrusted-window-signal>',
+      '- imported_cc_802f5c43-e03c-4cec-9fdf-299ffb3d43b0 (completed): <untrusted-window-signal>这次没清。已用 **744.5G**。</untrusted-window-signal>'
+    ].join('\n')
+
+    const blocks = extractMessageBlocks('user', rawDigest)
+    expect(blocks).toHaveLength(1)
+    expect(blocks[0]).toMatchObject({
+      kind: 'data',
+      subtype: 'proactive',
+      label: '定时汇总',
+      badge: '2 项',
+      open: false,
+      backgroundTrigger: 'silent_eligible'
+    })
+    const card = blocks[0] as Extract<(typeof blocks)[number], { kind: 'data' }>
+    expect(card.detail).not.toContain('<untrusted-window-signal>')
+    expect(card.detail).not.toContain('</untrusted-window-signal>')
+    expect(card.summary).not.toContain('<untrusted-window-signal>')
+    expect(card.detail).toContain('peppy-seedling')
+    expect(card.detail).toContain('744.5G')
+
+    const taskDone = extractMessageBlocks(
+      'user',
+      '[window-task-complete] session_peppy-seedling_1796349838335_6b91df9f776a5e7e\n<untrusted-window-signal>v0.19.12 发布完成</untrusted-window-signal>'
+    )
+    expect(taskDone).toHaveLength(1)
+    expect(taskDone[0]).toMatchObject({
+      kind: 'data',
+      subtype: 'workspace',
+      label: '后台通知 · peppy-seedling 已完成',
+      open: false,
+      backgroundTrigger: 'silent_eligible'
+    })
+    const taskCard = taskDone[0] as Extract<(typeof taskDone)[number], { kind: 'data' }>
+    expect(taskCard.detail).not.toContain('<untrusted-window-signal>')
+    expect(taskCard.summary).toContain('v0.19.12 发布完成')
+  })
+
+  it('classifies Agent stopped reporting activity heartbeat notices as silent-eligible data cards', () => {
+    const raw =
+      'Agent "jcode-web-mcp-oauth-neon" (session_) stopped reporting activity (idle 60s); inspect its captured output (teammate watch) before retrying or terminating it.'
+    for (const role of ['user', 'system']) {
+      const blocks = extractMessageBlocks(role, raw)
+      expect(blocks).toHaveLength(1)
+      expect(blocks[0]).toMatchObject({
+        kind: 'data',
+        subtype: 'runtime',
+        label: '代理心跳静默 · jcode-web-mcp-oauth-neon',
+        badge: 'idle 60s',
+        open: false,
+        backgroundTrigger: 'silent_eligible'
+      })
+    }
+  })
+
+  it('merges consecutive silent background patrol turns (including nothing_to_do & idle heartbeats) into one silent_patrol row', () => {
+    const model = createChatModel()
+    model.loadHistory([
+      { role: 'user', content: '现在记忆注入正常了吗？', timestamp: '2026-12-13T11:00:00+08:00' },
+      { role: 'assistant', content: '已经恢复正常，刚刚完成验证。', timestamp: '2026-12-13T11:00:10+08:00' },
+      // Silent turn 1: proactive digest + nothing_to_do
+      {
+        role: 'user',
+        content:
+          '[proactive-digest] 巡检汇总\nItems:\n- session_peppy-seedling_1796349838335_6b91df9f776a5e7e (completed): <untrusted-window-signal>完成</untrusted-window-signal>',
+        timestamp: '2026-12-13T11:05:00+08:00'
+      },
+      {
+        role: 'tool',
+        tool_data: { id: 'c1', name: 'nothing_to_do', input: '{"reason":"no_change"}' },
+        content: 'Silent turn recorded'
+      },
+      // Silent turn 2: idle heartbeat + teammate + nothing_to_do
+      {
+        role: 'system',
+        content:
+          'Agent "jcode-web-mcp-oauth-neon" (session_) stopped reporting activity (idle 60s); inspect its captured output (teammate watch) before retrying or terminating it.',
+        timestamp: '2026-12-13T11:06:00+08:00'
+      },
+      {
+        role: 'tool',
+        tool_data: { id: 'c2', name: 'teammate', input: '{"action":"observe"}' },
+        content: 'still idle'
+      },
+      {
+        role: 'tool',
+        tool_data: { id: 'c3', name: 'nothing_to_do', input: '{"reason":"low_signal"}' },
+        content: 'Silent turn recorded'
+      },
+      // Silent turn 3: loop wake + nothing_to_do
+      {
+        role: 'user',
+        content: 'Loop wake l10 (2/10): check disk\n[loop-delivery:loop-wake:l10:2]',
+        timestamp: '2026-12-13T11:10:00+08:00'
+      },
+      {
+        role: 'tool',
+        tool_data: { id: 'c4', name: 'nothing_to_do', input: '{"reason":"ok"}' },
+        content: 'Silent turn recorded'
+      },
+      // Human turn after patrols
+      { role: 'user', content: '帮我查一下磁盘', timestamp: '2026-12-13T11:16:00+08:00' },
+      { role: 'assistant', content: '当前已用 744.5G，剩余 153G。', timestamp: '2026-12-13T11:16:05+08:00' }
+    ])
+
+    const grouped = groupChatItems(model.snapshot().items)
+    expect(grouped.map((g) => g.kind)).toEqual(['item', 'item', 'silent_patrol', 'item', 'item'])
+
+    const patrol = grouped[2]
+    expect(patrol.kind).toBe('silent_patrol')
+    if (patrol.kind === 'silent_patrol') {
+      expect(patrol.turnCount).toBe(3)
+      expect(patrol.entries).toHaveLength(6)
+    }
+
+    // Human turns before and after remain completely visible.
+    expect(grouped[0].kind === 'item' && grouped[0].item.kind === 'user' && grouped[0].item.text).toBe(
+      '现在记忆注入正常了吗？'
+    )
+    expect(grouped[3].kind === 'item' && grouped[3].item.kind === 'user' && grouped[3].item.text).toBe(
+      '帮我查一下磁盘'
+    )
+    expect(
+      grouped[4].kind === 'item' && grouped[4].item.kind === 'assistant' && grouped[4].item.text
+    ).toContain('744.5G')
+  })
+
+  it('never hides background wakes that produce a real assistant reply, human messages, or blocking approvals', () => {
+    const model = createChatModel()
+    model.loadHistory([
+      // 1. Background wake WITH a visible assistant reply -> kept as compact card + reply (NOT silent_patrol)
+      {
+        role: 'user',
+        content:
+          '[window-task-complete] session_peppy-seedling_1796349838335_6b91df9f776a5e7e\n<untrusted-window-signal>v0.19.12 已发布</untrusted-window-signal>'
+      },
+      {
+        role: 'assistant',
+        content: 'v0.19.12 已经正式发布，14/14 资产齐全。'
+      },
+      // 2. Blocking [proactive-p0] -> NEVER folded even without assistant reply
+      {
+        role: 'system',
+        content: '[proactive-p0] 生产发布失败，请立即确认是否回滚'
+      },
+      // 3. Blocking [window-waiting-input] -> NEVER folded
+      {
+        role: 'user',
+        content: '[window-waiting-input] peppy-seedling 等待人工审批'
+      },
+      // 4. Blocking <dispatcher-answer-now> permission request -> NEVER folded
+      {
+        role: 'user',
+        content: '<dispatcher-answer-now request_id="req_1">? @worker wants to run bash</dispatcher-answer-now>'
+      },
+      // 5. Real human input even if assistant calls nothing_to_do -> NEVER folded
+      {
+        role: 'user',
+        content: '收到，不用回复'
+      },
+      {
+        role: 'tool',
+        tool_data: { id: 'c_human', name: 'nothing_to_do', input: '{"reason":"ack"}' },
+        content: 'Silent turn recorded'
+      },
+      // 6. Background wake with ask tool -> NEVER folded
+      {
+        role: 'user',
+        content: 'Loop wake l2 (1/5): check deploy\n[loop-delivery:loop-wake:l2:1]'
+      },
+      {
+        role: 'tool',
+        tool_data: { id: 'c_ask', name: 'ask', input: '{"questions":[{"question":"确认上线？"}]}' },
+        content: 'waiting'
+      }
+    ])
+
+    const grouped = groupChatItems(model.snapshot().items)
+    expect(grouped.some((g) => g.kind === 'silent_patrol')).toBe(false)
+    // Verify the wake with real reply is a clean compact card with no raw XML tags
+    expect(grouped[0].kind).toBe('item')
+    if (grouped[0].kind === 'item' && grouped[0].item.kind === 'data') {
+      expect(grouped[0].item.label).toBe('后台通知 · peppy-seedling 已完成')
+      expect(grouped[0].item.detail).not.toContain('<untrusted-window-signal>')
+    }
+    expect(grouped[1].kind === 'item' && grouped[1].item.kind === 'assistant').toBe(true)
+    // Verify blocking p0 stays open=true
+    expect(grouped[2].kind === 'item' && grouped[2].item.kind === 'data' && grouped[2].item.open).toBe(true)
+    // Verify human input stays as user bubble
+    expect(
+      grouped.some((g) => g.kind === 'item' && g.item.kind === 'user' && g.item.text === '收到，不用回复')
+    ).toBe(true)
+  })
+})

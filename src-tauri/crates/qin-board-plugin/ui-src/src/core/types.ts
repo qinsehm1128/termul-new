@@ -419,6 +419,7 @@ export type ChatItem =
       detail: string
       timestamp?: string | null
       open: boolean
+      backgroundTrigger?: 'silent_eligible' | 'blocking'
     }
   | {
       id: number

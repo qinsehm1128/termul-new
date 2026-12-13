@@ -99,7 +99,7 @@ function compactOneLine(raw: string, max = 120): string {
 }
 
 export function entryRole(entry: DisplayEntry): BookmarkRole {
-  if (entry.kind === 'activity') return 'activity'
+  if (entry.kind === 'activity' || entry.kind === 'silent_patrol') return 'activity'
   if (entry.item.kind === 'user') return 'user'
   if (entry.item.kind === 'assistant') return 'assistant'
   if (entry.item.kind === 'data') return 'data'
@@ -107,6 +107,19 @@ export function entryRole(entry: DisplayEntry): BookmarkRole {
 }
 
 export function entryTimestamp(entry: DisplayEntry): string | null {
+  if (entry.kind === 'silent_patrol') {
+    for (let i = entry.entries.length - 1; i >= 0; i -= 1) {
+      const sub = entry.entries[i]
+      if (sub.kind === 'activity') {
+        for (let j = sub.items.length - 1; j >= 0; j -= 1) {
+          if (sub.items[j].timestamp) return sub.items[j].timestamp || null
+        }
+      } else if (sub.item.timestamp) {
+        return sub.item.timestamp
+      }
+    }
+    return null
+  }
   if (entry.kind === 'activity') {
     for (const it of entry.items) {
       if (it.timestamp) return it.timestamp
@@ -117,6 +130,9 @@ export function entryTimestamp(entry: DisplayEntry): string | null {
 }
 
 export function entryLabel(entry: DisplayEntry): string {
+  if (entry.kind === 'silent_patrol') {
+    return `后台静默巡检 (${entry.turnCount})`
+  }
   if (entry.kind === 'activity') {
     const tools = entry.items.filter((it) => it.kind === 'tool')
     if (tools.length) return `工具调用 (${tools.length})`
@@ -130,6 +146,9 @@ export function entryLabel(entry: DisplayEntry): string {
 }
 
 export function entryPreview(entry: DisplayEntry, max = 120): string {
+  if (entry.kind === 'silent_patrol') {
+    return compactOneLine(`已折叠 ${entry.turnCount} 条后台静默巡检`, max)
+  }
   if (entry.kind === 'activity') {
     const tools = entry.items.filter((it): it is Extract<typeof it, { kind: 'tool' }> => it.kind === 'tool')
     if (tools.length) {
@@ -188,6 +207,14 @@ export function formatMsgTime(ts?: string | number | null, nowMs: number = Date.
 /* -------------------------------------------------------------------------- */
 
 export function extractEntrySearchText(entry: DisplayEntry): string {
+  if (entry.kind === 'silent_patrol') {
+    return entry.entries
+      .map((sub) =>
+        extractEntrySearchText({ ...sub, msgKey: entry.msgKey } as DisplayEntry)
+      )
+      .filter(Boolean)
+      .join('\n')
+  }
   if (entry.kind === 'activity') {
     return entry.items
       .map((it) => {
