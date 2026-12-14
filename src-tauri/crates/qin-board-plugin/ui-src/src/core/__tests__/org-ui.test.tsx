@@ -66,6 +66,7 @@ function makeFixtureState(overrides?: Partial<OrgTopologyState>): OrgTopologySta
     error: null,
     rev: 12,
     generatedAtMs: Date.now(),
+    units: [],
     nodes: [
       makeNode({
         session_id: 'ses-cmd',
@@ -471,6 +472,225 @@ describe('Wave 4 3-layer progressive disclosure UI', () => {
     fireEvent.click(historyToggle)
     expect(screen.getByTestId('org-node-ses-l2-old')).toBeTruthy()
     expect(historyToggle.textContent).toContain('隐藏历史')
+  })
+
+  it('OrgTopologyPanel & NodeInspectDrawer render Plan B unit boxes, driver badges, honest edges, collapsible adhoc, and zero SilentCold noise', async () => {
+    const planBState: OrgTopologyState = {
+      status: 'ready',
+      hasSnapshot: true,
+      error: null,
+      rev: 20,
+      generatedAtMs: 1_797_264_000_000,
+      units: [
+        {
+          unit_key: 'hq',
+          label: 'Hub Commander',
+          kind: 'headquarters',
+          lead_session_id: 'ses-hq',
+          active_count: 0,
+          total_count: 1
+        },
+        {
+          unit_key: 'repo:/repo/cea-jcode',
+          label: 'cea-jcode',
+          kind: 'repo',
+          repo_root: '/repo/cea-jcode',
+          lead_session_id: 'ses-lead',
+          active_count: 2,
+          total_count: 3
+        },
+        {
+          unit_key: 'adhoc',
+          label: '独立终端',
+          kind: 'adhoc',
+          active_count: 0,
+          total_count: 1
+        }
+      ],
+      nodes: [
+        {
+          session_id: 'ses-hq',
+          parent_session_id: null,
+          tier: 'L0_Commander',
+          state: 'idle',
+          title: 'Hub Commander',
+          role: 'hub-commander',
+          model: 'gpt-5',
+          cwd: '/Users/qs/.qin-code/hub',
+          todos_done: 0,
+          todos_total: 0,
+          active_task: null,
+          elapsed_ms: null,
+          budget_pct: null,
+          escalation_tier: null,
+          shared_dirty_contention: false,
+          attached_clients: 1,
+          output_tail: null,
+          unit_key: 'hq',
+          origin: 'human',
+          driver: 'human'
+        },
+        {
+          session_id: 'ses-lead',
+          parent_session_id: 'ses-hq',
+          tier: 'L1_Officer',
+          state: 'streaming',
+          title: 'cea-jcode 主窗',
+          role: null,
+          model: 'gpt-5',
+          cwd: '/repo/cea-jcode',
+          todos_done: 1,
+          todos_total: 3,
+          active_task: 'run gate',
+          elapsed_ms: 4200,
+          budget_pct: null,
+          escalation_tier: null,
+          shared_dirty_contention: false,
+          attached_clients: 0,
+          output_tail: null,
+          unit_key: 'repo:/repo/cea-jcode',
+          origin: 'commander',
+          spawned_by: 'ses-hq',
+          driver: 'unit_lead'
+        },
+        {
+          session_id: 'ses-worker',
+          parent_session_id: 'ses-lead',
+          tier: 'L2_Subagent',
+          state: 'streaming',
+          title: 'unit-worker',
+          role: 'general-executor',
+          model: 'gpt-5',
+          cwd: '/repo/cea-jcode',
+          todos_done: 0,
+          todos_total: 1,
+          active_task: '编译测试',
+          elapsed_ms: 1200,
+          budget_pct: null,
+          escalation_tier: null,
+          shared_dirty_contention: false,
+          attached_clients: 0,
+          output_tail: null,
+          unit_key: 'repo:/repo/cea-jcode',
+          origin: 'subagent',
+          spawned_by: 'ses-lead',
+          driver: 'commander_managed'
+        },
+        {
+          session_id: 'ses-human',
+          parent_session_id: null,
+          tier: 'Manual_Terminal',
+          state: 'idle',
+          title: '我的终端',
+          role: null,
+          model: null,
+          cwd: '/repo/cea-jcode',
+          todos_done: 0,
+          todos_total: 0,
+          active_task: null,
+          elapsed_ms: null,
+          budget_pct: null,
+          escalation_tier: 'silent_cold',
+          shared_dirty_contention: false,
+          attached_clients: 1,
+          output_tail: null,
+          unit_key: 'repo:/repo/cea-jcode',
+          origin: 'human',
+          driver: 'human'
+        },
+        {
+          session_id: 'ses-adhoc-1',
+          parent_session_id: null,
+          tier: 'Manual_Terminal',
+          state: 'idle',
+          title: 'scratch-term',
+          role: null,
+          model: null,
+          cwd: '/tmp/work',
+          todos_done: 0,
+          todos_total: 0,
+          active_task: null,
+          elapsed_ms: null,
+          budget_pct: null,
+          escalation_tier: 'silent_cold',
+          shared_dirty_contention: false,
+          attached_clients: 1,
+          output_tail: null,
+          unit_key: 'adhoc',
+          origin: 'human',
+          driver: 'human'
+        }
+      ],
+      edges: [
+        {
+          edge_id: 'delegate:ses-hq->ses-lead',
+          kind: 'delegate',
+          from_sid: 'ses-hq',
+          to_sid: 'ses-lead',
+          seq: 1,
+          state: 'active',
+          meta: {}
+        }
+      ],
+      actionQueue: [],
+      resolvingActionIds: []
+    }
+
+    const { unmount } = render(
+      <OrgTopologyPanel
+        state={planBState}
+        activeSessionId="ses-hq"
+        onResync={vi.fn()}
+        onResolveAction={vi.fn(async () => {})}
+        onInspectNode={vi.fn()}
+        onLoadNodeTodos={vi.fn(async () => [])}
+      />
+    )
+
+    // Unit container boxes render HQ, Repo (with 主窗 & 2/3), and collapsed Adhoc
+    expect(screen.getByTestId('org-unit-hq').textContent).toContain('Hub Commander')
+    expect(screen.getByTestId('org-unit-repo:/repo/cea-jcode').textContent).toContain('cea-jcode')
+    expect(screen.getByTestId('org-unit-lead-repo:/repo/cea-jcode').textContent).toContain('主窗')
+    expect(screen.getByTestId('org-unit-count-repo:/repo/cea-jcode').textContent).toBe('2/3')
+    expect(screen.getByTestId('org-unit-adhoc').getAttribute('data-collapsed')).toBe('true')
+    expect(screen.queryByTestId('org-node-ses-adhoc-1')).toBeNull()
+
+    // Driver badges render accurately and SilentCold noise is completely gone
+    expect(screen.getByTestId('org-driver-badge-ses-lead').textContent).toContain('单位主窗')
+    expect(screen.getByTestId('org-driver-badge-ses-worker').textContent).toContain('总控托管')
+    expect(screen.getByTestId('org-driver-badge-ses-human').textContent).toContain('人驾驶')
+    expect(screen.getByTestId('org-topology-panel').textContent).not.toContain('SilentCold')
+
+    // Honest edges: hq->lead and lead->worker exist; NO fake edge to human-opened terminal
+    expect(screen.getByTestId('org-edge-dispatch:ses-hq:ses-lead')).toBeTruthy()
+    expect(screen.getByTestId('org-edge-dispatch:ses-lead:ses-worker')).toBeTruthy()
+    expect(screen.queryByTestId('org-edge-dispatch:ses-hq:ses-human')).toBeNull()
+
+    // 1-click expand Adhoc reveals independent terminal card (still without SilentCold)
+    fireEvent.click(screen.getByTestId('org-adhoc-toggle'))
+    expect(screen.getByTestId('org-node-ses-adhoc-1')).toBeTruthy()
+    expect(screen.getByTestId('org-node-ses-adhoc-1').textContent).not.toContain('SilentCold')
+    unmount()
+
+    // NodeInspectDrawer shows unit, driver, and origin cleanly
+    render(
+      <NodeInspectDrawer
+        nodeId="ses-lead"
+        state={planBState}
+        activeSessionId="ses-hq"
+        onClose={vi.fn()}
+        onSelectNode={vi.fn()}
+        onSwitchSession={vi.fn()}
+        onPeekNode={vi.fn(async () => [])}
+        onLoadNodeTodos={vi.fn(async () => [])}
+        onSteerNode={vi.fn(async () => {})}
+        onAbortNode={vi.fn(async () => {})}
+        onResolveAction={vi.fn(async () => {})}
+      />
+    )
+    expect(screen.getByTestId('drawer-node-unit').textContent).toContain('cea-jcode')
+    expect(screen.getByTestId('drawer-node-driver').textContent).toContain('单位主窗')
+    expect(screen.getByTestId('drawer-node-origin').textContent).toContain('总控派发')
   })
 
   it('NodeInspectDrawer loads peek/todos once, supports steer/follow_up, 2-step abort, and session switch', async () => {

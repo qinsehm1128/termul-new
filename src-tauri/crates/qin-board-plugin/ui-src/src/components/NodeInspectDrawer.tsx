@@ -2,6 +2,8 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Building2,
+  Crown,
   ExternalLink,
   Folder,
   Loader2,
@@ -9,6 +11,7 @@ import {
   Radio,
   RefreshCw,
   Send,
+  User,
   X
 } from 'lucide-react'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -17,6 +20,8 @@ import {
   edgesForNode,
   formatElapsedMs,
   nodeDisplayName,
+  nodeDriverBadgeMeta,
+  nodeOriginLabel,
   type OrgTopologyState
 } from '@qb/core/org-store'
 import type { OrgTopologyNode, ResolveOrgActionRequest, TodoItem } from '@qb/core/types'
@@ -190,6 +195,15 @@ export function NodeInspectDrawer({
   const labelFor = (sid: string) => nodeDisplayName(nodeById.get(sid), sid)
   const title = nodeDisplayName(node, nodeId)
   const info = stateInfo(node?.state)
+  const nodeUnit = useMemo(
+    () => (node?.unit_key ? (state.units || []).find((u) => u.unit_key === node.unit_key) || null : null),
+    [node?.unit_key, state.units]
+  )
+  const isUnitLead = Boolean(
+    node && ((nodeUnit?.lead_session_id && nodeUnit.lead_session_id === node.session_id) || node.driver === 'unit_lead')
+  )
+  const driverBadge = nodeDriverBadgeMeta(node?.driver, isUnitLead)
+  const originText = nodeOriginLabel(node?.origin)
   const autoBadge = node?.tier === 'Manual_Terminal' ? autoAttachBadgeMeta(node.escalation_tier) : null
   const elapsed = formatElapsedMs(node?.elapsed_ms)
   const isCurrentSession = activeSessionId === nodeId
@@ -314,9 +328,46 @@ export function NodeInspectDrawer({
           </div>
         </header>
 
-        {/* Status chips (auto-attach, dirty contention, budget) */}
-        {autoBadge || node?.shared_dirty_contention || node?.budget_pct != null ? (
+        {/* Status chips (unit, driver, origin, auto-attach, dirty contention, budget) */}
+        {nodeUnit || driverBadge || originText || autoBadge || node?.shared_dirty_contention || node?.budget_pct != null ? (
           <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/45 bg-secondary/20 px-3.5 py-2 text-[11px]">
+            {nodeUnit ? (
+              <span
+                data-testid="drawer-node-unit"
+                className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/75 px-1.5 py-0.5 text-[10.5px] font-medium text-foreground"
+              >
+                <Building2 className="size-3 text-primary/85" />
+                <span>{nodeUnit.label}</span>
+              </span>
+            ) : null}
+            {driverBadge ? (
+              <span
+                data-testid="drawer-node-driver"
+                className={cn(
+                  'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] font-medium',
+                  driverBadge.tone === 'lead'
+                    ? 'border-primary/45 bg-primary/15 text-primary'
+                    : driverBadge.tone === 'managed'
+                      ? 'border-[color-mix(in_srgb,var(--qb-run)_42%,transparent)] bg-[color-mix(in_srgb,var(--qb-run)_14%,transparent)] text-[var(--qb-run)]'
+                      : 'border-border/70 bg-background/70 text-foreground/85'
+                )}
+              >
+                {driverBadge.tone === 'lead' ? (
+                  <Crown className="size-3" />
+                ) : driverBadge.tone === 'human' ? (
+                  <User className="size-3" />
+                ) : null}
+                <span>{driverBadge.label}</span>
+              </span>
+            ) : null}
+            {originText ? (
+              <span
+                data-testid="drawer-node-origin"
+                className="inline-flex items-center rounded bg-secondary/75 px-1.5 py-0.5 text-[10.5px] text-muted-foreground"
+              >
+                来源：{originText}
+              </span>
+            ) : null}
             {autoBadge ? (
               <span className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/70 px-1.5 py-0.5 font-mono text-[10.5px]">
                 <span>{autoBadge.symbol}</span>

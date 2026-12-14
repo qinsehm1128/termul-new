@@ -360,4 +360,165 @@ describe('org-graph-layout engine', () => {
     expect(screenTop).toBeGreaterThanOrEqual(0)
     expect(screenTop).toBeLessThan(260)
   })
+
+  it('builds Plan B unit container boxes (HQ -> Repo -> collapsible Adhoc) with honest edges and zero fake L0->human solid lines', () => {
+    const units = [
+      {
+        unit_key: 'hq',
+        label: 'Hub Commander',
+        kind: 'headquarters',
+        lead_session_id: 'ses-hq',
+        active_count: 0,
+        total_count: 1
+      },
+      {
+        unit_key: 'repo:/repo/cea-jcode',
+        label: 'cea-jcode',
+        kind: 'repo',
+        repo_root: '/repo/cea-jcode',
+        lead_session_id: 'ses-lead',
+        active_count: 2,
+        total_count: 3
+      },
+      {
+        unit_key: 'adhoc',
+        label: '独立终端',
+        kind: 'adhoc',
+        active_count: 0,
+        total_count: 2
+      }
+    ]
+
+    const unitNodes: OrgTopologyNode[] = [
+      makeNode({
+        session_id: 'ses-hq',
+        tier: 'L0_Commander',
+        state: 'idle',
+        title: 'Hub Commander',
+        unit_key: 'hq',
+        origin: 'human',
+        driver: 'human'
+      }),
+      makeNode({
+        session_id: 'ses-lead',
+        parent_session_id: 'ses-hq',
+        tier: 'L1_Officer',
+        state: 'streaming',
+        title: 'cea-jcode 主窗',
+        unit_key: 'repo:/repo/cea-jcode',
+        origin: 'commander',
+        spawned_by: 'ses-hq',
+        driver: 'unit_lead'
+      }),
+      makeNode({
+        session_id: 'ses-sub',
+        parent_session_id: 'ses-lead',
+        tier: 'L2_Subagent',
+        state: 'streaming',
+        title: 'worker-1',
+        unit_key: 'repo:/repo/cea-jcode',
+        origin: 'subagent',
+        spawned_by: 'ses-lead',
+        driver: 'commander_managed'
+      }),
+      makeNode({
+        session_id: 'ses-human-repo',
+        parent_session_id: null,
+        tier: 'Manual_Terminal',
+        state: 'idle',
+        title: '我的终端',
+        unit_key: 'repo:/repo/cea-jcode',
+        origin: 'human',
+        driver: 'human'
+      }),
+      makeNode({
+        session_id: 'ses-adhoc-1',
+        tier: 'Manual_Terminal',
+        state: 'idle',
+        title: 'ops-1',
+        unit_key: 'adhoc',
+        origin: 'human',
+        driver: 'human'
+      }),
+      makeNode({
+        session_id: 'ses-adhoc-2',
+        tier: 'Manual_Terminal',
+        state: 'idle',
+        title: 'ops-2',
+        unit_key: 'adhoc',
+        origin: 'human',
+        driver: 'human'
+      })
+    ]
+
+    const unitEdges: OrgTopologyEdge[] = [
+      makeEdge({
+        edge_id: 'delegate:ses-hq->ses-lead',
+        kind: 'delegate',
+        from_sid: 'ses-hq',
+        to_sid: 'ses-lead',
+        seq: 1
+      }),
+      // Even if a rogue/legacy delegate edge tried to point to a human-opened window without spawned_by, honesty guard rejects it!
+      makeEdge({
+        edge_id: 'delegate:fake-human',
+        kind: 'delegate',
+        from_sid: 'ses-hq',
+        to_sid: 'ses-human-repo',
+        seq: 2
+      }),
+      makeEdge({
+        edge_id: 'cw:1',
+        kind: 'cross_window_req',
+        from_sid: 'ses-lead',
+        to_sid: 'ses-hq',
+        seq: 4
+      })
+    ]
+
+    const layout = buildOrgGraphLayout(unitNodes, unitEdges, [], {
+      direction: 'TB',
+      units,
+      collapseAdhoc: true
+    })
+
+    // 3 unit boxes in deterministic HQ -> Repo -> Adhoc order, with Adhoc collapsed by default
+    expect(layout.unitBoxes.map((b) => b.unitKey)).toEqual([
+      'hq',
+      'repo:/repo/cea-jcode',
+      'adhoc'
+    ])
+    const hqBox = layout.unitBoxes[0]
+    const repoBox = layout.unitBoxes[1]
+    const adhocBox = layout.unitBoxes[2]
+    expect(hqBox.y + hqBox.height).toBeLessThanOrEqual(repoBox.y)
+    expect(repoBox.y + repoBox.height).toBeLessThanOrEqual(adhocBox.y)
+    expect(adhocBox.collapsed).toBe(true)
+    expect(layout.adhocCollapsed).toBe(true)
+    expect(layout.nodeById.has('ses-adhoc-1')).toBe(false)
+
+    // Honest edges: real dispatch edges (hq->lead, lead->sub) + real cross_window (#4); ZERO fake L0->human solid line!
+    const dispatchEdges = layout.edges.filter((e) => e.kind === 'dispatch')
+    expect(dispatchEdges.map((e) => `${e.fromId}->${e.toId}`).sort()).toEqual([
+      'ses-hq->ses-lead',
+      'ses-lead->ses-sub'
+    ])
+    expect(layout.edges.some((e) => e.toId === 'ses-human-repo')).toBe(false)
+    expect(layout.edges.filter((e) => e.kind === 'cross_window')).toHaveLength(1)
+
+    // Expanding adhoc reveals both independent terminal cards with zero pairwise overlap
+    const expanded = buildOrgGraphLayout(unitNodes, unitEdges, [], {
+      direction: 'TB',
+      units,
+      collapseAdhoc: false
+    })
+    expect(expanded.adhocCollapsed).toBe(false)
+    expect(expanded.nodeById.has('ses-adhoc-1')).toBe(true)
+    expect(expanded.nodeById.has('ses-adhoc-2')).toBe(true)
+    for (let i = 0; i < expanded.nodes.length; i += 1) {
+      for (let j = i + 1; j < expanded.nodes.length; j += 1) {
+        expect(boxesOverlap(expanded.nodes[i], expanded.nodes[j])).toBe(false)
+      }
+    }
+  })
 })

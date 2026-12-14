@@ -7,10 +7,12 @@ import type {
   BoardSession,
   OrgActionQueueItem,
   OrgActionResolvedFrame,
+  OrgNodeDriver,
   OrgTopologyDeltaFrame,
   OrgTopologyEdge,
   OrgTopologyNode,
   OrgTopologySnapshotFrame,
+  OrgTopologyUnit,
   ResolveOrgActionRequest,
   TodoItem
 } from './types'
@@ -24,6 +26,7 @@ export interface OrgTopologyState {
   error: string | null
   rev: number
   generatedAtMs: number
+  units: OrgTopologyUnit[]
   nodes: OrgTopologyNode[]
   edges: OrgTopologyEdge[]
   actionQueue: OrgActionQueueItem[]
@@ -96,6 +99,12 @@ export interface AutoAttachBadgeMeta {
   tone: 'idle' | 'info' | 'warn' | 'run' | 'detached'
 }
 
+export interface NodeDriverBadgeMeta {
+  driver: OrgNodeDriver
+  label: string
+  tone: 'lead' | 'managed' | 'human'
+}
+
 export interface OrgTopologyStore {
   getState: () => OrgTopologyState
   subscribe: (listener: () => void) => () => void
@@ -115,10 +124,17 @@ const INITIAL_STATE: OrgTopologyState = {
   error: null,
   rev: 0,
   generatedAtMs: 0,
+  units: [],
   nodes: [],
   edges: [],
   actionQueue: [],
   resolvingActionIds: []
+}
+
+const UNIT_KIND_ORDER: Record<string, number> = {
+  headquarters: 0,
+  repo: 1,
+  adhoc: 2
 }
 
 const TIER_ORDER: Record<string, number> = {
@@ -164,7 +180,8 @@ export function autoAttachBadgeMeta(raw?: string | null): AutoAttachBadgeMeta | 
   if (!tier) return null
   switch (tier) {
     case 'SilentCold':
-      return { tier, symbol: '○', label: 'SilentCold', tone: 'idle' }
+      // Plan B removes SilentCold noise badges completely.
+      return null
     case 'AutoObserve':
       return { tier, symbol: '◉', label: 'AutoObserve', tone: 'info' }
     case 'AutoAssist':
@@ -174,6 +191,31 @@ export function autoAttachBadgeMeta(raw?: string | null): AutoAttachBadgeMeta | 
     case 'UserDetached':
       return { tier, symbol: '⊘', label: 'UserDetached', tone: 'detached' }
   }
+}
+
+export function nodeDriverBadgeMeta(
+  driver?: string | null,
+  isUnitLead?: boolean
+): NodeDriverBadgeMeta | null {
+  const key = typeof driver === 'string' ? driver.trim().toLowerCase() : ''
+  if (key === 'unit_lead' || isUnitLead) {
+    return { driver: 'unit_lead', label: '单位主窗', tone: 'lead' }
+  }
+  if (key === 'commander_managed') {
+    return { driver: 'commander_managed', label: '总控托管', tone: 'managed' }
+  }
+  if (key === 'human') {
+    return { driver: 'human', label: '人驾驶', tone: 'human' }
+  }
+  return null
+}
+
+export function nodeOriginLabel(origin?: string | null): string | null {
+  const key = typeof origin === 'string' ? origin.trim().toLowerCase() : ''
+  if (key === 'human') return '人类开启'
+  if (key === 'commander') return '总控派发'
+  if (key === 'subagent') return '子代理派生'
+  return null
 }
 
 export function nodeDisplayName(
@@ -237,7 +279,49 @@ function edgeSeq(edge: OrgTopologyEdge): number {
   return typeof legacyOrder === 'number' && Number.isFinite(legacyOrder) ? legacyOrder : 0
 }
 
+function normalizeUnit(raw: OrgTopologyUnit): OrgTopologyUnit {
+  const unitKey = String(raw.unit_key || '').trim()
+  const kind = typeof raw.kind === 'string' && raw.kind ? raw.kind : unitKey === 'hq' ? 'headquarters' : unitKey === 'adhoc' ? 'adhoc' : 'repo'
+  const repoRoot = typeof raw.repo_root === 'string' && raw.repo_root.trim() ? raw.repo_root.trim() : undefined
+  const leadSid =
+    typeof raw.lead_session_id === 'string' && raw.lead_session_id.trim()
+      ? raw.lead_session_id.trim()
+      : undefined
+  const label =
+    typeof raw.label === 'string' && raw.label.trim()
+      ? raw.label.trim()
+      : kind === 'headquarters'
+        ? 'Hub Commander'
+        : kind === 'adhoc'
+          ? '独立终端'
+          : repoRoot
+            ? basename(repoRoot) || repoRoot
+            : unitKey
+  return {
+    unit_key: unitKey,
+    label,
+    kind,
+    ...(repoRoot ? { repo_root: repoRoot } : {}),
+    ...(leadSid ? { lead_session_id: leadSid } : {}),
+    active_count: Number.isFinite(raw.active_count) ? Math.max(0, Math.floor(raw.active_count)) : 0,
+    total_count: Number.isFinite(raw.total_count) ? Math.max(0, Math.floor(raw.total_count)) : 0
+  }
+}
+
+function sortUnitsDeterministic(units: OrgTopologyUnit[]): OrgTopologyUnit[] {
+  return units.slice().sort((a, b) => {
+    const ka = UNIT_KIND_ORDER[a.kind] ?? 9
+    const kb = UNIT_KIND_ORDER[b.kind] ?? 9
+    if (ka !== kb) return ka - kb
+    return a.label.localeCompare(b.label) || a.unit_key.localeCompare(b.unit_key)
+  })
+}
+
 function normalizeNode(raw: OrgTopologyNode): OrgTopologyNode {
+  const unitKey = typeof raw.unit_key === 'string' && raw.unit_key.trim() ? raw.unit_key.trim() : undefined
+  const origin = typeof raw.origin === 'string' && raw.origin.trim() ? raw.origin.trim() : undefined
+  const spawnedBy = typeof raw.spawned_by === 'string' && raw.spawned_by.trim() ? raw.spawned_by.trim() : undefined
+  const driver = typeof raw.driver === 'string' && raw.driver.trim() ? raw.driver.trim() : undefined
   return {
     session_id: String(raw.session_id || ''),
     parent_session_id: typeof raw.parent_session_id === 'string' && raw.parent_session_id ? raw.parent_session_id : null,
@@ -258,7 +342,11 @@ function normalizeNode(raw: OrgTopologyNode): OrgTopologyNode {
     escalation_tier: typeof raw.escalation_tier === 'string' ? raw.escalation_tier : null,
     shared_dirty_contention: Boolean(raw.shared_dirty_contention),
     attached_clients: Number.isFinite(raw.attached_clients) ? Math.max(0, Math.floor(raw.attached_clients)) : 0,
-    output_tail: typeof raw.output_tail === 'string' ? raw.output_tail : null
+    output_tail: typeof raw.output_tail === 'string' ? raw.output_tail : null,
+    ...(unitKey ? { unit_key: unitKey } : {}),
+    ...(origin ? { origin } : {}),
+    ...(spawnedBy ? { spawned_by: spawnedBy } : {}),
+    ...(driver ? { driver } : {})
   }
 }
 
@@ -302,6 +390,11 @@ export function applyOrgSnapshot(
   prev: OrgTopologyState,
   snap: OrgTopologySnapshotFrame
 ): OrgTopologyState {
+  const units = sortUnitsDeterministic(
+    (Array.isArray(snap.units) ? snap.units : [])
+      .map(normalizeUnit)
+      .filter((u) => u.unit_key.length > 0)
+  )
   const nodes = (Array.isArray(snap.nodes) ? snap.nodes : [])
     .map(normalizeNode)
     .filter((n) => n.session_id.length > 0)
@@ -321,6 +414,7 @@ export function applyOrgSnapshot(
     error: null,
     rev: Number.isFinite(snap.rev) ? snap.rev : 0,
     generatedAtMs: Number.isFinite(snap.generated_at_ms) ? snap.generated_at_ms : Date.now(),
+    units,
     nodes,
     edges,
     actionQueue,
@@ -346,6 +440,14 @@ export function applyOrgDelta(
   // Revision gap: keep last known consistent snapshot and request resync.
   if (baseRev !== prev.rev) {
     return { next: prev, needsResync: true, applied: false }
+  }
+
+  const unitMap = new Map<string, OrgTopologyUnit>()
+  for (const u of prev.units || []) unitMap.set(u.unit_key, u)
+  for (const key of delta.remove_unit_keys || []) unitMap.delete(key)
+  for (const raw of delta.upsert_units || []) {
+    const u = normalizeUnit(raw)
+    if (u.unit_key) unitMap.set(u.unit_key, u)
   }
 
   const nodeMap = new Map<string, OrgTopologyNode>()
@@ -383,6 +485,7 @@ export function applyOrgDelta(
       error: null,
       rev: nextRev,
       generatedAtMs: Number.isFinite(delta.generated_at_ms) ? delta.generated_at_ms : prev.generatedAtMs,
+      units: sortUnitsDeterministic(Array.from(unitMap.values())),
       nodes: Array.from(nodeMap.values()),
       edges: Array.from(edgeMap.values()),
       actionQueue,
@@ -461,8 +564,17 @@ export function buildOrgTree(
   const rootNodes: OrgTopologyNode[] = []
 
   for (const n of commandNodes) {
-    let parentId = n.parent_session_id
-    if (!parentId && n.tier === 'L1_Officer' && primaryCommander && primaryCommander.session_id !== n.session_id) {
+    let parentId = n.spawned_by || n.parent_session_id
+    // Only synthesize an L1 -> L0 parent link for legacy servers that omit Plan B `origin`/`unit_key`.
+    // Under Plan B, human-opened seats (`origin === 'human'` without `spawned_by`) NEVER get a fake L0 link.
+    if (
+      !parentId &&
+      n.tier === 'L1_Officer' &&
+      n.origin !== 'human' &&
+      !n.unit_key &&
+      primaryCommander &&
+      primaryCommander.session_id !== n.session_id
+    ) {
       parentId = primaryCommander.session_id
     }
     if (parentId && parentId !== n.session_id && nodeById.has(parentId) && !createsCycle(n.session_id, parentId)) {

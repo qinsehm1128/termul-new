@@ -71,6 +71,20 @@ export type AutoAttachTier =
   | 'AutoManaged'
   | 'UserDetached'
 
+export type OrgUnitKind = 'headquarters' | 'repo' | 'adhoc'
+export type OrgNodeOrigin = 'human' | 'commander' | 'subagent'
+export type OrgNodeDriver = 'human' | 'commander_managed' | 'unit_lead'
+
+export interface OrgTopologyUnit {
+  unit_key: string
+  label: string
+  kind: OrgUnitKind | string
+  repo_root?: string
+  lead_session_id?: string
+  active_count: number
+  total_count: number
+}
+
 export interface OrgTopologyNode {
   session_id: string
   parent_session_id: string | null
@@ -89,9 +103,15 @@ export interface OrgTopologyNode {
   shared_dirty_contention: boolean
   attached_clients: number
   output_tail: string | null
+  unit_key?: string
+  origin?: OrgNodeOrigin | string
+  spawned_by?: string
+  driver?: OrgNodeDriver | string
 }
 
 export type OrgEdgeKind =
+  | 'delegate'
+  | 'parent_child'
   | 'task_lifetime'
   | 'cross_window_req'
   | 'repo_lease'
@@ -128,6 +148,7 @@ export interface OrgTopologySnapshotFrame {
   ev: 'org_topology_snapshot'
   rev: number
   generated_at_ms: number
+  units?: OrgTopologyUnit[]
   nodes: OrgTopologyNode[]
   edges: OrgTopologyEdge[]
   action_queue: OrgActionQueueItem[]
@@ -138,6 +159,8 @@ export interface OrgTopologyDeltaFrame {
   rev: number
   base_rev: number
   generated_at_ms: number
+  upsert_units?: OrgTopologyUnit[]
+  remove_unit_keys?: string[]
   upsert_nodes?: OrgTopologyNode[]
   remove_node_ids?: string[]
   upsert_edges?: OrgTopologyEdge[]

@@ -2,9 +2,11 @@ import {
   AlertTriangle,
   ArrowDownUp,
   ArrowLeftRight,
+  Building2,
   Check,
   ChevronDown,
   ChevronRight,
+  Crown,
   Eye,
   EyeOff,
   FolderGit2,
@@ -19,6 +21,7 @@ import {
   Send,
   ShieldAlert,
   Terminal,
+  User,
   Wallet,
   X
 } from 'lucide-react'
@@ -30,6 +33,7 @@ import {
   type OrgGraphDirection,
   type OrgGraphEdge,
   type OrgGraphNode,
+  type OrgGraphUnitBox,
   type OrgNodeFilter,
   type OrgViewport
 } from '@qb/core/org-graph-layout'
@@ -39,6 +43,7 @@ import {
   formatAgingBadge,
   formatElapsedMs,
   nodeDisplayName,
+  nodeDriverBadgeMeta,
   type OrgTopologyState
 } from '@qb/core/org-store'
 import type {
@@ -84,6 +89,115 @@ function tierTag(tier: string, layer: number): string {
     default:
       return '终端'
   }
+}
+
+function driverBadgeClass(tone: 'lead' | 'managed' | 'human'): string {
+  switch (tone) {
+    case 'lead':
+      return 'border-primary/45 bg-primary/15 text-primary font-semibold'
+    case 'managed':
+      return 'border-[color-mix(in_srgb,var(--qb-run)_42%,transparent)] bg-[color-mix(in_srgb,var(--qb-run)_14%,transparent)] text-[var(--qb-run)] font-medium'
+    case 'human':
+      return 'border-border/80 bg-secondary/80 text-foreground/85'
+  }
+}
+
+function UnitContainerBox({
+  box,
+  onToggleAdhoc
+}: {
+  box: OrgGraphUnitBox
+  onToggleAdhoc?: () => void
+}) {
+  const isHq = box.kind === 'headquarters'
+  const isAdhoc = box.kind === 'adhoc'
+  const hasLead = Boolean(box.leadSessionId)
+
+  return (
+    <div
+      data-testid={`org-unit-${box.unitKey}`}
+      data-unit-kind={box.kind}
+      data-collapsed={box.collapsed ? 'true' : 'false'}
+      style={{
+        left: box.x,
+        top: box.y,
+        width: box.width,
+        height: box.height
+      }}
+      className={cn(
+        'pointer-events-none absolute rounded-2xl border transition-colors',
+        isHq
+          ? 'border-primary/40 bg-primary/[0.045] shadow-xs'
+          : isAdhoc
+            ? 'border-dashed border-border/75 bg-secondary/25'
+            : 'border-border/75 bg-card/45 shadow-xs'
+      )}
+    >
+      <div
+        className={cn(
+          'flex h-[40px] items-center justify-between gap-2 px-3',
+          !box.collapsed && 'border-b border-border/45'
+        )}
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          {isHq ? (
+            <Building2 className="size-3.5 shrink-0 text-primary" />
+          ) : isAdhoc ? (
+            <Terminal className="size-3.5 shrink-0 text-muted-foreground" />
+          ) : (
+            <FolderGit2 className="size-3.5 shrink-0 text-primary/85" />
+          )}
+          <span className="truncate text-[12px] font-semibold tracking-tight text-foreground">
+            {box.label}
+          </span>
+          {!isHq && !isAdhoc && hasLead ? (
+            <span
+              data-testid={`org-unit-lead-${box.unitKey}`}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-primary/35 bg-primary/12 px-1.5 py-0.2 text-[9.5px] font-medium text-primary"
+            >
+              <Crown className="size-2.5" />
+              <span>主窗</span>
+            </span>
+          ) : null}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span
+            data-testid={`org-unit-count-${box.unitKey}`}
+            className={cn(
+              'rounded-full px-1.5 py-0.2 font-mono text-[10px] tabular-nums',
+              box.activeCount > 0
+                ? 'bg-[color-mix(in_srgb,var(--qb-run)_16%,transparent)] font-semibold text-[var(--qb-run)]'
+                : 'bg-secondary/80 text-muted-foreground'
+            )}
+          >
+            {box.activeCount}/{box.totalCount}
+          </span>
+          {isAdhoc && onToggleAdhoc ? (
+            <button
+              type="button"
+              data-testid="org-adhoc-toggle"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={onToggleAdhoc}
+              className="pointer-events-auto inline-flex h-5 items-center gap-0.5 rounded-md border border-border/70 bg-background/80 px-1.5 text-[10px] text-muted-foreground hover:bg-secondary hover:text-foreground"
+            >
+              {box.collapsed ? (
+                <>
+                  <ChevronRight className="size-3" />
+                  <span>展开</span>
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="size-3" />
+                  <span>收起</span>
+                </>
+              )}
+            </button>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  )
 }
 
 function autoAttachClass(tone: string): string {
@@ -525,8 +639,10 @@ function GraphNodeCard({
   const node = gNode.node!
   const isManual = node.tier === 'Manual_Terminal'
   const autoBadge = isManual ? autoAttachBadgeMeta(node.escalation_tier) : null
+  const driverBadge = nodeDriverBadgeMeta(node.driver, gNode.isUnitLead)
   const pendingCount = gNode.pendingActions.length
   const elapsedText = formatElapsedMs(node.elapsed_ms)
+  const showRepoChip = Boolean(gNode.repoLabel && gNode.repoLabel !== gNode.unitLabel)
 
   return (
     <button
@@ -534,6 +650,7 @@ function GraphNodeCard({
       data-testid={`org-node-${node.session_id}`}
       data-node-tier={node.tier}
       data-node-layer={String(gNode.layer)}
+      data-node-driver={node.driver || ''}
       data-highlighted={isHighlighted ? 'true' : 'false'}
       data-dimmed={isDimmed ? 'true' : 'false'}
       onPointerDown={(e) => e.stopPropagation()}
@@ -553,13 +670,15 @@ function GraphNodeCard({
           ? 'border-destructive/75 shadow-[0_0_16px_color-mix(in_srgb,var(--qb-danger)_24%,transparent)]'
           : gNode.active
             ? 'border-[color-mix(in_srgb,var(--qb-run)_60%,transparent)] shadow-[0_0_14px_color-mix(in_srgb,var(--qb-run)_18%,transparent)]'
-            : 'border-border/80 hover:border-primary/50',
+            : gNode.isUnitLead
+              ? 'border-primary/45 hover:border-primary'
+              : 'border-border/80 hover:border-primary/50',
         (isSelected || isHighlighted) && 'ring-2 ring-primary/45 border-primary',
         isCurrentSession && !gNode.blocked && 'border-primary/70',
         isDimmed && 'opacity-25'
       )}
     >
-      {/* Top row: status dot + title + tier/pending badge */}
+      {/* Top row: status dot + title + pending / driver / tier badge */}
       <div className="flex items-center gap-1.5">
         <span className={cn('size-2.5 shrink-0 rounded-full', nodeDotClass(node.state))} />
         <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-foreground group-hover:text-primary">
@@ -571,6 +690,21 @@ function GraphNodeCard({
             className="shrink-0 rounded-full bg-destructive px-1.5 py-0.5 font-mono text-[10px] font-semibold text-destructive-foreground"
           >
             {pendingCount} 待审
+          </span>
+        ) : driverBadge ? (
+          <span
+            data-testid={`org-driver-badge-${node.session_id}`}
+            className={cn(
+              'inline-flex shrink-0 items-center gap-0.5 rounded border px-1.5 py-0.5 text-[9.5px]',
+              driverBadgeClass(driverBadge.tone)
+            )}
+          >
+            {driverBadge.tone === 'lead' ? (
+              <Crown className="size-2.5" />
+            ) : driverBadge.tone === 'human' ? (
+              <User className="size-2.5" />
+            ) : null}
+            <span>{driverBadge.label}</span>
           </span>
         ) : (
           <span
@@ -596,7 +730,7 @@ function GraphNodeCard({
 
       {/* Bottom row: compact metadata chips */}
       <div className="flex items-center gap-1.5 overflow-hidden">
-        {gNode.repoLabel ? (
+        {showRepoChip ? (
           <span className="inline-flex min-w-0 max-w-[96px] items-center gap-0.5 truncate rounded bg-secondary/75 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85">
             <FolderGit2 className="size-2.5 shrink-0 text-primary/80" />
             <span className="truncate">{gNode.repoLabel}</span>
@@ -662,6 +796,7 @@ export function OrgTopologyPanel({
   const [filter, setFilter] = useState<OrgNodeFilter>('all')
   const [direction, setDirection] = useState<OrgGraphDirection>('TB')
   const [showHistory, setShowHistory] = useState(false)
+  const [collapseAdhoc, setCollapseAdhoc] = useState(true)
   const [hoveredId, setHoveredId] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [actionsExpanded, setActionsExpanded] = useState(false)
@@ -716,9 +851,21 @@ export function OrgTopologyPanel({
         direction,
         filter,
         hideHistory: !showHistory && filter === 'all',
-        activeSessionId
+        activeSessionId,
+        units: state.units,
+        collapseAdhoc
       }),
-    [state.nodes, state.edges, state.actionQueue, direction, filter, showHistory, activeSessionId]
+    [
+      state.nodes,
+      state.edges,
+      state.actionQueue,
+      state.units,
+      direction,
+      filter,
+      showHistory,
+      collapseAdhoc,
+      activeSessionId
+    ]
   )
 
   const fitView = useCallback(() => {
@@ -859,6 +1006,11 @@ export function OrgTopologyPanel({
   const handleHistoryToggle = useCallback(() => {
     userPannedRef.current = false
     setShowHistory((prev) => !prev)
+  }, [])
+
+  const handleAdhocToggle = useCallback(() => {
+    userPannedRef.current = false
+    setCollapseAdhoc((prev) => !prev)
   }, [])
 
   const handleFilterChange = useCallback((next: OrgNodeFilter) => {
@@ -1027,7 +1179,7 @@ export function OrgTopologyPanel({
           dragging ? 'cursor-grabbing' : 'cursor-grab'
         )}
       >
-        {layout.nodes.length === 0 ? (
+        {layout.nodes.length === 0 && layout.unitBoxes.length === 0 ? (
           <div className="flex h-full items-center justify-center p-4 text-[12px] text-muted-foreground">
             {state.status === 'subscribing' ? (
               <span className="inline-flex items-center gap-1.5">
@@ -1050,6 +1202,19 @@ export function OrgTopologyPanel({
               transform: `translate3d(${viewport.x}px, ${viewport.y}px, 0) scale(${viewport.scale})`
             }}
           >
+            {/* Unit Container Boxes Layer (behind edges and cards) */}
+            {layout.unitBoxes.length > 0 ? (
+              <div data-testid="org-topology-units" className="pointer-events-none absolute inset-0">
+                {layout.unitBoxes.map((box) => (
+                  <UnitContainerBox
+                    key={box.unitKey}
+                    box={box}
+                    onToggleAdhoc={box.kind === 'adhoc' ? handleAdhocToggle : undefined}
+                  />
+                ))}
+              </div>
+            ) : null}
+
             {/* Directed SVG Edges Layer */}
             <svg
               data-testid="org-topology-edges"

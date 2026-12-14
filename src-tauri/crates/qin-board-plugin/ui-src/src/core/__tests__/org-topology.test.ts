@@ -15,6 +15,8 @@ import {
   formatElapsedMs,
   groupBlackboards,
   mergeOrgNodesIntoBoardReply,
+  nodeDriverBadgeMeta,
+  nodeOriginLabel,
   normalizeAutoAttachTier,
   selectOrgActionCaller,
   shouldOverlayOrgSnapshot,
@@ -198,6 +200,7 @@ describe('org-store protocol, resync, projections & action routing', () => {
         error: null,
         rev: 0,
         generatedAtMs: 0,
+        units: [],
         nodes: [],
         edges: [],
         actionQueue: [],
@@ -265,6 +268,7 @@ describe('org-store protocol, resync, projections & action routing', () => {
         error: null,
         rev: 0,
         generatedAtMs: 0,
+        units: [],
         nodes: [],
         edges: [],
         actionQueue: [],
@@ -800,7 +804,118 @@ describe('org-store protocol, resync, projections & action routing', () => {
     expect(formatAgingBadge(100_000, 190_000).tone).toBe('warm')
     expect(normalizeAutoAttachTier('silent_cold')).toBe('SilentCold')
     expect(normalizeAutoAttachTier('UserDetached')).toBe('UserDetached')
+    expect(autoAttachBadgeMeta('silent_cold')).toBeNull()
     expect(autoAttachBadgeMeta('auto_managed')?.symbol).toBe('●')
+    expect(nodeDriverBadgeMeta('unit_lead')).toEqual({ driver: 'unit_lead', label: '单位主窗', tone: 'lead' })
+    expect(nodeDriverBadgeMeta('commander_managed')).toEqual({
+      driver: 'commander_managed',
+      label: '总控托管',
+      tone: 'managed'
+    })
+    expect(nodeDriverBadgeMeta('human')).toEqual({ driver: 'human', label: '人驾驶', tone: 'human' })
+    expect(nodeOriginLabel('human')).toBe('人类开启')
+    expect(nodeOriginLabel('commander')).toBe('总控派发')
+    expect(nodeOriginLabel('subagent')).toBe('子代理派生')
+
+    // Plan B snapshot & delta merging for `units`, `upsert_units`, `remove_unit_keys`, and node seat fields
+    const unitSnap: OrgTopologySnapshotFrame = {
+      ev: 'org_topology_snapshot',
+      rev: 10,
+      generated_at_ms: 50_000,
+      units: [
+        { unit_key: 'adhoc', label: '独立终端', kind: 'adhoc', active_count: 0, total_count: 1 },
+        {
+          unit_key: 'repo:/repo/cea-jcode',
+          label: 'cea-jcode',
+          kind: 'repo',
+          repo_root: '/repo/cea-jcode',
+          lead_session_id: 'ses-lead',
+          active_count: 1,
+          total_count: 2
+        },
+        {
+          unit_key: 'hq',
+          label: 'Hub Commander',
+          kind: 'headquarters',
+          lead_session_id: 'ses-hq',
+          active_count: 0,
+          total_count: 1
+        }
+      ],
+      nodes: [
+        makeNode({
+          session_id: 'ses-hq',
+          tier: 'L0_Commander',
+          unit_key: 'hq',
+          origin: 'human',
+          driver: 'human'
+        }),
+        makeNode({
+          session_id: 'ses-lead',
+          parent_session_id: 'ses-hq',
+          tier: 'L1_Officer',
+          state: 'streaming',
+          unit_key: 'repo:/repo/cea-jcode',
+          origin: 'commander',
+          spawned_by: 'ses-hq',
+          driver: 'unit_lead'
+        })
+      ],
+      edges: [],
+      action_queue: []
+    }
+
+    const baseState = applyOrgSnapshot(
+      {
+        status: 'subscribing',
+        hasSnapshot: false,
+        error: null,
+        rev: 0,
+        generatedAtMs: 0,
+        units: [],
+        nodes: [],
+        edges: [],
+        actionQueue: [],
+        resolvingActionIds: []
+      },
+      unitSnap
+    )
+    expect(baseState.units.map((u) => u.unit_key)).toEqual([
+      'hq',
+      'repo:/repo/cea-jcode',
+      'adhoc'
+    ])
+    expect(baseState.nodes.find((n) => n.session_id === 'ses-lead')).toMatchObject({
+      unit_key: 'repo:/repo/cea-jcode',
+      origin: 'commander',
+      spawned_by: 'ses-hq',
+      driver: 'unit_lead'
+    })
+
+    const unitDelta: OrgTopologyDeltaFrame = {
+      ev: 'org_topology_delta',
+      rev: 11,
+      base_rev: 10,
+      generated_at_ms: 51_000,
+      upsert_units: [
+        {
+          unit_key: 'repo:/repo/termul',
+          label: 'termul',
+          kind: 'repo',
+          repo_root: '/repo/termul',
+          active_count: 1,
+          total_count: 1
+        }
+      ],
+      remove_unit_keys: ['adhoc']
+    }
+    const afterDelta = applyOrgDelta(baseState, unitDelta)
+    expect(afterDelta.applied).toBe(true)
+    expect(afterDelta.next.units.map((u) => u.unit_key)).toEqual([
+      'hq',
+      'repo:/repo/cea-jcode',
+      'repo:/repo/termul'
+    ])
 
     const mergedBoard = mergeOrgNodesIntoBoardReply(
       {
@@ -816,6 +931,7 @@ describe('org-store protocol, resync, projections & action routing', () => {
         error: null,
         rev: 2,
         generatedAtMs: 500,
+        units: [],
         nodes: [makeNode({ session_id: 'ses-cmd', tier: 'L0_Commander', state: 'idle', title: 'Hub' })],
         edges: [],
         actionQueue: [],
