@@ -915,6 +915,89 @@ describe('desktop pet Chinese context menu & drag-to-move threshold', () => {
     expect(resolveCommanderPetState(monitor.snapshot(afterGrace)).state).toBe('idle')
   })
 
+  it('clears stale permission/ask/liveProactiveAlert on turn_done, silent_turn, interrupted, message_accepted, onAttachState(idle), idle board self-heal, and cross-window ack', () => {
+    const makeCommander = (overrides: Record<string, unknown> = {}) =>
+      ({
+        session_id: 'session_hub_commander',
+        title: 'Hub Commander',
+        name: 'spry-bonehound',
+        working_dir: '/Users/qs/.qin-code/hub',
+        is_commander: true,
+        state: 'idle',
+        live: true,
+        streaming: false,
+        proactive_unread_p0: 0,
+        ...overrides
+      }) as any
+
+    const monitor = createCommanderMonitor()
+    monitor.onConnectionChange(true)
+    const idleCard = { root: makeCommander(), subs: [] } as any
+    monitor.applyBoardCard(idleCard, 1_000)
+
+    // 1. Leaked permission_request + ask_request + liveProactiveAlert MUST clear on turn_done -> celebrate -> idle
+    monitor.applySessionFrame('session_hub_commander', { ev: 'permission_request', request_id: 'p-1', tool_name: 'bash' }, 2_000)
+    monitor.applySessionFrame('session_hub_commander', { ev: 'ask_request', request_id: 'a-1', questions: [{ question: '继续？' }] }, 2_050)
+    monitor.applySessionFrame('session_hub_commander', { ev: 'notification', message: '[proactive-p0] 紧急告警' }, 2_100)
+    expect(resolveCommanderPetState(monitor.snapshot(2_150)).state).toBe('alert')
+
+    monitor.applySessionFrame('session_hub_commander', { ev: 'turn_done' }, 2_500)
+    expect(monitor.snapshot(2_550).pendingPermissions).toBe(0)
+    expect(monitor.snapshot(2_550).pendingAsks).toBe(0)
+    expect(monitor.snapshot(2_550).proactiveUnreadP0).toBe(0)
+    expect(resolveCommanderPetState(monitor.snapshot(2_550)).state).toBe('celebrate')
+    expect(resolveCommanderPetState(monitor.snapshot(2_500 + CELEBRATE_WINDOW_MS + 100)).state).toBe('idle')
+
+    // 2. Leaked alerts clear on message_accepted (user sends new message -> immediately thinking, never stuck in alert)
+    const t2 = 30_000
+    monitor.applySessionFrame('session_hub_commander', { ev: 'permission_request', request_id: 'p-2', tool_name: 'edit' }, t2)
+    monitor.applySessionFrame('session_hub_commander', { ev: 'notification', message: '[proactive-p0] 旧提醒' }, t2 + 10)
+    expect(resolveCommanderPetState(monitor.snapshot(t2 + 20)).state).toBe('alert')
+
+    const accepted = monitor.applySessionFrame('session_hub_commander', { ev: 'message_accepted' }, t2 + 50)
+    expect(accepted.changed).toBe(true)
+    expect(resolveCommanderPetState(monitor.snapshot(t2 + 60)).state).toBe('thinking')
+
+    // 3. Leaked alerts clear on silent_turn / nothing_to_do / interrupted / error
+    for (const [idx, ev] of (['silent_turn', 'nothing_to_do', 'interrupted', 'error'] as const).entries()) {
+      const ts = 50_000 + idx * 5_000
+      monitor.applySessionFrame('session_hub_commander', { ev: 'ask_request', request_id: `a-${ev}`, questions: [{ question: 'q' }] }, ts)
+      expect(resolveCommanderPetState(monitor.snapshot(ts + 10)).state).toBe('alert')
+      const res = monitor.applySessionFrame('session_hub_commander', { ev }, ts + 100)
+      expect(res.changed).toBe(true)
+      expect(resolveCommanderPetState(monitor.snapshot(ts + 120)).state).toBe('idle')
+    }
+
+    // 4. Leaked alert clears immediately when onAttachState confirms idle
+    monitor.applySessionFrame('session_hub_commander', { ev: 'permission_request', request_id: 'p-attach', tool_name: 'bash' }, 90_000)
+    expect(resolveCommanderPetState(monitor.snapshot(90_050)).state).toBe('alert')
+    expect(monitor.onAttachState('session_hub_commander', 'idle', 90_100)).toBe(true)
+    expect(resolveCommanderPetState(monitor.snapshot(90_150)).state).toBe('idle')
+
+    // 5. Missed permission_resolved self-heals when board persistently reports idle past IDLE_SELF_HEAL_GRACE_MS
+    monitor.applySessionFrame('session_hub_commander', { ev: 'permission_request', request_id: 'p-leak', tool_name: 'bash' }, 100_000)
+    // Within grace period: still respects live permission_request
+    monitor.applyBoardCard(idleCard, 101_000)
+    expect(resolveCommanderPetState(monitor.snapshot(101_050)).state).toBe('alert')
+    // Past grace period while board stays idle: self-heals back to idle!
+    const healAt = 100_000 + IDLE_SELF_HEAL_GRACE_MS + 100
+    monitor.applyBoardCard(idleCard, healAt)
+    expect(monitor.snapshot(healAt).pendingPermissions).toBe(0)
+    expect(resolveCommanderPetState(monitor.snapshot(healAt)).state).toBe('idle')
+
+    // 6. Cross-window ack from main window clears leaked prompts on floating pet when commander is idle
+    monitor.applySessionFrame('session_hub_commander', { ev: 'permission_request', request_id: 'p-float', tool_name: 'bash' }, 120_000)
+    expect(resolveCommanderPetState(monitor.snapshot(120_050)).state).toBe('alert')
+    expect(
+      monitor.syncAcknowledgedProactiveP0({
+        sessionId: 'session_hub_commander',
+        watermark: 0,
+        updatedAtMs: 120_100
+      })
+    ).toBe(true)
+    expect(resolveCommanderPetState(monitor.snapshot(120_150)).state).toBe('idle')
+  })
+
   it('enforces ~5px drag threshold, triggers native drag once, suppresses post-drag click, and clamps docked coordinates', () => {
     expect(PET_DRAG_THRESHOLD_PX).toBe(5)
     expect(exceededPetDragThreshold(10, 10, 13, 13)).toBe(false) // ~4.24px < 5px

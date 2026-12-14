@@ -119,6 +119,7 @@ export function createCommanderMonitor(): CommanderMonitor {
   let liveAttached = false
   let liveBusy = false
   let lastLiveActivityAtMs: number | null = null
+  let lastPromptAlertAtMs: number | null = null
   let turnStartedAt: number | null = null
   const activeTools = new Set<string>()
   const pendingPermissions = new Map<string, string>()
@@ -157,11 +158,58 @@ export function createCommanderMonitor(): CommanderMonitor {
     liveAttached = false
     liveBusy = false
     lastLiveActivityAtMs = null
+    lastPromptAlertAtMs = null
     turnStartedAt = null
     activeTools.clear()
     pendingPermissions.clear()
     pendingAsks.clear()
     bgTasks.clear()
+  }
+
+  /**
+   * Clears stale live prompt/proactive alerts when a turn finishes, gets cancelled,
+   * accepts a new user message, or when the daemon confirms the session is back to idle.
+   * Returns true if any alert state actually changed.
+   */
+  function clearStaleLiveAlerts(now: number, opts?: { clearLiveProactive?: boolean; acknowledgeBoardP0?: boolean }): boolean {
+    let changed = false
+    if (pendingPermissions.size > 0) {
+      pendingPermissions.clear()
+      changed = true
+    }
+    if (pendingAsks.size > 0) {
+      pendingAsks.clear()
+      changed = true
+    }
+    lastPromptAlertAtMs = null
+    if (opts?.clearLiveProactive && liveProactiveAlert !== null) {
+      liveProactiveAlert = null
+      changed = true
+    }
+    if (opts?.acknowledgeBoardP0 && rawProactiveUnreadP0 > acknowledgedProactiveP0) {
+      acknowledgedProactiveP0 = rawProactiveUnreadP0
+      proactiveP0UpdatedAtMs = null
+      if (commander?.session_id) {
+        const prevRec = ackWatermarkBySession.get(commander.session_id)
+        ackWatermarkBySession.set(commander.session_id, {
+          watermark: Math.max(prevRec?.watermark ?? 0, acknowledgedProactiveP0),
+          updatedAtMs: now
+        })
+      }
+      changed = true
+    }
+    const cmdWaiting = !!(commander && WAIT_RE.test(commander.state || ''))
+    if (
+      pendingPermissions.size === 0 &&
+      pendingAsks.size === 0 &&
+      !activeLiveProactiveMessage(now) &&
+      effectiveBoardProactiveP0(now) === 0 &&
+      !cmdWaiting
+    ) {
+      if (alertSummary !== null) changed = true
+      alertSummary = null
+    }
+    return changed
   }
 
   function clearAllForSessionSwitch(nextCmd: BoardSession | null) {
@@ -279,6 +327,12 @@ export function createCommanderMonitor(): CommanderMonitor {
       boardTurnStartedAt = cmdBusy ? root.streaming_since_ms || now : null
       if (!root.live) {
         clearLiveTransient()
+      } else if (!cmdBusy && !cmdWaiting) {
+        liveBusy = false
+        lastLiveActivityAtMs = null
+        turnStartedAt = null
+        activeTools.clear()
+        clearStaleLiveAlerts(now, { clearLiveProactive: nextProactiveP0 <= acknowledgedProactiveP0 })
       } else if (!cmdBusy && liveBusy) {
         liveBusy = false
         lastLiveActivityAtMs = null
@@ -308,15 +362,33 @@ export function createCommanderMonitor(): CommanderMonitor {
 
     if (!root.live) {
       clearLiveTransient()
-    } else if (!cmdBusy && !cmdWaiting && liveBusy) {
-      const idleElapsed = lastLiveActivityAtMs === null ? Infinity : now - lastLiveActivityAtMs
-      const canHealClean = activeTools.size === 0 && idleElapsed >= IDLE_SELF_HEAL_GRACE_MS
-      const canHealStaleTools = idleElapsed >= IDLE_SELF_HEAL_STALE_TOOLS_MS
-      if (canHealClean || canHealStaleTools) {
-        liveBusy = false
-        lastLiveActivityAtMs = null
-        turnStartedAt = null
-        activeTools.clear()
+    } else if (!cmdBusy && !cmdWaiting) {
+      if (liveBusy) {
+        const idleElapsed = lastLiveActivityAtMs === null ? Infinity : now - lastLiveActivityAtMs
+        const canHealClean = activeTools.size === 0 && idleElapsed >= IDLE_SELF_HEAL_GRACE_MS
+        const canHealStaleTools = idleElapsed >= IDLE_SELF_HEAL_STALE_TOOLS_MS
+        if (canHealClean || canHealStaleTools) {
+          liveBusy = false
+          lastLiveActivityAtMs = null
+          turnStartedAt = null
+          activeTools.clear()
+        }
+      }
+      // Self-heal leaked permission/ask prompts (e.g. missed `permission_resolved` across reconnect/reload)
+      // once the authoritative board continuously reports `!cmdBusy && !cmdWaiting` past the grace window.
+      if (pendingPermissions.size > 0 || pendingAsks.size > 0) {
+        const promptAge = lastPromptAlertAtMs === null ? Infinity : now - lastPromptAlertAtMs
+        if (promptAge >= IDLE_SELF_HEAL_GRACE_MS) {
+          clearStaleLiveAlerts(now, { clearLiveProactive: false })
+        }
+      }
+      // Self-heal a live `[proactive-p0]` alert if the board confirms zero unacked proactive P0s past grace.
+      if (
+        liveProactiveAlert !== null &&
+        nextProactiveP0 <= acknowledgedProactiveP0 &&
+        now - liveProactiveAlert.atMs >= IDLE_SELF_HEAL_GRACE_MS
+      ) {
+        liveProactiveAlert = null
       }
     }
 
@@ -389,7 +461,15 @@ export function createCommanderMonitor(): CommanderMonitor {
     acknowledgedProactiveP0 = nextWatermark
     proactiveP0UpdatedAtMs = null
     liveProactiveAlert = null
-    if (pendingPermissions.size === 0 && pendingAsks.size === 0 && !(commander && WAIT_RE.test(commander.state || ''))) {
+    const cmdWaiting = !!(commander && WAIT_RE.test(commander.state || ''))
+    let clearedPrompts = false
+    if (!cmdWaiting && (pendingPermissions.size > 0 || pendingAsks.size > 0)) {
+      pendingPermissions.clear()
+      pendingAsks.clear()
+      lastPromptAlertAtMs = null
+      clearedPrompts = true
+    }
+    if (pendingPermissions.size === 0 && pendingAsks.size === 0 && !cmdWaiting) {
       alertSummary = null
     }
 
@@ -399,7 +479,7 @@ export function createCommanderMonitor(): CommanderMonitor {
       ackWatermarkBySession.set(targetSid, { watermark: persistedWatermark, updatedAtMs: now })
     }
 
-    const changed = prevEff > 0 || hadLive || watermarkAdvanced
+    const changed = prevEff > 0 || hadLive || watermarkAdvanced || clearedPrompts
     const ack: ProactiveP0Ack | null = targetSid
       ? {
           sessionId: targetSid,
@@ -436,6 +516,16 @@ export function createCommanderMonitor(): CommanderMonitor {
     }
     if (liveProactiveAlert && (updatedAtMs === 0 || updatedAtMs >= liveProactiveAlert.atMs)) {
       liveProactiveAlert = null
+      changed = true
+    }
+    if (
+      !WAIT_RE.test(commander.state || '') &&
+      (pendingPermissions.size > 0 || pendingAsks.size > 0) &&
+      (updatedAtMs === 0 || lastPromptAlertAtMs === null || updatedAtMs >= lastPromptAlertAtMs)
+    ) {
+      pendingPermissions.clear()
+      pendingAsks.clear()
+      lastPromptAlertAtMs = null
       changed = true
     }
     if (rawProactiveUnreadP0 <= acknowledgedProactiveP0) {
@@ -483,7 +573,8 @@ export function createCommanderMonitor(): CommanderMonitor {
     if (!commander || commander.session_id !== sessionId) return false
     const now = nowMs ?? Date.now()
     const nextBusy = typeof status === 'string' && BUSY_RE.test(status)
-    const changed = !liveAttached || liveBusy !== nextBusy
+    const nextWaiting = typeof status === 'string' && WAIT_RE.test(status)
+    let changed = !liveAttached || liveBusy !== nextBusy
     liveAttached = true
     liveBusy = nextBusy
     lastLiveActivityAtMs = nextBusy ? now : null
@@ -492,6 +583,11 @@ export function createCommanderMonitor(): CommanderMonitor {
     } else if (!nextBusy) {
       turnStartedAt = null
       activeTools.clear()
+      if (!nextWaiting) {
+        if (clearStaleLiveAlerts(now, { clearLiveProactive: true })) {
+          changed = true
+        }
+      }
     }
     return changed
   }
@@ -521,7 +617,16 @@ export function createCommanderMonitor(): CommanderMonitor {
     liveAttached = true
 
     switch (ev) {
-      case 'message_accepted':
+      case 'message_accepted': {
+        const wasBusy = liveBusy
+        liveBusy = true
+        lastLiveActivityAtMs = now
+        if (!turnStartedAt) turnStartedAt = now
+        // A newly accepted user message supersedes any lingering prior prompt/proactive alerts
+        // even in a separate floating pet WebView before storage ack polling fires.
+        const cleared = clearStaleLiveAlerts(now, { clearLiveProactive: true, acknowledgeBoardP0: true })
+        return { changed: !wasBusy || cleared, signals }
+      }
       case 'text_delta':
       case 'reasoning_delta': {
         const wasBusy = liveBusy
@@ -540,7 +645,8 @@ export function createCommanderMonitor(): CommanderMonitor {
           return { changed: !wasBusy, signals }
         }
         if (phase && CONNECTION_PHASE_IDLE_RE.test(phase)) {
-          const changed = liveBusy || activeTools.size > 0
+          const cleared = clearStaleLiveAlerts(now, { clearLiveProactive: false })
+          const changed = liveBusy || activeTools.size > 0 || cleared
           liveBusy = false
           lastLiveActivityAtMs = null
           turnStartedAt = null
@@ -581,6 +687,7 @@ export function createCommanderMonitor(): CommanderMonitor {
         const reqId = String(frame.request_id || `perm-${now}`)
         const msg = `请求授权：${frame.tool_name || '敏感操作'}`
         pendingPermissions.set(reqId, msg)
+        lastPromptAlertAtMs = now
         alertSummary = msg
         if (!seenP0RequestIds.has(`perm:${reqId}`)) {
           seenP0RequestIds.add(`perm:${reqId}`)
@@ -612,6 +719,7 @@ export function createCommanderMonitor(): CommanderMonitor {
           label: msg,
           toolCallId: typeof frame.tool_call_id === 'string' ? frame.tool_call_id : null
         })
+        lastPromptAlertAtMs = now
         alertSummary = msg
         if (!seenP0RequestIds.has(`ask:${reqId}`)) {
           seenP0RequestIds.add(`ask:${reqId}`)
@@ -695,6 +803,7 @@ export function createCommanderMonitor(): CommanderMonitor {
           liveBusy = false
           turnStartedAt = null
           prevBoardBusy = false
+          clearStaleLiveAlerts(now, { clearLiveProactive: true })
           recordTurnDone(sessionId, commander.title || '总控本轮回复已完成', elapsed, now, signals)
           return { changed: true, signals }
         }
@@ -708,6 +817,7 @@ export function createCommanderMonitor(): CommanderMonitor {
         turnStartedAt = null
         activeTools.clear()
         prevBoardBusy = false
+        clearStaleLiveAlerts(now, { clearLiveProactive: true })
         if (wasBusy || lastTurnDoneNotifiedAt === 0 || now - lastTurnDoneNotifiedAt >= TURN_DONE_DEDUP_MS) {
           recordTurnDone(sessionId, commander.title || '总控本轮回复已完成', elapsed, now, signals)
         }
@@ -720,7 +830,8 @@ export function createCommanderMonitor(): CommanderMonitor {
       case 'interrupted':
       case 'error':
       case 'session_close_requested': {
-        const changed = liveBusy || activeTools.size > 0
+        const cleared = clearStaleLiveAlerts(now, { clearLiveProactive: true })
+        const changed = liveBusy || activeTools.size > 0 || cleared
         liveBusy = false
         lastLiveActivityAtMs = null
         turnStartedAt = null

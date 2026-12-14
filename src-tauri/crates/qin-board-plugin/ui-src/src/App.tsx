@@ -690,14 +690,16 @@ export function App() {
       const { changed, signals } = commanderMonitorRef.current.applyBoardCard(cmdCard)
       if (changed) setPetMonitorRev((n) => n + 1)
       if (signals.length) handleMonitorSignals(signals)
-      // If user is actively viewing the Hub Commander chat in the main window, acknowledge any unread P0 watermark.
+      // If user is actively viewing the Hub Commander chat in the main window, acknowledge any unread P0 / live alert
+      // and persist the ack watermark so the floating pet WebView clears its stale exclamation badge promptly.
       if (
         !petOnlyMode &&
         cmdCard &&
         pageRef.current === 'chat' &&
         activeSessionRef.current?.session_id === cmdCard.root.session_id &&
         document.visibilityState === 'visible' &&
-        (Number(cmdCard.root.proactive_unread_p0) || 0) > 0
+        ((Number(cmdCard.root.proactive_unread_p0) || 0) > 0 ||
+          (commanderMonitorRef.current.snapshot().proactiveUnreadP0 || 0) > 0)
       ) {
         acknowledgeCommanderP0(cmdCard.root.session_id)
       }
