@@ -60,6 +60,8 @@ export interface OrgGraphLayout {
   edges: OrgGraphEdge[]
   bounds: OrgGraphBounds
   nodeById: Map<string, OrgGraphNode>
+  maxDepth: number
+  hiddenHistoryCount: number
 }
 
 export interface OrgViewport {
@@ -68,17 +70,17 @@ export interface OrgViewport {
   scale: number
 }
 
-export const AGENT_NODE_WIDTH = 200
-export const AGENT_NODE_HEIGHT = 78
-export const BLACKBOARD_NODE_WIDTH = 164
-export const BLACKBOARD_NODE_HEIGHT = 54
+export const AGENT_NODE_WIDTH = 224
+export const AGENT_NODE_HEIGHT = 86
+export const BLACKBOARD_NODE_WIDTH = 176
+export const BLACKBOARD_NODE_HEIGHT = 58
 
 const CANVAS_PADDING = 36
-const TB_GAP_X = 34
-const TB_GAP_Y = 74
-const LR_GAP_X = 76
-const LR_GAP_Y = 26
-const MIN_COLLISION_GAP = 22
+const TB_GAP_X = 38
+const TB_GAP_Y = 78
+const LR_GAP_X = 82
+const LR_GAP_Y = 28
+const MIN_COLLISION_GAP = 24
 
 export function matchesNodeFilter(node: OrgTopologyNode, filter: OrgNodeFilter): boolean {
   if (filter === 'all') return true
@@ -95,6 +97,51 @@ function repoLabelForNode(node: OrgTopologyNode, repoRoot?: string | null): stri
   if (!raw) return undefined
   const parts = raw.replace(/[\\/]+$/, '').split(/[\\/]/)
   return parts[parts.length - 1] || raw
+}
+
+function isCollapsibleHistoryNode(
+  node: OrgTopologyNode,
+  depth: number,
+  pendingCount: number,
+  activeSessionId?: string | null
+): boolean {
+  if (depth === 0 || node.tier === 'L0_Commander') return false
+  if (activeSessionId && node.session_id === activeSessionId) return false
+  if (pendingCount > 0) return false
+  if (node.state === 'streaming' || node.state === 'blocked' || node.state === 'waiting_approval') {
+    return false
+  }
+  if (node.state === 'sleeping') return true
+  // Finished historical subagents (L2 or deeper) resting in idle are folded by default to keep live chains crisp.
+  if ((node.tier === 'L2_Subagent' || depth >= 2) && node.state === 'idle') return true
+  return false
+}
+
+function countTreeNodes(branch: OrgTreeNode): number {
+  return 1 + branch.children.reduce((acc, c) => acc + countTreeNodes(c), 0)
+}
+
+function pruneHistoryBranch(
+  branch: OrgTreeNode,
+  depth: number,
+  actionsBySession: Map<string, OrgActionQueueItem[]>,
+  activeSessionId?: string | null
+): { kept: OrgTreeNode | null; hidden: number } {
+  let hidden = 0
+  const keptChildren: OrgTreeNode[] = []
+  for (const child of branch.children) {
+    const res = pruneHistoryBranch(child, depth + 1, actionsBySession, activeSessionId)
+    hidden += res.hidden
+    if (res.kept) keptChildren.push(res.kept)
+  }
+  const pendingCount = actionsBySession.get(branch.node.session_id)?.length ?? 0
+  if (
+    keptChildren.length === 0 &&
+    isCollapsibleHistoryNode(branch.node, depth, pendingCount, activeSessionId)
+  ) {
+    return { kept: null, hidden: hidden + 1 }
+  }
+  return { kept: { ...branch, children: keptChildren }, hidden }
 }
 
 function filterTreeBranch(branch: OrgTreeNode, filter: OrgNodeFilter): OrgTreeNode | null {
@@ -165,10 +212,17 @@ export function buildOrgGraphLayout(
   rawNodes: OrgTopologyNode[],
   rawEdges: OrgTopologyEdge[],
   actionQueue: OrgActionQueueItem[],
-  opts?: { direction?: OrgGraphDirection; filter?: OrgNodeFilter }
+  opts?: {
+    direction?: OrgGraphDirection
+    filter?: OrgNodeFilter
+    hideHistory?: boolean
+    activeSessionId?: string | null
+  }
 ): OrgGraphLayout {
   const direction: OrgGraphDirection = opts?.direction ?? 'TB'
   const filter: OrgNodeFilter = opts?.filter ?? 'all'
+  const hideHistory: boolean = opts?.hideHistory ?? false
+  const activeSessionId = opts?.activeSessionId ?? null
 
   const tree = buildOrgTree(rawNodes, rawEdges, actionQueue)
   const blackboards = groupBlackboards(rawEdges)
@@ -179,13 +233,25 @@ export function buildOrgGraphLayout(
     else actionsBySession.set(act.session_id, [act])
   }
 
-  const commandRoots = tree.commandRoots
-    .map((root) => filterTreeBranch(root, filter))
-    .filter((root): root is OrgTreeNode => root !== null)
+  let hiddenHistoryCount = 0
+  const applyPrune = (roots: OrgTreeNode[]): OrgTreeNode[] => {
+    const filtered = roots
+      .map((root) => filterTreeBranch(root, filter))
+      .filter((root): root is OrgTreeNode => root !== null)
+    if (!hideHistory) return filtered
+    const pruned: OrgTreeNode[] = []
+    for (const root of filtered) {
+      const res = pruneHistoryBranch(root, 0, actionsBySession, activeSessionId)
+      hiddenHistoryCount += res.hidden
+      if (res.kept) pruned.push(res.kept)
+    }
+    return pruned
+  }
 
-  const manualBranches = tree.manualTerminals
-    .map((branch) => filterTreeBranch(branch, filter))
-    .filter((branch): branch is OrgTreeNode => branch !== null)
+  const commandRoots = applyPrune(tree.commandRoots)
+  const manualBranches = applyPrune(tree.manualTerminals)
+  // Keep unused helper reference clean if tree pruning ever needs full subtree counts
+  void countTreeNodes
 
   const graphNodes: OrgGraphNode[] = []
   const nodeById = new Map<string, OrgGraphNode>()
@@ -238,7 +304,7 @@ export function buildOrgGraphLayout(
       active: branch.node.state === 'streaming',
       blocked: isNodeBlocked(branch.node, pending.length),
       node: branch.node,
-      repoLabel: repoLabelForNode(branch.node, branch.repoLease?.repoRoot),
+      repoLabel: repoLabelForNode(branch.node, branch.lease?.repoRoot),
       pendingActions: pending
     }
     graphNodes.push(gNode)
@@ -288,7 +354,7 @@ export function buildOrgGraphLayout(
   )
   if (visibleBlackboards.length > 0) {
     const maxAgentLayer = graphNodes.reduce((acc, n) => Math.max(acc, n.layer), 0)
-    const bbLayer = Math.min(maxAgentLayer + 1, 3)
+    const bbLayer = maxAgentLayer + 1
     const bbPrimary = primaryExtent(BLACKBOARD_NODE_WIDTH, BLACKBOARD_NODE_HEIGHT)
     let bbCursor = 0
     for (const bb of visibleBlackboards) {
@@ -475,7 +541,16 @@ export function buildOrgGraphLayout(
         }
       : { minX: 0, minY: 0, maxX: 320, maxY: 220, width: 320, height: 220 }
 
-  return { direction, nodes: graphNodes, edges: graphEdges, bounds, nodeById }
+  const maxDepth = graphNodes.reduce((acc, n) => Math.max(acc, n.layer), 0)
+  return {
+    direction,
+    nodes: graphNodes,
+    edges: graphEdges,
+    bounds,
+    nodeById,
+    maxDepth,
+    hiddenHistoryCount
+  }
 }
 
 /**
@@ -546,8 +621,8 @@ export function computeFitViewport(
   containerHeight: number,
   opts?: { minScale?: number; maxScale?: number; padding?: number }
 ): OrgViewport {
-  const minScale = opts?.minScale ?? 0.42
-  const maxScale = opts?.maxScale ?? 1.1
+  const minScale = opts?.minScale ?? 0.52
+  const maxScale = opts?.maxScale ?? 1.15
   const pad = opts?.padding ?? 18
   const safeW = Math.max(160, containerWidth - pad * 2)
   const safeH = Math.max(140, containerHeight - pad * 2)

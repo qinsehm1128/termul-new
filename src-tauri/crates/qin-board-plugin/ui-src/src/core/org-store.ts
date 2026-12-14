@@ -421,10 +421,28 @@ export function buildOrgTree(
     })
   }
 
+  const createsCycle = (nodeId: string, parentId: string): boolean => {
+    let cur: string | null = parentId
+    const seen = new Set<string>([nodeId])
+    while (cur) {
+      if (seen.has(cur)) return true
+      seen.add(cur)
+      const parent = nodeById.get(cur)
+      cur = parent?.parent_session_id || null
+    }
+    return false
+  }
+
   const commandNodes: OrgTopologyNode[] = []
   const manualNodes: OrgTopologyNode[] = []
   for (const n of nodes) {
-    if (n.tier === 'Manual_Terminal') manualNodes.push(n)
+    const hasValidParent = Boolean(
+      n.parent_session_id &&
+        n.parent_session_id !== n.session_id &&
+        nodeById.has(n.parent_session_id) &&
+        !createsCycle(n.session_id, n.parent_session_id)
+    )
+    if (n.tier === 'Manual_Terminal' && !hasValidParent) manualNodes.push(n)
     else commandNodes.push(n)
   }
 
@@ -441,18 +459,6 @@ export function buildOrgTree(
 
   const childrenByParent = new Map<string, OrgTopologyNode[]>()
   const rootNodes: OrgTopologyNode[] = []
-
-  const createsCycle = (nodeId: string, parentId: string): boolean => {
-    let cur: string | null = parentId
-    const seen = new Set<string>([nodeId])
-    while (cur) {
-      if (seen.has(cur)) return true
-      seen.add(cur)
-      const parent = nodeById.get(cur)
-      cur = parent?.parent_session_id || null
-    }
-    return false
-  }
 
   for (const n of commandNodes) {
     let parentId = n.parent_session_id

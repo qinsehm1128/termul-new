@@ -190,10 +190,10 @@ function isCommanderRoot(s: BoardSession | null | undefined): s is BoardSession 
  * Priority order:
  * 0. `unknown`: transport disconnected (never displays stale state as healthy).
  * 1. `alert`: pending permission/ask, proactive P0, or waiting state on the Hub Commander (P0 bubble).
- * 2. `busy`: active background tasks or active subagents dispatched by the Hub Commander.
- * 3. `thinking`: Hub Commander is actively streaming/thinking/running tools.
+ * 2. `busy`: Hub Commander itself is actively running AND coordinating background tasks / subagents.
+ * 3. `thinking`: Hub Commander itself is actively streaming/thinking/running tools.
  * 4. `celebrate`: within `CELEBRATE_WINDOW_MS` after a main Hub Commander turn completes.
- * 5. `idle`: peaceful napping state.
+ * 5. `idle`: peaceful resting state (if background subagents/tasks are still running, surface only as a hover-only hint bubble without forcing `busy` animation).
  */
 export function resolveCommanderPetState(snap: CommanderPetSnapshot): ResolvedPetStatus {
   if (snap.connected === false) {
@@ -211,6 +211,7 @@ export function resolveCommanderPetState(snap: CommanderPetSnapshot): ResolvedPe
       ? Math.max(0, Number(snap.proactiveUnreadP0) || 0)
       : Math.max(0, Number(cmd?.proactive_unread_p0) || 0)
   const activeSubagents = Math.max(0, Number(snap.activeSubagents) || 0)
+  const activeBgTasks = Math.max(0, Number(snap.activeBgTasks) || 0)
 
   const waiting =
     snap.pendingPermissions > 0 ||
@@ -237,16 +238,25 @@ export function resolveCommanderPetState(snap: CommanderPetSnapshot): ResolvedPe
     }
   }
 
-  if (
-    snap.activeBgTasks > 0 ||
-    activeSubagents > 0 ||
-    (cmd && /background|dispatch/i.test(cmd.state || ''))
-  ) {
+  const bgHint =
+    activeBgTasks > 0 && activeSubagents > 0
+      ? `后台运行中 · ${activeSubagents} 子代理 / ${activeBgTasks} 任务`
+      : activeBgTasks > 0
+        ? `后台运行中 · ${activeBgTasks} 个后台任务`
+        : activeSubagents > 0
+          ? `后台运行中 · ${activeSubagents} 个子代理`
+          : null
+
+  const cmdDispatching = Boolean(cmd && cmd.live && /background|dispatch/i.test(cmd.state || ''))
+  const cmdStreaming = Boolean(snap.liveBusy || (cmd && cmd.live && BUSY_RE.test(cmd.state || '')))
+
+  // Only animate `busy` / `thinking` while Hub Commander itself is actively executing a turn.
+  if (cmdDispatching || (cmdStreaming && (activeBgTasks > 0 || activeSubagents > 0))) {
     const label =
-      snap.activeBgTasks > 0 && activeSubagents > 0
-        ? `总控派发中 · ${activeSubagents} 子代理 / ${snap.activeBgTasks} 后台`
-        : snap.activeBgTasks > 0
-          ? `总控派发中 · ${snap.activeBgTasks} 个后台任务`
+      activeBgTasks > 0 && activeSubagents > 0
+        ? `总控派发中 · ${activeSubagents} 子代理 / ${activeBgTasks} 后台`
+        : activeBgTasks > 0
+          ? `总控派发中 · ${activeBgTasks} 个后台任务`
           : activeSubagents > 0
             ? `总控派发中 · ${activeSubagents} 个子代理运行中`
             : cmd?.current_task
@@ -255,7 +265,7 @@ export function resolveCommanderPetState(snap: CommanderPetSnapshot): ResolvedPe
     return { state: 'busy', bubble: label, urgent: false }
   }
 
-  if (snap.liveBusy || (cmd && cmd.live && BUSY_RE.test(cmd.state || ''))) {
+  if (cmdStreaming) {
     return {
       state: 'thinking',
       bubble: cmd?.current_task ? cmd.current_task.slice(0, 36) : '总控正在思考回复…',
@@ -276,7 +286,9 @@ export function resolveCommanderPetState(snap: CommanderPetSnapshot): ResolvedPe
     }
   }
 
-  return { state: 'idle', bubble: null, urgent: false }
+  // Hub Commander itself is idle: return calm `idle` sprite, surfacing any running background
+  // work strictly as a hover-only hint (`urgent: false`).
+  return { state: 'idle', bubble: bgHint, urgent: false }
 }
 
 /** Minimum pointer displacement (px) before a press transitions into dragging the pet. */

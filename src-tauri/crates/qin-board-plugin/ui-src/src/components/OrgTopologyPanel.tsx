@@ -9,6 +9,7 @@ import {
   EyeOff,
   FolderGit2,
   HelpCircle,
+  History,
   Loader2,
   Maximize2,
   Minus,
@@ -70,16 +71,17 @@ function nodeDotClass(state: string): string {
   }
 }
 
-function tierTag(tier: string): string {
+function tierTag(tier: string, layer: number): string {
+  if (layer >= 3) return `L${layer} 子代理`
   switch (tier) {
     case 'L0_Commander':
       return 'L0 总控'
     case 'L1_Officer':
       return 'L1 窗口'
     case 'L2_Subagent':
-      return 'L2 子代理'
+      return layer >= 2 ? `L${layer} 子代理` : 'L2 子代理'
     default:
-      return '终端'
+      return layer > 0 ? `L${layer} 终端` : '终端'
   }
 }
 
@@ -530,6 +532,7 @@ function GraphNodeCard({
       type="button"
       data-testid={`org-node-${node.session_id}`}
       data-node-tier={node.tier}
+      data-node-layer={String(gNode.layer)}
       data-highlighted={isHighlighted ? 'true' : 'false'}
       data-dimmed={isDimmed ? 'true' : 'false'}
       onPointerDown={(e) => e.stopPropagation()}
@@ -543,7 +546,7 @@ function GraphNodeCard({
         height: gNode.height
       }}
       className={cn(
-        'group absolute flex cursor-pointer flex-col justify-between rounded-xl border px-2.5 py-2 text-left transition-[opacity,border-color,box-shadow,transform] duration-150 select-none',
+        'group absolute flex cursor-pointer flex-col justify-between rounded-xl border px-3 py-2 text-left transition-[opacity,border-color,box-shadow,transform] duration-150 select-none',
         'bg-card/95 shadow-sm backdrop-blur-xs hover:-translate-y-0.5 hover:shadow-md',
         gNode.blocked
           ? 'border-destructive/75 shadow-[0_0_16px_color-mix(in_srgb,var(--qb-danger)_24%,transparent)]'
@@ -557,40 +560,40 @@ function GraphNodeCard({
     >
       {/* Top row: status dot + title + tier/pending badge */}
       <div className="flex items-center gap-1.5">
-        <span className={cn('size-2 shrink-0 rounded-full', nodeDotClass(node.state))} />
-        <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-foreground group-hover:text-primary">
+        <span className={cn('size-2.5 shrink-0 rounded-full', nodeDotClass(node.state))} />
+        <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-foreground group-hover:text-primary">
           {gNode.label}
         </span>
         {pendingCount > 0 ? (
           <span
             data-testid={`org-node-pending-${node.session_id}`}
-            className="shrink-0 rounded-full bg-destructive px-1.5 py-0.2 font-mono text-[9.5px] font-semibold text-destructive-foreground"
+            className="shrink-0 rounded-full bg-destructive px-1.5 py-0.5 font-mono text-[10px] font-semibold text-destructive-foreground"
           >
             {pendingCount} 待审
           </span>
         ) : (
-          <span className="shrink-0 rounded bg-secondary/80 px-1.5 py-0.2 font-mono text-[9.5px] text-muted-foreground">
+          <span className="shrink-0 rounded bg-secondary/85 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
             {isManual ? (
               <span className="inline-flex items-center gap-0.5">
                 <Terminal className="size-2.5" />
-                终端
+                {gNode.layer > 0 ? `L${gNode.layer}` : '终端'}
               </span>
             ) : (
-              tierTag(node.tier)
+              tierTag(node.tier, gNode.layer)
             )}
           </span>
         )}
       </div>
 
       {/* Middle row: active task / status */}
-      <div className="truncate text-[10.5px] text-muted-foreground">
+      <div className="truncate text-[11.5px] leading-snug text-muted-foreground">
         {node.active_task?.trim() || (node.role ? `角色 · ${node.role}` : node.state)}
       </div>
 
       {/* Bottom row: compact metadata chips */}
-      <div className="flex items-center gap-1 overflow-hidden">
+      <div className="flex items-center gap-1.5 overflow-hidden">
         {gNode.repoLabel ? (
-          <span className="inline-flex min-w-0 max-w-[84px] items-center gap-0.5 truncate rounded bg-secondary/70 px-1 py-0.2 font-mono text-[9.5px] text-foreground/85">
+          <span className="inline-flex min-w-0 max-w-[96px] items-center gap-0.5 truncate rounded bg-secondary/75 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85">
             <FolderGit2 className="size-2.5 shrink-0 text-primary/80" />
             <span className="truncate">{gNode.repoLabel}</span>
           </span>
@@ -599,7 +602,7 @@ function GraphNodeCard({
           <span
             data-testid={`org-auto-badge-${node.session_id}`}
             className={cn(
-              'shrink-0 rounded border px-1 py-0.2 font-mono text-[9px]',
+              'shrink-0 rounded border px-1 py-0.5 font-mono text-[9.5px]',
               autoAttachClass(autoBadge.tone)
             )}
           >
@@ -609,24 +612,24 @@ function GraphNodeCard({
         {node.shared_dirty_contention ? (
           <span
             data-testid={`org-dirty-${node.session_id}`}
-            className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[color-mix(in_srgb,var(--qb-wait)_18%,transparent)] px-1 py-0.2 text-[9px] font-medium text-[var(--qb-wait)]"
+            className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[color-mix(in_srgb,var(--qb-wait)_18%,transparent)] px-1 py-0.5 text-[9.5px] font-medium text-[var(--qb-wait)]"
           >
             <AlertTriangle className="size-2.5" />
             <span>脏树</span>
           </span>
         ) : null}
         {typeof node.budget_pct === 'number' && Number.isFinite(node.budget_pct) ? (
-          <span className="shrink-0 rounded bg-secondary/70 px-1 py-0.2 font-mono text-[9.5px] text-muted-foreground">
+          <span className="shrink-0 rounded bg-secondary/75 px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
             {Math.round(node.budget_pct)}%
           </span>
         ) : null}
         {node.todos_total > 0 ? (
-          <span className="shrink-0 font-mono text-[9.5px] text-muted-foreground">
+          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
             {node.todos_done}/{node.todos_total}
           </span>
         ) : null}
         {elapsedText ? (
-          <span className="ml-auto shrink-0 font-mono text-[9.5px] text-muted-foreground/80">
+          <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground/85">
             {elapsedText}
           </span>
         ) : null}
@@ -654,6 +657,7 @@ export function OrgTopologyPanel({
 }) {
   const [filter, setFilter] = useState<OrgNodeFilter>('all')
   const [direction, setDirection] = useState<OrgGraphDirection>('TB')
+  const [showHistory, setShowHistory] = useState(false)
   const [hoveredId, setHoveredId] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [actionsExpanded, setActionsExpanded] = useState(false)
@@ -703,8 +707,14 @@ export function OrgTopologyPanel({
   }, [])
 
   const layout = useMemo(
-    () => buildOrgGraphLayout(state.nodes, state.edges, state.actionQueue, { direction, filter }),
-    [state.nodes, state.edges, state.actionQueue, direction, filter]
+    () =>
+      buildOrgGraphLayout(state.nodes, state.edges, state.actionQueue, {
+        direction,
+        filter,
+        hideHistory: !showHistory && filter === 'all',
+        activeSessionId
+      }),
+    [state.nodes, state.edges, state.actionQueue, direction, filter, showHistory, activeSessionId]
   )
 
   const fitView = useCallback(() => {
@@ -834,6 +844,11 @@ export function OrgTopologyPanel({
     setDirection((prev) => (prev === 'TB' ? 'LR' : 'TB'))
   }, [])
 
+  const handleHistoryToggle = useCallback(() => {
+    userPannedRef.current = false
+    setShowHistory((prev) => !prev)
+  }, [])
+
   const handleFilterChange = useCallback((next: OrgNodeFilter) => {
     userPannedRef.current = false
     setFilter(next)
@@ -885,6 +900,24 @@ export function OrgTopologyPanel({
         </div>
 
         <div className="flex items-center gap-1">
+          {layout.hiddenHistoryCount > 0 || showHistory ? (
+            <button
+              type="button"
+              data-testid="org-history-toggle"
+              aria-pressed={showHistory}
+              onClick={handleHistoryToggle}
+              className={cn(
+                'inline-flex h-6 items-center gap-1 rounded-md border px-1.5 text-[10.5px] transition-colors',
+                showHistory
+                  ? 'border-primary/45 bg-primary/15 text-primary'
+                  : 'border-border/60 bg-background/60 text-muted-foreground hover:bg-secondary hover:text-foreground'
+              )}
+              title={showHistory ? '折叠已休眠历史子代理' : '展开全部历史子代理'}
+            >
+              <History className="size-3" />
+              <span>{showHistory ? '隐藏历史' : `历史 +${layout.hiddenHistoryCount}`}</span>
+            </button>
+          ) : null}
           <button
             type="button"
             data-testid="org-direction-toggle"

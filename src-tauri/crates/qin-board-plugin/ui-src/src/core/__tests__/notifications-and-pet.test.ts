@@ -288,7 +288,7 @@ describe('Hub Commander desktop pet state machine & bundled GIF assets', () => {
       })
     ).toEqual({ state: 'alert', bubble: '请审批部署', urgent: true })
 
-    // 2. busy when background tasks active
+    // 2. busy when Hub Commander itself is actively executing alongside background tasks
     expect(
       resolveCommanderPetState({
         commander: baseCmd,
@@ -299,6 +299,19 @@ describe('Hub Commander desktop pet state machine & bundled GIF assets', () => {
         nowMs: 1000
       })
     ).toMatchObject({ state: 'busy', urgent: false })
+
+    // 2b. idle Hub Commander with active background subagents/tasks stays calm `idle` (hover-only hint bubble, NOT busy)
+    expect(
+      resolveCommanderPetState({
+        commander: baseCmd,
+        pendingPermissions: 0,
+        pendingAsks: 0,
+        activeBgTasks: 0,
+        activeSubagents: 3,
+        liveBusy: false,
+        nowMs: 1000
+      })
+    ).toEqual({ state: 'idle', bubble: '后台运行中 · 3 个子代理', urgent: false })
 
     // 3. thinking when streaming/liveBusy
     expect(
@@ -584,18 +597,19 @@ describe('Hub Commander passive monitor (floating & non-chat tracking, isolation
     // After celebrate window expires -> back to idle
     expect(resolveCommanderPetState(monitor.snapshot(2200 + CELEBRATE_WINDOW_MS + 10)).state).toBe('idle')
 
-    // Background task dispatched by commander -> busy
+    // Background task running while commander itself is idle -> stays calm `idle` with hover-only hint (NOT typing `busy`)
     monitor.applySessionFrame(
       'ses-cmd-hub',
       { ev: 'background_progress', task_id: 'bg-1', label: '巡检', done: false },
       20_000
     )
-    expect(resolveCommanderPetState(monitor.snapshot(20_100))).toMatchObject({
-      state: 'busy',
+    expect(resolveCommanderPetState(monitor.snapshot(20_100))).toEqual({
+      state: 'idle',
+      bubble: '后台运行中 · 1 个后台任务',
       urgent: false
     })
 
-    // P0 permission request overrides busy -> alert
+    // P0 permission request overrides idle -> alert
     const perm = monitor.applySessionFrame(
       'ses-cmd-hub',
       { ev: 'permission_request', request_id: 'req-1', tool_name: 'bash' },
@@ -617,19 +631,27 @@ describe('Hub Commander passive monitor (floating & non-chat tracking, isolation
     )
     expect(dupPerm.signals).toEqual([])
 
-    // Resolving permission returns to busy while bg task still active
+    // Resolving permission returns to calm idle (with hover bg hint) while commander is idle
     monitor.applySessionFrame('ses-cmd-hub', { ev: 'permission_resolved', request_id: 'req-1' }, 20_400)
-    expect(resolveCommanderPetState(monitor.snapshot(20_450)).state).toBe('busy')
+    expect(resolveCommanderPetState(monitor.snapshot(20_450))).toEqual({
+      state: 'idle',
+      bubble: '后台运行中 · 1 个后台任务',
+      urgent: false
+    })
 
-    // Completing bg task returns to idle
+    // Completing bg task clears hover hint cleanly
     monitor.applySessionFrame(
       'ses-cmd-hub',
       { ev: 'background_progress', task_id: 'bg-1', label: '巡检', done: true },
       20_500
     )
-    expect(resolveCommanderPetState(monitor.snapshot(20_550)).state).toBe('idle')
+    expect(resolveCommanderPetState(monitor.snapshot(20_550))).toEqual({
+      state: 'idle',
+      bubble: null,
+      urgent: false
+    })
 
-    // Active subagent dispatched by Hub Commander -> busy even when commander root is idle
+    // Active subagent dispatched by Hub Commander while commander root is idle -> stays calm `idle` with hover hint!
     const dispatchedModel = buildModel(
       [
         cmdSession({ state: 'idle' }),
@@ -645,9 +667,25 @@ describe('Hub Commander passive monitor (floating & non-chat tracking, isolation
       { filter: 'all' }
     )
     monitor.applyBoardCard(dispatchedModel.commander, 21_000)
-    expect(resolveCommanderPetState(monitor.snapshot(21_050))).toMatchObject({
+    expect(resolveCommanderPetState(monitor.snapshot(21_050))).toEqual({
+      state: 'idle',
+      bubble: '后台运行中 · 1 个子代理',
+      urgent: false
+    })
+
+    // Only while Hub Commander ITSELF is streaming alongside active subagents does it animate `busy`
+    monitor.applySessionFrame('ses-cmd-hub', { ev: 'text_delta', text: '汇总中' }, 21_200)
+    expect(resolveCommanderPetState(monitor.snapshot(21_250))).toMatchObject({
       state: 'busy',
       bubble: '总控派发中 · 1 个子代理运行中'
+    })
+    // Once commander finishes turn -> celebrate -> calm `idle` even though subagent is still running
+    monitor.applySessionFrame('ses-cmd-hub', { ev: 'turn_done' }, 21_400)
+    expect(resolveCommanderPetState(monitor.snapshot(21_500)).state).toBe('celebrate')
+    expect(resolveCommanderPetState(monitor.snapshot(21_400 + CELEBRATE_WINDOW_MS + 100))).toEqual({
+      state: 'idle',
+      bubble: '后台运行中 · 1 个子代理',
+      urgent: false
     })
   })
 

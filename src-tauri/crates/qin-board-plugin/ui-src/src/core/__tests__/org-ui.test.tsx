@@ -332,6 +332,139 @@ describe('Wave 4 3-layer progressive disclosure UI', () => {
     expect(screen.queryByTestId('org-action-queue')).toBeNull()
   })
 
+  it('OrgTopologyPanel renders 3+ level nested L0->L1->L2->L3 chains and folds historical sleeping/idle subagents with 1-click toggle', () => {
+    const deepState = makeFixtureState({
+      actionQueue: [],
+      edges: [],
+      nodes: [
+        {
+          session_id: 'ses-l0',
+          parent_session_id: null,
+          tier: 'L0_Commander',
+          state: 'idle',
+          title: 'Hub 总控',
+          role: 'hub-commander',
+          model: 'gpt-5',
+          cwd: '/hub',
+          todos_done: 0,
+          todos_total: 0,
+          active_task: null,
+          elapsed_ms: null,
+          budget_pct: null,
+          escalation_tier: null,
+          shared_dirty_contention: false,
+          attached_clients: 1,
+          output_tail: null
+        },
+        {
+          session_id: 'ses-l1',
+          parent_session_id: 'ses-l0',
+          tier: 'L1_Officer',
+          state: 'streaming',
+          title: 'termul-officer',
+          role: 'officer',
+          model: 'gpt-5',
+          cwd: '/termul',
+          todos_done: 1,
+          todos_total: 2,
+          active_task: '构建拓扑',
+          elapsed_ms: 5000,
+          budget_pct: 40,
+          escalation_tier: null,
+          shared_dirty_contention: false,
+          attached_clients: 0,
+          output_tail: null
+        },
+        {
+          session_id: 'ses-l2-live',
+          parent_session_id: 'ses-l1',
+          tier: 'L2_Subagent',
+          state: 'streaming',
+          title: 'sub-worker',
+          role: 'general-executor',
+          model: 'gpt-5',
+          cwd: '/termul',
+          todos_done: 0,
+          todos_total: 1,
+          active_task: '执行单测',
+          elapsed_ms: 2000,
+          budget_pct: 20,
+          escalation_tier: null,
+          shared_dirty_contention: false,
+          attached_clients: 0,
+          output_tail: null
+        },
+        {
+          session_id: 'ses-l3-live',
+          parent_session_id: 'ses-l2-live',
+          tier: 'L2_Subagent',
+          state: 'streaming',
+          title: 'leaf-checker',
+          role: 'verifier',
+          model: 'gpt-5',
+          cwd: '/termul',
+          todos_done: 0,
+          todos_total: 0,
+          active_task: '核验产物',
+          elapsed_ms: 1000,
+          budget_pct: 10,
+          escalation_tier: null,
+          shared_dirty_contention: false,
+          attached_clients: 0,
+          output_tail: null
+        },
+        {
+          session_id: 'ses-l2-old',
+          parent_session_id: 'ses-l1',
+          tier: 'L2_Subagent',
+          state: 'sleeping',
+          title: 'old-reviewer',
+          role: 'reviewer',
+          model: 'gpt-5',
+          cwd: '/termul',
+          todos_done: 1,
+          todos_total: 1,
+          active_task: '已完成审查',
+          elapsed_ms: null,
+          budget_pct: 100,
+          escalation_tier: null,
+          shared_dirty_contention: false,
+          attached_clients: 0,
+          output_tail: null
+        }
+      ]
+    })
+
+    render(
+      <OrgTopologyPanel
+        state={deepState}
+        activeSessionId="ses-l0"
+        onResync={vi.fn()}
+        onResolveAction={vi.fn(async () => {})}
+        onInspectNode={vi.fn()}
+        onLoadNodeTodos={vi.fn(async () => [])}
+      />
+    )
+
+    // True 4-level hierarchy rendered with exact depth attributes & dispatch edges
+    expect(screen.getByTestId('org-node-ses-l0').getAttribute('data-node-layer')).toBe('0')
+    expect(screen.getByTestId('org-node-ses-l1').getAttribute('data-node-layer')).toBe('1')
+    expect(screen.getByTestId('org-node-ses-l2-live').getAttribute('data-node-layer')).toBe('2')
+    expect(screen.getByTestId('org-node-ses-l3-live').getAttribute('data-node-layer')).toBe('3')
+    expect(screen.getByTestId('org-edge-dispatch:ses-l0:ses-l1')).toBeTruthy()
+    expect(screen.getByTestId('org-edge-dispatch:ses-l1:ses-l2-live')).toBeTruthy()
+    expect(screen.getByTestId('org-edge-dispatch:ses-l2-live:ses-l3-live')).toBeTruthy()
+
+    // Historical sleeping subagent collapsed by default with 1-click expand toggle
+    expect(screen.queryByTestId('org-node-ses-l2-old')).toBeNull()
+    const historyToggle = screen.getByTestId('org-history-toggle')
+    expect(historyToggle.textContent).toContain('历史 +1')
+
+    fireEvent.click(historyToggle)
+    expect(screen.getByTestId('org-node-ses-l2-old')).toBeTruthy()
+    expect(historyToggle.textContent).toContain('隐藏历史')
+  })
+
   it('NodeInspectDrawer loads peek/todos once, supports steer/follow_up, 2-step abort, and session switch', async () => {
     const onPeekNode = vi.fn(async () => [{ role: 'assistant', content: '已完成 80% 鉴权测试' }])
     const onLoadNodeTodos = vi.fn(async () => [

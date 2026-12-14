@@ -207,4 +207,74 @@ describe('org-graph-layout engine', () => {
     const wide = computeFitViewport(blockedLayout.bounds, 900, 640)
     expect(wide.scale).toBeGreaterThan(narrow.scale)
   })
+
+  it('lays out arbitrary 4-level (L0 -> L1 -> L2 -> L3) parent chains including attached windows and folds sleeping/idle historical subagents cleanly', () => {
+    const deepNodes: OrgTopologyNode[] = [
+      makeNode({ session_id: 'l0', tier: 'L0_Commander', state: 'idle', title: '总控' }),
+      makeNode({
+        session_id: 'l1-hosted',
+        parent_session_id: 'l0',
+        tier: 'Manual_Terminal',
+        state: 'streaming',
+        title: 'termul-window'
+      }),
+      makeNode({
+        session_id: 'l2-worker',
+        parent_session_id: 'l1-hosted',
+        tier: 'L2_Subagent',
+        state: 'streaming',
+        title: 'lane-worker'
+      }),
+      makeNode({
+        session_id: 'l3-grandchild',
+        parent_session_id: 'l2-worker',
+        tier: 'L2_Subagent',
+        state: 'streaming',
+        title: 'leaf-verifier'
+      }),
+      makeNode({
+        session_id: 'l2-old-review-1',
+        parent_session_id: 'l1-hosted',
+        tier: 'L2_Subagent',
+        state: 'sleeping',
+        title: 'old-review-1'
+      }),
+      makeNode({
+        session_id: 'l2-old-review-2',
+        parent_session_id: 'l1-hosted',
+        tier: 'L2_Subagent',
+        state: 'idle',
+        title: 'old-review-2'
+      })
+    ]
+
+    // Default focused view (hideHistory: true) folds the 2 historical subagents while preserving full 4-level live chain
+    const focused = buildOrgGraphLayout(deepNodes, [], [], { direction: 'TB', hideHistory: true })
+    expect(focused.hiddenHistoryCount).toBe(2)
+    expect(focused.maxDepth).toBe(3)
+    expect(focused.nodes.map((n) => n.id)).toEqual(['l0', 'l1-hosted', 'l2-worker', 'l3-grandchild'])
+    const n0 = focused.nodeById.get('l0')!
+    const n1 = focused.nodeById.get('l1-hosted')!
+    const n2 = focused.nodeById.get('l2-worker')!
+    const n3 = focused.nodeById.get('l3-grandchild')!
+    expect([n0.layer, n1.layer, n2.layer, n3.layer]).toEqual([0, 1, 2, 3])
+    expect(n0.y).toBeLessThan(n1.y)
+    expect(n1.y).toBeLessThan(n2.y)
+    expect(n2.y).toBeLessThan(n3.y)
+    expect(focused.edges.map((e) => `${e.fromId}->${e.toId}`)).toEqual([
+      'l0->l1-hosted',
+      'l1-hosted->l2-worker',
+      'l2-worker->l3-grandchild'
+    ])
+
+    // Expanding history reveals all 6 nodes with zero overlaps
+    const full = buildOrgGraphLayout(deepNodes, [], [], { direction: 'TB', hideHistory: false })
+    expect(full.hiddenHistoryCount).toBe(0)
+    expect(full.nodes).toHaveLength(6)
+    for (let i = 0; i < full.nodes.length; i += 1) {
+      for (let j = i + 1; j < full.nodes.length; j += 1) {
+        expect(boxesOverlap(full.nodes[i], full.nodes[j])).toBe(false)
+      }
+    }
+  })
 })
