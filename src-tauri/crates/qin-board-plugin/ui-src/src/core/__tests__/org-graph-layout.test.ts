@@ -277,4 +277,87 @@ describe('org-graph-layout engine', () => {
       }
     }
   })
+
+  it('skips parent_child edges to prevent duplicate cross_window purple edges, prioritizes L0 subtree first, and keeps L0 visible on narrow mobile viewports', () => {
+    const mobileNodes: OrgTopologyNode[] = [
+      // Deliberately put idle manual terminals and secondary roots BEFORE L0 in raw input
+      ...Array.from({ length: 6 }, (_, i) =>
+        makeNode({
+          session_id: `term-idle-${i}`,
+          tier: 'Manual_Terminal',
+          state: 'idle',
+          title: `idle-term-${i}`
+        })
+      ),
+      makeNode({
+        session_id: 'off-active',
+        parent_session_id: 'cmd-root',
+        tier: 'L1_Officer',
+        state: 'streaming',
+        title: 'active-window'
+      }),
+      makeNode({
+        session_id: 'sub-live',
+        parent_session_id: 'off-active',
+        tier: 'L2_Subagent',
+        state: 'streaming',
+        title: 'live-worker'
+      }),
+      makeNode({
+        session_id: 'cmd-root',
+        tier: 'L0_Commander',
+        state: 'idle',
+        title: 'Hub 总控'
+      })
+    ]
+
+    const rawEdges: OrgTopologyEdge[] = [
+      makeEdge({
+        edge_id: 'pc:1',
+        kind: 'parent_child',
+        from_sid: 'cmd-root',
+        to_sid: 'off-active',
+        seq: 1
+      }),
+      makeEdge({
+        edge_id: 'pc:2',
+        kind: 'parent_child',
+        from_sid: 'off-active',
+        to_sid: 'sub-live',
+        seq: 3
+      }),
+      makeEdge({
+        edge_id: 'cw:real',
+        kind: 'cross_window_req',
+        from_sid: 'off-active',
+        to_sid: 'cmd-root',
+        seq: 5,
+        meta: { preview: '真实跨窗请求' }
+      })
+    ]
+
+    const layout = buildOrgGraphLayout(mobileNodes, rawEdges, [], { direction: 'TB' })
+
+    // 1. parent_child must NOT produce duplicate cross_window edges on top of dispatch edges
+    const crossEdges = layout.edges.filter((e) => e.kind === 'cross_window')
+    expect(crossEdges).toHaveLength(1)
+    expect(crossEdges[0].id).toBe('cw:real')
+    expect(crossEdges[0].label).toBe('#5')
+    expect(layout.edges.filter((e) => e.kind === 'dispatch')).toHaveLength(2)
+
+    // 2. L0 Commander is placed first (leftmost in TB, topmost in LR) ahead of all 6 idle terminals
+    const cmdNode = layout.nodeById.get('cmd-root')!
+    const firstIdleTerm = layout.nodeById.get('term-idle-0')!
+    expect(cmdNode.x).toBeLessThan(firstIdleTerm.x)
+
+    // 3. On a narrow 390x520 mobile viewport, Fit View focuses L0 + active subtree into first screen
+    const vp = computeFitViewport(layout.bounds, 390, 520, { focusBounds: layout.focusBounds })
+    const screenLeft = vp.x + cmdNode.x * vp.scale
+    const screenRight = vp.x + (cmdNode.x + cmdNode.width) * vp.scale
+    const screenTop = vp.y + cmdNode.y * vp.scale
+    expect(screenLeft).toBeGreaterThanOrEqual(0)
+    expect(screenRight).toBeLessThanOrEqual(390)
+    expect(screenTop).toBeGreaterThanOrEqual(0)
+    expect(screenTop).toBeLessThan(260)
+  })
 })

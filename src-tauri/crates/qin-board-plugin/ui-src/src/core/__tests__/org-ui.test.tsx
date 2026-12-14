@@ -240,6 +240,10 @@ describe('Wave 4 3-layer progressive disclosure UI', () => {
     const offNode = screen.getByTestId('org-node-ses-off-1')
     expect(offNode.textContent).toContain('erp-api')
     expect(offNode.textContent).toContain('68%')
+    expect(screen.getByTestId('org-node-badge-ses-term-1').textContent).toBe('终端')
+    expect(screen.getByTestId('org-node-badge-ses-term-1').textContent).not.toContain('L1')
+    expect(screen.getByTestId('org-node-badge-ses-term-2').textContent).toBe('终端')
+    expect(screen.getByTestId('org-node-pending-ses-off-1').textContent).toContain('1 待审')
     expect(screen.getByTestId('org-auto-badge-ses-term-1').textContent).toContain('AutoAssist')
     expect(screen.getByTestId('org-dirty-ses-term-1').textContent).toContain('脏树')
     expect(screen.getByTestId('org-auto-badge-ses-term-2').textContent).toContain('UserDetached')
@@ -446,11 +450,15 @@ describe('Wave 4 3-layer progressive disclosure UI', () => {
       />
     )
 
-    // True 4-level hierarchy rendered with exact depth attributes & dispatch edges
+    // True 4-level hierarchy rendered with exact depth attributes, crisp tier badges & dispatch edges
     expect(screen.getByTestId('org-node-ses-l0').getAttribute('data-node-layer')).toBe('0')
+    expect(screen.getByTestId('org-node-badge-ses-l0').textContent).toBe('L0 总控')
     expect(screen.getByTestId('org-node-ses-l1').getAttribute('data-node-layer')).toBe('1')
+    expect(screen.getByTestId('org-node-badge-ses-l1').textContent).toBe('L1 窗口')
     expect(screen.getByTestId('org-node-ses-l2-live').getAttribute('data-node-layer')).toBe('2')
+    expect(screen.getByTestId('org-node-badge-ses-l2-live').textContent).toBe('L2 子代理')
     expect(screen.getByTestId('org-node-ses-l3-live').getAttribute('data-node-layer')).toBe('3')
+    expect(screen.getByTestId('org-node-badge-ses-l3-live').textContent).toBe('L3 子代理')
     expect(screen.getByTestId('org-edge-dispatch:ses-l0:ses-l1')).toBeTruthy()
     expect(screen.getByTestId('org-edge-dispatch:ses-l1:ses-l2-live')).toBeTruthy()
     expect(screen.getByTestId('org-edge-dispatch:ses-l2-live:ses-l3-live')).toBeTruthy()

@@ -72,6 +72,7 @@ function nodeDotClass(state: string): string {
 }
 
 function tierTag(tier: string, layer: number): string {
+  if (tier === 'Manual_Terminal') return '终端'
   if (layer >= 3) return `L${layer} 子代理`
   switch (tier) {
     case 'L0_Commander':
@@ -81,7 +82,7 @@ function tierTag(tier: string, layer: number): string {
     case 'L2_Subagent':
       return layer >= 2 ? `L${layer} 子代理` : 'L2 子代理'
     default:
-      return layer > 0 ? `L${layer} 终端` : '终端'
+      return '终端'
   }
 }
 
@@ -572,11 +573,14 @@ function GraphNodeCard({
             {pendingCount} 待审
           </span>
         ) : (
-          <span className="shrink-0 rounded bg-secondary/85 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+          <span
+            data-testid={`org-node-badge-${node.session_id}`}
+            className="shrink-0 rounded bg-secondary/85 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+          >
             {isManual ? (
               <span className="inline-flex items-center gap-0.5">
                 <Terminal className="size-2.5" />
-                {gNode.layer > 0 ? `L${gNode.layer}` : '终端'}
+                <span>终端</span>
               </span>
             ) : (
               tierTag(node.tier, gNode.layer)
@@ -719,14 +723,22 @@ export function OrgTopologyPanel({
 
   const fitView = useCallback(() => {
     userPannedRef.current = false
-    setViewport(computeFitViewport(layout.bounds, canvasSize.width, canvasSize.height))
-  }, [layout.bounds, canvasSize.width, canvasSize.height])
+    setViewport(
+      computeFitViewport(layout.bounds, canvasSize.width, canvasSize.height, {
+        focusBounds: layout.focusBounds
+      })
+    )
+  }, [layout.bounds, layout.focusBounds, canvasSize.width, canvasSize.height])
 
   // Auto-fit whenever topology direction, filter, or first snapshot changes (unless user manually panned)
   useEffect(() => {
     if (userPannedRef.current) return
-    setViewport(computeFitViewport(layout.bounds, canvasSize.width, canvasSize.height))
-  }, [layout.bounds, canvasSize.width, canvasSize.height])
+    setViewport(
+      computeFitViewport(layout.bounds, canvasSize.width, canvasSize.height, {
+        focusBounds: layout.focusBounds
+      })
+    )
+  }, [layout.bounds, layout.focusBounds, canvasSize.width, canvasSize.height])
 
   const focusId = hoveredId ?? selectedId
   const highlighted = useMemo(

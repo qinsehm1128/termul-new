@@ -59,6 +59,7 @@ export interface OrgGraphLayout {
   nodes: OrgGraphNode[]
   edges: OrgGraphEdge[]
   bounds: OrgGraphBounds
+  focusBounds: OrgGraphBounds
   nodeById: Map<string, OrgGraphNode>
   maxDepth: number
   hiddenHistoryCount: number
@@ -142,6 +143,71 @@ function pruneHistoryBranch(
     return { kept: null, hidden: hidden + 1 }
   }
   return { kept: { ...branch, children: keptChildren }, hidden }
+}
+
+function subtreeHasState(branch: OrgTreeNode, predicate: (n: OrgTopologyNode) => boolean): boolean {
+  if (predicate(branch.node)) return true
+  return branch.children.some((c) => subtreeHasState(c, predicate))
+}
+
+function branchPriorityScore(branch: OrgTreeNode, actionsBySession: Map<string, OrgActionQueueItem[]>): number {
+  if (branch.node.tier === 'L0_Commander') return 0
+  if (subtreeHasState(branch, (n) => n.tier === 'L0_Commander')) return 0
+  const hasBlocked = subtreeHasState(
+    branch,
+    (n) =>
+      n.state === 'blocked' ||
+      n.state === 'waiting_approval' ||
+      (actionsBySession.get(n.session_id)?.length ?? 0) > 0
+  )
+  const hasStreaming = subtreeHasState(branch, (n) => n.state === 'streaming')
+  if (branch.node.tier !== 'Manual_Terminal') {
+    if (hasBlocked) return 1
+    if (hasStreaming) return 2
+    if (branch.children.length > 0) return 3
+    return 4
+  }
+  if (hasBlocked || hasStreaming) return 5
+  if (branch.children.length > 0 || branch.node.shared_dirty_contention) return 6
+  return 7
+}
+
+function sortBranchTree(
+  branch: OrgTreeNode,
+  actionsBySession: Map<string, OrgActionQueueItem[]>
+): OrgTreeNode {
+  const sortedChildren = branch.children
+    .map((c) => sortBranchTree(c, actionsBySession))
+    .sort(
+      (a, b) =>
+        branchPriorityScore(a, actionsBySession) - branchPriorityScore(b, actionsBySession) ||
+        a.node.session_id.localeCompare(b.node.session_id)
+    )
+  return { ...branch, children: sortedChildren }
+}
+
+function computeNodesBounds(nodes: readonly OrgGraphNode[]): OrgGraphBounds {
+  if (nodes.length === 0) {
+    return { minX: 0, minY: 0, maxX: 320, maxY: 220, width: 320, height: 220 }
+  }
+  let minX = Number.POSITIVE_INFINITY
+  let minY = Number.POSITIVE_INFINITY
+  let maxX = Number.NEGATIVE_INFINITY
+  let maxY = Number.NEGATIVE_INFINITY
+  for (const n of nodes) {
+    if (n.x < minX) minX = n.x
+    if (n.y < minY) minY = n.y
+    if (n.x + n.width > maxX) maxX = n.x + n.width
+    if (n.y + n.height > maxY) maxY = n.y + n.height
+  }
+  return {
+    minX: Math.max(0, minX - CANVAS_PADDING),
+    minY: Math.max(0, minY - CANVAS_PADDING),
+    maxX: maxX + CANVAS_PADDING,
+    maxY: maxY + CANVAS_PADDING,
+    width: maxX - minX + CANVAS_PADDING * 2,
+    height: maxY - minY + CANVAS_PADDING * 2
+  }
 }
 
 function filterTreeBranch(branch: OrgTreeNode, filter: OrgNodeFilter): OrgTreeNode | null {
@@ -248,8 +314,17 @@ export function buildOrgGraphLayout(
     return pruned
   }
 
-  const commandRoots = applyPrune(tree.commandRoots)
-  const manualBranches = applyPrune(tree.manualTerminals)
+  const sortRoots = (roots: OrgTreeNode[]): OrgTreeNode[] =>
+    roots
+      .map((r) => sortBranchTree(r, actionsBySession))
+      .sort(
+        (a, b) =>
+          branchPriorityScore(a, actionsBySession) - branchPriorityScore(b, actionsBySession) ||
+          a.node.session_id.localeCompare(b.node.session_id)
+      )
+
+  const commandRoots = sortRoots(applyPrune(tree.commandRoots))
+  const manualBranches = sortRoots(applyPrune(tree.manualTerminals))
   // Keep unused helper reference clean if tree pruning ever needs full subtree counts
   void countTreeNodes
 
@@ -461,9 +536,24 @@ export function buildOrgGraphLayout(
   }
 
   // 2. Cross-window / task-lifetime / proactive-watch edges
+  // Strictly skip structural/hierarchical edge kinds (`parent_child`, `repo_lease`, `blackboard_member`)
+  // so they never double-render as purple dashed `cross_window` lines on top of `dispatch` edges.
   const seenEdgeIds = new Set<string>()
   for (const edge of rawEdges) {
-    if (edge.kind === 'repo_lease' || edge.kind === 'blackboard_member') continue
+    if (
+      edge.kind === 'repo_lease' ||
+      edge.kind === 'blackboard_member' ||
+      edge.kind === 'parent_child'
+    ) {
+      continue
+    }
+    if (
+      edge.kind !== 'cross_window_req' &&
+      edge.kind !== 'task_lifetime' &&
+      edge.kind !== 'proactive_watch'
+    ) {
+      continue
+    }
     if (seenEdgeIds.has(edge.edge_id)) continue
     seenEdgeIds.add(edge.edge_id)
     const src = nodeById.get(edge.from_sid)
@@ -518,28 +608,26 @@ export function buildOrgGraphLayout(
     }
   }
 
-  // Compute tight bounding box
-  let minX = Number.POSITIVE_INFINITY
-  let minY = Number.POSITIVE_INFINITY
-  let maxX = Number.NEGATIVE_INFINITY
-  let maxY = Number.NEGATIVE_INFINITY
-  for (const n of graphNodes) {
-    if (n.x < minX) minX = n.x
-    if (n.y < minY) minY = n.y
-    if (n.x + n.width > maxX) maxX = n.x + n.width
-    if (n.y + n.height > maxY) maxY = n.y + n.height
+  // Compute full graph bounds + primary focus bounds (L0 Commander & active command subtree)
+  const bounds = computeNodesBounds(graphNodes)
+
+  const commandNodeIds = new Set<string>()
+  const collectBranchIds = (b: OrgTreeNode) => {
+    commandNodeIds.add(b.node.session_id)
+    for (const c of b.children) collectBranchIds(c)
   }
-  const bounds: OrgGraphBounds =
-    graphNodes.length > 0
-      ? {
-          minX: Math.max(0, minX - CANVAS_PADDING),
-          minY: Math.max(0, minY - CANVAS_PADDING),
-          maxX: maxX + CANVAS_PADDING,
-          maxY: maxY + CANVAS_PADDING,
-          width: maxX - minX + CANVAS_PADDING * 2,
-          height: maxY - minY + CANVAS_PADDING * 2
-        }
-      : { minX: 0, minY: 0, maxX: 320, maxY: 220, width: 320, height: 220 }
+  const commanderRoot = commandRoots.find(
+    (r) => r.node.tier === 'L0_Commander' || subtreeHasState(r, (n) => n.tier === 'L0_Commander')
+  )
+  if (commanderRoot) {
+    collectBranchIds(commanderRoot)
+  } else {
+    for (const r of commandRoots) collectBranchIds(r)
+  }
+  const focusNodes = graphNodes.filter(
+    (n) => n.kind === 'agent' && (commandNodeIds.has(n.id) || n.active || n.blocked)
+  )
+  const focusBounds = focusNodes.length > 0 ? computeNodesBounds(focusNodes) : bounds
 
   const maxDepth = graphNodes.reduce((acc, n) => Math.max(acc, n.layer), 0)
   return {
@@ -547,6 +635,7 @@ export function buildOrgGraphLayout(
     nodes: graphNodes,
     edges: graphEdges,
     bounds,
+    focusBounds,
     nodeById,
     maxDepth,
     hiddenHistoryCount
@@ -619,20 +708,49 @@ export function computeFitViewport(
   bounds: OrgGraphBounds,
   containerWidth: number,
   containerHeight: number,
-  opts?: { minScale?: number; maxScale?: number; padding?: number }
+  opts?: {
+    minScale?: number
+    maxScale?: number
+    padding?: number
+    focusBounds?: OrgGraphBounds
+  }
 ): OrgViewport {
   const minScale = opts?.minScale ?? 0.52
   const maxScale = opts?.maxScale ?? 1.15
   const pad = opts?.padding ?? 18
   const safeW = Math.max(160, containerWidth - pad * 2)
   const safeH = Math.max(140, containerHeight - pad * 2)
-  const graphW = Math.max(1, bounds.width)
-  const graphH = Math.max(1, bounds.height)
+
+  const fullGraphW = Math.max(1, bounds.width)
+  const fullGraphH = Math.max(1, bounds.height)
+  const fullFitsAtMin =
+    fullGraphW * minScale <= safeW && fullGraphH * minScale <= safeH
+
+  // On narrow viewports (< 640px) or whenever the full graph would overflow at minScale,
+  // target `focusBounds` (L0 Commander + active command subtree) so L0 always stays in the first screen!
+  const useFocus = Boolean(
+    opts?.focusBounds &&
+      (containerWidth < 640 || !fullFitsAtMin) &&
+      (opts.focusBounds.width < bounds.width || opts.focusBounds.height < bounds.height)
+  )
+  const target = useFocus && opts?.focusBounds ? opts.focusBounds : bounds
+
+  const graphW = Math.max(1, target.width)
+  const graphH = Math.max(1, target.height)
   const rawScale = Math.min(safeW / graphW, safeH / graphH)
   const scale = Number(Math.min(maxScale, Math.max(minScale, rawScale)).toFixed(3))
   const scaledW = graphW * scale
   const scaledH = graphH * scale
-  const x = Math.round((containerWidth - scaledW) / 2 - bounds.minX * scale)
-  const y = Math.round((containerHeight - scaledH) / 2 - bounds.minY * scale)
+
+  // If even the focused target exceeds the viewport at minScale, anchor top-left of target
+  // instead of centering blindly so L0 Commander is never pushed off-screen.
+  const x =
+    scaledW <= containerWidth
+      ? Math.round((containerWidth - scaledW) / 2 - target.minX * scale)
+      : Math.round(pad - target.minX * scale)
+  const y =
+    scaledH <= containerHeight
+      ? Math.round((containerHeight - scaledH) / 2 - target.minY * scale)
+      : Math.round(pad - target.minY * scale)
   return { x, y, scale }
 }
