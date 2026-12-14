@@ -124,6 +124,34 @@ textarea::-webkit-resizer {
   animation: qb-pulse-ring 1.8s ease-out infinite;
 }
 
+@keyframes qb-edge-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.qb-edge-flow {
+  animation: qb-edge-flow 1.1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qb-edge-flow {
+    animation: none;
+  }
+}
+
+.qb-topo-grid {
+  background-image: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--qb-muted) 22%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 20px 20px;
+}
+
 @keyframes qb-shimmer {
   0% {
     background-position: 100% 50%;

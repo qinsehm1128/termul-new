@@ -1,0 +1,210 @@
+import { describe, expect, it } from 'vitest'
+import {
+  buildOrgGraphLayout,
+  computeFitViewport,
+  computeHighlightedChain,
+  type OrgGraphNode
+} from '../org-graph-layout'
+import type { OrgActionQueueItem, OrgTopologyEdge, OrgTopologyNode } from '../types'
+
+function makeNode(overrides: Partial<OrgTopologyNode> & { session_id: string }): OrgTopologyNode {
+  return {
+    parent_session_id: null,
+    tier: 'L2_Subagent',
+    state: 'idle',
+    title: null,
+    role: null,
+    model: null,
+    cwd: null,
+    todos_done: 0,
+    todos_total: 0,
+    active_task: null,
+    elapsed_ms: null,
+    budget_pct: null,
+    escalation_tier: null,
+    shared_dirty_contention: false,
+    attached_clients: 0,
+    output_tail: null,
+    ...overrides
+  }
+}
+
+function makeEdge(
+  overrides: Partial<OrgTopologyEdge> & {
+    edge_id: string
+    kind: string
+    from_sid: string
+    to_sid: string
+  }
+): OrgTopologyEdge {
+  return {
+    seq: 1,
+    state: 'active',
+    meta: {},
+    ...overrides
+  }
+}
+
+function boxesOverlap(a: OrgGraphNode, b: OrgGraphNode): boolean {
+  return !(
+    a.x + a.width <= b.x ||
+    b.x + b.width <= a.x ||
+    a.y + a.height <= b.y ||
+    b.y + b.height <= a.y
+  )
+}
+
+describe('org-graph-layout engine', () => {
+  const nodes: OrgTopologyNode[] = [
+    makeNode({ session_id: 'cmd', tier: 'L0_Commander', state: 'streaming', title: '总控' }),
+    makeNode({
+      session_id: 'off-1',
+      parent_session_id: 'cmd',
+      tier: 'L1_Officer',
+      state: 'streaming',
+      title: 'auth-officer',
+      cwd: '/repo/erp-api'
+    }),
+    makeNode({
+      session_id: 'off-2',
+      parent_session_id: 'cmd',
+      tier: 'L1_Officer',
+      state: 'idle',
+      title: 'ui-officer'
+    }),
+    makeNode({
+      session_id: 'sub-1',
+      parent_session_id: 'off-1',
+      tier: 'L2_Subagent',
+      state: 'waiting_approval',
+      title: 'auth-test'
+    }),
+    makeNode({
+      session_id: 'sub-2',
+      parent_session_id: 'off-1',
+      tier: 'L2_Subagent',
+      state: 'streaming',
+      title: 'auth-impl'
+    }),
+    makeNode({
+      session_id: 'term-1',
+      tier: 'Manual_Terminal',
+      state: 'idle',
+      title: 'ops-ssh'
+    })
+  ]
+
+  const edges: OrgTopologyEdge[] = [
+    makeEdge({
+      edge_id: 'cw:1',
+      kind: 'cross_window_req',
+      from_sid: 'off-1',
+      to_sid: 'cmd',
+      seq: 2,
+      meta: { preview: '同步鉴权进度' }
+    }),
+    makeEdge({
+      edge_id: 'bb:cmd:arch:off-1',
+      kind: 'blackboard_member',
+      from_sid: 'off-1',
+      to_sid: 'cmd',
+      seq: 1,
+      meta: { board_key: 'arch', round: 2, max_rounds: 3, visibility: 'blind' }
+    }),
+    makeEdge({
+      edge_id: 'bb:cmd:arch:off-2',
+      kind: 'blackboard_member',
+      from_sid: 'off-2',
+      to_sid: 'cmd',
+      seq: 2,
+      meta: { board_key: 'arch', round: 2, max_rounds: 3, visibility: 'blind' }
+    })
+  ]
+
+  const actions: OrgActionQueueItem[] = [
+    {
+      action_id: 'a1',
+      kind: 'child_permission',
+      session_id: 'sub-1',
+      parent_session_id: 'off-1',
+      summary: 'git push',
+      tool_name: 'bash',
+      created_at_ms: Date.now()
+    }
+  ]
+
+  it('lays out L0 -> L1 -> L2 hierarchically with zero node overlaps in both TB and LR directions', () => {
+    for (const direction of ['TB', 'LR'] as const) {
+      const layout = buildOrgGraphLayout(nodes, edges, actions, { direction })
+      // 6 agent/terminal nodes + 1 blackboard room node
+      expect(layout.nodes).toHaveLength(7)
+
+      const cmd = layout.nodeById.get('cmd')!
+      const off1 = layout.nodeById.get('off-1')!
+      const sub1 = layout.nodeById.get('sub-1')!
+      expect(cmd.layer).toBe(0)
+      expect(off1.layer).toBe(1)
+      expect(sub1.layer).toBe(2)
+
+      if (direction === 'TB') {
+        expect(cmd.y).toBeLessThan(off1.y)
+        expect(off1.y).toBeLessThan(sub1.y)
+      } else {
+        expect(cmd.x).toBeLessThan(off1.x)
+        expect(off1.x).toBeLessThan(sub1.x)
+      }
+
+      // Pairwise non-overlap invariant across ALL nodes (agents, manual terminals, blackboards)
+      for (let i = 0; i < layout.nodes.length; i += 1) {
+        for (let j = i + 1; j < layout.nodes.length; j += 1) {
+          expect(boxesOverlap(layout.nodes[i], layout.nodes[j])).toBe(false)
+        }
+      }
+
+      // Generates directed SVG cubic paths for dispatch, cross_window, and blackboard edges
+      expect(layout.edges.some((e) => e.kind === 'dispatch' && e.fromId === 'cmd' && e.toId === 'off-1')).toBe(true)
+      expect(layout.edges.some((e) => e.kind === 'dispatch' && e.fromId === 'off-1' && e.toId === 'sub-1' && e.blocked)).toBe(true)
+      expect(layout.edges.some((e) => e.kind === 'cross_window' && e.label === '#2')).toBe(true)
+      expect(layout.edges.filter((e) => e.kind === 'blackboard')).toHaveLength(2)
+      for (const e of layout.edges) {
+        expect(e.path.startsWith('M ')).toBe(true)
+        expect(e.path).toContain(' C ')
+      }
+    }
+  })
+
+  it('traces full upstream and downstream invocation chains while excluding disconnected siblings', () => {
+    const layout = buildOrgGraphLayout(nodes, edges, actions, { direction: 'TB' })
+    const chain = computeHighlightedChain('sub-1', layout.edges)
+
+    // sub-1 upstream reaches off-1 and cmd; disconnected manual terminal term-1 is excluded
+    expect(chain.nodeIds.has('sub-1')).toBe(true)
+    expect(chain.nodeIds.has('off-1')).toBe(true)
+    expect(chain.nodeIds.has('cmd')).toBe(true)
+    expect(chain.nodeIds.has('term-1')).toBe(false)
+    expect(chain.edgeIds.has('dispatch:off-1:sub-1')).toBe(true)
+    expect(chain.edgeIds.has('dispatch:cmd:off-1')).toBe(true)
+  })
+
+  it('filters to blocked nodes while keeping ancestor path connected and computes safe Fit View bounds', () => {
+    const blockedLayout = buildOrgGraphLayout(nodes, edges, actions, {
+      direction: 'TB',
+      filter: 'blocked'
+    })
+    const ids = blockedLayout.nodes.map((n) => n.id)
+    expect(ids).toContain('sub-1')
+    expect(ids).toContain('off-1')
+    expect(ids).toContain('cmd')
+    expect(ids).not.toContain('term-1')
+    expect(ids).not.toContain('off-2')
+
+    // Narrow 300px container scales down cleanly within safe clamp bounds
+    const narrow = computeFitViewport(blockedLayout.bounds, 300, 360)
+    expect(narrow.scale).toBeGreaterThanOrEqual(0.42)
+    expect(narrow.scale).toBeLessThanOrEqual(1.1)
+
+    // Wide 900px container stays crisp and centered
+    const wide = computeFitViewport(blockedLayout.bounds, 900, 640)
+    expect(wide.scale).toBeGreaterThan(narrow.scale)
+  })
+})

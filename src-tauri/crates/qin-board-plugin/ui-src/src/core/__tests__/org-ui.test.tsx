@@ -206,7 +206,7 @@ describe('Wave 4 3-layer progressive disclosure UI', () => {
     expect(screen.queryByTestId('org-capsule')).toBeNull()
   })
 
-  it('OrgTopologyPanel handles 1-click approve/budget/ask, command tree + manual terminals, Todo parent folding, and ordered callbacks', async () => {
+  it('OrgTopologyPanel renders interactive node-edge topology graph with hover chain highlight, filter, zoom/fit, drawer inspection, and collapsible P0 approvals', async () => {
     const onResolveAction = vi.fn(async () => {})
     const onInspectNode = vi.fn()
     const onLoadNodeTodos = vi.fn(async () => [
@@ -226,9 +226,59 @@ describe('Wave 4 3-layer progressive disclosure UI', () => {
       />
     )
 
-    // ① P0 ActionQueue rendered at top
+    // ① Interactive SVG + HTML graph canvas is the hero view
+    expect(screen.getByTestId('org-topology-canvas')).toBeTruthy()
+    const svgEdges = screen.getByTestId('org-topology-edges')
+    expect(svgEdges.querySelectorAll('[data-testid^="org-edge-"]').length).toBeGreaterThanOrEqual(4)
+    expect(screen.getByTestId('org-edge-dispatch:ses-cmd:ses-off-1')).toBeTruthy()
+    expect(screen.getByTestId('org-edge-dispatch:ses-off-1:ses-sub-1')).toBeTruthy()
+    expect(screen.getByTestId('org-edge-wait:2')).toBeTruthy()
+    expect(screen.getByTestId('org-blackboard-node-design').textContent).toContain('blind')
+    expect(screen.getByTestId('org-blackboard-node-design').textContent).toContain('R2/3')
+
+    // ② Node cards show repo lease, budget, AutoAttach badge, dirty contention & pending count
+    const offNode = screen.getByTestId('org-node-ses-off-1')
+    expect(offNode.textContent).toContain('erp-api')
+    expect(offNode.textContent).toContain('68%')
+    expect(screen.getByTestId('org-auto-badge-ses-term-1').textContent).toContain('AutoAssist')
+    expect(screen.getByTestId('org-dirty-ses-term-1').textContent).toContain('脏树')
+    expect(screen.getByTestId('org-auto-badge-ses-term-2').textContent).toContain('UserDetached')
+    expect(screen.getByTestId('org-node-pending-ses-sub-1').textContent).toContain('1 待审')
+
+    // ③ Hovering a node highlights its upstream/downstream chain and dims unrelated terminals
+    fireEvent.mouseEnter(screen.getByTestId('org-node-ses-sub-1'))
+    expect(screen.getByTestId('org-node-ses-sub-1').getAttribute('data-highlighted')).toBe('true')
+    expect(screen.getByTestId('org-node-ses-off-1').getAttribute('data-highlighted')).toBe('true')
+    expect(screen.getByTestId('org-node-ses-cmd').getAttribute('data-highlighted')).toBe('true')
+    expect(screen.getByTestId('org-node-ses-term-2').getAttribute('data-dimmed')).toBe('true')
+    expect(screen.getByTestId('org-edge-dispatch:ses-off-1:ses-sub-1').getAttribute('data-highlighted')).toBe('true')
+    fireEvent.mouseLeave(screen.getByTestId('org-node-ses-sub-1'))
+
+    // ④ Clicking any node opens NodeInspectDrawer via onInspectNode
+    fireEvent.click(offNode)
+    expect(onInspectNode).toHaveBeenCalledWith('ses-off-1')
+
+    // ⑤ Zoom in / out, Fit View, and TB <-> LR direction switch work cleanly
+    const beforeZoom = screen.getByTestId('org-zoom-readout').textContent
+    fireEvent.click(screen.getByTestId('org-zoom-in'))
+    expect(screen.getByTestId('org-zoom-readout').textContent).not.toBe(beforeZoom)
+    fireEvent.click(screen.getByTestId('org-fit-view'))
+    expect(screen.getByTestId('org-direction-toggle').textContent).toContain('纵向')
+    fireEvent.click(screen.getByTestId('org-direction-toggle'))
+    expect(screen.getByTestId('org-direction-toggle').textContent).toContain('横向')
+
+    // ⑥ Filtering to 'blocked' hides unmatched idle manual terminals and keeps blocked path
+    fireEvent.click(screen.getByTestId('org-filter-blocked'))
+    expect(screen.queryByTestId('org-node-ses-term-2')).toBeNull()
+    expect(screen.getByTestId('org-node-ses-sub-1')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('org-filter-all'))
+    expect(screen.getByTestId('org-node-ses-term-2')).toBeTruthy()
+
+    // ⑦ Collapsible P0 ActionQueue expands on click for 1-click approve / budget / ask
     expect(screen.getByTestId('org-action-queue')).toBeTruthy()
-    // 1-click approve permission
+    expect(screen.queryByTestId('org-action-act-perm')).toBeNull()
+    fireEvent.click(screen.getByTestId('org-action-queue-toggle'))
+
     const permCard = screen.getByTestId('org-action-act-perm')
     fireEvent.click(within(permCard).getByText('批准'))
     await waitFor(() =>
@@ -241,7 +291,6 @@ describe('Wave 4 3-layer progressive disclosure UI', () => {
       })
     )
 
-    // 1-click approve budget with requested defaults (30 steps, 15 min)
     const budgetCard = screen.getByTestId('org-action-act-budget')
     fireEvent.click(within(budgetCard).getByText('批准预算'))
     await waitFor(() =>
@@ -255,7 +304,6 @@ describe('Wave 4 3-layer progressive disclosure UI', () => {
       })
     )
 
-    // 1-click reply to ask
     const askCard = screen.getByTestId('org-action-act-ask')
     const askInput = askCard.querySelector('input[type="text"]') as HTMLInputElement
     fireEvent.change(askInput, { target: { value: 'dev 分支' } })
@@ -270,39 +318,7 @@ describe('Wave 4 3-layer progressive disclosure UI', () => {
       })
     )
 
-    // ② Command tree shows L0 -> L1 (with erp-api repo + 68% budget) -> L2
-    const offRow = screen.getByTestId('org-node-ses-off-1')
-    expect(offRow.textContent).toContain('erp-api')
-    expect(offRow.textContent).toContain('68%')
-
-    // Manual terminals show AutoAttach badge + dirty contention warning
-    expect(screen.getByTestId('org-auto-badge-ses-term-1').textContent).toContain('AutoAssist')
-    expect(screen.getByTestId('org-dirty-ses-term-1').textContent).toContain('脏树冲突')
-    expect(screen.getByTestId('org-auto-badge-ses-term-2').textContent).toContain('UserDetached')
-
-    // Expand node Todo tree and fold child item
-    const toggleTodoBtn = screen.getByLabelText('展开 auth-officer 的 Todo 树')
-    fireEvent.click(toggleTodoBtn)
-    await waitFor(() => expect(screen.getByText('子任务：补齐单测')).toBeTruthy())
-    fireEvent.click(screen.getByLabelText('折叠子任务'))
-    expect(screen.queryByText('子任务：补齐单测')).toBeNull()
-
-    // ③ Callback subscriptions grouped (commander first, then officer) + blackboard blind R2/3
-    const subSection = screen.getByTestId('org-subscriptions')
-    const items = subSection.querySelectorAll('[data-testid^="org-callback-"]')
-    expect(items).toHaveLength(2)
-    expect(items[0].getAttribute('data-testid')).toBe('org-callback-wait:2')
-    expect(items[1].getAttribute('data-testid')).toBe('org-callback-wait:1')
-    expect(screen.getByTestId('org-blackboards').textContent).toContain('blind')
-    expect(screen.getByTestId('org-blackboards').textContent).toContain('R2/3')
-
-    // RV-009: Filtering to 'blocked' hides unmatched external terminal section header cleanly
-    fireEvent.click(screen.getByText(/卡住/))
-    expect(screen.queryByTestId('org-manual-terminals')).toBeNull()
-    fireEvent.click(screen.getByText(/全部/))
-    expect(screen.getByTestId('org-manual-terminals')).toBeTruthy()
-
-    // Empty actionQueue hides P0 section completely (no space wasted)
+    // Empty actionQueue hides P0 bar completely
     rerender(
       <OrgTopologyPanel
         state={makeFixtureState({ actionQueue: [] })}
