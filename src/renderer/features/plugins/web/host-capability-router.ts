@@ -21,6 +21,7 @@ import type { RailDividerId, RailItemId } from '@shared/types/navigation.types'
 import type { JsonValue } from '@shared/types/plugin-web.types'
 import { requestConfirm } from '@/lib/in-app-confirm'
 import { invokeDecodedIpcResult } from '@/lib/invoke-decoded-ipc-result'
+import { logFrontendError } from '@/lib/log-api'
 import { isTauriContext } from '@/lib/tauri-runtime'
 import {
   applyColorTheme,
@@ -49,6 +50,12 @@ import {
   MIN_FRAME_HEIGHT,
   MIN_FRAME_WIDTH
 } from '@/types/terminal-canvas'
+import {
+  getSpatialCanvasAdapter,
+  type SpatialCanvasEvent,
+  type SpatialCanvasFrame,
+  type SpatialCanvasSnapshot
+} from './spatial-canvas-adapter'
 import { collectTheme } from './theme'
 
 export type HostGatewayMethod =
@@ -161,6 +168,7 @@ const PART_C_ALIASES: Readonly<Record<string, string>> = {
   'ui.sidebar.visibility': 'se.ui.sidebar.visibility',
   'ui.context_bar.set': 'se.ui.contextBar.set',
   'workspace.layout': 'se.workspace.layout',
+  'workspace.layout.reset': 'se.workspace.layout.reset',
   'workspace.layout.canvas.get': 'se.workspace.layout.canvas.get',
   'workspace.layout.mode.set': 'se.workspace.layout.mode.set',
   'workspace.layout.camera.set': 'se.workspace.layout.camera.set',
@@ -496,7 +504,7 @@ export const RENDERER_GROUP_C_CATALOG: readonly HostCapabilityDescriptor[] = [
     op: 'se.workspace.layout.reset',
     group: 'C',
     class: 'W',
-    scope: 'pane tree',
+    scope: 'active project panes / canvas',
     confirm: 'per-call',
     exposure: 'OPEN',
     backend: 'renderer'
@@ -755,27 +763,78 @@ function canvasInvalidParams(error: string): IpcResult<never> {
   return { success: false, code: 'CAPABILITY_INVALID_PARAMS', error }
 }
 
+function canvasId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    CANVAS_ID_PATTERN.test(value) &&
+    !(value in Object.prototype) &&
+    value !== 'prototype'
+  )
+}
+
+/** Never expose a global store scope or treat a groupId as proof of ownership. */
+function canvasView() {
+  const canvas = useTerminalCanvasStore.getState()
+  const adapter = getSpatialCanvasAdapter()
+  const active = useProjectStore.getState().activeProjectId
+  const projectId = canvasId(active) ? active : ''
+  const layout = adapter?.getState()
+  const project =
+    layout && Object.hasOwn(layout.projects, projectId) ? layout.projects[projectId] : null
+  const connected =
+    !!projectId &&
+    (adapter
+      ? canvas.scope === adapter.scope &&
+        !!project &&
+        [project.x, project.y, project.width, project.height].every(Number.isFinite)
+      : canvas.scope === projectId)
+  const scope = adapter
+    ? connected
+      ? projectId
+      : null
+    : canvasId(canvas.scope)
+      ? canvas.scope
+      : null
+  const container =
+    connected && project
+      ? { x: project.x, y: project.y, width: project.width, height: project.height }
+      : null
+  const owns = (id: string) =>
+    connected &&
+    canvasId(id) &&
+    Object.hasOwn(canvas.frames, id) &&
+    (!adapter || (!!layout && Object.hasOwn(layout.owners, id) && layout.owners[id] === projectId))
+  return { canvas, adapter, projectId, scope, container, connected, owns }
+}
+
 /** Allowlist projection: geometry only, never member/claim/transcript fields. */
-function canvasFrameDto(frame: CanvasFrame): Record<string, JsonValue> {
+function canvasFrameDto(frame: CanvasFrame): SpatialCanvasFrame {
   return {
     x: frame.x,
     y: frame.y,
     width: frame.width,
     height: frame.height,
     z: frame.z,
-    groupId: frame.groupId ?? null
+    groupId: canvasId(frame.groupId) ? frame.groupId : null
   }
 }
 
-function canvasFramesDto(frames: Record<string, CanvasFrame>): Record<string, JsonValue> {
-  const out: Record<string, JsonValue> = {}
-  for (const id of Object.keys(frames).sort()) {
-    out[id] = canvasFrameDto(frames[id])
+function canvasFramesDto(
+  view: ReturnType<typeof canvasView>,
+  ids = Object.keys(view.canvas.frames).sort()
+): Record<string, SpatialCanvasFrame> {
+  const out: Record<string, SpatialCanvasFrame> = {}
+  for (const id of ids) {
+    if (!view.owns(id)) continue
+    const frame = view.canvas.frames[id]
+    if ([frame.x, frame.y, frame.width, frame.height, frame.z].every(Number.isFinite))
+      out[id] = canvasFrameDto(frame)
   }
   return out
 }
 
-function canvasCameraDto(camera: CanvasCamera): Record<string, JsonValue> {
+function canvasCameraDto(camera: CanvasCamera): SpatialCanvasSnapshot['camera'] {
+  if (![camera.x, camera.y, camera.zoom].every(Number.isFinite)) return { ...DEFAULT_CANVAS_CAMERA }
   return { x: camera.x, y: camera.y, zoom: camera.zoom }
 }
 
@@ -826,7 +885,7 @@ function validateCanvasFramePatch(value: unknown): CanvasValidation<Partial<Canv
     }
     const val = record[key]
     if (key === 'groupId') {
-      if (typeof val !== 'string' || !CANVAS_ID_PATTERN.test(val)) {
+      if (!canvasId(val)) {
         return { ok: false, error: 'frame groupId must be a 1-128 char identifier' }
       }
       patch.groupId = val
@@ -871,17 +930,18 @@ function canvasScopeFailure(error: CanvasScopeError): IpcResult<never> {
 }
 
 /**
- * The terminal canvas is scoped to the active project (`scope === activeProjectId`).
+ * A shared connection must have a frame for the active project.
  * A caller may assert the project it believes is active; any other project is forbidden.
  */
 function canvasScopeRejection(
   params: Record<string, JsonValue>,
   options: { requireConnection: boolean }
 ): CanvasScopeError | null {
-  const activeProjectId = useProjectStore.getState().activeProjectId
+  const view = canvasView()
+  const activeProjectId = view.projectId
   const requested = params.projectId
-  if (requested !== undefined && requested !== null) {
-    if (typeof requested !== 'string') {
+  if (requested !== undefined) {
+    if (!canvasId(requested)) {
       return {
         code: 'CAPABILITY_INVALID_PARAMS',
         error: 'projectId must be a string when provided'
@@ -900,15 +960,55 @@ function canvasScopeRejection(
       error: 'No active project for the terminal canvas'
     }
   }
-  const scope = useTerminalCanvasStore.getState().scope
-  const stale = scope !== null && scope !== activeProjectId
-  if (stale || (options.requireConnection && scope !== activeProjectId)) {
+  if (!view.connected && (options.requireConnection || view.canvas.scope !== null)) {
     return {
       code: 'CAPABILITY_UNAVAILABLE',
       error: 'Terminal canvas is not connected for the active project'
     }
   }
   return null
+}
+
+function updateProjectContainer(params: Record<string, JsonValue>): IpcResult<JsonValue> {
+  const { adapter, projectId, container } = canvasView()
+  const unavailable = {
+    success: false,
+    code: 'CAPABILITY_UNAVAILABLE',
+    error: 'Project container unavailable'
+  } as const
+  if (!adapter || !container) return unavailable
+  const action = params.move !== undefined ? 'move' : 'arrange'
+  if (Object.keys(params).some((key) => key !== 'projectId' && key !== action))
+    return canvasInvalidParams('Provide exactly one of frames, move or arrange')
+  try {
+    if (action === 'move') {
+      const delta = asRecord(params.move)
+      const x = asNumber(delta.x)
+      const y = asNumber(delta.y)
+      if (
+        Object.keys(delta).length !== 2 ||
+        x === undefined ||
+        y === undefined ||
+        [x, y, container.x + x, container.y + y].some((n) => Math.abs(n) > MAX_CANVAS_COORDINATE)
+      )
+        return canvasInvalidParams('Invalid project move delta')
+      adapter.moveProject(projectId, { x, y })
+    } else {
+      if (params.arrange !== true) return canvasInvalidParams('arrange must be true')
+      adapter.arrangeProjects(projectId)
+    }
+    const next = canvasView()
+    if (next.adapter !== adapter || next.projectId !== projectId || !next.container)
+      return unavailable
+    return { success: true, data: { scope: projectId, container: next.container } }
+  } catch {
+    void logFrontendError({
+      level: 'warn',
+      source: 'plugin-api',
+      message: `Canvas ${action} failed`
+    })
+    return unavailable
+  }
 }
 
 const passthroughDecoder: IpcDataDecoder<JsonValue> = (value) => value as JsonValue
@@ -1501,10 +1601,8 @@ function executeRendererCapability(
       if (typeof target !== 'string' || !CANVAS_RESET_TARGETS.has(target)) {
         return canvasInvalidParams('target must be one of panes, canvas, all')
       }
-      if (target !== 'panes') {
-        const rejected = canvasScopeRejection(params, { requireConnection: true })
-        if (rejected) return canvasScopeFailure(rejected)
-      }
+      const rejected = canvasScopeRejection(params, { requireConnection: target !== 'panes' })
+      if (rejected) return canvasScopeFailure(rejected)
       const reset = { panes: false, mode: false, camera: false }
       if (target === 'panes' || target === 'all') {
         useWorkspaceStore.getState().resetLayout()
@@ -1526,22 +1624,23 @@ function executeRendererCapability(
       if (rejected && rejected.code !== 'CAPABILITY_UNAVAILABLE') {
         return canvasScopeFailure(rejected)
       }
-      const activeProjectId = useProjectStore.getState().activeProjectId
-      const canvas = useTerminalCanvasStore.getState()
-      const connected = activeProjectId.length > 0 && canvas.scope === activeProjectId
+      const view = canvasView()
+      const { canvas, connected, scope, projectId: activeProjectId } = view
+      const frames = connected ? canvasFramesDto(view) : {}
       return {
         success: true,
         data: {
-          scope: canvas.scope,
+          scope,
           activeProjectId,
+          ...(view.adapter ? { container: view.container } : {}),
           connected,
           mode: canvas.mode,
           camera: canvasCameraDto(connected ? canvas.camera : DEFAULT_CANVAS_CAMERA),
-          frames: connected ? canvasFramesDto(canvas.frames) : {},
-          selected: connected ? [...canvas.selected] : [],
-          frameCount: connected ? Object.keys(canvas.frames).length : 0,
-          limits: CANVAS_PLUGIN_LIMITS as unknown as JsonValue
-        }
+          frames,
+          selected: canvas.selected.filter((id) => canvasId(id) && Object.hasOwn(frames, id)),
+          frameCount: Object.keys(frames).length,
+          limits: CANVAS_PLUGIN_LIMITS
+        } satisfies SpatialCanvasSnapshot
       }
     }
     case 'se.workspace.layout.mode.set': {
@@ -1554,8 +1653,8 @@ function executeRendererCapability(
       const rejected = canvasScopeRejection(params, { requireConnection: false })
       if (rejected) return canvasScopeFailure(rejected)
       useTerminalCanvasStore.getState().setMode(mode as TerminalCanvasState['mode'])
-      const next = useTerminalCanvasStore.getState()
-      return { success: true, data: { mode: next.mode, scope: next.scope } }
+      const next = canvasView()
+      return { success: true, data: { mode: next.canvas.mode, scope: next.scope } }
     }
     case 'se.workspace.layout.camera.set': {
       const camera = validateCanvasCamera(params.camera)
@@ -1567,11 +1666,16 @@ function executeRendererCapability(
         success: true,
         data: {
           camera: canvasCameraDto(useTerminalCanvasStore.getState().camera),
-          scope: useTerminalCanvasStore.getState().scope
+          scope: canvasView().scope
         }
       }
     }
     case 'se.workspace.layout.frames.update': {
+      if (params.move !== undefined || params.arrange !== undefined) {
+        const rejected = canvasScopeRejection(params, { requireConnection: true })
+        if (rejected) return canvasScopeFailure(rejected)
+        return updateProjectContainer(params)
+      }
       const patchesParam = params.frames
       if (!patchesParam || typeof patchesParam !== 'object' || Array.isArray(patchesParam)) {
         return canvasInvalidParams('frames must be an object keyed by frame id')
@@ -1587,7 +1691,7 @@ function executeRendererCapability(
       }
       const patches: Record<string, Partial<CanvasFrame>> = Object.create(null)
       for (const id of ids) {
-        if (!CANVAS_ID_PATTERN.test(id)) {
+        if (!canvasId(id)) {
           return canvasInvalidParams('Invalid frame id')
         }
         const patch = validateCanvasFramePatch(patchesParam[id])
@@ -1596,19 +1700,26 @@ function executeRendererCapability(
       }
       const rejected = canvasScopeRejection(params, { requireConnection: true })
       if (rejected) return canvasScopeFailure(rejected)
-      const existing = useTerminalCanvasStore.getState().frames
-      const unknownId = ids.find((id) => !Object.prototype.hasOwnProperty.call(existing, id))
-      if (unknownId) {
+      const view = canvasView()
+      if (!ids.every(view.owns)) {
         return canvasInvalidParams('frames may only patch frames that exist in the active canvas')
       }
       useTerminalCanvasStore.getState().updateFrames(patches)
-      const next = useTerminalCanvasStore.getState()
-      const updated: Record<string, JsonValue> = {}
-      for (const id of ids) updated[id] = canvasFrameDto(next.frames[id])
-      return { success: true, data: { scope: next.scope, frames: updated } }
+      const next = canvasView()
+      if (next.projectId !== view.projectId || next.adapter !== view.adapter)
+        return canvasScopeFailure({
+          code: 'CAPABILITY_UNAVAILABLE',
+          error: 'Canvas changed during update'
+        })
+      return { success: true, data: { scope: next.scope, frames: canvasFramesDto(next, ids) } }
     }
     case 'se.workspace.tabs.list': {
       const ws = useWorkspaceStore.getState()
+      const spatial = getSpatialCanvasAdapter()
+      const spatialView = spatial ? canvasView() : null
+      if (spatial && !spatialView?.connected) {
+        return { success: true, data: { activePaneId: null, tabs: [] } }
+      }
       const tabs = getAllLeafPanes(ws.root).flatMap((pane) =>
         pane.tabs.map((tab) => ({
           paneId: pane.id,
@@ -1616,7 +1727,17 @@ function executeRendererCapability(
           tab: tab as unknown as JsonValue
         }))
       )
-      return { success: true, data: { activePaneId: ws.activePaneId, tabs } }
+      const visibleTabs = spatialView
+        ? tabs.filter(({ tab }) => {
+            const raw = tab as unknown as { type?: string; id?: string; terminalId?: string }
+            const cardId = raw.type === 'terminal' ? raw.terminalId : `widget:${raw.id ?? ''}`
+            return typeof cardId === 'string' && spatialView.owns(cardId)
+          })
+        : tabs
+      const activePaneId = visibleTabs.some((entry) => entry.paneId === ws.activePaneId)
+        ? ws.activePaneId
+        : null
+      return { success: true, data: { activePaneId, tabs: visibleTabs } }
     }
     case 'se.workspace.tab.close': {
       const tabId = asString(params.tabId)
@@ -1969,8 +2090,8 @@ export class HostEventSubscriptionManager {
             revision: ++this.revisions.layout,
             area: 'canvas',
             mode: state.mode,
-            scope: state.scope
-          })
+            scope: canvasView().scope
+          } satisfies SpatialCanvasEvent)
         }
       }),
       useSidebarStore.subscribe((state, prev) => {
@@ -2127,7 +2248,7 @@ export async function handleHostGatewayRequest(
       return {
         success: true,
         data: {
-          revision: '2026-12-15.canvas.v1',
+          revision: getSpatialCanvasAdapter() ? '2026-12-15.canvas.v2' : '2026-12-15.canvas.v1',
           capabilities: filtered as unknown as JsonValue,
           eventTopics: [...HOST_WHITELISTED_EVENT_PREFIXES]
         }
@@ -2157,6 +2278,10 @@ export async function handleHostGatewayRequest(
 
       // Route Group C renderer-owned capabilities through authorization + store execution.
       if (rendererDescriptor) {
+        // Bind implicit project scope before an asynchronous authorization/confirmation.
+        const canvasOp = canonicalOp.startsWith('se.workspace.layout.')
+        const activeProject = canvasOp ? useProjectStore.getState().activeProjectId : undefined
+        const spatial = canvasOp ? getSpatialCanvasAdapter() : undefined
         let confirmationToken: string | undefined
         if (desktop) {
           let auth = await invokeCommand<JsonValue>('plugin_host_authorize_renderer_op', {
@@ -2185,6 +2310,13 @@ export async function handleHostGatewayRequest(
             })
           }
           if (!auth.success) return auth
+          if (canvasOp && asRecord(auth.data).authorized !== true) {
+            return {
+              success: false,
+              code: 'CAPABILITY_FORBIDDEN',
+              error: 'Renderer operation not authorized'
+            }
+          }
         } else if (rendererDescriptor.confirm === 'per-call') {
           const minted = await confirmAndMintToken(
             session,
@@ -2197,6 +2329,17 @@ export async function handleHostGatewayRequest(
           if (!minted.success) return minted
         }
 
+        if (
+          canvasOp &&
+          (activeProject !== useProjectStore.getState().activeProjectId ||
+            spatial !== getSpatialCanvasAdapter())
+        ) {
+          return {
+            success: false,
+            code: 'CAPABILITY_FORBIDDEN',
+            error: 'Canvas context changed during authorization'
+          }
+        }
         const result = executeRendererCapability(canonicalOp, opParams)
         if (!result.success) return result
         return {

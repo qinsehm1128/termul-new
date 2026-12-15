@@ -40,7 +40,8 @@ import {
   OPEN_AGENT_STATUS_DRAWER_EVENT
 } from '@/components/workspace/AgentStatusDrawer'
 import { AttentionInboxPopover } from '@/components/workspace/AttentionInboxPopover'
-import { TerminalCanvas, TerminalLayoutSwitch } from '@/components/workspace/canvas/TerminalCanvas'
+import { SpatialWorkspace } from '@/components/workspace/canvas/SpatialWorkspace'
+import { TerminalLayoutSwitch } from '@/components/workspace/canvas/TerminalCanvas'
 import {
   FloatingTerminalDrawer,
   useFloatingTerminalDrawerStore
@@ -103,6 +104,8 @@ import {
 import { useRecentCommandsLoader } from '@/hooks/use-recent-commands'
 import { useSessionWorkspaceSync } from '@/hooks/use-session-workspace-sync'
 import { useCreateSnapshot, useSnapshotLoader } from '@/hooks/use-snapshots'
+import { useSpatialProjectNavigation, useSpatialWorkspace } from '@/hooks/use-spatial-workspace'
+import { isSpatialCanvasActive, useSpatialCanvasActive } from '@/hooks/use-spatial-workspace-guard'
 import { useSSHConnection } from '@/hooks/use-ssh-connection'
 import { recoverTerminals, reloadAndRecover } from '@/hooks/use-terminal-recovery'
 import { useWorkspaceActiveTabSync } from '@/hooks/use-workspace-active-tab-sync'
@@ -185,6 +188,7 @@ import {
   useProjectsLoaded
 } from '@/stores/project-store'
 import { useSidebarVisible } from '@/stores/sidebar-store'
+import { flushSpatialLayout } from '@/stores/spatial-layout'
 import {
   useActiveSSHProfile,
   useActiveSSHProfileId,
@@ -196,7 +200,10 @@ import { flushTerminalCanvas } from '@/stores/terminal-canvas-store'
 import { useTerminalListPanelVisible } from '@/stores/terminal-list-panel-store'
 import { useActiveTerminalId, useTerminalActions, useTerminalStore } from '@/stores/terminal-store'
 import { useThemePickerOpen, useThemePickerStore } from '@/stores/theme-picker-store'
-import { useWorkspaceManifestSyncStore } from '@/stores/workspace-manifest-sync-store'
+import {
+  setRestoredWorkspaceScope,
+  useWorkspaceManifestSyncStore
+} from '@/stores/workspace-manifest-sync-store'
 import {
   editorTabId,
   findPaneById,
@@ -501,6 +508,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
   const activeProject = useActiveProject()
   const activeGroupId = useProjectStore((state) => state.activeGroupId) ?? null
   const activeProjectId = useActiveProjectId()
+  const spatialCanvasActive = useSpatialCanvasActive()
   // `useEditorPersistence` raises this synchronously, before its first await,
   // and lowers it in its `finally`. It already existed for the manifest writer;
   // the pane area reads it so the outgoing project's tabs are never on screen
@@ -555,10 +563,11 @@ export default function WorkspaceLayout(): React.JSX.Element {
   //   - the scope closes exactly that window — it is a render-time fact — but
   //     it says nothing about a re-restore of the project already on screen.
   const isRestoringActiveProjectWorkspace =
-    isActiveProjectRestoreFlagged ||
-    (Boolean(editorPersistenceProjectId) &&
-      restoredWorkspaceScope !== null &&
-      restoredWorkspaceScope !== editorPersistenceProjectId)
+    !spatialCanvasActive &&
+    (isActiveProjectRestoreFlagged ||
+      (Boolean(editorPersistenceProjectId) &&
+        restoredWorkspaceScope !== null &&
+        restoredWorkspaceScope !== editorPersistenceProjectId))
   const {
     selectProject,
     selectGroup,
@@ -570,6 +579,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
     reorderProjects,
     updateGroup
   } = useProjectActions()
+  const { activateProject } = useSpatialProjectNavigation(selectProject)
 
   const activeTerminalId = useActiveTerminalId()
   const {
@@ -764,6 +774,15 @@ export default function WorkspaceLayout(): React.JSX.Element {
   const handleSelectProject = useCallback(
     (id: string) => {
       useWorkspaceStore.getState().hideAgentLauncher()
+      if (isSpatialCanvasActive()) {
+        // One shared canvas across projects: switching the active project is a
+        // navigation/context change, not a workspace swap. Never restore or
+        // clear the canvas tree while the canvas is presenting it.
+        selectSSHProfile(null)
+        projectTerminalDismissedRef.current = false
+        activateProject(id)
+        return
+      }
       selectProject(id)
       selectSSHProfile(null) // Deselect SSH when switching to project
       // Keep file explorer visibility strictly aligned with the user's global
@@ -782,7 +801,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
         if (!restored) useWorkspaceStore.getState().resetLayout()
       })
     },
-    [location.pathname, navigate, selectProject, selectSSHProfile]
+    [activateProject, location.pathname, navigate, selectProject, selectSSHProfile]
   )
   const ensureWorkspaceVisible = useCallback(() => {
     if (useSSHStore.getState().activeProfileId) {
@@ -841,6 +860,14 @@ export default function WorkspaceLayout(): React.JSX.Element {
     (groupId: string) => {
       const group = groups.find((candidate) => candidate.id === groupId)
       if (!group) return
+      if (isSpatialCanvasActive()) {
+        useWorkspaceStore.getState().hideAgentLauncher()
+        selectGroup(groupId)
+        selectSSHProfile(null)
+        const groupProjectId = useProjectStore.getState().activeProjectId
+        if (groupProjectId) setRestoredWorkspaceScope(groupProjectId)
+        return
+      }
       useWorkspaceStore.getState().hideAgentLauncher()
       selectGroup(groupId)
       selectSSHProfile(null)
@@ -929,6 +956,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
     const persistBeforeUnload = () => {
       if (!activeProjectId) return
       void flushTerminalCanvas()
+      void flushSpatialLayout()
       persistState(editorPersistenceScopeKey)
       const terminalProjectIds =
         activeGroupProjects.length > 0
@@ -1175,6 +1203,14 @@ export default function WorkspaceLayout(): React.JSX.Element {
       syncDebounceTimerRef.current = null
     }
 
+    // The spatial canvas aggregates live terminals across projects; rewriting
+    // this shared tree against one project's terminal list would leak tabs.
+    if (isSpatialCanvasActive()) {
+      lastEnsuredTerminalIdsRef.current = terminalIds
+      lastEnsuredProjectIdRef.current = activeProjectId
+      return
+    }
+
     // A Conversation's workspace is not this sync's tree to edit. It is loaded
     // and written by the session-workspace sync, and the project's terminals
     // have no business in it — materialising one here put a project shell in
@@ -1248,6 +1284,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
       await Promise.all([
         runCloseFlush('app-settings', waitForPendingAppSettingsPersistence()),
         runCloseFlush('terminal-canvas', flushTerminalCanvas()),
+        runCloseFlush('spatial-layout', flushSpatialLayout()),
         runCloseFlush(
           'pending-writes',
           // The projects snapshot must be BUILT before the writes are flushed.
@@ -1797,7 +1834,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
         if (!projectId) return
 
         useWorkspaceStore.getState().hideAgentLauncher()
-        selectProject(projectId)
+        activateProject(projectId)
         if (locationPathRef.current !== '/') navigate('/')
 
         const terminalStore = useTerminalStore.getState()
@@ -1852,7 +1889,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
       cancelled = true
       unlisten?.()
     }
-  }, [navigate, selectProject])
+  }, [navigate, activateProject])
 
   // Entering a project (sidebar click or startup with a restored active project)
   // always lands in the regular project workspace: leave the independent
@@ -1992,6 +2029,17 @@ export default function WorkspaceLayout(): React.JSX.Element {
   )
 
   // Wire StatusBar Git Changes click + WORKTREE_EVENTS (create / merge / archive / terminal)
+  const handleSpatialCreateTerminal = useCallback(
+    (paneId: string, projectId: string) => handleCreateTerminalInPane(paneId, undefined, projectId),
+    [handleCreateTerminalInPane]
+  )
+  const handleOpenNewProjectModal = useCallback(() => setIsNewProjectModalOpen(true), [])
+  const spatialWorkspace = useSpatialWorkspace({
+    projects,
+    selectProject,
+    onOpenProject: handleOpenNewProjectModal,
+    createTerminal: handleSpatialCreateTerminal
+  })
   useEffect(() => {
     const handleOpenGitChanges = (): void => {
       handleAddGitTab()
@@ -2134,14 +2182,14 @@ export default function WorkspaceLayout(): React.JSX.Element {
             (hit.projectRoot === project.path || hit.projectRoot.startsWith(`${project.path}/`))
         )
       if (matchedProject) {
-        selectProject(matchedProject.id)
+        activateProject(matchedProject.id)
       }
       if (!useCliSessionPanelStore.getState().isVisible) {
         useCliSessionPanelStore.getState().setVisible(true)
         void updatePanelVisibility('cliSessionPanelVisible', true).catch(() => {})
       }
     },
-    [selectProject, updatePanelVisibility]
+    [activateProject, updatePanelVisibility]
   )
 
   // Capture-phase save so WebView/editors cannot block Ctrl+S before it reaches us.
@@ -2623,7 +2671,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && /^[1-9]$/.test(e.key)) {
         e.preventDefault()
         const index = parseInt(e.key, 10) - 1
-        if (projects[index]) selectProject(projects[index].id)
+        if (projects[index]) activateProject(projects[index].id)
         return
       }
 
@@ -2643,7 +2691,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [
     projects,
-    selectProject,
+    activateProject,
     addTerminal,
     activeProjectId,
     activeProject,
@@ -3082,10 +3130,13 @@ export default function WorkspaceLayout(): React.JSX.Element {
                     // than as "you have no tabs".
                     <ShellSkeleton />
                   ) : (
-                    <TerminalCanvas
+                    <SpatialWorkspace
                       scope={activeProjectId || null}
                       root={paneRoot}
                       onAdd={handleAddTerminal}
+                      onCloseTerminal={handleCloseTerminal}
+                      restoring={isRestoringActiveProjectWorkspace}
+                      {...spatialWorkspace}
                     >
                       <PaneRenderer
                         node={fullscreenPane ?? paneRoot}
@@ -3099,7 +3150,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
                         closingTerminalIds={closingTerminalIds}
                         defaultShell={activeProject?.defaultShell || appDefaultShell}
                       />
-                    </TerminalCanvas>
+                    </SpatialWorkspace>
                   )}
                 </div>
                 <SpringCollapsibleWidth
@@ -3233,7 +3284,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
             isOpen={isCommandPaletteOpen}
             onClose={() => setIsCommandPaletteOpen(false)}
             projects={projects}
-            onSwitchProject={selectProject}
+            onSwitchProject={activateProject}
             onAddTerminal={() => handleAddTerminal(undefined)}
             onShowAgentLauncher={() => {
               ensureWorkspaceVisible()

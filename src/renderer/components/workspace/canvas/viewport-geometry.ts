@@ -48,8 +48,8 @@ export function bounds(rects: Rect[]): Rect {
   return { x, y, width: right - x, height: bottom - y }
 }
 
-export function fitCamera(frames: Frames, size: Size): CanvasCamera {
-  const rect = bounds(Object.values(frames))
+export function fitCamera(frames: Frames, size: Size, projects: Rect[] = []): CanvasCamera {
+  const rect = bounds([...projects, ...Object.values(frames)])
   const zoom = Math.max(
     MIN_CANVAS_ZOOM,
     Math.min(1, (size.width - 32) / rect.width, (size.height - 32) / rect.height)

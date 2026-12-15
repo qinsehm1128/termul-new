@@ -1,6 +1,7 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useConversationStore } from '@/features/agent-session/stores/conversation-store'
 import { isQuickEditorFile } from '@/features/quick-terminal/quick-terminal-editor-drafts'
+import { isSpatialCanvasActive, useSpatialCanvasActive } from '@/hooks/use-spatial-workspace-guard'
 import { persistenceApi } from '@/lib/api'
 import { randomUUID } from '@/lib/uuid'
 import { useBrowserSessionStore } from '@/stores/browser-session-store'
@@ -572,11 +573,38 @@ export function useEditorPersistence(
   // group scope, so it cannot serve: the guard would be down exactly where the
   // pane area needs it. The scope being restored always has a project id.
   const restoreGuardProjectId = projectId || manifestProjectId || notificationProjectId
+  const spatialCanvasActive = useSpatialCanvasActive()
+  const previousSpatialCanvasActiveRef = useRef(spatialCanvasActive)
+  const [spatialCanvasExitTick, setSpatialCanvasExitTick] = useState(0)
+  const handledCanvasExitTickRef = useRef(0)
+
+  // Leaving the spatial canvas hands the pane area back to the active project's
+  // own persisted layout, without persisting the shared canvas tree under the
+  // outgoing project.
+  useEffect(() => {
+    const wasActive = previousSpatialCanvasActiveRef.current
+    previousSpatialCanvasActiveRef.current = spatialCanvasActive
+    if (wasActive && !spatialCanvasActive) setSpatialCanvasExitTick((tick) => tick + 1)
+  }, [spatialCanvasActive])
 
   // Restore state when project changes
   useEffect(() => {
-    if (!projectId || projectId === prevProjectIdRef.current) return
-    const oldProjectId = prevProjectIdRef.current
+    const exitingSpatialCanvas = spatialCanvasExitTick !== handledCanvasExitTickRef.current
+    if (exitingSpatialCanvas) handledCanvasExitTickRef.current = spatialCanvasExitTick
+    if (!projectId || (!exitingSpatialCanvas && projectId === prevProjectIdRef.current)) return
+    if (isSpatialCanvasActive()) {
+      // Canvas spans projects: navigation/selection changes must not clear the
+      // other projects' open files or swap the shared canvas tree.
+      prevProjectIdRef.current = projectId
+      restoreRunIdRef.current += 1
+      isRestoringRef.current = false
+      if (restoreGuardProjectId) {
+        setManifestRestoreInProgress(restoreGuardProjectId, false)
+        setRestoredWorkspaceScope(projectId)
+      }
+      return
+    }
+    const oldProjectId = exitingSpatialCanvas ? '' : prevProjectIdRef.current
     prevProjectIdRef.current = projectId
 
     const restoreRunId = ++restoreRunIdRef.current
@@ -796,7 +824,9 @@ export function useEditorPersistence(
           // the only case where the claim would be wrong.
           setRestoredWorkspaceScope(projectId)
           if (!cancelled && prevProjectIdRef.current === projectId) {
-            notifyProjectWorkspaceRestored(notificationProjectId)
+            // Leaving the canvas restores the active project's layout without
+            // auto-launching a terminal for a workspace that was empty.
+            if (!exitingSpatialCanvas) notifyProjectWorkspaceRestored(notificationProjectId)
           }
         } else if (prevProjectIdRef.current !== projectId) {
           // Superseded by a run for a DIFFERENT project: that run owns its own
@@ -820,7 +850,8 @@ export function useEditorPersistence(
     rootPathsKey,
     manifestProjectId,
     notificationProjectId,
-    restoreGuardProjectId
+    restoreGuardProjectId,
+    spatialCanvasExitTick
   ])
 
   // Save state on changes (debounced) - coalesced across all store subscriptions
@@ -831,10 +862,11 @@ export function useEditorPersistence(
 
     const schedulePersist = (): void => {
       if (isRestoringRef.current) return
+      if (isSpatialCanvasActive()) return
       if (useConversationStore.getState().activeConversationId) return
       if (persistTimeoutId) clearTimeout(persistTimeoutId)
       persistTimeoutId = setTimeout(() => {
-        persistState(projectId)
+        if (!isSpatialCanvasActive()) persistState(projectId)
       }, 500)
     }
 
@@ -900,6 +932,7 @@ export async function restoreProjectWorkspace(projectId: string): Promise<boolea
 
 export function persistState(projectId: string): void {
   if (useConversationStore.getState().activeConversationId) return
+  if (isSpatialCanvasActive()) return
   const editorState = useEditorStore.getState()
   const explorerState = useFileExplorerStore.getState()
   const workspaceState = useWorkspaceStore.getState()

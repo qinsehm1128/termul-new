@@ -11,6 +11,7 @@ import type { Terminal } from '@/types/project'
 import { activateCanvasTerminal, useCanvasEnabled } from './TerminalCanvas'
 
 interface CardProps {
+  spatial?: boolean
   terminal: Terminal
   visible: boolean
   active: boolean
@@ -22,6 +23,7 @@ interface CardProps {
 /** Do not re-parent the body on mode changes. The render prop stays memoized
  * through panning, zoom gestures and card movement, including grouped drags. */
 export function TerminalCanvasCard({
+  spatial = false,
   terminal,
   visible,
   active,
@@ -32,25 +34,25 @@ export function TerminalCanvasCard({
   const enabled = useCanvasEnabled()
   const { t } = useTranslation('terminal')
   const { id, name, needsAttention } = terminal
-  // Only crossing a presentation threshold needs React. During a pan or a
-  // pinch, move the shell without reconciling the terminal, icons or title.
+  // Spatial mode never changes the terminal's layout or focus policy on zoom.
   const shell = useRef<HTMLDivElement>(null)
-  const [presentation, frame, selected] = useTerminalCanvasStore(
+  const [overview, frame, selected] = useTerminalCanvasStore(
     useShallow(
       (s) =>
         [
-          !enabled || s.camera.zoom === 1 ? 'native' : s.camera.zoom < 0.5 ? 'summary' : 'preview',
+          enabled && !spatial && s.camera.zoom !== 1,
           enabled ? s.frames[id] : null,
           enabled && s.selected.includes(id)
         ] as const
     )
   )
-  const overview = presentation !== 'native'
-  const summary = presentation === 'summary'
   useLayoutEffect(() => {
     const element = shell.current
     if (!enabled || !frame || !element) return
     const position = ({ x, y, zoom }: { x: number; y: number; zoom: number }) => {
+      if (spatial && element.dataset.spatialZoom !== String(zoom)) {
+        element.dataset.spatialZoom = String(zoom)
+      }
       element.style.transform = `translate(${x + frame.x * zoom}px, ${y + frame.y * zoom}px) scale(${zoom})`
     }
     position(useTerminalCanvasStore.getState().camera)
@@ -60,8 +62,9 @@ export function TerminalCanvasCard({
     return () => {
       unsubscribe()
       element.style.removeProperty('transform')
+      delete element.dataset.spatialZoom
     }
-  }, [enabled, frame])
+  }, [enabled, frame, spatial])
   const preview = enabled && (!active || overview || !frame)
   const interactive = enabled ? !preview : visible
   const body = useMemo(() => children(interactive, preview), [children, interactive, preview])
@@ -78,7 +81,7 @@ export function TerminalCanvasCard({
   }, [preview])
 
   function acknowledge() {
-    if (!active) activateCanvasTerminal(id)
+    if (!active && !spatial) activateCanvasTerminal(id)
     if (needsAttention) useTerminalStore.getState().setTerminalNeedsAttention(id, false)
   }
 
@@ -98,7 +101,7 @@ export function TerminalCanvasCard({
     <div
       ref={shell}
       data-canvas-id={enabled ? id : undefined}
-      data-native-scale={enabled && !overview ? '' : undefined}
+      data-native-scale={enabled && !spatial && !overview ? '' : undefined}
       data-canvas-preview={preview || undefined}
       className={cn(
         enabled
@@ -139,11 +142,10 @@ export function TerminalCanvasCard({
         onPointerDownCapture={enabled && !overview ? acknowledge : undefined}
         onMouseDownCapture={enabled && !overview && !active ? acknowledge : undefined}
         className={enabled ? 'relative min-h-0 flex-1 overflow-hidden' : 'h-full w-full'}
-        style={summary ? { display: 'none' } : undefined}
       >
         {body}
       </div>
-      {preview && !overview && (
+      {preview && !overview && !spatial && (
         <button
           type="button"
           aria-label={t('canvas.focusCard', { name })}
@@ -154,20 +156,13 @@ export function TerminalCanvasCard({
           className="absolute inset-x-0 bottom-0 top-8 z-20 cursor-text focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
         />
       )}
-      {overview && (
+      {preview && (overview || spatial) && (
         <button
           type="button"
           data-canvas-focus=""
           aria-label={t('canvas.focusCard', { name })}
-          className="absolute inset-x-0 bottom-0 top-8 z-20 flex touch-none flex-col items-center justify-center gap-3 overflow-hidden px-4 hover:bg-primary/5"
-        >
-          {summary && (
-            <>
-              <strong className="max-w-full truncate text-4xl">{name}</strong>
-              <span className={cn('text-3xl', needsAttention && 'text-warning')}>{statusText}</span>
-            </>
-          )}
-        </button>
+          className="absolute inset-x-0 bottom-0 top-8 z-20 touch-none hover:bg-primary/5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
+        />
       )}
       {enabled && (
         <div

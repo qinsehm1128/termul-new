@@ -17,6 +17,7 @@ export const CLOSE_FLUSH_TIMEOUT_MS = 3000
 export type CloseFlushStage =
   | 'app-settings'
   | 'terminal-canvas'
+  | 'spatial-layout'
   | 'pending-writes'
   | 'session-index'
   | 'acp-history'

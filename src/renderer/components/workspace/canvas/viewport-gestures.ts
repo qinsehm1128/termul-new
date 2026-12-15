@@ -46,6 +46,7 @@ type Gesture =
 
 interface Callbacks {
   activate: (id: string) => void
+  preview: (id: string) => void
   focus: (id: string) => void
   selecting: boolean
 }
@@ -154,6 +155,7 @@ export function bindGestures(root: HTMLElement, box: HTMLElement, callbacks: () 
   function down(event: PointerEvent) {
     if (event.button !== 0) return
     const target = event.target as Element
+    if (target.closest('[data-spatial-control]')) return
     const id = target.closest<HTMLElement>('[data-canvas-id]')?.dataset.canvasId
     const title = target.closest<HTMLElement>('[data-canvas-drag]')
     const focus = target.closest('[data-canvas-focus]')
@@ -245,7 +247,7 @@ export function bindGestures(root: HTMLElement, box: HTMLElement, callbacks: () 
     }
     const focus = gesture?.type === 'pan' && !moved && gesture.focusId
     reset()
-    if (focus) callbacks().focus(focus)
+    if (focus) callbacks().preview(focus)
   }
 
   function cancel(event: PointerEvent) {
@@ -255,13 +257,16 @@ export function bindGestures(root: HTMLElement, box: HTMLElement, callbacks: () 
   function click(event: MouseEvent) {
     if (gesture) return consume(event)
     const target = event.target as Element
+    if (target.closest('[data-spatial-control]')) return
     const id = target.closest<HTMLElement>('[data-canvas-id]')?.dataset.canvasId
     if (!id) return
-    if (
-      target.closest('[data-canvas-focus]') ||
-      (event.type === 'dblclick' &&
-        target.closest('[data-canvas-drag]') &&
-        !target.closest(controls))
+    if (target.closest('[data-canvas-focus]')) {
+      consume(event)
+      if (event.type === 'click') callbacks().preview(id)
+    } else if (
+      event.type === 'dblclick' &&
+      target.closest('[data-canvas-drag]') &&
+      !target.closest(controls)
     ) {
       consume(event)
       callbacks().focus(id)
@@ -271,6 +276,7 @@ export function bindGestures(root: HTMLElement, box: HTMLElement, callbacks: () 
   function wheel(event: WheelEvent) {
     if (gesture) return consume(event)
     const target = event.target as Element
+    if (target.closest('[data-spatial-control]')) return
     if (
       !target.closest('[data-canvas-focus]') &&
       (target.closest(controls) ||

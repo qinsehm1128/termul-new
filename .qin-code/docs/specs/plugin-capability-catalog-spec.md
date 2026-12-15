@@ -29,7 +29,7 @@ artifact: {"work_id":null,"created_by_session":"session_lizard_1794024668506_6ff
 
 ### 统计
 
-当前目录修订 `2026-12-15.canvas.v1`。下表按 `src-tauri/src/plugin_capability_registry.rs` 的规范 op 统计，不重复计算别名。共 514 项可调用；Group A / B / C 分别登记 261 / 150 / 140 项，含本轮新增的 4 项 Group C 画布能力。
+当前目录修订 `2026-12-15.canvas.v2`（桌面 Rust 与共享画布渲染端；未安装空间适配器的旧渲染端回退仍报告 `2026-12-15.canvas.v1`）。下表按 `src-tauri/src/plugin_capability_registry.rs` 的规范 op 统计，不重复计算别名。共 514 项可调用；Group A / B / C 分别登记 261 / 150 / 140 项，含 4 项 Group C 画布能力。本次原位扩展容器几何、移动和整理，无新增规范 op。
 
 | 来源 | 总数 | OPEN | OPEN-REDACTED | SECRET-EXCLUDED | INTERNAL |
 |---|---|---|---|---|---|
@@ -50,7 +50,7 @@ Tauri 命令覆盖单独核对：`check_catalog.py` 对 `generate_handler!` 去�
 插件通过统一订阅入口接收事件：
 - A：31 个，包括 `acp:*`、对话生命周期、记忆索引进度、Skills 进度、插件状态、`plugin:focus-main`、OAuth 完成；
 - B：20 个，包括终端输出/退出/cwd/git 状态、搜索流、文件监听、SSH 与 SFTP 进度、clone 进度；
-- C：前端事件 6 类，即 `project.changed`、`project.active.changed`、`settings.changed`、`theme.changed`、`shortcuts.changed`、`layout.changed`（`area: 'canvas'` 仅在终端画布的 `mode`/`scope` 变化时推送，相机与窗口几何变化不推送）。
+- C：前端事件 6 类，即 `project.changed`、`project.active.changed`、`settings.changed`、`theme.changed`、`shortcuts.changed`、`layout.changed`（`area: 'canvas'` 仅在终端画布的 `mode`/`scope` 变化时推送，共享画布的 `scope` 仅返回活动项目 ID 或 null，相机、选择、窗口和容器几何变化均不推送）。
 
 事件只携带 revision 和 id，不携带文档内容；插件拿到事件后，要在自己的授权范围内再读取内容。
 
@@ -819,11 +819,11 @@ All of these persist through `persistenceApi` (`src/renderer/lib/persistence-api
 | ui.context_bar.set | context-bar-settings-store.ts:17 (`toggleElement`) / :22 | W | context bar settings | none | OPEN | renderer | Element toggles (git branch, exit code, cwd…). |
 | workspace.tab.close | workspace-store.ts:608 (state :146-220) | W | one pane tab | none | OPEN | renderer | Returns the closed tab for undo. |
 | workspace.layout | workspace-store.ts:146-220 | R/W | pane tree | none | OPEN | renderer | Split sizes/panes; read via state snapshot. |
-| workspace.layout.reset | host-capability-router.ts (`se.workspace.layout.reset`) | W | pane tree / active project canvas | per-call | OPEN | renderer | `target?: panes \| canvas \| all`（默认 `panes`，即原 `resetLayout()`）；`canvas` = `mode→split` + 相机归零到恒等变换 `{x:0,y:0,zoom:1}`，**不会销毁窗口几何**；`canvas`/`all` 要求画布已连接活动项目，否则 `CAPABILITY_UNAVAILABLE`。桌面端经 `plugin_host_authorize_renderer_op` 确认，Web 端弹本机确认框。 |
-| workspace.layout.canvas.get | host-capability-router.ts (`se.workspace.layout.canvas.get`) | R | active project canvas | none | OPEN | renderer | `{projectId?}` → `{scope, activeProjectId, connected, mode, camera, frames, selected, frameCount, limits}`；仅 `scope === activeProjectId` 时返回 `frames/selected`，否则为空且 `connected:false`；传入其它 `projectId` 返回 `CAPABILITY_FORBIDDEN`。投影只含几何字段（x/y/width/height/z/groupId），不含成员、claim 或终端内容。 |
+| workspace.layout.reset | host-capability-router.ts (`se.workspace.layout.reset`) | W | active project panes / canvas | per-call | OPEN | renderer | 所有目标都校验可选 `projectId`，授权或确认期间活动项目变化则拒绝。`target?: panes \| canvas \| all`（默认 `panes`，即原 `resetLayout()`）；`canvas` = `mode→split` + 相机归零到恒等变换 `{x:0,y:0,zoom:1}`，**不会销毁窗口几何**；`canvas`/`all` 要求画布已连接活动项目，否则 `CAPABILITY_UNAVAILABLE`。桌面端经 `plugin_host_authorize_renderer_op` 确认，Web 端弹本机确认框。 |
+| workspace.layout.canvas.get | host-capability-router.ts (`se.workspace.layout.canvas.get`) | R | active project canvas | none | OPEN | renderer | `{projectId?}` → `{scope, activeProjectId, connected, mode, camera, frames, selected, frameCount, limits, container?}`。共享模式要求真实连接匹配且有活动项目容器，`scope` 只返回活动项目 ID 或 null，`container` 仅为世界坐标 `{x,y,width,height}` 或 null。仅 `owners[id] === activeProjectId` 的合法运行时窗口 ID 可见；`selected`、计数均取投影子集；断开时返回空集和恒等相机。仅几何，不含路径、成员、claim、终端内容或其他项目。跨项目断言返回 `CAPABILITY_FORBIDDEN`。 |
 | workspace.layout.mode.set | host-capability-router.ts (`se.workspace.layout.mode.set`) | W | active project canvas | none | OPEN | renderer | `{mode: 'split' \| 'canvas', projectId?}` → `{mode, scope}`；不要求画布已连接（允许从 split 切到 canvas 触发宿主连接），但 `scope` 指向其它项目时 fail-closed `CAPABILITY_UNAVAILABLE`。 |
-| workspace.layout.camera.set | host-capability-router.ts (`se.workspace.layout.camera.set`) | W | active project canvas | none | OPEN | renderer | `{camera: {x, y, zoom}, projectId?}` → `{camera, scope}`；仅接受有限数、`|x|,|y| ≤ 1e7`、`zoom ∈ [MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM]`，拒绝未知键与越界值（`CAPABILITY_INVALID_PARAMS`）；要求画布已连接。 |
-| workspace.layout.frames.update | host-capability-router.ts (`se.workspace.layout.frames.update`) | W | active project canvas | none | OPEN | renderer | `{frames: Record<frameId, Partial<CanvasFrame>>, projectId?}` → `{scope, frames}`；单次最多 64 条补丁，帧 id 须匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$` 且已存在于活动画布，`width/height ∈ [MIN_FRAME_WIDTH/HEIGHT, 16384]`、`z` 为 `[0, 1e6]` 整数，任一非法则整次拒绝；不暴露 `connect/disconnect/select/raise/flush`。 |
+| workspace.layout.camera.set | host-capability-router.ts (`se.workspace.layout.camera.set`) | W | active project canvas | none | OPEN | renderer | `{camera: {x, y, zoom}, projectId?}` → `{camera, scope}`；仅接受有限数、`|x|,|y| ≤ 1e7`、`zoom ∈ [MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM]`，拒绝未知键与越界值（`CAPABILITY_INVALID_PARAMS`）；要求画布已连接活动项目；与 mode 一样仅改变当前客户端视口，不改任何容器或成员。 |
+| workspace.layout.frames.update | host-capability-router.ts (`se.workspace.layout.frames.update`) | W | active project canvas | none | OPEN | renderer | `{frames: Record<frameId, Partial<CanvasFrame>>, projectId?}` → `{scope, frames}`；单次最多 64 条补丁，帧 id 须匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$` 且属于活动项目，不接受原型保留名，`width/height ∈ [MIN_FRAME_WIDTH/HEIGHT, 16384]`、`z` 为 `[0, 1e6]` 整数，任一非法则整次拒绝。共享模式还可用 `{move:{x,y}}`（世界坐标增量，增量与新位置各轴绝对值 ≤ 1e7）或 `{arrange:true}` 替代 `frames`，可带 `projectId`，只移动或整理当前容器，返回 `{scope,container}`；无全局整理，不暴露 `connect/disconnect/select/raise/flush`。 |
 
 ##### 2.4 Editor, terminal, explorer
 
@@ -855,7 +855,7 @@ Proposed contract (renderer provider → bridge → plugin-core hub):
 | `settings.changed` | any settings write | `{revision, keys[]}` (values never in the event) | app-settings-store.ts:18-30 |
 | `theme.changed` | applyColorTheme / custom write | `{revision, themeId, mode}` | theme-picker-store.ts:47, persistence-api.ts:26 |
 | `shortcuts.changed` | binding/scheme write | `{revision, schemeId}` | keyboard-shortcuts-store.ts:44-51 |
-| `layout.changed` | rail/sidebar/context-bar/tabs/terminal canvas | `{revision, area}`（画布为 `{revision, area:'canvas', mode, scope}`） | navigation-store.ts:58-92, sidebar-store.ts:12, context-bar-settings-store.ts:17, workspace-store.ts:608, host-capability-router.ts（terminal-canvas-store 仅 mode/scope 变化） |
+| `layout.changed` | rail/sidebar/context-bar/tabs/terminal canvas | `{revision, area}`（画布为 `{revision, area:'canvas', mode, scope}`） | navigation-store.ts:58-92, sidebar-store.ts:12, context-bar-settings-store.ts:17, workspace-store.ts:608, host-capability-router.ts（terminal-canvas-store 仅 mode/scope 变化；共享作用域投影为活动项目 ID 或 null，无几何、选择或成员） |
 
 Rules:
 1. Events carry **revision + identifiers**, never document bodies — the consumer must call `state.get(doc)` under its grant.
@@ -1105,4 +1105,5 @@ bridge 的独立 token 不是外部 MCP bearer，也不是插件授权令牌。H
 7. **本次目录同步检查：** `python3 .agents/skills/plugin-capability-sync/scripts/check_catalog.py` 应输出 `registered commands: 329; unclassified: 0`；合并统计为后端 329（OPEN 292 / OPEN-REDACTED 12 / SECRET-EXCLUDED 8 / INTERNAL 17）与前端 38，共 367；原宿主 MCP 追加后的后端 328 / OPEN 291、总计 366 / OPEN 329 为本轮前基线，仅新增 preview 一个 OPEN。确认既有来源、清单及事件完整保留，新增命令各仅一个主分类；四条 HTTP twin（前轮三条及本轮 preview）、两条 INTERNAL bridge 路由和 provider 子工具不重复计数。历史 explorer 子表继续按原约定保留。**M3 同步：** `check_catalog.py` 报告 `registered commands: 360; unclassified: 0`；新增 `se_relay_deploy` / `se_relay_probe` 两个 OPEN 命令；`GET /remote/transport` 作为 HTTP twin 由 `se.tunnel.configGet` 覆盖，不重复计数。
 8. **后续插件运行时验收（本次不宣称通过）：** 四个增量 op 的成功/越权/哨兵不泄漏测试（其中 put/call 的无确认 per-call 拒绝；get/preview 为 none）；所有 workspace group 计数先过滤授权成员，未同步区别于空集；SSH profile+operation+roots+job 归属限制；HTTP 无 principal 为 401、PublicTunnel 为 403、缺服务为 UNAVAILABLE；私有 bridge token 不出插件边界，取消不误报远端停止。检查策略或相关表单改动不能隐式扩大授权；按插件身份隔离若未实现必须明确标注，不得以共享 MCP policy 冒充多租户授权。
 9. **本轮 SSH deny 目录契约（运行时由对应 owner 验收，本次仅静态同步）：** 覆盖 v2 规则读写、全局/profile 并集、非法规则 fail closed、默认全部 13 操作仍受 deny、execute/job_start/direct-job/worker 统一门禁及普通授权编辑保留规则；preview 的 matched/not_matched、matches ID/source、policyRevision/draft/blockedBy 与非法规则 IPC 错误均有对应实现验收。验证 preview 零 credentials/network/worker/jobs/persist、无 command/pattern 回显及日志泄漏；两种 HTTP provenance 分支均注册但 PublicTunnel 必须 403。不得把目录 checker 通过写成 Rust/UI 功能回归或插件 registry 已实现。
-10. **本轮终端画布目录同步（2026-12-15）：** 新增 4 条 renderer op（`workspace.layout.canvas.get` / `mode.set` / `camera.set` / `frames.update`）并为 `workspace.layout.reset` 增加 `target` 扩展；本轮无新增 Tauri 命令，`check_catalog.py` 应仍输出 `unclassified: 0`。`bun run test src/renderer/features/plugins/web/terminal-canvas.test.ts` 覆盖活动项目作用域、可信输入校验、桌面授权/per-call 确认与事件不逐帧推送。Rust 注册表和渲染端目录修订均为 `2026-12-15.canvas.v1`。注册表测试 `terminal_canvas_ops_are_callable_renderer_capabilities_with_matching_aliases` 检查四个规范 ID 及裸别名、Group C 可发现性、作用域、读写分类、`OPEN` / `none` 与 `renderer` 后端，并确保 `reset` 保持 `per-call`。
+10. **本轮终端画布目录同步（2026-12-15）：** 新增 4 条 renderer op（`workspace.layout.canvas.get` / `mode.set` / `camera.set` / `frames.update`）并为 `workspace.layout.reset` 增加 `target` 扩展；本轮无新增 Tauri 命令，`check_catalog.py` 应仍输出 `unclassified: 0`。`bun run test src/renderer/features/plugins/web/terminal-canvas.test.ts` 覆盖活动项目作用域、可信输入校验、桌面授权/per-call 确认与事件不逐帧推送。初版目录修订为 `2026-12-15.canvas.v1`。注册表测试 `terminal_canvas_ops_are_callable_renderer_capabilities_with_matching_aliases` 检查四个规范 ID 及裸别名、Group C 可发现性、作用域、读写分类、`OPEN` / `none` 与 `renderer` 后端，并确保 `reset` 保持 `per-call`。
+11. **项目容器（`2026-12-15.canvas.v2`）：** `bun run test src/renderer/features/plugins/web/spatial-canvas.test.ts` 验证双端授权、过滤与回显、跨项目批量原子拒绝、确认期间切换、容器移动/整理及事件最小投影。四个操作及 reset 共用活动项目断言；不授予全局布局权限。

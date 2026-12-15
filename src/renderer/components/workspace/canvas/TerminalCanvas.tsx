@@ -1,18 +1,79 @@
 import { Columns2, LayoutDashboard } from 'lucide-react'
-import { createContext, type ReactNode, useContext, useLayoutEffect, useMemo, useRef } from 'react'
+import {
+  createContext,
+  lazy,
+  type ReactNode,
+  Suspense,
+  useContext,
+  useLayoutEffect,
+  useMemo,
+  useRef
+} from 'react'
 import { useTranslation } from 'react-i18next'
+import { shallow } from 'zustand/shallow'
 import { logFrontendError } from '@/lib/log-api'
+import { isTerminalRunning } from '@/lib/terminal-board'
 import { clearClosedCanvasMembers, useTerminalCanvasStore } from '@/stores/terminal-canvas-store'
 import { useTerminalStore } from '@/stores/terminal-store'
+import { useWorkspaceManifestSyncStore } from '@/stores/workspace-manifest-sync-store'
 import { getAllLeafPanes, useWorkspaceStore } from '@/stores/workspace-store'
+import type { SpatialMember } from '@/types/spatial-canvas'
 import { type CanvasMember, MIN_FRAME_HEIGHT, MIN_FRAME_WIDTH } from '@/types/terminal-canvas'
 import type { PaneNode } from '@/types/workspace.types'
 import { CanvasViewport } from './CanvasViewport'
+import { SpatialProjectActivationContext } from './SpatialContext'
+import {
+  isSpatialTerminal,
+  type SpatialHostConfig,
+  spatialId,
+  useSpatialMembers
+} from './spatial-host'
+import { TerminalCanvasCard } from './TerminalCanvasCard'
 import { focusCamera, viewportSize } from './viewport-geometry'
 import './TerminalCanvas.css'
 
 const canvas = useTerminalCanvasStore.getState
 const CanvasEnabled = createContext(false)
+
+const ConnectedTerminal = lazy(() =>
+  import('@/components/terminal/ConnectedTerminal').then((m) => ({ default: m.ConnectedTerminal }))
+)
+
+/** Only a live PTY not represented by a split slot can have a preview here. */
+function ProjectPreview({
+  id,
+  onClose
+}: {
+  id: string
+  onClose?: SpatialHostConfig['onCloseTerminal']
+}) {
+  const terminal = useTerminalStore((s) => s.terminals.find((item) => item.id === id))
+  if (!terminal?.ptyId || !isSpatialTerminal(terminal) || !isTerminalRunning(terminal)) return null
+  return (
+    <TerminalCanvasCard
+      {...{ spatial: true }}
+      terminal={terminal}
+      active={false}
+      visible={false}
+      closing={!onClose}
+      onClose={() => onClose?.(id, `term-${id}`)}
+    >
+      {() => (
+        <Suspense fallback={null}>
+          <ConnectedTerminal
+            terminalId={terminal.ptyId}
+            storeTerminalId={id}
+            autoSpawn={false}
+            autoFocus={false}
+            isVisible={false}
+            canvasPreview
+            className="h-full w-full"
+          />
+        </Suspense>
+      )}
+    </TerminalCanvasCard>
+  )
+}
 
 export function useCanvasEnabled() {
   return useContext(CanvasEnabled)
@@ -69,21 +130,32 @@ interface TerminalCanvasProps {
   scope: string | null
   root: PaneNode
   onAdd: (paneId: string) => void
+  spatial?: SpatialHostConfig
   children: ReactNode
 }
 
 /** The same pane tree owns the PTYs in both modes. Only the card shells observe the camera. */
-export function TerminalCanvas({ scope, root, onAdd, children }: TerminalCanvasProps) {
+export function TerminalCanvas({ scope, root, onAdd, spatial, children }: TerminalCanvasProps) {
+  const global = !!spatial
+  const restoring = useWorkspaceManifestSyncStore((s) =>
+    Boolean(
+      global &&
+        scope &&
+        (spatial?.restoring ??
+          (s.manifestRestoreInProgressByProject[scope] ||
+            (s.restoredWorkspaceScope !== null && s.restoredWorkspaceScope !== scope)))
+    )
+  )
   const host = useRef<HTMLDivElement>(null)
   const activePaneId = useWorkspaceStore((s) => s.activePaneId)
   const suspended = useWorkspaceStore((s) => Boolean(s.fullscreenPaneId || s.agentLauncherPaneId))
   const requested = useTerminalCanvasStore(
-    (s) => !!scope && scope === s.scope && s.mode === 'canvas'
+    (s) => !!scope && (global ? !!s.scope : scope === s.scope) && s.mode === 'canvas'
   )
   const panes = useMemo(() => (root.type === 'leaf' ? [root] : getAllLeafPanes(root)), [root])
   const activePane = panes.find((pane) => pane.id === activePaneId)
   const tab = activePane?.tabs.find((item) => item.id === activePane.activeTabId)
-  const activeId = tab?.type === 'terminal' ? tab.terminalId : null
+  const activeId = tab && (global || tab.type === 'terminal') ? spatialId(tab) : null
   const slots = useMemo(() => {
     const result = new Map<string, string>()
     for (const pane of panes) {
@@ -96,42 +168,90 @@ export function TerminalCanvas({ scope, root, onAdd, children }: TerminalCanvasP
   // A busy terminal publishes new record objects. Only project, renderer,
   // PTY and durable card identities affect membership. Never retain output.
   const selectMembers = useMemo(() => {
-    let previous: CanvasMember[] = []
+    let previous: (CanvasMember & { kind?: SpatialMember['kind'] })[] = []
     return ({ terminals }: ReturnType<typeof useTerminalStore.getState>) => {
-      const next: CanvasMember[] = []
+      const next: typeof previous = []
+      // Reserve pane PTYs first, even when a stale alias precedes them in the store.
+      const occupied = new Set<string>()
+      if (global)
+        for (const item of terminals) {
+          if (item.ptyId && slots.has(item.id)) occupied.add(item.ptyId)
+        }
       for (const term of terminals) {
-        if (!slots.has(term.id)) continue
         const { id, projectId, ptyId } = term
+        if (global && !isSpatialTerminal(term)) continue
+        if (!slots.has(id)) {
+          if (!global || !ptyId || !isTerminalRunning(term) || occupied.has(ptyId)) continue
+          occupied.add(ptyId)
+        }
+        const kind = global ? (term.kind === 'agent' ? 'agent' : 'terminal') : undefined
         const canvasId = term.canvasId ?? id
         const last = previous[next.length]
         next.push(
           last?.id === id &&
             last.ptyId === ptyId &&
+            last.kind === kind &&
             last.canvasId === canvasId &&
             last.projectId === projectId
             ? last
-            : { id, projectId, ptyId, canvasId }
+            : { id, projectId, ptyId, canvasId, ...(kind && { kind }) }
         )
       }
       if (previous.length !== next.length || next.some((entry, i) => entry !== previous[i]))
         previous = next
       return previous
     }
-  }, [slots])
+  }, [slots, global])
   const members = useTerminalStore(selectMembers)
+  const snapshot = useSpatialMembers(scope, spatial, panes, members, restoring)
+  // Inline adapters can change identity with every project or camera update.
+  // Only leaving the spatial workspace is a real disconnect.
+  const connection = useRef(spatial)
+  useLayoutEffect(() => {
+    connection.current = spatial
+  }, [spatial])
+  const localScope = global ? null : scope
+  const connected = global && !!scope
+  const lastConnection = useRef<typeof snapshot>(null)
+  useLayoutEffect(() => {
+    if (!connected) return
+    return () => {
+      lastConnection.current = null
+      connection.current?.disconnect()
+    }
+  }, [connected])
+  useLayoutEffect(() => {
+    if (!snapshot || !scope) return
+    const last = lastConnection.current
+    // A parent that maps project descriptors inline must not feed its own
+    // layout notifications back into connect indefinitely.
+    if (
+      last &&
+      last.scope === scope &&
+      last.projects.length === snapshot.projects.length &&
+      last.members.length === snapshot.members.length &&
+      snapshot.projects.every((project, i) => shallow(project, last.projects[i])) &&
+      snapshot.members.every((member, i) => shallow(member, last.members[i]))
+    )
+      return
+    lastConnection.current = snapshot
+    connection.current?.connect(scope, snapshot.projects, snapshot.members)
+  }, [scope, snapshot])
   // Neither an explicit switch nor a late restore may hide the active editor.
   // A genuinely empty workspace, however, can create its first card here.
   const blocked = suspended || (tab !== undefined && tab.type !== 'terminal')
-  const enabled = requested && !blocked && (members.length > 0 || !slots.size)
+  const enabled =
+    requested &&
+    (global ? !suspended && !restoring : !blocked && (members.length > 0 || !slots.size))
 
   useLayoutEffect(() => {
-    if (!scope) return
+    if (!localScope) return
     return () => canvas().disconnect()
-  }, [scope])
+  }, [localScope])
 
   useLayoutEffect(() => {
     const element = host.current
-    if (!scope || !element) return
+    if (global || !scope || !element) return
     const connectFromSplit = () => {
       const origin = element.getBoundingClientRect()
       const rects = new Map<string, DOMRect>()
@@ -170,12 +290,40 @@ export function TerminalCanvas({ scope, root, onAdd, children }: TerminalCanvasP
         if (state.scope === scope && state.mode === 'canvas' && previous.mode === 'split')
           connectFromSplit()
       })
-  }, [scope, requested, members, slots])
+  }, [global, scope, requested, members, slots])
 
   const previous = useRef({ scope, enabled, activeId, tabId: tab?.id, slots })
   useLayoutEffect(() => {
     const last = previous.current
     previous.current = { scope, enabled, activeId, tabId: tab?.id, slots }
+    if (global) {
+      if (!enabled || !activeId || !host.current) return
+      const { camera, frames, raise, setCamera } = canvas()
+      const frame = frames[activeId]
+      if (!frame || (last.enabled && last.activeId === activeId && last.scope === scope)) return
+      raise(activeId)
+      // A card opened off screen should be reachable, but selecting a visible
+      // window must not change the zoom or re-center a partially visible card.
+      if (!last.enabled) return
+      const size = viewportSize(host.current)
+      const { zoom } = camera
+      const x = camera.x + frame.x * zoom
+      const y = camera.y + frame.y * zoom
+      if (
+        size.width &&
+        (x + frame.width * zoom <= 0 ||
+          x >= size.width ||
+          y + frame.height * zoom <= 0 ||
+          y >= size.height)
+      ) {
+        setCamera({
+          zoom,
+          x: Math.max(0, (size.width - frame.width * zoom) / 2) - frame.x * zoom,
+          y: Math.max(0, (size.height - frame.height * zoom) / 2) - frame.y * zoom
+        })
+      }
+      return
+    }
     // An empty terminal *store* can just mean a restore is in flight. Only a
     // change to the actual workspace tree can confirm the last tab went away.
     const closedLast = last.scope === scope && last.slots.size > 0 && slots.size === 0
@@ -202,19 +350,99 @@ export function TerminalCanvas({ scope, root, onAdd, children }: TerminalCanvasP
         setCamera(focusCamera(frame, size))
       }
     }
-  }, [scope, requested, enabled, blocked, activeId, tab?.id, slots])
+  }, [global, scope, requested, enabled, blocked, activeId, tab?.id, slots])
 
+  // Never insert a destination tab into the outgoing project's persisted tree.
+  const pending = useRef<{ origin: string | null; target: SpatialMember } | null>(null)
+  useLayoutEffect(() => {
+    const request = pending.current
+    if (!request || restoring) return
+    // Re-renders of the source tree are not completion of the switch.
+    if (enabled && request.origin === scope) return
+    pending.current = null
+    const pick = request.target
+    if (
+      !enabled ||
+      pick.projectId !== scope ||
+      !snapshot?.members.some((m) => m.id === pick.id && m.projectId === scope)
+    )
+      return
+    if (!slots.has(pick.id))
+      useWorkspaceStore.getState().ensureTerminalTab(pick.id, undefined, true)
+    activateCanvasTerminal(pick.id)
+  }, [scope, snapshot, restoring, slots, enabled])
+
+  function activate(id: string) {
+    if (!spatial || !enabled) return
+    const member = snapshot?.members.find((entry) => entry.id === id)
+    if (!member) return
+    pending.current = null
+    const workspace = useWorkspaceStore.getState()
+    if (member.kind === 'terminal' || member.kind === 'agent') {
+      const term = useTerminalStore.getState().terminals.find((entry) => entry.id === id)
+      if (!term || !isSpatialTerminal(term) || term.projectId !== member.projectId) {
+        void logFrontendError({
+          level: 'warn',
+          source: 'terminal-canvas',
+          message: 'activation ignored: project terminal is no longer available'
+        })
+        return
+      }
+      if (member.projectId !== scope) pending.current = { origin: scope, target: member }
+      if (slots.has(id)) activateCanvasTerminal(id)
+      else if (member.projectId === scope) {
+        workspace.ensureTerminalTab(id, undefined, true)
+        activateCanvasTerminal(id)
+      } else useTerminalStore.getState().selectTerminal(id)
+    } else {
+      for (const pane of panes) {
+        const item = pane.tabs.find((entry) => spatialId(entry) === id)
+        if (!item) continue
+        if (item.type === 'agent-chat') {
+          // setActiveTab also routes to /c/. Keep this conversation in its card.
+          workspace.setActivePane(pane.id)
+          workspace.addTabToPane(pane.id, item)
+        } else workspace.setActiveTab(pane.id, item.id)
+        break
+      }
+    }
+    if (scope !== member.projectId) spatial.onActivate(member.projectId)
+  }
+  const activateCard = spatial ? activate : activateCanvasTerminal
+  const tools = spatial && {
+    spatial: true,
+    onArrange: spatial.onArrange,
+    projectBounds: spatial.projectBounds
+  }
   return (
-    <div ref={host} className="h-full w-full">
+    <div
+      ref={host}
+      className={restoring ? 'invisible h-full w-full pointer-events-none' : 'h-full w-full'}
+      aria-busy={restoring || undefined}
+    >
       <CanvasEnabled.Provider value={enabled}>
-        <CanvasViewport
-          enabled={enabled}
-          activeId={activeId}
-          onActivate={activateCanvasTerminal}
-          onAdd={() => onAdd(activePaneId)}
-        >
-          {children}
-        </CanvasViewport>
+        <SpatialProjectActivationContext.Provider value={spatial?.onActivate ?? null}>
+          <CanvasViewport
+            {...tools}
+            enabled={enabled}
+            activeId={activeId}
+            onActivate={activateCard}
+            onAdd={() =>
+              spatial && scope ? spatial.onCreate(scope, 'terminal') : onAdd(activePaneId)
+            }
+          >
+            {enabled && spatial?.renderProjects()}
+            {children}
+            {enabled &&
+              spatial &&
+              members.map(
+                ({ id }) =>
+                  !slots.has(id) && (
+                    <ProjectPreview key={id} id={id} onClose={spatial.onCloseTerminal} />
+                  )
+              )}
+          </CanvasViewport>
+        </SpatialProjectActivationContext.Provider>
       </CanvasEnabled.Provider>
     </div>
   )

@@ -38,6 +38,7 @@ import {
   ContextMenuShortcut,
   ContextMenuTrigger
 } from '@/components/ui/context-menu'
+import { attachCanvasCoordinates } from '@/components/workspace/canvas/spatial-input'
 import {
   LinkActionPopover,
   type LinkActionPopoverAnchor
@@ -1900,6 +1901,9 @@ function ConnectedTerminalComponent({
     // the addon registered first.
     ensureTerminalUnicode11(terminal)
 
+    // A cached terminal may have moved to a different card. Bind to this
+    // attachment only, never to a global mouse prototype or a stale shell.
+    const detachCanvasCoordinates = attachCanvasCoordinates(terminal)
     const pixelScroll = attachPixelSmoothScroll(terminal)
     pixelScrollRef.current = pixelScroll
 
@@ -3066,6 +3070,7 @@ function ConnectedTerminalComponent({
       pasteContainer?.removeEventListener('paste', handlePasteCapture, { capture: true })
 
       // PTY lifecycle is handled by explicit terminal close, not component unmount
+      detachCanvasCoordinates()
       pixelScroll.dispose()
       pixelScrollRef.current = null
       scrollDisposable.dispose()

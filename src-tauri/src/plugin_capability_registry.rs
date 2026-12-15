@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Stable catalog revision emitted in `se.host.capabilities()` replies.
-pub const CAPABILITY_CATALOG_REVISION: &str = "2026-12-15.canvas.v1";
+pub const CAPABILITY_CATALOG_REVISION: &str = "2026-12-15.canvas.v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CapabilityGroup {
@@ -4777,7 +4777,7 @@ pub const CAPABILITY_CATALOG: &[CapabilityDescriptor] = &[
         "se.workspace.layout.reset",
         CapabilityGroup::C,
         CapabilityClass::Write,
-        "pane tree",
+        "active project panes / canvas",
         ConfirmLevel::PerCall,
         CapabilityExposure::Open,
         CapabilityBackend::Renderer,
@@ -5221,6 +5221,7 @@ pub const CAPABILITY_ALIASES: &[(&str, &str)] = &[
     ("ui.context_bar.set", "se.ui.contextBar.set"),
     ("workspace.tab.close", "se.workspace.tab.close"),
     ("workspace.layout", "se.workspace.layout"),
+    ("workspace.layout.reset", "se.workspace.layout.reset"),
     (
         "workspace.layout.canvas.get",
         "se.workspace.layout.canvas.get",

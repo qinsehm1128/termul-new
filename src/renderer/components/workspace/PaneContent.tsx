@@ -1,6 +1,15 @@
 import type { ShellInfo, TerminalSpawnOptions } from '@shared/types/ipc.types'
 import { RefreshCcw, Unplug, X } from 'lucide-react'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react'
 import { useTranslation } from 'react-i18next'
 import { useLocation } from 'react-router-dom'
 // Import useShallow for selective re-rendering
@@ -24,6 +33,9 @@ import { useTerminalActions, useTerminalStore } from '@/stores/terminal-store'
 import type { AgentChatTab, WorkspaceTab } from '@/stores/workspace-store'
 import { getAllLeafPanes, retireTerminalRecord, useWorkspaceStore } from '@/stores/workspace-store'
 import type { LeafNode } from '@/types/workspace.types'
+import { SpatialContext } from './canvas/SpatialContext'
+import { SpatialWidgetCard, type WidgetTab } from './canvas/SpatialWidgetCard'
+import { closeWidgetTab } from './canvas/spatial-widget'
 import { useCanvasEnabled } from './canvas/TerminalCanvas'
 import { TerminalCanvasCard } from './canvas/TerminalCanvasCard'
 import { DropZoneOverlay } from './DropZoneOverlay'
@@ -32,9 +44,6 @@ import { WorkspaceTabBar } from './WorkspaceTabBar'
 
 /** Dispatched by SplitPaneLanding Quick Open File to open the Command Palette cleanly across all OSes. */
 export const OPEN_COMMAND_PALETTE_EVENT = 'se:open-command-palette'
-
-/** Inactive tabs stay mounted but must not intercept clicks on the active tab beneath. */
-const INACTIVE_TAB_PANE_CLASS = 'w-full h-full absolute inset-0 invisible pointer-events-none'
 
 const AgentChatPanel = lazy(() =>
   import('@/features/agent-session/chat/AgentChatPanel').then((m) => ({
@@ -117,6 +126,9 @@ export function PaneContent({
 }: PaneContentProps): React.JSX.Element {
   const { t } = useTranslation(['workspace', 'terminal'])
   const canvasEnabled = useCanvasEnabled()
+  // Inside the project-container canvas the non-terminal tabs of this pane are
+  // in-place widgets; the pane tree and the real hosts stay exactly the same.
+  const spatial = useContext(SpatialContext)
   const location = useLocation()
   const isConversationWorkspace = location.pathname.startsWith('/c/')
   const addCommandToHistory = useAddCommand()
@@ -493,6 +505,22 @@ export function PaneContent({
     [onSplitTerminal, pane.id]
   )
 
+  // A non-terminal tab keeps one element across modes: the split-pane wrapper
+  // outside the canvas, an in-place widget card inside it (SpatialWidgetCard).
+  // Its host is never re-parented, so drafts, scroll and focus survive.
+  const widgetCard = (tab: WidgetTab, content: (visible: boolean) => React.ReactNode) => (
+    <SpatialWidgetCard
+      key={tab.id}
+      tab={tab}
+      paneId={pane.id}
+      visible={!canvasEnabled && activeTab?.id === tab.id}
+      active={isActivePane && activeTab?.id === tab.id}
+      onClose={() => closeWidgetTab(tab, pane.id, onCloseEditorTab)}
+    >
+      {content}
+    </SpatialWidgetCard>
+  )
+
   return (
     <div
       data-pane-id={pane.id}
@@ -616,6 +644,7 @@ export function PaneContent({
                     active={isVisible && isActivePane}
                     closing={closingTerminalIds.includes(terminal.id)}
                     onClose={() => closeDeadTerminal(terminal.id, tab.id)}
+                    {...{ spatial }}
                   >
                     {children}
                   </TerminalCanvasCard>
@@ -758,87 +787,53 @@ export function PaneContent({
 
             {pane.tabs
               .filter((t): t is WorkspaceTab & { type: 'editor' } => t.type === 'editor')
-              .map((tab) => {
-                const isVisible = !canvasEnabled && activeTab?.id === tab.id
-                return (
-                  <div
-                    key={tab.id}
-                    className={isVisible ? 'w-full h-full' : INACTIVE_TAB_PANE_CLASS}
-                  >
-                    <Suspense fallback={<PaneSkeleton />}>
-                      <EditorPanel filePath={tab.filePath} isVisible={isVisible} />
-                    </Suspense>
-                  </div>
-                )
-              })}
+              .map((tab) =>
+                widgetCard(tab, (visible) => (
+                  <Suspense fallback={<PaneSkeleton />}>
+                    <EditorPanel filePath={tab.filePath} isVisible={visible} />
+                  </Suspense>
+                ))
+              )}
 
             {pane.tabs
               .filter((t): t is WorkspaceTab & { type: 'browser' } => t.type === 'browser')
-              .map((tab) => {
-                const isVisible = !canvasEnabled && activeTab?.id === tab.id
-                return (
-                  <div
-                    key={tab.id}
-                    className={isVisible ? 'w-full h-full' : INACTIVE_TAB_PANE_CLASS}
-                  >
-                    <Suspense fallback={<PaneSkeleton />}>
-                      <BrowserPanel browserTabId={tab.browserTabId} isVisible={isVisible} />
-                    </Suspense>
-                  </div>
-                )
-              })}
+              .map((tab) =>
+                widgetCard(tab, (visible) => (
+                  <Suspense fallback={<PaneSkeleton />}>
+                    <BrowserPanel browserTabId={tab.browserTabId} isVisible={visible} />
+                  </Suspense>
+                ))
+              )}
 
             {pane.tabs
               .filter((t): t is WorkspaceTab & { type: 'git' } => t.type === 'git')
-              .map((tab) => {
-                const isVisible = !canvasEnabled && activeTab?.id === tab.id
-                return (
-                  <div
-                    key={tab.id}
-                    className={isVisible ? 'w-full h-full' : INACTIVE_TAB_PANE_CLASS}
-                  >
-                    <Suspense fallback={<PaneSkeleton />}>
-                      <GitPanel cwd={tab.cwd} isVisible={isVisible} />
-                    </Suspense>
-                  </div>
-                )
-              })}
+              .map((tab) =>
+                widgetCard(tab, (visible) => (
+                  <Suspense fallback={<PaneSkeleton />}>
+                    <GitPanel cwd={tab.cwd} isVisible={visible} />
+                  </Suspense>
+                ))
+              )}
 
             {pane.tabs
               .filter((t): t is WorkspaceTab & { type: 'git-history' } => t.type === 'git-history')
-              .map((tab) => {
-                const isVisible = !canvasEnabled && activeTab?.id === tab.id
-                return (
-                  <div
-                    key={tab.id}
-                    className={isVisible ? 'w-full h-full' : INACTIVE_TAB_PANE_CLASS}
-                  >
-                    <Suspense fallback={<PaneSkeleton />}>
-                      <GitHistoryPanel cwd={tab.cwd} isVisible={isVisible} />
-                    </Suspense>
-                  </div>
-                )
-              })}
+              .map((tab) =>
+                widgetCard(tab, (visible) => (
+                  <Suspense fallback={<PaneSkeleton />}>
+                    <GitHistoryPanel cwd={tab.cwd} isVisible={visible} />
+                  </Suspense>
+                ))
+              )}
 
             {pane.tabs
               .filter((t): t is WorkspaceTab & { type: 'agent-chat' } => t.type === 'agent-chat')
-              .map((tab) => {
-                const isVisible = !canvasEnabled && activeTab?.id === tab.id
-                return (
-                  <div
-                    key={tab.id}
-                    className={isVisible ? 'w-full h-full' : INACTIVE_TAB_PANE_CLASS}
-                  >
-                    <Suspense fallback={<PaneSkeleton />}>
-                      <ConversationAgentChatPanel
-                        tab={tab}
-                        paneId={pane.id}
-                        isVisible={isVisible}
-                      />
-                    </Suspense>
-                  </div>
-                )
-              })}
+              .map((tab) =>
+                widgetCard(tab, (visible) => (
+                  <Suspense fallback={<PaneSkeleton />}>
+                    <ConversationAgentChatPanel tab={tab} paneId={pane.id} isVisible={visible} />
+                  </Suspense>
+                ))
+              )}
 
             {(() => {
               const hasRenderableContent = pane.tabs.length > 0

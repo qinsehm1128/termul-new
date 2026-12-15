@@ -16,6 +16,7 @@ import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
 import { randomUUID } from '@/lib/uuid'
 import { useTerminalCanvasStore } from '@/stores/terminal-canvas-store'
+import type { ProjectFrame } from '@/types/spatial-canvas'
 import { type CanvasCamera, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM } from '@/types/terminal-canvas'
 import {
   arrange,
@@ -29,6 +30,9 @@ import {
 import { bindGestures, selectCard } from './viewport-gestures'
 
 interface ToolsProps {
+  spatial?: boolean
+  projectBounds?: Record<string, ProjectFrame>
+  onArrange?: () => void
   activeId: string | null
   onActivate: (id: string) => void
   onAdd: () => void
@@ -85,7 +89,11 @@ function Dots({ selecting }: { selecting: boolean }) {
   )
 }
 
-function Minimap({ root, activeId }: { root: HTMLElement; activeId: string | null }) {
+function Minimap({
+  root,
+  activeId,
+  projectBounds = {}
+}: Pick<ToolsProps, 'activeId' | 'projectBounds'> & { root: HTMLElement }) {
   const { t } = useTranslation('terminal')
   const camera = useTerminalCanvasStore((s) => s.camera)
   const frames = useTerminalCanvasStore((s) => s.frames)
@@ -101,7 +109,7 @@ function Minimap({ root, activeId }: { root: HTMLElement; activeId: string | nul
     width: size.width / camera.zoom,
     height: size.height / camera.zoom
   }
-  const scene = bounds([view, ...Object.values(frames)])
+  const scene = bounds([view, ...Object.values(projectBounds), ...Object.values(frames)])
   const unit = Math.max(1, scene.width / 144, scene.height / 80)
   const left = scene.x + scene.width / 2 - unit * 80
   const top = scene.y + scene.height / 2 - unit * 48
@@ -130,6 +138,18 @@ function Minimap({ root, activeId }: { root: HTMLElement; activeId: string | nul
         className="block w-full"
         aria-hidden="true"
       >
+        {Object.entries(projectBounds).map(([id, rect]) => (
+          <rect
+            key={id}
+            x={rect.x}
+            y={rect.y}
+            width={rect.width}
+            height={rect.height}
+            rx={unit * 2}
+            strokeWidth={unit}
+            className="fill-muted/50 stroke-muted-foreground"
+          />
+        ))}
         {Object.entries(frames).map(([id, frame]) => (
           <rect
             key={id}
@@ -147,11 +167,20 @@ function Minimap({ root, activeId }: { root: HTMLElement; activeId: string | nul
   )
 }
 
-function CanvasTools({ root, activeId, onActivate, onAdd }: ToolsProps & { root: HTMLElement }) {
+function CanvasTools({
+  root,
+  activeId,
+  onActivate,
+  onAdd,
+  spatial = false,
+  projectBounds = {},
+  onArrange
+}: ToolsProps & { root: HTMLElement }) {
   const { t } = useTranslation('terminal')
   const zoom = useTerminalCanvasStore((s) => s.camera.zoom)
   const selected = useTerminalCanvasStore((s) => s.selected)
   const hasFrames = useTerminalCanvasStore((s) => Object.keys(s.frames).length > 0)
+  const empty = !hasFrames && Object.keys(projectBounds).length === 0
   const grouped = useTerminalCanvasStore((s) => s.selected.some((id) => s.frames[id]?.groupId))
   const [selecting, setSelecting] = useState(false)
   const [previous, setPrevious] = useState<CanvasCamera | null>(null)
@@ -168,9 +197,15 @@ function CanvasTools({ root, activeId, onActivate, onAdd }: ToolsProps & { root:
     onActivate(id)
   }
 
-  const handlers = useRef({ activate: onActivate, selecting, focus })
+  function preview(id: string) {
+    if (!spatial) return focus(id)
+    selectCard(id)
+    onActivate(id)
+  }
+
+  const handlers = useRef({ activate: onActivate, selecting, focus, preview })
   useLayoutEffect(() => {
-    handlers.current = { activate: onActivate, selecting, focus }
+    handlers.current = { activate: onActivate, selecting, focus, preview }
   })
   useLayoutEffect(() => bindGestures(root, box.current!, () => handlers.current), [root])
 
@@ -181,7 +216,7 @@ function CanvasTools({ root, activeId, onActivate, onAdd }: ToolsProps & { root:
   function fitAll(layout = false) {
     const size = viewportSize(root)
     if (layout) state().updateFrames(arrange(state().frames, size))
-    state().setCamera(fitCamera(state().frames, size))
+    state().setCamera(fitCamera(state().frames, size, Object.values(projectBounds)))
   }
 
   function group(groupId?: string) {
@@ -204,7 +239,7 @@ function CanvasTools({ root, activeId, onActivate, onAdd }: ToolsProps & { root:
         disabled={disabled}
         className="inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded-md px-1 text-xs font-medium text-muted-foreground tabular-nums hover:bg-accent hover:text-accent-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40 aria-pressed:bg-primary/15 aria-pressed:text-primary [&_svg]:size-4"
         onMouseDown={(event) => event.preventDefault()}
-        onClick={action}
+        onClick={() => action()}
       >
         {icon}
       </button>
@@ -219,7 +254,7 @@ function CanvasTools({ root, activeId, onActivate, onAdd }: ToolsProps & { root:
         aria-hidden="true"
         className="pointer-events-none absolute top-0 left-0 z-10 hidden border border-primary bg-primary/10"
       />
-      {showMap && <Minimap root={root} activeId={activeId} />}
+      {showMap && <Minimap root={root} activeId={activeId} projectBounds={projectBounds} />}
       <div
         role="toolbar"
         aria-label={t('canvas.toolbar')}
@@ -236,7 +271,7 @@ function CanvasTools({ root, activeId, onActivate, onAdd }: ToolsProps & { root:
           },
           !previous
         )}
-        {tool(t('canvas.fit'), <Scan />, () => fitAll(), !hasFrames)}
+        {tool(t('canvas.fit'), <Scan />, () => fitAll(), empty)}
         {tool(
           t('canvas.focusActive'),
           <LocateFixed />,
@@ -261,7 +296,12 @@ function CanvasTools({ root, activeId, onActivate, onAdd }: ToolsProps & { root:
         {tool(t('canvas.select'), <BoxSelect />, () => setSelecting(!selecting), false, selecting)}
         {tool(t('canvas.group'), <Group />, () => group(randomUUID()), selected.length < 2)}
         {tool(t('canvas.ungroup'), <Ungroup />, () => group(), !grouped)}
-        {tool(t('canvas.arrange'), <Grid2X2 />, () => fitAll(true), !hasFrames)}
+        {tool(
+          t('canvas.arrange'),
+          <Grid2X2 />,
+          onArrange ?? (() => fitAll(true)),
+          empty || (spatial && !onArrange)
+        )}
         {tool(t('canvas.toggleMinimap'), <MapIcon />, () => setShowMap(!showMap), false, showMap)}
       </div>
     </>
