@@ -1,4 +1,4 @@
-import { Terminal as TerminalIcon } from 'lucide-react'
+import { PanelRight, Terminal as TerminalIcon } from 'lucide-react'
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useMatch, useNavigate } from 'react-router-dom'
@@ -36,11 +36,14 @@ import { isConversationScopedTerminal } from '@/types/project'
 interface TerminalSwitcherBarProps {
   isListOpen?: boolean
   onToggleList?: () => void
+  layoutSwitch?: React.ReactNode
 }
 
-export const TerminalSwitcherBar = memo(function TerminalSwitcherBar(
-  _props: TerminalSwitcherBarProps = {}
-): React.JSX.Element | null {
+export const TerminalSwitcherBar = memo(function TerminalSwitcherBar({
+  isListOpen = false,
+  onToggleList,
+  layoutSwitch
+}: TerminalSwitcherBarProps = {}): React.JSX.Element | null {
   const { t } = useTranslation('terminal')
   const navigate = useNavigate()
 
@@ -120,7 +123,9 @@ export const TerminalSwitcherBar = memo(function TerminalSwitcherBar(
   // terminals: one terminal still needs a visible way to reach the list.
   // The quick terminal page keeps it even then: opening the first terminal
   // there would otherwise push the bar in and shrink the shell it just sized.
-  if (terminals.length === 0 && !quickTerminalPage) return null
+  if (terminals.length === 0 && !quickTerminalPage) {
+    return layoutSwitch ? <div className="flex shrink-0 bg-sidebar px-2">{layoutSwitch}</div> : null
+  }
 
   const activeTerminal = terminals.find((terminal) => terminal.id === activeTerminalId)
   const activeProjectOfTerminal = activeTerminal?.projectId
@@ -147,7 +152,7 @@ export const TerminalSwitcherBar = memo(function TerminalSwitcherBar(
   return (
     <div className="flex h-8 shrink-0 items-center gap-2 border-b border-border/70 bg-sidebar px-2">
       <fieldset
-        className="relative flex shrink-0 items-center gap-0.5 rounded-md border-0 bg-muted/55 p-0.5 shadow-[inset_0_0_0_1px_hsl(var(--border)/0.45)]"
+        className="relative flex min-w-0 max-w-[60%] shrink-0 items-center gap-0.5 overflow-x-auto scrollbar-hide rounded-md border-0 bg-muted/55 p-0.5 shadow-[inset_0_0_0_1px_hsl(var(--border)/0.45)]"
         aria-label={t('switcher.scopeLabel')}
       >
         {TERMINAL_BAR_SCOPES.map((candidate) => {
@@ -253,6 +258,19 @@ export const TerminalSwitcherBar = memo(function TerminalSwitcherBar(
             )
           })}
         </div>
+      )}
+      {layoutSwitch}
+      {onToggleList && (
+        <button
+          type="button"
+          className="grid size-6 shrink-0 place-items-center rounded text-muted-foreground hover:bg-muted aria-pressed:bg-secondary aria-pressed:text-foreground"
+          aria-pressed={isListOpen}
+          aria-label={t(isListOpen ? 'switcher.hideList' : 'switcher.showList')}
+          title={t(isListOpen ? 'switcher.hideList' : 'switcher.showList')}
+          onClick={onToggleList}
+        >
+          <PanelRight className="size-3.5" />
+        </button>
       )}
     </div>
   )

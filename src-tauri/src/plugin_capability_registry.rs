@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Stable catalog revision emitted in `se.host.capabilities()` replies.
-pub const CAPABILITY_CATALOG_REVISION: &str = "2026-12-07.phase2.v1";
+pub const CAPABILITY_CATALOG_REVISION: &str = "2026-12-15.canvas.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CapabilityGroup {
@@ -4783,6 +4783,42 @@ pub const CAPABILITY_CATALOG: &[CapabilityDescriptor] = &[
         CapabilityBackend::Renderer,
     ),
     cap(
+        "se.workspace.layout.canvas.get",
+        CapabilityGroup::C,
+        CapabilityClass::Read,
+        "active project canvas",
+        ConfirmLevel::None,
+        CapabilityExposure::Open,
+        CapabilityBackend::Renderer,
+    ),
+    cap(
+        "se.workspace.layout.mode.set",
+        CapabilityGroup::C,
+        CapabilityClass::Write,
+        "active project canvas",
+        ConfirmLevel::None,
+        CapabilityExposure::Open,
+        CapabilityBackend::Renderer,
+    ),
+    cap(
+        "se.workspace.layout.camera.set",
+        CapabilityGroup::C,
+        CapabilityClass::Write,
+        "active project canvas",
+        ConfirmLevel::None,
+        CapabilityExposure::Open,
+        CapabilityBackend::Renderer,
+    ),
+    cap(
+        "se.workspace.layout.frames.update",
+        CapabilityGroup::C,
+        CapabilityClass::Write,
+        "active project canvas",
+        ConfirmLevel::None,
+        CapabilityExposure::Open,
+        CapabilityBackend::Renderer,
+    ),
+    cap(
         "se.browser.tabs.list",
         CapabilityGroup::C,
         CapabilityClass::Read,
@@ -5185,6 +5221,19 @@ pub const CAPABILITY_ALIASES: &[(&str, &str)] = &[
     ("ui.context_bar.set", "se.ui.contextBar.set"),
     ("workspace.tab.close", "se.workspace.tab.close"),
     ("workspace.layout", "se.workspace.layout"),
+    (
+        "workspace.layout.canvas.get",
+        "se.workspace.layout.canvas.get",
+    ),
+    ("workspace.layout.mode.set", "se.workspace.layout.mode.set"),
+    (
+        "workspace.layout.camera.set",
+        "se.workspace.layout.camera.set",
+    ),
+    (
+        "workspace.layout.frames.update",
+        "se.workspace.layout.frames.update",
+    ),
     ("editor.open_file", "se.editor.openFile"),
     ("editor.floating_preview", "se.editor.floatingPreview"),
     (
@@ -5304,6 +5353,31 @@ mod tests {
                 entry.op
             );
         }
+    }
+
+    #[test]
+    fn terminal_canvas_ops_are_callable_renderer_capabilities_with_matching_aliases() {
+        let group_c = callable_capabilities_by_group(Some(CapabilityGroup::C));
+        for (alias, class) in [
+            ("workspace.layout.canvas.get", CapabilityClass::Read),
+            ("workspace.layout.mode.set", CapabilityClass::Write),
+            ("workspace.layout.camera.set", CapabilityClass::Write),
+            ("workspace.layout.frames.update", CapabilityClass::Write),
+        ] {
+            let op = format!("se.{alias}");
+            let desc = lookup_capability(&op).unwrap_or_else(|| panic!("missing {op}"));
+            assert_eq!(desc.op, op);
+            assert_eq!(lookup_capability(alias), Some(desc));
+            assert!(group_c.contains(&desc));
+            assert_eq!(desc.backend, CapabilityBackend::Renderer);
+            assert_eq!(desc.class, class);
+            assert_eq!(desc.scope, "active project canvas");
+            assert_eq!(desc.confirm, ConfirmLevel::None);
+            assert_eq!(desc.exposure, CapabilityExposure::Open);
+        }
+
+        let reset = lookup_capability("se.workspace.layout.reset").expect("missing layout reset");
+        assert_eq!(reset.confirm, ConfirmLevel::PerCall);
     }
 
     #[test]

@@ -11,6 +11,7 @@ import {
   Layers,
   LifeBuoy,
   Loader2,
+  Map as MapIcon,
   MessageSquare,
   Monitor,
   Network,
@@ -64,6 +65,7 @@ import { isUrgentAttentionKind, useAttentionStore } from '@/stores/attention-sto
 import { useBrowserSessionStore } from '@/stores/browser-session-store'
 import { usePluginsStore } from '@/stores/plugins-store'
 import { useProjectStore } from '@/stores/project-store'
+import { useTerminalCanvasStore } from '@/stores/terminal-canvas-store'
 import { useTerminalStore } from '@/stores/terminal-store'
 import { getAllLeafPanes, useWorkspaceStore } from '@/stores/workspace-store'
 import {
@@ -456,6 +458,7 @@ export function CommandPalette({
 }: CommandPaletteProps): React.JSX.Element {
   const { t } = useTranslation('shell')
   const { t: tPlugins } = useTranslation('plugins')
+  const { t: tTerminal } = useTranslation('terminal')
 
   const plugins = usePluginsStore((state) => state.plugins)
   const pluginsConnected = usePluginsStore((state) => state.connected)
@@ -464,6 +467,9 @@ export function CommandPalette({
   const activeTerminalId = useTerminalStore((state) => state.activeTerminalId)
   const attentionItems = useAttentionStore((state) => state.items)
   const activeProjectId = useProjectStore((state) => state.activeProjectId)
+  const canvasMode = useTerminalCanvasStore((state) =>
+    state.scope && state.scope === activeProjectId ? state.mode : null
+  )
   const workspaceRoot = useWorkspaceStore((state) => state.root)
   const browserTabs = useBrowserSessionStore((state) => state.tabs)
   const conversationSummaries = useConversationStore((state) => state.summariesById)
@@ -707,6 +713,44 @@ export function CommandPalette({
               keywords: ['shell', 'console', 'pty', 'workspace'],
               shortcut: getShortcutLabel?.('newTerminal'),
               execute: onAddTerminal
+            }
+          ]
+        : []),
+      ...(canvasMode
+        ? [
+            {
+              id: 'toggle-terminal-canvas',
+              category: 'workspace' as const,
+              icon: <MapIcon aria-hidden="true" size={16} />,
+              label: tTerminal(
+                canvasMode === 'split' ? 'canvas.switchToCanvas' : 'canvas.switchToSplit'
+              ),
+              keywords: [
+                'terminal',
+                'layout',
+                'split',
+                'infinite canvas',
+                '终端',
+                '布局',
+                '分屏',
+                '无限画布'
+              ],
+              execute: () => {
+                // Saving the recent command can outlive the connected workspace.
+                const canvas = useTerminalCanvasStore.getState()
+                if (
+                  canvas.scope !== activeProjectId ||
+                  useProjectStore.getState().activeProjectId !== activeProjectId
+                ) {
+                  void logFrontendError({
+                    level: 'warn',
+                    source: 'CommandPalette:canvas',
+                    message: 'Skipped terminal layout switch after workspace changed'
+                  })
+                  return
+                }
+                canvas.setMode(canvasMode === 'split' ? 'canvas' : 'split')
+              }
             }
           ]
         : []),
@@ -1005,6 +1049,8 @@ export function CommandPalette({
     ],
     [
       projects,
+      activeProjectId,
+      canvasMode,
       onSwitchProject,
       onAddTerminal,
       onShowAgentLauncher,
@@ -1023,6 +1069,7 @@ export function CommandPalette({
       getProjectShortcutLabel,
       t,
       tPlugins,
+      tTerminal,
       plugins,
       pluginsConnected,
       executePluginCommand

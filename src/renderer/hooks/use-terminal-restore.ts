@@ -174,6 +174,16 @@ function matchLiveProjectPty(
 }
 
 /**
+ * The stable canvas card key a restored record keeps: an explicit `canvasId`
+ * wins, and a layout saved before the field existed starts from its own id — the
+ * very key the canvas host used for it (`terminal.canvasId ?? terminal.id`). Never
+ * derived from a name or a PTY id: both can be shared or remapped.
+ */
+function stableCanvasId(persisted: PersistedTerminal): string {
+  return persisted.canvasId ?? persisted.id
+}
+
+/**
  * Layouts saved before local spawns were marked can hold two records on one
  * PTY: the host terminal catalog adopted a restore spawn as if another device
  * had opened it. Restoring both adopts the PTY once and spawns a fresh shell
@@ -975,6 +985,8 @@ async function restoreFromLayout(
       // CAP-3: lease credential issued by resume (adopt) or restore re-spawn.
       // In-memory only, never persisted.
       claim?: string
+      // Stable canvas card key carried from the persisted record.
+      canvasId?: string
       // ADR-004.4: restored agent metadata (re-applied after store insert)
       kind?: 'shell' | 'agent'
       agentId?: string
@@ -1090,6 +1102,7 @@ async function restoreFromLayout(
             viewState: 'visible',
             ptyId: liveMatch.id,
             adopted: true,
+            canvasId: stableCanvasId(persistedTerminal),
             ...(persistedTerminal.modes ? { pendingModes: persistedTerminal.modes } : {}),
             ...(isAgentTerminal
               ? {
@@ -1163,6 +1176,7 @@ async function restoreFromLayout(
               viewState: 'visible',
               ptyId: restored.pty_id,
               adopted: true,
+              canvasId: stableCanvasId(persistedTerminal),
               ...(isAgentTerminal
                 ? {
                     kind: 'agent' as const,
@@ -1327,6 +1341,7 @@ async function restoreFromLayout(
           pendingScrollback: persistedTerminal.scrollback,
           transcript: persistedTerminal.transcript,
           ptyId: spawnData.id,
+          canvasId: stableCanvasId(persistedTerminal),
           // CAP-3: the restore re-spawn issues a fresh lease — capture it.
           ...(spawnData.claim ? { claim: spawnData.claim } : {}),
           // R3: carry the captured DEC mode snapshot so ConnectedTerminal can

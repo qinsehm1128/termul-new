@@ -34,6 +34,7 @@ declare module '@shared/types/ipc.types' {
     displayMode?: TerminalDisplayMode
   }
 }
+
 import { LIVE_ONLY_LAST_SEQ } from '@/lib/terminal-live-cursor'
 import {
   type GitStatus,
@@ -361,7 +362,10 @@ export interface TerminalState {
     pendingScrollback?: string[],
     conversationId?: string
   ) => Terminal
-  adoptRemoteProjectTerminal: (event: TerminalSpawnedEvent) => string | null
+  adoptRemoteProjectTerminal: (
+    event: TerminalSpawnedEvent,
+    options?: { canvasId?: string }
+  ) => string | null
   /**
    * Register the PTY a quick terminal is showing. Mounting uses watch for both
    * new and reused shells. An explicit takeover can obtain a claim separately.
@@ -540,7 +544,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     return newTerminal
   },
 
-  adoptRemoteProjectTerminal: (event) => {
+  adoptRemoteProjectTerminal: (event, options) => {
     const projectId = event.projectId?.trim()
     if (!projectId || !event.terminalId.trim()) return null
     const existing = get().findTerminalByPtyId(event.terminalId)
@@ -558,6 +562,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       id: event.terminalId,
       ptyId: event.terminalId,
       conversationId: event.conversationId ?? undefined,
+      // Stable canvas card key lent by the saved layout record, when there is one.
+      ...(options?.canvasId ? { canvasId: options.canvasId } : {}),
       name:
         folder && folder.length > 0
           ? folder
@@ -2004,7 +2010,10 @@ let displayModeExitSubscriberFn: TerminalApi['onExit'] | null = null
  */
 export function ensureDisplayModeListener(): void {
   const subscribeDisplayMode = terminalApi.onDisplayModeChanged
-  if (subscribeDisplayMode && (!displayModeUnsubscribe || displayModeSubscriberFn !== subscribeDisplayMode)) {
+  if (
+    subscribeDisplayMode &&
+    (!displayModeUnsubscribe || displayModeSubscriberFn !== subscribeDisplayMode)
+  ) {
     displayModeUnsubscribe?.()
     displayModeSubscriberFn = subscribeDisplayMode
     displayModeUnsubscribe = subscribeDisplayMode((event) => {
@@ -2013,7 +2022,10 @@ export function ensureDisplayModeListener(): void {
     })
   }
   const subscribeExit = terminalApi.onExit
-  if (subscribeExit && (!displayModeExitUnsubscribe || displayModeExitSubscriberFn !== subscribeExit)) {
+  if (
+    subscribeExit &&
+    (!displayModeExitUnsubscribe || displayModeExitSubscriberFn !== subscribeExit)
+  ) {
     displayModeExitUnsubscribe?.()
     displayModeExitSubscriberFn = subscribeExit
     displayModeExitUnsubscribe = subscribeExit((ptyId) => {

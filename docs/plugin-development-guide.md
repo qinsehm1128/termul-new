@@ -2,10 +2,10 @@
 
 | 元信息 | 当前值 |
 |---|---|
-| **文档版本** | **`v1.2.0`** |
+| **文档版本** | **`v1.3.1`** |
 | **适用宿主版本** | `Se Manager v0.19.5+`（插件 ABI `v1`） |
-| **能力目录修订** | `CAPABILITY_CATALOG_REVISION = "2026-12-07.phase2.v1"` |
-| **最后更新** | `2026-12-07` |
+| **能力目录修订** | `2026-12-15.canvas.v1`（Rust 注册表与渲染端 Group C 目录） |
+| **最后更新** | `2026-12-15` |
 
 > **适用读者**：从零设计、编写、打包、测试并上线 Se Manager 插件的 AI Agent 与开发者。  
 > **维护约定**：凡对插件平台、Manifest/打包契约、`window.se` SDK、悬浮窗原语或 `se.host` 能力目录做出变更，均需同步评估更新本文档，并在提交时递增上方 **文档版本**（主版本=破坏性契约变更，次版本=新增能力/原语，修订号=纠错与避坑补充）及下方变更记录。  
@@ -16,6 +16,8 @@
 
 | 文档版本 | 日期 | 对应宿主版本 | 变更摘要 |
 |---|---|---|---|
+| `v1.3.1` | 2026-12-15 | `v0.19.12` | 桌面 Rust 注册表同步 4 项画布能力及其裸别名，目录修订 `2026-12-15.canvas.v1`（551 项注册 / 514 项可调用）；明确桌面授权与活动项目校验的分工。 |
+| `v1.3.0` | 2026-12-15 | `v0.19.12` | 新增终端工作区双布局（`split` / `canvas` 无限画布）插件能力：`se.workspace.layout.canvas.get`、`se.workspace.layout.mode.set`、`se.workspace.layout.camera.set`、`se.workspace.layout.frames.update`，并为 `se.workspace.layout.reset` 增加 `target: panes \| canvas \| all`；作用域固定为活动项目、渲染端白名单校验、相机/几何变更不逐帧推送事件（§6.2.1）。渲染端目录修订 `2026-12-15.canvas.v1`。 |
 | `v1.2.0` | 2026-12-08 | `v0.19.5` | 新增零权限全局光标查询原语 `se.window.getCursor(windowId?)`（`plugin_window_get_cursor` / `se.plugins.windowGetCursor`，返回全局坐标及相对浮窗中心的 `dx/dy/distance/angle/inside`，用于桌宠全屏视线追踪）；同步能力目录计数（547 项注册 / 510 项可调用）。 |
 | `v1.1.2` | 2026-12-08 | `v0.19.4` | 说明 macOS 上 `alwaysOnTop: true` 的插件悬浮窗层级已提升至 `NSStatusWindowLevel`（layer 25，高于程序坞 layer 20、低于原生右键菜单 layer 101）并默认启用 `canJoinAllSpaces \| fullScreenAuxiliary`。 |
 | `v1.1.1` | 2026-12-07 | `v0.19.3` | 补充 macOS `startDragging()` 吞 `pointerup` 防卡死避坑说明；同步宿主 `setBounds`/`setPosition` 全屏底部（含 Dock 区）防回弹钳制与 `openFloating` 原地复用保留动态尺寸行为。 |
@@ -910,7 +912,7 @@ async function openContextMenu(e: React.MouseEvent, openDomFallback: () => void)
 
 ## 6. 全量非密钥宿主能力网关（`se.host`）与安全红线
 
-Se Manager 对插件奉行 **“除凭据与密钥外全部开放”** 的政策。单一权威注册表位于 `src-tauri/src/plugin_capability_registry.rs`（当前目录修订号 `CAPABILITY_CATALOG_REVISION = "2026-12-07.phase2.v1"`，共登记 **547** 条能力描述符，其中 **510** 条插件可调用：`491 OPEN` + `19 OPEN-REDACTED`；另有 `17 SECRET-EXCLUDED` 与 `20 INTERNAL` 永久拒绝）。
+Se Manager 对插件奉行 **“除凭据与密钥外全部开放”** 的政策。单一权威注册表位于 `src-tauri/src/plugin_capability_registry.rs`（当前目录修订号 `CAPABILITY_CATALOG_REVISION = "2026-12-15.canvas.v1"`，共登记 **551** 条能力描述符，其中 **514** 条插件可调用：`495 OPEN` + `19 OPEN-REDACTED`；另有 `17 SECRET-EXCLUDED` 与 `20 INTERNAL` 永久拒绝）。Web / 离线回退只返回 `host-capability-router.ts` 中的 `RENDERER_GROUP_C_CATALOG` 子集，包含 §6.2.1 的终端画布能力。
 
 ### 6.1 三大核心 API：动态发现、调用与事件订阅
 
@@ -959,9 +961,9 @@ await sub.unsubscribe()
 ### 6.2 三组划分与按域代表性 `op` 速查表
 
 在 `plugin_capability_registry.rs` 中，能力按职责划分为三组：
-- **Group A（260 项）**：Agent / ACP / 对话 / 会话 / 记忆 / Skills / 定时任务 / AI 渠道 / MCP / 远控 / 插件自身 / 系统浏览器打开（如 `se.system.openFileInBrowser`）。
+- **Group A（261 项）**：Agent / ACP / 对话 / 会话 / 记忆 / Skills / 定时任务 / AI 渠道 / MCP / 远控 / 插件自身 / 系统浏览器打开（如 `se.system.openFileInBrowser`）。
 - **Group B（150 项）**：终端 / 快捷终端 / Git / Worktree / 端口 / 文件系统与静态预览（含 `se.fs.previewFile`）/ 搜索 / 剪贴板 / SSH / SFTP / Tunnel。
-- **Group C（136 项）**：项目列表与分组 / 应用设置 / 主题 / 快捷键 / 布局与侧栏 / 浏览器标签 / Attention 通知中心 / 日志与系统（包含 62 条 `renderer` 后端的 Zustand 状态能力）。
+- **Group C（140 项）**：项目列表与分组 / 应用设置 / 主题 / 快捷键 / 布局与侧栏 / 浏览器标签 / Attention 通知中心 / 日志与系统（包含 66 条 `renderer` 后端的 Zustand 状态能力）。
 
 | 能力域 | 所属组 | 代表性 `op`（均已从注册表逐条核验） | 确认级别提示 |
 |---|---|---|---|
@@ -972,10 +974,64 @@ await sub.unsubscribe()
 | **ACP / 对话 / 会话** | A | `se.agents.list`, `se.agents.spawn`, `se.agents.kill`, `se.sessions.list`, `se.sessions.create`, `se.sessions.resume`, `se.conversations.list`, `se.conversations.get`, `se.agentChat.snapshot`, `se.agentChat.send`, `se.agentHooks.status` | 读 `none`；写/发送 `grant`；`agents.kill` / `agentHooks.confirm` 为 `per-call` |
 | **记忆 / Skills / 定时任务** | A | `se.memory.search`, `se.memory.globalSearch`, `se.skills.status`, `se.skills.sync`, `se.scheduled.list`, `se.scheduled.createDraft`, `se.scheduled.activate`, `se.usage.scan` | 读 `none`；写 `grant`；`scheduled.activate` 为 `per-call` |
 | **浏览器标签** | C | `se.browser.create`, `se.browser.navigate`, `se.browser.show`, `se.browser.hide`, `se.browser.resize`, `se.browser.destroy` | `none` |
-| **设置 / 主题 / 布局 / 快捷键** | C | `se.settings.get`, `se.settings.set`, `se.theme.get`, `se.theme.list`, `se.theme.set`, `se.shortcuts.list`, `se.shortcuts.set`, `se.ui.rail.get`, `se.ui.sidebar.visibility`, `se.workspace.layout`, `se.workspace.tabs.list`, `se.commandPalette.list` | 多数 `none`；`settings.reset` / `theme.custom.write` 为 `per-call` |
+| **设置 / 主题 / 布局 / 快捷键** | C | `se.settings.get`, `se.settings.set`, `se.theme.get`, `se.theme.list`, `se.theme.set`, `se.shortcuts.list`, `se.shortcuts.set`, `se.ui.rail.get`, `se.ui.sidebar.visibility`, `se.workspace.layout`, `se.workspace.layout.canvas.get`, `se.workspace.layout.mode.set`, `se.workspace.layout.camera.set`, `se.workspace.layout.frames.update`, `se.workspace.tabs.list`, `se.commandPalette.list` | 多数 `none`；`settings.reset` / `theme.custom.write` / `workspace.layout.reset` 为 `per-call` |
 | **通知 / 端口 / SSH / MCP** | A / B / C | `se.attention.list`, `se.attention.markRead`, `se.worktree.portsScan`, `se.worktree.portsProbe`, `se.worktree.portsKill`, `se.ssh.listProfiles`, `se.ssh.connect`, `se.sftp.listDir`, `se.mcp.getConfig`, `se.mcp.getStatus`, `se.tunnel.configGet` | `listProfiles` / `mcp.getConfig` / `tunnel.configGet` 为 **`OPEN-REDACTED`**；`portsKill` / `sftp.delete` 为 `per-call` |
 
 > **如何获取完整 500+ 能力清单**：开发阶段直接阅读 `.qin-code/docs/specs/plugin-capability-catalog-spec.md` 或 `src-tauri/src/plugin_capability_registry.rs`；运行时务必调用 `await window.se.host.capabilities()` 动态探测，切勿硬编码未经探测的新增 op。
+
+#### 6.2.1 终端工作区双布局（`split` / `canvas` 无限画布）能力
+
+终端工作区在 `split`（分屏）与 `canvas`（无限画布）两种布局模式间切换；画布状态由渲染端 Zustand store `useTerminalCanvasStore`（契约 `src/renderer/types/terminal-canvas.ts`）持有，作用域固定为 **活动项目**（`scope === activeProjectId`）。桌面与 Web 共用同一组 Group C 渲染端 op，全部经 `se.host.invoke` 调用，不新增后端服务：
+
+| op | class | confirm | 入参 | 返回 / 行为 |
+|---|---|---|---|---|
+| `se.workspace.layout.canvas.get` | R | none | `{ projectId? }` | `{ scope, activeProjectId, connected, mode, camera, frames, selected, frameCount, limits }`。仅当画布已连接活动项目时返回 `frames/selected`，否则为空且 `connected:false`。`frames` 只投影几何字段 `x/y/width/height/z/groupId`，不含终端成员、claim 或输出内容。 |
+| `se.workspace.layout.mode.set` | W | none | `{ mode: 'split' \| 'canvas', projectId? }` | `{ mode, scope }`。不要求画布已连接（可从 split 切到 canvas，由宿主按需连接）。 |
+| `se.workspace.layout.camera.set` | W | none | `{ camera: { x, y, zoom }, projectId? }` | `{ camera, scope }`。要求画布已连接。 |
+| `se.workspace.layout.frames.update` | W | none | `{ frames: Record<frameId, Partial<CanvasFrame>>, projectId? }` | `{ scope, frames }`（仅回显本次补丁的帧）。要求画布已连接。 |
+| `se.workspace.layout.reset` | W | **per-call** | `{ target?: 'panes' \| 'canvas' \| 'all', projectId? }`（默认 `panes`） | `panes` = 原分屏重置；`canvas` = `mode→split` + 相机归零到恒等变换 `{x:0,y:0,zoom:1}`，**不销毁窗口几何**；`all` = 两者。 |
+
+**作用域与授权（fail-closed）：**
+- 画布操作指定其它 `projectId` 时返回 `CAPABILITY_FORBIDDEN`。没有活动项目或画布仍指向其它项目时，写操作返回 `CAPABILITY_UNAVAILABLE`；`canvas.get` 返回空 `frames/selected`。有活动项目但 `scope` 为空时，只有 `mode.set` 可写。
+- 桌面端读写均先经 `plugin_host_authorize_renderer_op` 授权，再由渲染端检查项目和入参。四项新增操作无需弹窗；`reset` 仍需主窗口确认并签发单次 `confirmationToken`，Web 端 `reset` 弹本机确认框。
+- 插件路径 **不会** 触发 `connect/disconnect/select/raise/flush`：终端成员的接入与断开由宿主 UI 负责，插件只能读写几何与模式。
+
+**可信输入校验（任一非法整次拒绝，返回 `CAPABILITY_INVALID_PARAMS`）：**
+- `camera`：`x/y/zoom` 必须是有限数，`|x|,|y| ≤ 1e7`，`zoom ∈ [MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM]`（契约值 `0.1–2`），拒绝未知键。
+- `frames`：单次最多 64 条补丁；帧 id 必须匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$` 且 **已存在于活动画布**；`width/height ∈ [MIN_FRAME_WIDTH/MIN_FRAME_HEIGHT, 16384]`（契约最小值 `320×200`），`x/y` 同相机范围，`z` 为 `[0, 1e6]` 整数，`groupId` 为合法 id 字符串；拒绝未知键与空补丁。
+- 以上限制同时通过 `canvas.get` 的 `limits` 字段暴露，插件应在写入前自行校验。
+
+**事件（避免逐帧推送）：** 订阅 `layout.*` 的插件只会在画布 `mode` 或 `scope` 变化时收到 `layout.changed`（`{ revision, area: 'canvas', mode, scope }`）；相机拖拽与窗口几何变化 **不产生事件**，需要最新几何时请主动调用 `canvas.get`，不要在 `pointermove` 中轮询。
+
+```ts
+// 示例：切到无限画布，读取当前帧并把两个终端并排（不会触发任何终端成员接入）
+await window.se.host.invoke('se.workspace.layout.mode.set', { mode: 'canvas' })
+
+interface CanvasFrameGeometry {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+const snap = await window.se.host.invoke<{
+  connected: boolean
+  frames: Record<string, CanvasFrameGeometry>
+}>('se.workspace.layout.canvas.get', {})
+
+if (snap.data?.connected) {
+  const ids = Object.keys(snap.data.frames)
+  if (ids.length >= 2) {
+    await window.se.host.invoke('se.workspace.layout.frames.update', {
+      frames: { [ids[0]]: { x: 0, y: 0 }, [ids[1]]: { x: 820, y: 0 } }
+    })
+  }
+}
+
+// 重置画布视图（per-call：桌面端主窗口确认；不会关闭任何终端、不销毁窗口几何）
+await window.se.host.invoke('se.workspace.layout.reset', { target: 'canvas' })
+```
+
+> **兼容旧宿主：** 用 `await window.se.host.capabilities({ group: 'C' })` 检查所需的规范 op ID。四项新增操作也接受去掉 `se.` 前缀的别名（如 `workspace.layout.canvas.get`）；别名不单独列入目录。
 
 ---
 

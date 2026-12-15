@@ -24,6 +24,8 @@ import { useTerminalActions, useTerminalStore } from '@/stores/terminal-store'
 import type { AgentChatTab, WorkspaceTab } from '@/stores/workspace-store'
 import { getAllLeafPanes, retireTerminalRecord, useWorkspaceStore } from '@/stores/workspace-store'
 import type { LeafNode } from '@/types/workspace.types'
+import { useCanvasEnabled } from './canvas/TerminalCanvas'
+import { TerminalCanvasCard } from './canvas/TerminalCanvasCard'
 import { DropZoneOverlay } from './DropZoneOverlay'
 import { SplitPaneLanding } from './SplitPaneLanding'
 import { WorkspaceTabBar } from './WorkspaceTabBar'
@@ -114,6 +116,7 @@ export function PaneContent({
   defaultShell
 }: PaneContentProps): React.JSX.Element {
   const { t } = useTranslation(['workspace', 'terminal'])
+  const canvasEnabled = useCanvasEnabled()
   const location = useLocation()
   const isConversationWorkspace = location.pathname.startsWith('/c/')
   const addCommandToHistory = useAddCommand()
@@ -285,6 +288,15 @@ export function PaneContent({
       }
     }
   }, [terminalsInPane])
+
+  useEffect(() => {
+    const timers = agentLoadingTimers.current
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer)
+      timers.clear()
+      prevAgentTerminalIdsRef.current = []
+    }
+  }, [])
 
   const handleFocus = useCallback(() => {
     if (!isActivePane) {
@@ -484,6 +496,7 @@ export function PaneContent({
   return (
     <div
       data-pane-id={pane.id}
+      data-canvas-shell=""
       className={cn(
         'flex flex-col h-full relative',
         isActivePane &&
@@ -496,8 +509,8 @@ export function PaneContent({
       // propagating, so a bubble listener never heard a click (or the
       // right-click that opens the split menu) inside a terminal and the store
       // kept naming some other pane active.
-      onMouseDownCapture={handleFocus}
-      onKeyDownCapture={handleKeyDownCapture}
+      onMouseDownCapture={canvasEnabled ? undefined : handleFocus}
+      onKeyDownCapture={canvasEnabled && !isActivePane ? undefined : handleKeyDownCapture}
     >
       {!isMobileWebShell && (
         <WorkspaceTabBar
@@ -515,8 +528,12 @@ export function PaneContent({
         />
       )}
 
-      <div className="flex-1 overflow-hidden bg-terminal-bg relative h-full">
-        <div className="w-full h-full relative" style={{ contain: 'layout style' }}>
+      <div data-canvas-shell="" className="flex-1 overflow-hidden bg-terminal-bg relative h-full">
+        <div
+          data-canvas-shell=""
+          className="w-full h-full relative"
+          style={canvasEnabled ? undefined : { contain: 'layout style' }}
+        >
           {(panePreviewPosition === 'left' || panePreviewPosition === 'right') && (
             <div
               className={cn(
@@ -535,6 +552,7 @@ export function PaneContent({
           )}
 
           <div
+            data-canvas-shell=""
             className={cn(
               'w-full h-full relative transition-transform duration-150 ease-out',
               previewTranslateClass
@@ -588,16 +606,26 @@ export function PaneContent({
                     </section>
                   )
                 }
+                const card = (
+                  children: (interactive: boolean, preview: boolean) => React.ReactNode
+                ) => (
+                  <TerminalCanvasCard
+                    key={tab.id}
+                    terminal={terminal}
+                    visible={isVisible}
+                    active={isVisible && isActivePane}
+                    closing={closingTerminalIds.includes(terminal.id)}
+                    onClose={() => closeDeadTerminal(terminal.id, tab.id)}
+                  >
+                    {children}
+                  </TerminalCanvasCard>
+                )
                 if (terminal.healthStatus === 'disconnected') {
                   const isRetrying = retryingTerminalIds.has(terminal.id)
                   const disconnectedTitleId = `terminal-disconnected-${terminal.id}`
-                  return (
+                  return card(() => (
                     <section
-                      key={tab.id}
-                      className={cn(
-                        isVisible ? 'w-full h-full' : INACTIVE_TAB_PANE_CLASS,
-                        'flex items-center justify-center p-6'
-                      )}
+                      className="w-full h-full flex items-center justify-center p-6"
                       aria-labelledby={disconnectedTitleId}
                       data-terminal-health="disconnected"
                     >
@@ -645,7 +673,7 @@ export function PaneContent({
                         </div>
                       </div>
                     </section>
-                  )
+                  ))
                 }
                 // CRITICAL: Only skip rendering if terminal doesn't have a PTY
                 // ID yet — this prevents spawn loops when workspace tabs aren't
@@ -656,15 +684,8 @@ export function PaneContent({
                 // attaches — see the overlay div after ConnectedTerminal.
                 if (!terminal.ptyId) {
                   const isAgent = terminal.kind === 'agent' && !!terminal.agentId
-                  return (
-                    <div
-                      key={tab.id}
-                      className={
-                        isVisible
-                          ? 'w-full h-full flex flex-col items-center justify-center gap-3'
-                          : 'hidden'
-                      }
-                    >
+                  return card(() => (
+                    <div className="w-full h-full flex flex-col items-center justify-center gap-3">
                       {isAgent ? (
                         <>
                           <span className="animate-pulse motion-reduce:animate-none">
@@ -680,28 +701,20 @@ export function PaneContent({
                         </span>
                       )}
                     </div>
-                  )
+                  ))
                 }
                 const isAgentLoading =
                   terminal.kind === 'agent' &&
                   !!terminal.agentId &&
                   agentLoadingIds.has(terminal.id)
                 const stableProps = stableTerminalProps.get(terminal.id)
-                return (
-                  <div
-                    key={tab.id}
-                    className={cn(
-                      isVisible ? 'w-full h-full' : INACTIVE_TAB_PANE_CLASS,
-                      // A quiet inset warning keeps a finished background terminal
-                      // visible without competing with pane focus or drop previews.
-                      terminal.needsAttention && 'shadow-[inset_0_0_0_1px_hsl(var(--warning)/0.65)]'
-                    )}
-                  >
+                return card((interactive, preview) => (
+                  <>
                     <Suspense fallback={<PaneSkeleton />}>
                       <TerminalAgentSurface
                         terminalId={terminal.id}
                         ptyId={terminal.ptyId}
-                        isVisible={isVisible}
+                        isVisible={interactive}
                       >
                         {(terminalVisible) => (
                           <ConnectedTerminal
@@ -715,6 +728,7 @@ export function PaneContent({
                             initialModes={terminal.pendingModes}
                             className="w-full h-full"
                             isVisible={terminalVisible}
+                            canvasPreview={preview}
                             onSplit={handleSplitTerminalForPane}
                             onClose={stableProps?.onClose}
                           />
@@ -738,14 +752,14 @@ export function PaneContent({
                         </span>
                       </div>
                     )}
-                  </div>
-                )
+                  </>
+                ))
               })}
 
             {pane.tabs
               .filter((t): t is WorkspaceTab & { type: 'editor' } => t.type === 'editor')
               .map((tab) => {
-                const isVisible = activeTab?.id === tab.id
+                const isVisible = !canvasEnabled && activeTab?.id === tab.id
                 return (
                   <div
                     key={tab.id}
@@ -761,7 +775,7 @@ export function PaneContent({
             {pane.tabs
               .filter((t): t is WorkspaceTab & { type: 'browser' } => t.type === 'browser')
               .map((tab) => {
-                const isVisible = activeTab?.id === tab.id
+                const isVisible = !canvasEnabled && activeTab?.id === tab.id
                 return (
                   <div
                     key={tab.id}
@@ -777,7 +791,7 @@ export function PaneContent({
             {pane.tabs
               .filter((t): t is WorkspaceTab & { type: 'git' } => t.type === 'git')
               .map((tab) => {
-                const isVisible = activeTab?.id === tab.id
+                const isVisible = !canvasEnabled && activeTab?.id === tab.id
                 return (
                   <div
                     key={tab.id}
@@ -793,7 +807,7 @@ export function PaneContent({
             {pane.tabs
               .filter((t): t is WorkspaceTab & { type: 'git-history' } => t.type === 'git-history')
               .map((tab) => {
-                const isVisible = activeTab?.id === tab.id
+                const isVisible = !canvasEnabled && activeTab?.id === tab.id
                 return (
                   <div
                     key={tab.id}
@@ -809,7 +823,7 @@ export function PaneContent({
             {pane.tabs
               .filter((t): t is WorkspaceTab & { type: 'agent-chat' } => t.type === 'agent-chat')
               .map((tab) => {
-                const isVisible = activeTab?.id === tab.id
+                const isVisible = !canvasEnabled && activeTab?.id === tab.id
                 return (
                   <div
                     key={tab.id}

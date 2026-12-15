@@ -431,6 +431,7 @@ const PaneSplitRenderer = memo(
 
     return (
       <ResizablePanelGroup
+        data-canvas-shell=""
         ref={panelGroupRef}
         id={node.id}
         direction={node.direction}
@@ -501,6 +502,7 @@ const PaneRendererPanel = memo(
     return (
       <>
         <ResizablePanel
+          data-canvas-shell=""
           id={child.id}
           order={panelOrder}
           defaultSize={defaultSize}

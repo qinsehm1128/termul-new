@@ -94,7 +94,13 @@ import {
   noteWebglAddonDisposed,
   noteWebglContextLost
 } from '@/lib/webgl-lifecycle-counters'
-import { claimWebglSlot, dropWebglSlot, releaseWebglVisibility } from '@/lib/webgl-renderer-budget'
+import {
+  claimWebglSlot,
+  countWebglSlots,
+  dropWebglSlot,
+  MAX_WEBGL_CONTEXTS,
+  releaseWebglVisibility
+} from '@/lib/webgl-renderer-budget'
 import { getDefaultCwdForProject } from '@/lib/worktree-context'
 import {
   useTerminalBufferSize,
@@ -644,6 +650,8 @@ export interface ConnectedTerminalProps {
   initialModes?: TerminalModes | null
   searchRef?: React.Ref<TerminalSearchHandle>
   isVisible?: boolean
+  /** Mounted for continuity, but must never negotiate the PTY grid. */
+  canvasPreview?: boolean
   /**
    * Open a new terminal in a fresh pane on the given side.
    *
@@ -845,6 +853,7 @@ function ConnectedTerminalComponent({
   initialModes,
   searchRef,
   isVisible = true,
+  canvasPreview = false,
   onSplit,
   onClose,
   supportsAgentView,
@@ -969,6 +978,8 @@ function ConnectedTerminalComponent({
   const recoveryInProgressRef = useRef<boolean>(false)
   // Track visibility prop for recovery path guards (tab-active, not window-visible).
   // Ref avoids stale closures in event listeners referencing isVisible directly.
+  const canvasPreviewRef = useRef(canvasPreview)
+  canvasPreviewRef.current = canvasPreview
   const isVisibleRef = useRef(isVisible)
   isVisibleRef.current = isVisible
   // Read by the hide branch of the visibility effect. A plain closure over the
@@ -1090,7 +1101,7 @@ function ConnectedTerminalComponent({
   const handlePtyResize = useCallback(
     async (cols: number, rows: number): Promise<void> => {
       const ptyId = ptyIdRef.current
-      if (!ptyId) return
+      if (!ptyId || canvasPreviewRef.current) return
       const geometry = companionGeometryRef.current
       if (geometry?.surfaceActive && geometry.preferredMode === 'phone' && isVisibleRef.current) {
         if (geometry.keyboardOpen || !terminalApi.setDisplayMode) return
@@ -1208,7 +1219,8 @@ function ConnectedTerminalComponent({
         // and a redundant desktop event must not rotate anything.
         if (wasParked && !isMobileWebShell && isVisibleRef.current) {
           requestAnimationFrame(() => {
-            if (parkedByPhoneRef.current || ptyIdRef.current !== ptyId) return
+            if (!isVisibleRef.current || parkedByPhoneRef.current || ptyIdRef.current !== ptyId)
+              return
             void resyncRendererInputModes(ptyId, {
               autoRecoverClaim: {
                 rendererRefAttached: rendererRefAttachedRef.current,
@@ -2262,7 +2274,7 @@ function ConnectedTerminalComponent({
       performFit(true)
     })
 
-    if (autoFocus) {
+    if (autoFocus && isVisibleRef.current) {
       terminal.focus()
     }
 
@@ -3008,7 +3020,7 @@ function ConnectedTerminalComponent({
         restoreScrollPosition(externalTerminalId, terminal)
         // Workspace spawn starts at 80x24. Push the fitted grid now so zsh
         // and p10k wrap against the same columns xterm is drawing.
-        forceResizeFitRef.current()
+        if (!canvasPreviewRef.current) forceResizeFitRef.current()
         if (onBoundToStoreTerminalRef.current) {
           onBoundToStoreTerminalRef.current(externalTerminalId)
         }
@@ -3198,7 +3210,18 @@ function ConnectedTerminalComponent({
       // and xterm's Viewport clamps the scroll position against the stale
       // dimensions that re-fit briefly reports.
       needsSurfaceRestoreRef.current = true
-      releaseWebglVisibility(instanceId)
+      // A large split can exceed the soft budget if every panel was visible.
+      // Trim that overflow on canvas entry, not on every focus transition.
+      if (
+        canvasPreviewRef.current &&
+        webglAddonRef.current &&
+        countWebglSlots() > MAX_WEBGL_CONTEXTS
+      ) {
+        dropWebglSlot(instanceId)
+        disposeWebglAddon()
+      } else {
+        releaseWebglVisibility(instanceId)
+      }
       pixelScrollRef.current?.setEnabled(false)
       return
     }

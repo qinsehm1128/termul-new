@@ -6,7 +6,7 @@ title: 插件可调用的 Se Manager 全量能力清单
 date: 2026-11-04
 status: accepted
 source: user:2026-11-04T16:59:29+08:00 只有凭据和秘钥不开放，其它都开放给插件; agent://cat-a; agent://cat-b; agent://cat-c; user:2026-11-07 req-a1fec49128c8a770f1a9b055e56197e7 MCP host workspace/SSH catalog sync; agent://catalog-host-evidence; src-tauri/src/commands.rs; src-tauri/src/lib.rs; src-tauri/src/web/mcp_host_api.rs; src-tauri/src/mcp_core/host_bridge.rs; src-tauri/src/credentials.rs; user:2026-11-07 req-8f01105f55c188c39fdf0e9609e35343 SSH command deny v2/management preview catalog sync; .qin-code/docs/proposals/ssh-command-deny-policy-proposal.md; src-tauri/src/web/router.rs; src/shared/types/mcp-host.types.ts
-updated: 2026-11-10
+updated: 2026-12-15
 lang: zh-CN
 scope: project
 artifact: {"work_id":null,"created_by_session":"session_lizard_1794024668506_6ffbe76ff784f5bf","last_updated_by_session":"session_clover_1794039875986_a9f773ef52155584","session_ids":["session_clover_1794039875986_a9f773ef52155584","session_lizard_1794024668506_6ffbe76ff784f5bf"],"todo_refs":[],"goal_refs":[]}
@@ -29,27 +29,28 @@ artifact: {"work_id":null,"created_by_session":"session_lizard_1794024668506_6ff
 
 ### 统计
 
-本表按 `src-tauri/src/lib.rs` 的 `generate_handler!` 逐条核对（2026-12-05，Desktop v1 更新）：后端共 367 个命令，全部已分类。合并为同一 op 的命令按各自原有分类计入，重复登记的只计一次。
+当前目录修订 `2026-12-15.canvas.v1`。下表按 `src-tauri/src/plugin_capability_registry.rs` 的规范 op 统计，不重复计算别名。共 514 项可调用；Group A / B / C 分别登记 261 / 150 / 140 项，含本轮新增的 4 项 Group C 画布能力。
 
 | 来源 | 总数 | OPEN | OPEN-REDACTED | SECRET-EXCLUDED | INTERNAL |
 |---|---|---|---|---|---|
-| 后端 Tauri 命令 | 367 | 323 | 17 | 9 | 18 |
-| 前端独有能力（无 Rust 命令） | 40 | 39 | 1 | 0 | 0 |
-| **合计** | **407** | **362** | **18** | **9** | **18** |
+| Rust 注册表（含 renderer 与事件） | 551 | 495 | 19 | 17 | 20 |
+| 其中：渲染端回退目录 `RENDERER_GROUP_C_CATALOG` | 55 | 55 | 0 | 0 | 0 |
+
+Tauri 命令覆盖单独核对：`check_catalog.py` 对 `generate_handler!` 去重后统计到 403 条命令，未分类 0 条。命令、规范 op 与分域表行不是一一对应关系，不相加。
 
 各部分的范围：
 - A：Agent、会话、对话、记忆、Skills、定时任务、AI 渠道、MCP、远程访问、插件；
 - B：终端、快捷终端、Git、worktree、搜索、文件、工作区、SSH/SFTP、隧道；
 - C：浏览器、数据迁移、安全存储、日志、系统，以及前端独有能力。
 
-各部分内部的计数表沿用 explorer 的原始统计，与本表不一致时以本表为准。
+各部分内部的计数表按分域清单统计，运行时注册数以本表为准。
 
 ### 事件订阅
 
 插件通过统一订阅入口接收事件：
 - A：31 个，包括 `acp:*`、对话生命周期、记忆索引进度、Skills 进度、插件状态、`plugin:focus-main`、OAuth 完成；
 - B：20 个，包括终端输出/退出/cwd/git 状态、搜索流、文件监听、SSH 与 SFTP 进度、clone 进度；
-- C：前端事件 6 类，即 `project.changed`、`project.active.changed`、`settings.changed`、`theme.changed`、`shortcuts.changed`、`layout.changed`。
+- C：前端事件 6 类，即 `project.changed`、`project.active.changed`、`settings.changed`、`theme.changed`、`shortcuts.changed`、`layout.changed`（`area: 'canvas'` 仅在终端画布的 `mode`/`scope` 变化时推送，相机与窗口几何变化不推送）。
 
 事件只携带 revision 和 id，不携带文档内容；插件拿到事件后，要在自己的授权范围内再读取内容。
 
@@ -818,6 +819,11 @@ All of these persist through `persistenceApi` (`src/renderer/lib/persistence-api
 | ui.context_bar.set | context-bar-settings-store.ts:17 (`toggleElement`) / :22 | W | context bar settings | none | OPEN | renderer | Element toggles (git branch, exit code, cwd…). |
 | workspace.tab.close | workspace-store.ts:608 (state :146-220) | W | one pane tab | none | OPEN | renderer | Returns the closed tab for undo. |
 | workspace.layout | workspace-store.ts:146-220 | R/W | pane tree | none | OPEN | renderer | Split sizes/panes; read via state snapshot. |
+| workspace.layout.reset | host-capability-router.ts (`se.workspace.layout.reset`) | W | pane tree / active project canvas | per-call | OPEN | renderer | `target?: panes \| canvas \| all`（默认 `panes`，即原 `resetLayout()`）；`canvas` = `mode→split` + 相机归零到恒等变换 `{x:0,y:0,zoom:1}`，**不会销毁窗口几何**；`canvas`/`all` 要求画布已连接活动项目，否则 `CAPABILITY_UNAVAILABLE`。桌面端经 `plugin_host_authorize_renderer_op` 确认，Web 端弹本机确认框。 |
+| workspace.layout.canvas.get | host-capability-router.ts (`se.workspace.layout.canvas.get`) | R | active project canvas | none | OPEN | renderer | `{projectId?}` → `{scope, activeProjectId, connected, mode, camera, frames, selected, frameCount, limits}`；仅 `scope === activeProjectId` 时返回 `frames/selected`，否则为空且 `connected:false`；传入其它 `projectId` 返回 `CAPABILITY_FORBIDDEN`。投影只含几何字段（x/y/width/height/z/groupId），不含成员、claim 或终端内容。 |
+| workspace.layout.mode.set | host-capability-router.ts (`se.workspace.layout.mode.set`) | W | active project canvas | none | OPEN | renderer | `{mode: 'split' \| 'canvas', projectId?}` → `{mode, scope}`；不要求画布已连接（允许从 split 切到 canvas 触发宿主连接），但 `scope` 指向其它项目时 fail-closed `CAPABILITY_UNAVAILABLE`。 |
+| workspace.layout.camera.set | host-capability-router.ts (`se.workspace.layout.camera.set`) | W | active project canvas | none | OPEN | renderer | `{camera: {x, y, zoom}, projectId?}` → `{camera, scope}`；仅接受有限数、`|x|,|y| ≤ 1e7`、`zoom ∈ [MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM]`，拒绝未知键与越界值（`CAPABILITY_INVALID_PARAMS`）；要求画布已连接。 |
+| workspace.layout.frames.update | host-capability-router.ts (`se.workspace.layout.frames.update`) | W | active project canvas | none | OPEN | renderer | `{frames: Record<frameId, Partial<CanvasFrame>>, projectId?}` → `{scope, frames}`；单次最多 64 条补丁，帧 id 须匹配 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$` 且已存在于活动画布，`width/height ∈ [MIN_FRAME_WIDTH/HEIGHT, 16384]`、`z` 为 `[0, 1e6]` 整数，任一非法则整次拒绝；不暴露 `connect/disconnect/select/raise/flush`。 |
 
 ##### 2.4 Editor, terminal, explorer
 
@@ -849,7 +855,7 @@ Proposed contract (renderer provider → bridge → plugin-core hub):
 | `settings.changed` | any settings write | `{revision, keys[]}` (values never in the event) | app-settings-store.ts:18-30 |
 | `theme.changed` | applyColorTheme / custom write | `{revision, themeId, mode}` | theme-picker-store.ts:47, persistence-api.ts:26 |
 | `shortcuts.changed` | binding/scheme write | `{revision, schemeId}` | keyboard-shortcuts-store.ts:44-51 |
-| `layout.changed` | rail/sidebar/context-bar/tabs | `{revision, area}` | navigation-store.ts:58-92, sidebar-store.ts:12, context-bar-settings-store.ts:17, workspace-store.ts:608 |
+| `layout.changed` | rail/sidebar/context-bar/tabs/terminal canvas | `{revision, area}`（画布为 `{revision, area:'canvas', mode, scope}`） | navigation-store.ts:58-92, sidebar-store.ts:12, context-bar-settings-store.ts:17, workspace-store.ts:608, host-capability-router.ts（terminal-canvas-store 仅 mode/scope 变化） |
 
 Rules:
 1. Events carry **revision + identifiers**, never document bodies — the consumer must call `state.get(doc)` under its grant.
@@ -874,21 +880,21 @@ No orphan scope-C command was found. An exhaustive `#[tauri::command]` ↔ handl
 
 | exposure | count |
 |---|---|
-| OPEN | 70 |
-| OPEN-REDACTED | 3 |
+| OPEN | 93 |
+| OPEN-REDACTED | 4 |
 | SECRET-EXCLUDED | 5 |
-| INTERNAL | 7 |
-| **total** | **85** |
+| INTERNAL | 8 |
+| **total** | **110** |
 
 | provider | count |
 |---|---|
-| rust-main | 56 |
-| renderer | 29 |
+| rust-main | 64 |
+| renderer | 46 |
 | mcp-core | 0 |
 | plugin-core | 0 |
-| **total** | **85** |
+| **total** | **110** |
 
-Per-group: browser 20 (14 OPEN, 6 INTERNAL) · data_migration 6 · secure_storage 3 (all excluded) · handoff/brand 6 (2 excluded, 1 internal, 3 open) · core 3 · menus/lang/keybinding 5 · logs 6 · macos 2 · shell 3 · residual 1 · renderer 29.
+Counts above are Part C rows with an explicit provider, not canonical registry IDs. For example, `ui.rail.get/set` occupies one row, while `workspace.layout.reset` extends an existing operation.
 
 #### 5. Not found / not verified
 
@@ -1085,6 +1091,8 @@ bridge 的独立 token 不是外部 MCP bearer，也不是插件授权令牌。H
 
 10. **命令 deny 不可降级成前端提示。** 全局与 profile 规则只叠加，execute/job_start 和直接 job 入口共享宿主 fail-closed 门禁；默认 13 操作授权、草稿预览和 `not_matched` 均不能越过它。纯管理 preview 不执行、不保存、不返回原始 command/pattern，不改变普通 PTY 或远端 shell 的安全模型。
 
+11. **终端画布作用域固定为活动项目。** 桌面端先经 `plugin_host_authorize_renderer_op` 按 Rust 注册表授权，再由渲染端检查作用域与参数。画布操作传入其它 `projectId` 返回 `CAPABILITY_FORBIDDEN`。没有活动项目或画布指向其它项目时，写操作返回 `CAPABILITY_UNAVAILABLE`；未连接时 `canvas.get` 返回空 `frames/selected` 且 `connected:false`。仅 `mode.set` 允许在有活动项目且 `scope` 为空时写入；相机、窗口几何及画布重置要求 `scope === activeProjectId`。相机与窗口几何输入按白名单校验（有限数、zoom/尺寸/z 范围、帧 id 必须已存在），任一非法整次拒绝；插件路径不触发 `connect/disconnect/flush`，画布事件只在 `mode/scope` 变化时推送，不逐帧推送。
+
 ## 验收
 
 1. **覆盖完整：** 自动比对 `src-tauri/src/lib.rs` 的 `generate_handler!` 和注册表。每个命令必须恰好对应一个 OPEN、OPEN-REDACTED、SECRET-EXCLUDED 或 INTERNAL 条目，新增命令没有分类时 CI 失败。
@@ -1097,3 +1105,4 @@ bridge 的独立 token 不是外部 MCP bearer，也不是插件授权令牌。H
 7. **本次目录同步检查：** `python3 .agents/skills/plugin-capability-sync/scripts/check_catalog.py` 应输出 `registered commands: 329; unclassified: 0`；合并统计为后端 329（OPEN 292 / OPEN-REDACTED 12 / SECRET-EXCLUDED 8 / INTERNAL 17）与前端 38，共 367；原宿主 MCP 追加后的后端 328 / OPEN 291、总计 366 / OPEN 329 为本轮前基线，仅新增 preview 一个 OPEN。确认既有来源、清单及事件完整保留，新增命令各仅一个主分类；四条 HTTP twin（前轮三条及本轮 preview）、两条 INTERNAL bridge 路由和 provider 子工具不重复计数。历史 explorer 子表继续按原约定保留。**M3 同步：** `check_catalog.py` 报告 `registered commands: 360; unclassified: 0`；新增 `se_relay_deploy` / `se_relay_probe` 两个 OPEN 命令；`GET /remote/transport` 作为 HTTP twin 由 `se.tunnel.configGet` 覆盖，不重复计数。
 8. **后续插件运行时验收（本次不宣称通过）：** 四个增量 op 的成功/越权/哨兵不泄漏测试（其中 put/call 的无确认 per-call 拒绝；get/preview 为 none）；所有 workspace group 计数先过滤授权成员，未同步区别于空集；SSH profile+operation+roots+job 归属限制；HTTP 无 principal 为 401、PublicTunnel 为 403、缺服务为 UNAVAILABLE；私有 bridge token 不出插件边界，取消不误报远端停止。检查策略或相关表单改动不能隐式扩大授权；按插件身份隔离若未实现必须明确标注，不得以共享 MCP policy 冒充多租户授权。
 9. **本轮 SSH deny 目录契约（运行时由对应 owner 验收，本次仅静态同步）：** 覆盖 v2 规则读写、全局/profile 并集、非法规则 fail closed、默认全部 13 操作仍受 deny、execute/job_start/direct-job/worker 统一门禁及普通授权编辑保留规则；preview 的 matched/not_matched、matches ID/source、policyRevision/draft/blockedBy 与非法规则 IPC 错误均有对应实现验收。验证 preview 零 credentials/network/worker/jobs/persist、无 command/pattern 回显及日志泄漏；两种 HTTP provenance 分支均注册但 PublicTunnel 必须 403。不得把目录 checker 通过写成 Rust/UI 功能回归或插件 registry 已实现。
+10. **本轮终端画布目录同步（2026-12-15）：** 新增 4 条 renderer op（`workspace.layout.canvas.get` / `mode.set` / `camera.set` / `frames.update`）并为 `workspace.layout.reset` 增加 `target` 扩展；本轮无新增 Tauri 命令，`check_catalog.py` 应仍输出 `unclassified: 0`。`bun run test src/renderer/features/plugins/web/terminal-canvas.test.ts` 覆盖活动项目作用域、可信输入校验、桌面授权/per-call 确认与事件不逐帧推送。Rust 注册表和渲染端目录修订均为 `2026-12-15.canvas.v1`。注册表测试 `terminal_canvas_ops_are_callable_renderer_capabilities_with_matching_aliases` 检查四个规范 ID 及裸别名、Group C 可发现性、作用域、读写分类、`OPEN` / `none` 与 `renderer` 后端，并确保 `reset` 保持 `per-call`。

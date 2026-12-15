@@ -1,0 +1,35 @@
+/* Mark only structural ancestors. A selector for every [data-panel] would
+   also flatten splitters belonging to editors, plugins and agent surfaces. */
+[data-canvas-enabled] [data-canvas-shell] {
+  position: static;
+  /* biome-ignore lint/complexity/noImportantStyles: react-resizable-panels sets inline overflow:hidden. */
+  overflow: visible !important;
+  contain: none;
+  transform: none;
+  translate: none;
+  transition: none;
+  background: transparent;
+  box-shadow: none;
+  pointer-events: none;
+}
+
+[data-canvas-enabled] [data-canvas-shell] > :not([data-canvas-shell], [data-canvas-id]) {
+  display: none;
+}
+
+[data-canvas-preview] > [data-canvas-body] {
+  content-visibility: auto;
+}
+
+[data-canvas-enabled] [data-canvas-id] {
+  pointer-events: auto;
+  transform-origin: 0 0;
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+[data-canvas-enabled] [data-canvas-id][data-native-scale] {
+  max-width: 100%;
+  max-height: calc(100% - 56px);
+}

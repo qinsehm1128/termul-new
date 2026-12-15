@@ -11,6 +11,9 @@
  *   `plugin_host_confirm_capability`.
  * - Live renderer store subscriptions fan out revision/ID metadata events (never
  *   secrets, claims, or transcripts) to subscribed plugin WebView sessions.
+ * - Terminal canvas (split/canvas dual layout) ops are scoped to the active project,
+ *   validated against the `TerminalCanvasState` contract before touching the store, and
+ *   never fan out per-frame camera/geometry mutations.
  */
 
 import type { IpcDataDecoder, IpcResult } from '@shared/types/ipc.types'
@@ -34,10 +37,18 @@ import { useKeyboardShortcutsStore } from '@/stores/keyboard-shortcuts-store'
 import { useNavigationStore } from '@/stores/navigation-store'
 import { useProjectStore } from '@/stores/project-store'
 import { useSidebarStore } from '@/stores/sidebar-store'
+import { useTerminalCanvasStore } from '@/stores/terminal-canvas-store'
 import { useTerminalStore } from '@/stores/terminal-store'
 import { getAllLeafPanes, useWorkspaceStore } from '@/stores/workspace-store'
 import type { Project, ProjectColor } from '@/types/project'
 import type { AppSettings, AppSettingsUpdate, ContextBarSettings } from '@/types/settings'
+import type { CanvasCamera, CanvasFrame, TerminalCanvasState } from '@/types/terminal-canvas'
+import {
+  MAX_CANVAS_ZOOM,
+  MIN_CANVAS_ZOOM,
+  MIN_FRAME_HEIGHT,
+  MIN_FRAME_WIDTH
+} from '@/types/terminal-canvas'
 import { collectTheme } from './theme'
 
 export type HostGatewayMethod =
@@ -150,6 +161,10 @@ const PART_C_ALIASES: Readonly<Record<string, string>> = {
   'ui.sidebar.visibility': 'se.ui.sidebar.visibility',
   'ui.context_bar.set': 'se.ui.contextBar.set',
   'workspace.layout': 'se.workspace.layout',
+  'workspace.layout.canvas.get': 'se.workspace.layout.canvas.get',
+  'workspace.layout.mode.set': 'se.workspace.layout.mode.set',
+  'workspace.layout.camera.set': 'se.workspace.layout.camera.set',
+  'workspace.layout.frames.update': 'se.workspace.layout.frames.update',
   'workspace.tab.close': 'se.workspace.tab.close',
   'terminal.open/select': 'se.terminal.ui.select',
   'terminal.close/reopen': 'se.terminal.ui.close',
@@ -487,6 +502,42 @@ export const RENDERER_GROUP_C_CATALOG: readonly HostCapabilityDescriptor[] = [
     backend: 'renderer'
   },
   {
+    op: 'se.workspace.layout.canvas.get',
+    group: 'C',
+    class: 'R',
+    scope: 'active project canvas',
+    confirm: 'none',
+    exposure: 'OPEN',
+    backend: 'renderer'
+  },
+  {
+    op: 'se.workspace.layout.mode.set',
+    group: 'C',
+    class: 'W',
+    scope: 'active project canvas',
+    confirm: 'none',
+    exposure: 'OPEN',
+    backend: 'renderer'
+  },
+  {
+    op: 'se.workspace.layout.camera.set',
+    group: 'C',
+    class: 'W',
+    scope: 'active project canvas',
+    confirm: 'none',
+    exposure: 'OPEN',
+    backend: 'renderer'
+  },
+  {
+    op: 'se.workspace.layout.frames.update',
+    group: 'C',
+    class: 'W',
+    scope: 'active project canvas',
+    confirm: 'none',
+    exposure: 'OPEN',
+    backend: 'renderer'
+  },
+  {
     op: 'se.workspace.tabs.list',
     group: 'C',
     class: 'R',
@@ -662,6 +713,203 @@ const ALLOWED_CONTEXT_BAR_KEYS = new Set<keyof ContextBarSettings>([
   'showWorkingDirectory',
   'showExitCode'
 ])
+
+// --- Terminal canvas (split/canvas dual layout) trusted-input limits ---
+
+/** Plugin-facing reset target for the canvas camera: identity world transform. */
+const DEFAULT_CANVAS_CAMERA: CanvasCamera = { x: 0, y: 0, zoom: 1 }
+/** Frame ids are renderer terminal ids / group ids, never PTY ids or claims. */
+const CANVAS_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
+const MAX_CANVAS_FRAME_PATCHES = 64
+/** Keeps a plugin from pushing the camera or a frame toward Infinity. */
+const MAX_CANVAS_COORDINATE = 10_000_000
+const MAX_CANVAS_FRAME_EXTENT = 16_384
+const MAX_CANVAS_FRAME_Z = 1_000_000
+const CANVAS_MODES: ReadonlySet<string> = new Set(['split', 'canvas'])
+const CANVAS_RESET_TARGETS: ReadonlySet<string> = new Set(['panes', 'canvas', 'all'])
+const CANVAS_CAMERA_KEYS: ReadonlySet<string> = new Set(['x', 'y', 'zoom'])
+const CANVAS_FRAME_KEYS: ReadonlySet<string> = new Set([
+  'x',
+  'y',
+  'width',
+  'height',
+  'z',
+  'groupId'
+])
+
+/** Mirrors the host limits so plugins can validate before writing. */
+export const CANVAS_PLUGIN_LIMITS = Object.freeze({
+  minZoom: MIN_CANVAS_ZOOM,
+  maxZoom: MAX_CANVAS_ZOOM,
+  minFrameWidth: MIN_FRAME_WIDTH,
+  minFrameHeight: MIN_FRAME_HEIGHT,
+  maxFrameExtent: MAX_CANVAS_FRAME_EXTENT,
+  maxFrameZ: MAX_CANVAS_FRAME_Z,
+  maxCoordinate: MAX_CANVAS_COORDINATE,
+  maxFramePatchesPerCall: MAX_CANVAS_FRAME_PATCHES
+})
+
+type CanvasValidation<T> = { ok: true; value: T } | { ok: false; error: string }
+
+function canvasInvalidParams(error: string): IpcResult<never> {
+  return { success: false, code: 'CAPABILITY_INVALID_PARAMS', error }
+}
+
+/** Allowlist projection: geometry only, never member/claim/transcript fields. */
+function canvasFrameDto(frame: CanvasFrame): Record<string, JsonValue> {
+  return {
+    x: frame.x,
+    y: frame.y,
+    width: frame.width,
+    height: frame.height,
+    z: frame.z,
+    groupId: frame.groupId ?? null
+  }
+}
+
+function canvasFramesDto(frames: Record<string, CanvasFrame>): Record<string, JsonValue> {
+  const out: Record<string, JsonValue> = {}
+  for (const id of Object.keys(frames).sort()) {
+    out[id] = canvasFrameDto(frames[id])
+  }
+  return out
+}
+
+function canvasCameraDto(camera: CanvasCamera): Record<string, JsonValue> {
+  return { x: camera.x, y: camera.y, zoom: camera.zoom }
+}
+
+function validateCanvasCamera(value: unknown): CanvasValidation<CanvasCamera> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, error: 'camera must be an object {x, y, zoom}' }
+  }
+  const record = value as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (!CANVAS_CAMERA_KEYS.has(key)) {
+      return { ok: false, error: `Unknown camera key "${key}"` }
+    }
+  }
+  const x = asNumber(record.x)
+  const y = asNumber(record.y)
+  const zoom = asNumber(record.zoom)
+  if (x === undefined || y === undefined || zoom === undefined) {
+    return { ok: false, error: 'camera x, y and zoom must be finite numbers' }
+  }
+  if (Math.abs(x) > MAX_CANVAS_COORDINATE || Math.abs(y) > MAX_CANVAS_COORDINATE) {
+    return {
+      ok: false,
+      error: `camera x/y must stay within ±${MAX_CANVAS_COORDINATE} CSS px`
+    }
+  }
+  if (zoom < MIN_CANVAS_ZOOM || zoom > MAX_CANVAS_ZOOM) {
+    return {
+      ok: false,
+      error: `camera zoom must be within [${MIN_CANVAS_ZOOM}, ${MAX_CANVAS_ZOOM}]`
+    }
+  }
+  return { ok: true, value: { x, y, zoom } }
+}
+
+function validateCanvasFramePatch(value: unknown): CanvasValidation<Partial<CanvasFrame>> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, error: 'frame patch must be an object' }
+  }
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+  if (keys.length === 0) {
+    return { ok: false, error: 'frame patch must not be empty' }
+  }
+  const patch: Record<string, number | string> = Object.create(null)
+  for (const key of keys) {
+    if (!CANVAS_FRAME_KEYS.has(key)) {
+      return { ok: false, error: `Unknown frame key "${key}"` }
+    }
+    const val = record[key]
+    if (key === 'groupId') {
+      if (typeof val !== 'string' || !CANVAS_ID_PATTERN.test(val)) {
+        return { ok: false, error: 'frame groupId must be a 1-128 char identifier' }
+      }
+      patch.groupId = val
+      continue
+    }
+    const num = asNumber(val)
+    if (num === undefined) {
+      return { ok: false, error: `frame ${key} must be a finite number` }
+    }
+    if (key === 'z') {
+      if (!Number.isInteger(num) || num < 0 || num > MAX_CANVAS_FRAME_Z) {
+        return { ok: false, error: `frame z must be an integer in [0, ${MAX_CANVAS_FRAME_Z}]` }
+      }
+    } else if (key === 'x' || key === 'y') {
+      if (Math.abs(num) > MAX_CANVAS_COORDINATE) {
+        return {
+          ok: false,
+          error: `frame ${key} must stay within ±${MAX_CANVAS_COORDINATE} CSS px`
+        }
+      }
+    } else {
+      const min = key === 'width' ? MIN_FRAME_WIDTH : MIN_FRAME_HEIGHT
+      if (num < min || num > MAX_CANVAS_FRAME_EXTENT) {
+        return {
+          ok: false,
+          error: `frame ${key} must be within [${min}, ${MAX_CANVAS_FRAME_EXTENT}] CSS px`
+        }
+      }
+    }
+    patch[key] = num
+  }
+  return { ok: true, value: patch as Partial<CanvasFrame> }
+}
+
+interface CanvasScopeError {
+  code: 'CAPABILITY_INVALID_PARAMS' | 'CAPABILITY_FORBIDDEN' | 'CAPABILITY_UNAVAILABLE'
+  error: string
+}
+
+function canvasScopeFailure(error: CanvasScopeError): IpcResult<never> {
+  return { success: false, code: error.code, error: error.error }
+}
+
+/**
+ * The terminal canvas is scoped to the active project (`scope === activeProjectId`).
+ * A caller may assert the project it believes is active; any other project is forbidden.
+ */
+function canvasScopeRejection(
+  params: Record<string, JsonValue>,
+  options: { requireConnection: boolean }
+): CanvasScopeError | null {
+  const activeProjectId = useProjectStore.getState().activeProjectId
+  const requested = params.projectId
+  if (requested !== undefined && requested !== null) {
+    if (typeof requested !== 'string') {
+      return {
+        code: 'CAPABILITY_INVALID_PARAMS',
+        error: 'projectId must be a string when provided'
+      }
+    }
+    if (requested !== activeProjectId) {
+      return {
+        code: 'CAPABILITY_FORBIDDEN',
+        error: 'Terminal canvas is scoped to the active project'
+      }
+    }
+  }
+  if (!activeProjectId) {
+    return {
+      code: 'CAPABILITY_UNAVAILABLE',
+      error: 'No active project for the terminal canvas'
+    }
+  }
+  const scope = useTerminalCanvasStore.getState().scope
+  const stale = scope !== null && scope !== activeProjectId
+  if (stale || (options.requireConnection && scope !== activeProjectId)) {
+    return {
+      code: 'CAPABILITY_UNAVAILABLE',
+      error: 'Terminal canvas is not connected for the active project'
+    }
+  }
+  return null
+}
 
 const passthroughDecoder: IpcDataDecoder<JsonValue> = (value) => value as JsonValue
 
@@ -1249,8 +1497,115 @@ function executeRendererCapability(
       }
     }
     case 'se.workspace.layout.reset': {
-      useWorkspaceStore.getState().resetLayout()
-      return { success: true, data: { reset: true } }
+      const target = params.target === undefined ? 'panes' : params.target
+      if (typeof target !== 'string' || !CANVAS_RESET_TARGETS.has(target)) {
+        return canvasInvalidParams('target must be one of panes, canvas, all')
+      }
+      if (target !== 'panes') {
+        const rejected = canvasScopeRejection(params, { requireConnection: true })
+        if (rejected) return canvasScopeFailure(rejected)
+      }
+      const reset = { panes: false, mode: false, camera: false }
+      if (target === 'panes' || target === 'all') {
+        useWorkspaceStore.getState().resetLayout()
+        reset.panes = true
+      }
+      if (target === 'canvas' || target === 'all') {
+        // Window geometry is never destroyed by a reset: live terminals keep their frames.
+        const canvas = useTerminalCanvasStore.getState()
+        canvas.setMode('split')
+        canvas.setCamera({ ...DEFAULT_CANVAS_CAMERA })
+        reset.mode = true
+        reset.camera = true
+      }
+      return { success: true, data: { reset: true, target, ...reset } }
+    }
+    case 'se.workspace.layout.canvas.get': {
+      const rejected = canvasScopeRejection(params, { requireConnection: false })
+      // Reads stay callable without a connected canvas (frames/selected come back empty).
+      if (rejected && rejected.code !== 'CAPABILITY_UNAVAILABLE') {
+        return canvasScopeFailure(rejected)
+      }
+      const activeProjectId = useProjectStore.getState().activeProjectId
+      const canvas = useTerminalCanvasStore.getState()
+      const connected = activeProjectId.length > 0 && canvas.scope === activeProjectId
+      return {
+        success: true,
+        data: {
+          scope: canvas.scope,
+          activeProjectId,
+          connected,
+          mode: canvas.mode,
+          camera: canvasCameraDto(connected ? canvas.camera : DEFAULT_CANVAS_CAMERA),
+          frames: connected ? canvasFramesDto(canvas.frames) : {},
+          selected: connected ? [...canvas.selected] : [],
+          frameCount: connected ? Object.keys(canvas.frames).length : 0,
+          limits: CANVAS_PLUGIN_LIMITS as unknown as JsonValue
+        }
+      }
+    }
+    case 'se.workspace.layout.mode.set': {
+      const mode = params.mode
+      if (typeof mode !== 'string' || !CANVAS_MODES.has(mode)) {
+        return canvasInvalidParams('mode must be "split" or "canvas"')
+      }
+      // Switching the layout mode does not require a connected canvas (the host connects
+      // on demand), but it must never target a canvas scoped to another project.
+      const rejected = canvasScopeRejection(params, { requireConnection: false })
+      if (rejected) return canvasScopeFailure(rejected)
+      useTerminalCanvasStore.getState().setMode(mode as TerminalCanvasState['mode'])
+      const next = useTerminalCanvasStore.getState()
+      return { success: true, data: { mode: next.mode, scope: next.scope } }
+    }
+    case 'se.workspace.layout.camera.set': {
+      const camera = validateCanvasCamera(params.camera)
+      if (!camera.ok) return canvasInvalidParams(camera.error)
+      const rejected = canvasScopeRejection(params, { requireConnection: true })
+      if (rejected) return canvasScopeFailure(rejected)
+      useTerminalCanvasStore.getState().setCamera(camera.value)
+      return {
+        success: true,
+        data: {
+          camera: canvasCameraDto(useTerminalCanvasStore.getState().camera),
+          scope: useTerminalCanvasStore.getState().scope
+        }
+      }
+    }
+    case 'se.workspace.layout.frames.update': {
+      const patchesParam = params.frames
+      if (!patchesParam || typeof patchesParam !== 'object' || Array.isArray(patchesParam)) {
+        return canvasInvalidParams('frames must be an object keyed by frame id')
+      }
+      const ids = Object.keys(patchesParam)
+      if (ids.length === 0) {
+        return canvasInvalidParams('frames must contain at least one patch')
+      }
+      if (ids.length > MAX_CANVAS_FRAME_PATCHES) {
+        return canvasInvalidParams(
+          `frames accepts at most ${MAX_CANVAS_FRAME_PATCHES} patches per call`
+        )
+      }
+      const patches: Record<string, Partial<CanvasFrame>> = Object.create(null)
+      for (const id of ids) {
+        if (!CANVAS_ID_PATTERN.test(id)) {
+          return canvasInvalidParams('Invalid frame id')
+        }
+        const patch = validateCanvasFramePatch(patchesParam[id])
+        if (!patch.ok) return canvasInvalidParams(patch.error)
+        patches[id] = patch.value
+      }
+      const rejected = canvasScopeRejection(params, { requireConnection: true })
+      if (rejected) return canvasScopeFailure(rejected)
+      const existing = useTerminalCanvasStore.getState().frames
+      const unknownId = ids.find((id) => !Object.prototype.hasOwnProperty.call(existing, id))
+      if (unknownId) {
+        return canvasInvalidParams('frames may only patch frames that exist in the active canvas')
+      }
+      useTerminalCanvasStore.getState().updateFrames(patches)
+      const next = useTerminalCanvasStore.getState()
+      const updated: Record<string, JsonValue> = {}
+      for (const id of ids) updated[id] = canvasFrameDto(next.frames[id])
+      return { success: true, data: { scope: next.scope, frames: updated } }
     }
     case 'se.workspace.tabs.list': {
       const ws = useWorkspaceStore.getState()
@@ -1606,6 +1961,18 @@ export class HostEventSubscriptionManager {
           })
         }
       }),
+      // Camera/frame drags mutate the canvas store many times per second: only mode and
+      // scope transitions are fanned out, never per-frame geometry.
+      useTerminalCanvasStore.subscribe((state, prev) => {
+        if (state.mode !== prev.mode || state.scope !== prev.scope) {
+          this.publish('layout.changed', {
+            revision: ++this.revisions.layout,
+            area: 'canvas',
+            mode: state.mode,
+            scope: state.scope
+          })
+        }
+      }),
       useSidebarStore.subscribe((state, prev) => {
         if (state.isVisible !== prev.isVisible) {
           this.publish('layout.changed', {
@@ -1760,7 +2127,7 @@ export async function handleHostGatewayRequest(
       return {
         success: true,
         data: {
-          revision: '2026-12-07.phase2.v1',
+          revision: '2026-12-15.canvas.v1',
           capabilities: filtered as unknown as JsonValue,
           eventTopics: [...HOST_WHITELISTED_EVENT_PREFIXES]
         }

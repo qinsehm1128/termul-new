@@ -40,6 +40,7 @@ import {
   OPEN_AGENT_STATUS_DRAWER_EVENT
 } from '@/components/workspace/AgentStatusDrawer'
 import { AttentionInboxPopover } from '@/components/workspace/AttentionInboxPopover'
+import { TerminalCanvas, TerminalLayoutSwitch } from '@/components/workspace/canvas/TerminalCanvas'
 import {
   FloatingTerminalDrawer,
   useFloatingTerminalDrawerStore
@@ -191,6 +192,7 @@ import {
   useSSHProfiles,
   useSSHStore
 } from '@/stores/ssh-store'
+import { flushTerminalCanvas } from '@/stores/terminal-canvas-store'
 import { useTerminalListPanelVisible } from '@/stores/terminal-list-panel-store'
 import { useActiveTerminalId, useTerminalActions, useTerminalStore } from '@/stores/terminal-store'
 import { useThemePickerOpen, useThemePickerStore } from '@/stores/theme-picker-store'
@@ -926,6 +928,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
   useEffect(() => {
     const persistBeforeUnload = () => {
       if (!activeProjectId) return
+      void flushTerminalCanvas()
       persistState(editorPersistenceScopeKey)
       const terminalProjectIds =
         activeGroupProjects.length > 0
@@ -1244,6 +1247,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
       // writer held the window open indefinitely.
       await Promise.all([
         runCloseFlush('app-settings', waitForPendingAppSettingsPersistence()),
+        runCloseFlush('terminal-canvas', flushTerminalCanvas()),
         runCloseFlush(
           'pending-writes',
           // The projects snapshot must be BUILT before the writes are flushed.
@@ -2104,7 +2108,7 @@ export default function WorkspaceLayout(): React.JSX.Element {
       window.removeEventListener(WORKTREE_EVENTS.OPEN_ARCHIVE_DIALOG, handleOpenArchiveDialog)
       window.removeEventListener(WORKTREE_EVENTS.OPEN_TERMINAL, handleOpenWorktreeTerminalEvent)
     }
-  }, [ensureWorkspaceVisible, handleAddGitTab, handleOpenWorktreeTerminal])
+  }, [ensureWorkspaceVisible, handleAddGitTab, handleOpenWorktreeTerminal, t])
 
   const handleExecuteWorktreeMerge = useCallback(() => {
     if (!mergeDialog.worktreePath || !mergeDialog.targetBranch) return
@@ -3052,6 +3056,11 @@ export default function WorkspaceLayout(): React.JSX.Element {
               <TerminalSwitcherBar
                 isListOpen={isTerminalListVisible}
                 onToggleList={handleToggleTerminalList}
+                layoutSwitch={
+                  activeProjectId && !isRestoringActiveProjectWorkspace && !fullscreenPane ? (
+                    <TerminalLayoutSwitch />
+                  ) : null
+                }
               />
               <HiddenTerminalsBar
                 projectId={activeProjectId}
@@ -3073,18 +3082,24 @@ export default function WorkspaceLayout(): React.JSX.Element {
                     // than as "you have no tabs".
                     <ShellSkeleton />
                   ) : (
-                    <PaneRenderer
-                      node={fullscreenPane ?? paneRoot}
-                      onAddTerminal={handleAddTerminal}
-                      onSplitTerminal={handleSplitTerminal}
-                      onAddBrowserTab={handleNewBrowserTab}
-                      onCloseTerminal={handleCloseTerminal}
-                      onTerminateTerminal={requestTerminateTerminal}
-                      onRenameTerminal={renameTerminal}
-                      onCloseEditorTab={handleCloseEditorTab}
-                      closingTerminalIds={closingTerminalIds}
-                      defaultShell={activeProject?.defaultShell || appDefaultShell}
-                    />
+                    <TerminalCanvas
+                      scope={activeProjectId || null}
+                      root={paneRoot}
+                      onAdd={handleAddTerminal}
+                    >
+                      <PaneRenderer
+                        node={fullscreenPane ?? paneRoot}
+                        onAddTerminal={handleAddTerminal}
+                        onSplitTerminal={handleSplitTerminal}
+                        onAddBrowserTab={handleNewBrowserTab}
+                        onCloseTerminal={handleCloseTerminal}
+                        onTerminateTerminal={requestTerminateTerminal}
+                        onRenameTerminal={renameTerminal}
+                        onCloseEditorTab={handleCloseEditorTab}
+                        closingTerminalIds={closingTerminalIds}
+                        defaultShell={activeProject?.defaultShell || appDefaultShell}
+                      />
+                    </TerminalCanvas>
                   )}
                 </div>
                 <SpringCollapsibleWidth

@@ -116,6 +116,14 @@ export interface Terminal {
    */
   quickTerminalId?: string
   ptyId?: string
+  /**
+   * Stable infinite-canvas card identity, independent of `id` (remapped on every
+   * restore) and of `ptyId` (a host handle). A fresh terminal carries none and the
+   * canvas host falls back to `id`; a restored or adopted record takes the persisted
+   * key so its saved card position follows it across restarts. Taken from the saved
+   * record only — never from a name or a PTY id.
+   */
+  canvasId?: string
   name: string
   /** Optional attribution/filter only; never ownership or authorization. */
   projectId?: string

@@ -11,6 +11,13 @@ export interface PersistedTerminal {
   cwd?: string
   /** Host PTY id for project-scope terminals only. Never written for conversation terminals. */
   ptyId?: string
+  /**
+   * Stable canvas card key. A renderer id is remapped on every restore and a PTY id
+   * is a host handle, so neither may key a saved card. Auto-save writes it only when
+   * it differs from `id` (a fresh terminal needs no duplicate); a record without it
+   * starts from its own `id`, so a pre-existing layout keeps a stable key too.
+   */
+  canvasId?: string
   scrollback?: string[] // Legacy text snapshot for restoration fallback
   transcript?: string // Raw PTY transcript for ANSI/styling-preserving restoration; cap at renderer MAX_TRANSCRIPT_CHARS to avoid unbounded persistence
   /**

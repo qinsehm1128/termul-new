@@ -206,16 +206,22 @@ export function adoptMissingProjectPtys(
     if (!isAdoptableLiveTerminal(terminal, projectId)) continue
     const store = useTerminalStore.getState()
     if (store.findTerminalByPtyId(terminal.id)) continue
-    const id = store.adoptRemoteProjectTerminal({
-      terminalId: terminal.id,
-      projectId,
-      cwd: terminal.cwd,
-      cols: terminal.cols,
-      rows: terminal.rows,
-      shell: terminal.shell
-    })
-    if (!id) continue
+    // The layout record this PTY was saved under lends its stable canvas card key
+    // (explicit `canvasId`, else the record id). A PTY with no record carries none
+    // and keeps the identity the canvas host already used for it.
     const saved = layout?.terminals.find((candidate) => candidate.ptyId === terminal.id)
+    const id = store.adoptRemoteProjectTerminal(
+      {
+        terminalId: terminal.id,
+        projectId,
+        cwd: terminal.cwd,
+        cols: terminal.cols,
+        rows: terminal.rows,
+        shell: terminal.shell
+      },
+      saved ? { canvasId: saved.canvasId ?? saved.id } : undefined
+    )
+    if (!id) continue
     if (saved?.name) useTerminalStore.getState().renameTerminal(id, saved.name)
     adopted.push(id)
   }

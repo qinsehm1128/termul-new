@@ -14,7 +14,12 @@ import { logFrontendError } from './log-api'
  */
 export const CLOSE_FLUSH_TIMEOUT_MS = 3000
 
-export type CloseFlushStage = 'app-settings' | 'pending-writes' | 'session-index' | 'acp-history'
+export type CloseFlushStage =
+  | 'app-settings'
+  | 'terminal-canvas'
+  | 'pending-writes'
+  | 'session-index'
+  | 'acp-history'
 
 export type CloseFlushOutcome = 'done' | 'timeout' | 'failed'
 

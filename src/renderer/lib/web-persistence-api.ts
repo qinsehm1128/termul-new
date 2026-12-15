@@ -5,7 +5,8 @@
  * command history, snapshots, SSH profiles) to the se-server's
  * server-side JSON store over the authenticated `/ws` protocol instead of
  * per-browser localStorage, so state survives browser switches, refreshes,
- * and device changes.
+ * and device changes. Terminal canvas geometry is deliberately browser-local:
+ * moving cards on a phone must not move them on the desktop.
  *
  * Implements the same `PersistenceApi` interface as the desktop
  * `tauriPersistenceApi` (plugin-store). Values are stored versioned
@@ -13,11 +14,24 @@
  * stays readable by either implementation.
  */
 
+import { brandCanonical } from '@shared/brand'
 import type { IpcResult, PersistenceApi } from '@shared/types/ipc.types'
 import type { WsRequest, WsRequestType } from '@shared/types/web-protocol.types'
 import { randomUUID } from '@/lib/uuid'
 import { resolveWsUrl } from './acp-transport'
 import { getRemoteAccessCredential } from './remote-access-credential'
+
+function canvasStorageKey(key: string): string | null {
+  return key.startsWith('terminal-canvas/') ? `${brandCanonical().storageKeyPrefix}${key}` : null
+}
+
+function localCanvas<T>(op: () => T): T {
+  try {
+    return op()
+  } catch {
+    throw { code: 'LOCAL_STORAGE_ERROR', message: 'Canvas storage failed' } satisfies StoreError
+  }
+}
 
 const DEBOUNCE_MS = 500
 const CURRENT_VERSION = 1
@@ -252,10 +266,11 @@ export function createWebPersistenceApi(opts?: {
   async function persist<T>(key: string, data: T, expected?: T): Promise<IpcResult<void>> {
     return flushOrSupersede(key, () =>
       toResult(async () => {
-        const payload: Record<string, unknown> = {
-          key,
-          value: { _version: CURRENT_VERSION, data }
-        }
+        const value = { _version: CURRENT_VERSION, data }
+        const localKey = canvasStorageKey(key)
+        if (localKey)
+          return localCanvas(() => localStorage.setItem(localKey, JSON.stringify(value)))
+        const payload: Record<string, unknown> = { key, value }
         if (expected !== undefined) {
           payload.expected = { _version: CURRENT_VERSION, data: expected }
         }
@@ -280,8 +295,10 @@ export function createWebPersistenceApi(opts?: {
   return {
     async read<T>(key: string): Promise<IpcResult<T>> {
       return toResult(async () => {
-        const reply = await socket.request<{ value: unknown }>('store_read', { key })
-        const raw = reply?.value ?? null
+        const localKey = canvasStorageKey(key)
+        const raw: unknown = localKey
+          ? localCanvas(() => JSON.parse(localStorage.getItem(localKey) ?? 'null'))
+          : (await socket.request<{ value: unknown }>('store_read', { key }))?.value
         if (raw === null || raw === undefined) {
           throw { code: 'KEY_NOT_FOUND', message: `Key not found: ${key}` } satisfies StoreError
         }
@@ -318,6 +335,8 @@ export function createWebPersistenceApi(opts?: {
     async delete(key: string): Promise<IpcResult<void>> {
       return flushOrSupersede(key, () =>
         toResult(async () => {
+          const localKey = canvasStorageKey(key)
+          if (localKey) return localCanvas(() => localStorage.removeItem(localKey))
           await socket.request('store_delete', { key })
         })
       )

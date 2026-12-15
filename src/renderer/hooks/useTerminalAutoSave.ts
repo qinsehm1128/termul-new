@@ -74,6 +74,11 @@ function toPersistedTerminalSnapshot(terminal: Terminal): PersistedTerminalSnaps
       // Project-scope only: serializeTerminalsForProject already drops conversation
       // terminals, so a ptyId here never becomes a second conversation authority.
       ...(terminal.ptyId && !terminal.conversationId ? { ptyId: terminal.ptyId } : {}),
+      // Stable canvas card key. It equals `id` on a fresh terminal, where writing it
+      // would only duplicate the id; an older record without it starts from `id`.
+      ...(terminal.canvasId && terminal.canvasId !== terminal.id
+        ? { canvasId: terminal.canvasId }
+        : {}),
       scrollback: mergeScrollback(extractedScrollback, terminal.transcript),
       transcript: terminal.transcript,
       ...(capturedModes ? { modes: capturedModes } : {}),
@@ -229,6 +234,7 @@ export function hasStructuralTerminalChange(next: Terminal[], prev: Terminal[]):
       t.shell !== previous.shell ||
       t.cwd !== previous.cwd ||
       t.projectId !== previous.projectId ||
+      t.canvasId !== previous.canvasId ||
       t.isAppHidden !== previous.isAppHidden ||
       t.appHiddenSince !== previous.appHiddenSince ||
       t.kind !== previous.kind ||
