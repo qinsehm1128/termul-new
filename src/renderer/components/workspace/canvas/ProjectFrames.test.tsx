@@ -14,14 +14,16 @@ function mount() {
     activeProjectId: 'a',
     projects: [
       { id: 'a', name: 'Alpha', color: 'green' },
-      { id: 'b', name: 'Beta' }
+      { id: 'b', name: 'Beta' },
+      { id: 'c', name: 'Gamma' }
     ],
     layout: {
       projects: {
         a: { x: 40, y: 20, width: 640, height: 480 },
-        b: { x: 800, y: 20, width: 640, height: 480 }
+        b: { x: 800, y: 20, width: 640, height: 480 },
+        c: { x: 40, y: 540, width: 640, height: 480 }
       },
-      owners: { terminal: 'a', editor: 'a' }
+      owners: { terminal: 'a', editor: 'a', betaTerminal: 'b' }
     },
     onActivate: vi.fn(),
     onMove: vi.fn(),
@@ -71,7 +73,7 @@ describe('ProjectFrames', () => {
     vi.useRealTimers()
   })
 
-  it('renders a shared world layer under the cards, counts all window kinds and exposes direct creation even in an empty project', () => {
+  it('renders only projects with canvas windows and counts all window kinds', () => {
     const { alpha, beta, props, root } = mount()
     expect(root.querySelector('[data-canvas-content]')?.firstElementChild).toBe(alpha.parentElement)
     expect(alpha.parentElement?.style.transform).toBe('translate(-20px, 12px) scale(0.5)')
@@ -79,17 +81,15 @@ describe('ProjectFrames', () => {
     expect(alpha).toHaveClass('pointer-events-auto')
     expect(alpha.querySelector('.bg-project-green')).not.toBeNull()
     expect(within(alpha).getByText('2')).toBeInTheDocument()
-    expect(within(beta).getByText('0')).toBeInTheDocument()
+    expect(within(beta).getByText('1')).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Gamma' })).toBeNull()
     fireEvent.click(within(alpha).getByRole('button', { name: 'canvas.projectTerminal' }))
     const buttons = within(beta).getAllByRole('button', { name: 'canvas.projectTerminal' })
-    expect(buttons).toHaveLength(2)
-    for (const button of buttons) {
-      expect(button).toHaveAttribute('data-spatial-control')
-      fireEvent.click(button)
-    }
+    expect(buttons).toHaveLength(1)
+    expect(buttons[0]).toHaveAttribute('data-spatial-control')
+    fireEvent.click(buttons[0])
     expect(props.onCreate.mock.calls).toEqual([
       ['a', 'terminal'],
-      ['b', 'terminal'],
       ['b', 'terminal']
     ])
     expect(props.onActivate).not.toHaveBeenCalled()

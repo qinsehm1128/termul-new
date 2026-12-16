@@ -348,10 +348,11 @@ export function ProjectFrames(props: ProjectFramesProps) {
   const { layer, menu, setMenu } = useProjectLayer(props.onActivate)
   const counts = new Map<string, number>()
   for (const id of Object.values(props.layout.owners)) counts.set(id, (counts.get(id) ?? 0) + 1)
+  const visibleProjects = props.projects.filter((project) => (counts.get(project.id) ?? 0) > 0)
   return (
     <>
       <div ref={layer} className="pointer-events-none absolute left-0 top-0 origin-top-left">
-        {props.projects.map((project) => (
+        {visibleProjects.map((project) => (
           <Frame
             key={project.id}
             project={project}
@@ -389,7 +390,7 @@ export function ProjectFrames(props: ProjectFramesProps) {
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuLabel>{t('canvas.locateProject')}</DropdownMenuLabel>
-                {props.projects.map(({ id, name }) => (
+                {visibleProjects.map(({ id, name }) => (
                   <DropdownMenuItem key={id} onSelect={() => props.onFocus(id)}>
                     <LocateFixed />
                     <span className="truncate">{name}</span>
