@@ -693,38 +693,29 @@ function expandProjectToFitOwned(work: LayoutWork, projectId: string): boolean {
 }
 
 /**
- * Shrink a container to the chrome its own cards need. Only cards that sit
- * fully inside the container count: a card dragged outside it is the user's
- * arrangement, not bloat. The default minimum size is kept.
+ * Wrap a container tightly around its own cards: header, padding and the
+ * default minimum size. A card moved, resized or dragged past the border grows
+ * or shrinks its own container; no other project is moved to make room.
  */
-function tightenProjectToOwned(work: LayoutWork, projectId: string): boolean {
+function hugProjectToOwned(work: LayoutWork, projectId: string): boolean {
   const project = work.projects[projectId]
   if (!project) return false
-  const owned: CanvasFrame[] = []
+  let left = Number.POSITIVE_INFINITY
+  let top = Number.POSITIVE_INFINITY
+  let right = Number.NEGATIVE_INFINITY
+  let bottom = Number.NEGATIVE_INFINITY
+  let owned = 0
   for (const [cardId, owner] of Object.entries(work.owners)) {
     if (owner !== projectId) continue
     const frame = work.frames.get(cardId)
-    if (frame) owned.push(frame)
+    if (!frame) continue
+    owned++
+    left = Math.min(left, frame.x - PROJECT_PADDING)
+    top = Math.min(top, frame.y - PROJECT_HEADER_HEIGHT - PROJECT_PADDING)
+    right = Math.max(right, frame.x + frame.width + PROJECT_PADDING)
+    bottom = Math.max(bottom, frame.y + frame.height + PROJECT_PADDING)
   }
-  if (!owned.length) return false
-  let left = project.x
-  let top = project.y
-  let right = project.x + project.width
-  let bottom = project.y + project.height
-  for (const frame of owned) {
-    if (
-      frame.x - PROJECT_PADDING < project.x ||
-      frame.y - PROJECT_HEADER_HEIGHT - PROJECT_PADDING < project.y ||
-      frame.x + frame.width + PROJECT_PADDING > project.x + project.width ||
-      frame.y + frame.height + PROJECT_PADDING > project.y + project.height
-    ) {
-      return false
-    }
-    left = Math.max(left, frame.x - PROJECT_PADDING)
-    top = Math.max(top, frame.y - PROJECT_HEADER_HEIGHT - PROJECT_PADDING)
-    right = Math.min(right, frame.x + frame.width + PROJECT_PADDING)
-    bottom = Math.min(bottom, frame.y + frame.height + PROJECT_PADDING)
-  }
+  if (!owned) return false
   const fitted: ProjectFrame = {
     x: left,
     y: top,
@@ -1177,25 +1168,13 @@ async function hydrateSpatial(token: number, pending: LoadingState): Promise<voi
   if (record) changed = mergeRecord(work, record) || changed
   else if (legacy) changed = mergeLegacy(work, legacy) || changed
 
-  const fitted = new Set<string>()
   for (const projectId of projectIds) {
     if (localTouchedProjects.has(projectId)) continue
-    // Legacy per-project frames have no container of their own yet: grow the
-    // container to hold them once, then tighten it around the imported cards.
-    if (legacy && expandProjectToFitOwned(work, projectId)) {
-      fitted.add(projectId)
-      changed = true
-    }
-    if (reseedLegacyCards(work, projectId)) {
-      changed = true
-      if (expandProjectToFitOwned(work, projectId)) fitted.add(projectId)
-    }
-    if (tightenProjectToOwned(work, projectId)) {
-      fitted.add(projectId)
-      changed = true
-    }
+    if (reseedLegacyCards(work, projectId)) changed = true
+    // A restored container wraps its cards again (bloated legacy frames shrink,
+    // legacy imports and dragged-out cards are enclosed). Other projects stay put.
+    if (hugProjectToOwned(work, projectId)) changed = true
   }
-  if (fitted.size && resolveOverlaps(work, fitted)) changed = true
 
   const canvas = useTerminalCanvasStore.getState()
   let nextMode = canvas.mode
@@ -1296,9 +1275,14 @@ function processActiveFrames(
     changedCards.delete(binding.cardId)
   }
 
-  // Moving or resizing a card is the layout the user chose. Containers grow
-  // only when content is launched (reconcileMembership) or arranged, so a drag
-  // never resizes its container and never pushes neighbouring projects.
+  // A container wraps its own cards: moving or resizing one card re-fits only
+  // that project's frame, never a neighbouring project.
+  for (const cardId of changedCards) {
+    const projectId = work.owners[cardId]
+    if (validId(projectId) && Object.hasOwn(work.projects, projectId)) {
+      hugProjectToOwned(work, projectId)
+    }
+  }
   markLocalDiff(before, work)
 
   const committed = commitWork(work, { write: false })

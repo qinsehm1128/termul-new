@@ -178,34 +178,40 @@ describe('spatial-layout', () => {
     expect(record.frames).toEqual({})
   })
 
-  it('keeps containers and neighbouring projects fixed when a card is moved or resized', async () => {
+  it('wraps a container around its own card as it moves or resizes and leaves neighbours alone', async () => {
     await connectAndSettle(
       'p1',
       [project('p1'), project('p2')],
       [member('a', 'p1', 'card-a'), member('b', 'p2', 'card-b')]
     )
-    const p1Before = { ...spatial().projects.p1 }
     const p2Before = { ...spatial().projects.p2 }
     const bBefore = { ...canvas().frames.b }
 
-    // Dragging a card, inside its container or far outside it, never resizes the
-    // container and never pushes another project or its card.
-    for (const [x, y] of [
-      [-100, -50],
-      [200, 120],
-      [1500, 900]
-    ] as const) {
-      canvas().updateFrames({ a: { x, y } })
-      expect(canvas().frames.a).toMatchObject({ x, y })
-      expect(spatial().projects.p1).toEqual(p1Before)
-      expect(spatial().projects.p2).toEqual(p2Before)
-      expect(canvas().frames.b).toEqual(bBefore)
-    }
+    // Dragging a card past the border grows its own container to wrap it.
+    canvas().updateFrames({ a: { x: -100, y: -50 } })
+    let a = canvas().frames.a
+    let p1 = spatial().projects.p1
+    expect(p1).toEqual({
+      x: a.x - PROJECT_PADDING,
+      y: a.y - PROJECT_HEADER_HEIGHT - PROJECT_PADDING,
+      width: 600,
+      height: 396
+    })
+    containsWithChrome(p1, a)
+    expect(spatial().projects.p2).toEqual(p2Before)
+    expect(canvas().frames.b).toEqual(bBefore)
 
-    // Growing a card is the same: the card may overflow, the container stays.
+    // Growing the card grows the container with it.
     canvas().updateFrames({ a: { width: 900, height: 500 } })
-    expect(canvas().frames.a).toMatchObject({ width: 900, height: 500 })
-    expect(spatial().projects.p1).toEqual(p1Before)
+    a = canvas().frames.a
+    p1 = spatial().projects.p1
+    containsWithChrome(p1, a)
+    expect(p1.width).toBe(900 + PROJECT_PADDING * 2)
+    expect(p1.height).toBe(500 + PROJECT_HEADER_HEIGHT + PROJECT_PADDING * 2)
+
+    // Dragging it back shrinks the container again; nothing else moves.
+    canvas().updateFrames({ a: { x: 16, y: 60, width: 480, height: 320 } })
+    expect(spatial().projects.p1).toEqual({ x: 0, y: 0, width: 600, height: 396 })
     expect(spatial().projects.p2).toEqual(p2Before)
     expect(canvas().frames.b).toEqual(bBefore)
   })
@@ -249,7 +255,7 @@ describe('spatial-layout', () => {
     await connectAndSettle('p1', [project('p1')], [member('a', 'p1', 'card-a')])
     canvas().updateFrames({ a: { x: 200, y: 120 } })
     const p1Frame = { ...spatial().projects.p1 }
-    expect(p1Frame).toMatchObject({ x: 0, y: 0, width: 600, height: 396 })
+    expect(p1Frame).toMatchObject({ x: 184, y: 60, width: 600, height: 396 })
 
     await connectAndSettle(
       'p1',
@@ -266,9 +272,10 @@ describe('spatial-layout', () => {
 
     // Local arrange compacts only the chosen project's cards/container.
     canvas().updateFrames({ a: { x: 40, y: 100 } })
+    expect(spatial().projects.p1).toEqual({ x: 24, y: 40, width: 600, height: 396 })
     arrangeProjects('p1')
-    expect(canvas().frames.a).toMatchObject({ x: 16, y: 60 })
-    expect(spatial().projects.p1).toMatchObject({ x: 0, y: 0, width: 600, height: 396 })
+    expect(canvas().frames.a).toMatchObject({ x: 40, y: 100 })
+    expect(spatial().projects.p1).toMatchObject({ x: 24, y: 40, width: 600, height: 396 })
     expect(spatial().projects.p2).toEqual(p2Frame)
     await flushSpatialLayout()
     const afterLocal = clone(persistence.write.mock.calls.at(-1)?.[1])
@@ -283,8 +290,8 @@ describe('spatial-layout', () => {
     const p1Expanded = spatial().projects.p1
     const p2Pushed = spatial().projects.p2
     expect(rectsOverlap(p1Expanded, p2Pushed)).toBe(false)
-    expect(canvas().frames.a).toMatchObject({ x: 16, y: 60 })
-    expect(canvas().frames.c).toMatchObject({ x: 512, y: 60 })
+    expect(canvas().frames.a).toMatchObject({ x: 40, y: 100 })
+    expect(canvas().frames.c).toMatchObject({ x: 536, y: 100 })
 
     // Global arrange lays out all containers and their members without overlap.
     arrangeProjects()
@@ -616,7 +623,7 @@ describe('spatial-layout', () => {
     persistence.write.mockClear()
     canvas().updateFrames({ a: { x: 900 } })
     expect(canvas().frames.a.x).toBe(900)
-    expect(spatial().projects).toEqual(projectsBefore)
+    expect(spatial().projects.p1).toEqual({ x: 884, y: 0, width: 600, height: 396 })
     await vi.advanceTimersByTimeAsync(500)
     expect(persistence.write).toHaveBeenCalledTimes(1)
     for (const [key] of persistence.write.mock.calls) expect(key).toBe(SPATIAL_STORAGE_KEY)
@@ -689,7 +696,7 @@ describe('spatial-layout', () => {
     containsWithChrome(p1, a)
   })
 
-  it('leaves a restored container alone while one of its cards sits outside it', async () => {
+  it('wraps a restored card that sits outside its container on load', async () => {
     memoryPersistence({
       [SPATIAL_STORAGE_KEY]: {
         version: 1,
@@ -702,7 +709,8 @@ describe('spatial-layout', () => {
     })
     connectSpatial('p1', [project('p1')], [member('a', 'p1', 'card-a')])
     await flushSpatialLayout()
-    expect(spatial().projects.p1).toEqual({ x: 0, y: 0, width: 600, height: 396 })
+    expect(spatial().projects.p1).toEqual({ x: 884, y: 0, width: 600, height: 396 })
     expect(canvas().frames.a).toMatchObject({ x: 900, y: 60, width: 480, height: 320 })
+    containsWithChrome(spatial().projects.p1, canvas().frames.a)
   })
 })
