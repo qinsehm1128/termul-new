@@ -21,7 +21,8 @@ import type {
   SpatialLayout,
   SpatialMember,
   SpatialPoint,
-  SpatialProject
+  SpatialProject,
+  SpatialSortKey
 } from '@/types/spatial-canvas'
 import {
   type CanvasCamera,
@@ -68,6 +69,9 @@ interface SpatialRecord {
   projects: Record<string, ProjectFrame>
   owners: Record<string, string>
   frames: Record<string, CanvasFrame>
+  sort: SpatialSortKey
+  pinned: string[]
+  recent: Record<string, number>
 }
 
 interface LegacyRecord {
@@ -104,7 +108,11 @@ interface LoadingState {
 
 interface SpatialLayoutStoreState extends SpatialLayout {
   activeProjectId: string | null
+  sortKey: SpatialSortKey
+  pinned: string[]
 }
+
+const SORT_KEYS: readonly SpatialSortKey[] = ['manual', 'name', 'recent', 'count']
 
 function defaultCamera(): CanvasCamera {
   return { x: 0, y: 0, zoom: 1 }
@@ -213,11 +221,47 @@ function sameStringArray(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index])
 }
 
+function readSortKey(value: unknown): SpatialSortKey | undefined {
+  return SORT_KEYS.includes(value as SpatialSortKey) ? (value as SpatialSortKey) : undefined
+}
+
+function readPinned(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const pinned: string[] = []
+  for (const entry of value) {
+    if (pinned.length >= MAX_PROJECTS) break
+    if (validId(entry) && !pinned.includes(entry)) pinned.push(entry)
+  }
+  return pinned
+}
+
+function readRecent(value: unknown): Record<string, number> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const recent: Record<string, number> = {}
+  let count = 0
+  for (const projectId of Object.keys(value)) {
+    if (++count > MAX_PROJECTS) break
+    if (!validId(projectId)) continue
+    const at = (value as Record<string, unknown>)[projectId]
+    if (isFiniteNumber(at) && at > 0) recent[projectId] = at
+  }
+  return recent
+}
+
+function sameRecent(a: Record<string, number>, b: Record<string, number>): boolean {
+  const keys = Object.keys(a)
+  if (keys.length !== Object.keys(b).length) return false
+  return keys.every((key) => a[key] === b[key])
+}
+
 function recordsEqual(a: SpatialRecord, b: SpatialRecord): boolean {
   if (a.version !== b.version || a.mode !== b.mode || !cameraEqual(a.camera, b.camera)) {
     return false
   }
   return (
+    a.sort === b.sort &&
+    sameStringArray(a.pinned, b.pinned) &&
+    sameRecent(a.recent, b.recent) &&
     sameProjects(a.projects, b.projects) &&
     sameOwners(a.owners, b.owners) &&
     sameFrameRecord(a.frames, b.frames)
@@ -269,7 +313,10 @@ function decodeSpatialRecord(value: unknown): SpatialRecord | null {
     camera: readCamera(data.camera) ?? defaultCamera(),
     projects,
     owners,
-    frames
+    frames,
+    sort: readSortKey(data.sort) ?? 'manual',
+    pinned: readPinned(data.pinned) ?? [],
+    recent: readRecent(data.recent) ?? {}
   }
 }
 
@@ -313,7 +360,9 @@ function warn(operation: 'load' | 'write', code: string): void {
 export const useSpatialLayoutStore = create<SpatialLayoutStoreState>(() => ({
   projects: {},
   owners: {},
-  activeProjectId: null
+  activeProjectId: null,
+  sortKey: 'manual',
+  pinned: []
 }))
 
 // Connection-scoped state.
@@ -325,6 +374,10 @@ let loading: LoadingState | null = null
 let unsubscribeCanvas: (() => void) | null = null
 let applying = false
 let projectOrder: string[] = []
+let projectNames: Map<string, string> = new Map()
+let recentProjects: Record<string, number> = {}
+let recentActiveId: string | null = null
+let localSortTouched = false
 let membersByRenderer: Map<string, MemberBinding> = new Map()
 let liveCards: Map<string, string> = new Map()
 let memberFrames: Map<string, CanvasFrame> = new Map()
@@ -420,7 +473,10 @@ function buildRecord(): SpatialRecord {
     camera: readCamera(canvas.camera) ?? defaultCamera(),
     projects,
     owners,
-    frames
+    frames,
+    sort: spatial.sortKey,
+    pinned: spatial.pinned,
+    recent: { ...recentProjects }
   }
 }
 
@@ -1190,6 +1246,13 @@ async function hydrateSpatial(token: number, pending: LoadingState): Promise<voi
     nextCamera = localCameraIntent ?? canvas.camera
   }
 
+  if (record) {
+    for (const [projectId, at] of Object.entries(record.recent)) {
+      if ((recentProjects[projectId] ?? 0) < at) recentProjects[projectId] = at
+    }
+    if (!localSortTouched) applySort(record.sort, record.pinned)
+  }
+
   hydrated = true
   loading = null
 
@@ -1317,6 +1380,11 @@ export function connectSpatial(
   members: SpatialMember[]
 ): void {
   if (!validId(activeId)) return
+  projectNames = new Map()
+  for (const project of Array.isArray(projects) ? projects : []) {
+    if (!project || !validId(project.id) || typeof project.name !== 'string') continue
+    projectNames.set(project.id, project.name)
+  }
   const projectIds = normalizeProjectIds(projects, activeId)
   if (!projectIds.length) return
   const processed = normalizeMembers(members, new Set(projectIds))
@@ -1347,14 +1415,27 @@ export function connectSpatial(
     localTouchedFrames = new Set()
     localTouchedProjects = new Set()
     locallyRemovedCards = new Set()
+    recentProjects = {}
+    recentActiveId = null
+    localSortTouched = false
     unsubscribeCanvas?.()
     unsubscribeCanvas = useTerminalCanvasStore.subscribe(handleCanvasStoreChange)
-    useSpatialLayoutStore.setState({ projects: {}, owners: {}, activeProjectId: activeId })
+    useSpatialLayoutStore.setState({
+      projects: {},
+      owners: {},
+      activeProjectId: activeId,
+      sortKey: 'manual',
+      pinned: []
+    })
   } else {
     activeProjectId = activeId
   }
 
   projectOrder = projectIds.slice()
+  if (recentActiveId !== activeId) {
+    recentActiveId = activeId
+    recentProjects[activeId] = Date.now()
+  }
   const work = currentWork()
   if (first && priorFrames) {
     for (const member of processed) {
@@ -1430,9 +1511,19 @@ export function disconnectSpatial(): void {
   localTouchedFrames = new Set()
   localTouchedProjects = new Set()
   locallyRemovedCards = new Set()
+  projectNames = new Map()
+  recentProjects = {}
+  recentActiveId = null
+  localSortTouched = false
   unsubscribeCanvas?.()
   unsubscribeCanvas = null
-  useSpatialLayoutStore.setState({ projects: {}, owners: {}, activeProjectId: null })
+  useSpatialLayoutStore.setState({
+    projects: {},
+    owners: {},
+    activeProjectId: null,
+    sortKey: 'manual',
+    pinned: []
+  })
   resetTerminalCanvasStore()
 }
 
@@ -1506,13 +1597,45 @@ function arrangeProjectMembers(work: LayoutWork, projectId: string): boolean {
   return changed
 }
 
+function applySort(sortKey: SpatialSortKey, pinned: string[]): void {
+  const state = useSpatialLayoutStore.getState()
+  if (state.sortKey === sortKey && sameStringArray(state.pinned, pinned)) return
+  useSpatialLayoutStore.setState({ sortKey, pinned: pinned.slice() })
+}
+
+/** Order in which the canvas arranges project containers. Pinned projects come first. */
+function orderedProjectIds(work: LayoutWork, ids: string[]): string[] {
+  const { sortKey, pinned } = useSpatialLayoutStore.getState()
+  const pinRank = (id: string) => {
+    const index = pinned.indexOf(id)
+    return index === -1 ? pinned.length : index
+  }
+  const countOwned = (id: string) => {
+    let total = 0
+    for (const owner of Object.values(work.owners)) if (owner === id) total += 1
+    return total
+  }
+  const byKey = (a: string, b: string): number => {
+    if (sortKey === 'name')
+      return (projectNames.get(a) ?? a).localeCompare(projectNames.get(b) ?? b)
+    if (sortKey === 'recent') return (recentProjects[b] ?? 0) - (recentProjects[a] ?? 0)
+    if (sortKey === 'count') return countOwned(b) - countOwned(a)
+    // manual: keep the order the containers currently take on the canvas
+    const left = work.projects[a]
+    const right = work.projects[b]
+    if (!left || !right) return 0
+    return left.y - right.y || left.x - right.x
+  }
+  return ids.slice().sort((a, b) => pinRank(a) - pinRank(b) || byKey(a, b))
+}
+
 function arrangeAllProjects(work: LayoutWork): boolean {
-  const ids = [
+  const ids = orderedProjectIds(work, [
     ...projectOrder.filter((id) => Object.hasOwn(work.projects, id)),
     ...Object.keys(work.projects)
       .filter((id) => !projectOrder.includes(id))
       .sort()
-  ]
+  ])
   if (!ids.length) return false
   const arranged: ArrangedProject[] = ids.map((projectId) => {
     const owned: Array<[string, CanvasFrame]> = []
@@ -1599,6 +1722,25 @@ function arrangeAllProjects(work: LayoutWork): boolean {
     cursorY += rowHeight + PROJECT_GAP
   }
   return changed
+}
+
+export function setProjectSort(sortKey: SpatialSortKey): void {
+  if (!SORT_KEYS.includes(sortKey)) return
+  if (useSpatialLayoutStore.getState().sortKey === sortKey) return
+  localSortTouched = true
+  useSpatialLayoutStore.setState({ sortKey })
+  scheduleWrite()
+}
+
+export function toggleProjectPin(projectId: string): void {
+  if (!validId(projectId)) return
+  const state = useSpatialLayoutStore.getState()
+  const pinned = state.pinned.includes(projectId)
+    ? state.pinned.filter((id) => id !== projectId)
+    : [...state.pinned, projectId]
+  localSortTouched = true
+  useSpatialLayoutStore.setState({ pinned })
+  scheduleWrite()
 }
 
 export function arrangeProjects(projectId?: string): void {

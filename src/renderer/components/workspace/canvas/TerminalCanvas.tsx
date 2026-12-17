@@ -339,6 +339,7 @@ export function TerminalCanvas({ scope, root, onAdd, spatial, children }: Termin
       })
   }, [global, scope, requested, members, slots])
 
+  const knownCards = useRef<Set<string>>(new Set())
   const previous = useRef({ scope, enabled, activeId, tabId: tab?.id, slots })
   useLayoutEffect(() => {
     const last = previous.current
@@ -349,25 +350,38 @@ export function TerminalCanvas({ scope, root, onAdd, spatial, children }: Termin
       const frame = frames[activeId]
       if (!frame || (last.enabled && last.activeId === activeId && last.scope === scope)) return
       raise(activeId)
-      // A card opened off screen should be reachable, but selecting a visible
-      // window must not change the zoom or re-center a partially visible card.
-      if (!last.enabled) return
+      const known = knownCards.current
+      // The frames present when the canvas first enables already match the
+      // restored camera; only cards that appear later count as newly opened.
+      if (!last.enabled) {
+        for (const id of Object.keys(frames)) known.add(id)
+        return
+      }
+      const opened = !known.has(activeId)
+      for (const id of Object.keys(frames)) known.add(id)
       const size = viewportSize(host.current)
+      if (!size.width) return
       const { zoom } = camera
+      const center = {
+        zoom,
+        x: Math.max(0, (size.width - frame.width * zoom) / 2) - frame.x * zoom,
+        y: Math.max(0, (size.height - frame.height * zoom) / 2) - frame.y * zoom
+      }
+      // A card that just opened (file, browser, git, …) is brought into view and
+      // focused; selecting an existing card only reframes it when it is off screen.
+      if (opened) {
+        setCamera(center)
+        return
+      }
       const x = camera.x + frame.x * zoom
       const y = camera.y + frame.y * zoom
       if (
-        size.width &&
-        (x + frame.width * zoom <= 0 ||
-          x >= size.width ||
-          y + frame.height * zoom <= 0 ||
-          y >= size.height)
+        x + frame.width * zoom <= 0 ||
+        x >= size.width ||
+        y + frame.height * zoom <= 0 ||
+        y >= size.height
       ) {
-        setCamera({
-          zoom,
-          x: Math.max(0, (size.width - frame.width * zoom) / 2) - frame.x * zoom,
-          y: Math.max(0, (size.height - frame.height * zoom) / 2) - frame.y * zoom
-        })
+        setCamera(center)
       }
       return
     }

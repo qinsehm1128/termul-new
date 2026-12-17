@@ -12,6 +12,8 @@ import {
   PROJECT_HEADER_HEIGHT,
   PROJECT_PADDING,
   SPATIAL_STORAGE_KEY,
+  setProjectSort,
+  toggleProjectPin,
   useSpatialLayoutStore
 } from './spatial-layout'
 import { resetTerminalCanvasStore, useTerminalCanvasStore } from './terminal-canvas-store'
@@ -712,5 +714,95 @@ describe('spatial-layout', () => {
     expect(spatial().projects.p1).toEqual({ x: 884, y: 0, width: 600, height: 396 })
     expect(canvas().frames.a).toMatchObject({ x: 900, y: 60, width: 480, height: 320 })
     containsWithChrome(spatial().projects.p1, canvas().frames.a)
+  })
+
+  it('arranges project containers by the chosen sort key, with pinned projects first', async () => {
+    await connectAndSettle(
+      'p1',
+      [project('p1', { name: 'Zeta' }), project('p2', { name: 'Alpha' })],
+      [member('a', 'p1', 'card-a'), member('b', 'p2', 'card-b')]
+    )
+    setProjectSort('name')
+    arrangeProjects()
+    expect(spatial().projects.p2).toMatchObject({ x: 0, y: 0 })
+    expect(spatial().projects.p1.x).toBeGreaterThan(0)
+
+    toggleProjectPin('p1')
+    arrangeProjects()
+    expect(spatial().projects.p1).toMatchObject({ x: 0, y: 0 })
+    expect(spatial().projects.p2.x).toBeGreaterThan(0)
+
+    toggleProjectPin('p1')
+    arrangeProjects()
+    expect(spatial().projects.p2).toMatchObject({ x: 0, y: 0 })
+  })
+
+  it('arranges project containers by owned window count', async () => {
+    await connectAndSettle(
+      'p1',
+      [project('p1'), project('p2')],
+      [member('a', 'p1', 'card-a'), member('b', 'p2', 'card-b'), member('c', 'p2', 'card-c')]
+    )
+    setProjectSort('count')
+    arrangeProjects()
+    expect(spatial().projects.p2).toMatchObject({ x: 0, y: 0 })
+    expect(spatial().projects.p1.x).toBeGreaterThan(0)
+  })
+
+  it('arranges project containers by most recently used project', async () => {
+    const projects = [project('p1'), project('p2')]
+    const members = [member('a', 'p1', 'card-a'), member('b', 'p2', 'card-b')]
+    await connectAndSettle('p1', projects, members)
+    vi.advanceTimersByTime(1000)
+    connectSpatial('p2', projects, members)
+    await flushSpatialLayout()
+    setProjectSort('recent')
+    arrangeProjects()
+    expect(spatial().projects.p2).toMatchObject({ x: 0, y: 0 })
+    expect(spatial().projects.p1.x).toBeGreaterThan(0)
+  })
+
+  it('persists the sort key and pinned projects', async () => {
+    const data = memoryPersistence()
+    await connectAndSettle(
+      'p1',
+      [project('p1'), project('p2')],
+      [member('a', 'p1', 'card-a'), member('b', 'p2', 'card-b')]
+    )
+    setProjectSort('count')
+    toggleProjectPin('p2')
+    await flushSpatialLayout()
+    const record = data.get(SPATIAL_STORAGE_KEY) as { sort?: string; pinned?: string[] }
+    expect(record.sort).toBe('count')
+    expect(record.pinned).toEqual(['p2'])
+  })
+
+  it('restores the sort key and pinned projects from disk', async () => {
+    memoryPersistence({
+      [SPATIAL_STORAGE_KEY]: {
+        version: 1,
+        mode: 'canvas',
+        camera: { x: 0, y: 0, zoom: 1 },
+        projects: {
+          p1: { x: 0, y: 0, width: PROJECT_DEFAULT_WIDTH, height: PROJECT_DEFAULT_HEIGHT },
+          p2: { x: 700, y: 0, width: PROJECT_DEFAULT_WIDTH, height: PROJECT_DEFAULT_HEIGHT }
+        },
+        owners: { 'card-a': 'p1', 'card-b': 'p2' },
+        frames: { 'card-a': frame(16, 60), 'card-b': frame(716, 60) },
+        sort: 'name',
+        pinned: ['p2']
+      }
+    })
+    connectSpatial(
+      'p1',
+      [project('p1', { name: 'Zeta' }), project('p2', { name: 'Alpha' })],
+      [member('a', 'p1', 'card-a'), member('b', 'p2', 'card-b')]
+    )
+    await flushSpatialLayout()
+    expect(spatial().sortKey).toBe('name')
+    expect(spatial().pinned).toEqual(['p2'])
+    arrangeProjects()
+    expect(spatial().projects.p2).toMatchObject({ x: 0, y: 0 })
+    expect(spatial().projects.p1.x).toBeGreaterThan(0)
   })
 })

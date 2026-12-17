@@ -5,6 +5,8 @@ import {
   connectSpatial,
   disconnectSpatial,
   moveProject,
+  setProjectSort,
+  toggleProjectPin,
   useSpatialLayoutStore
 } from '@/stores/spatial-layout'
 import { useTerminalCanvasStore } from '@/stores/terminal-canvas-store'
@@ -136,6 +138,10 @@ export function SpatialWorkspace({
           fitProjects(id)
         }}
         onOpenProject={onOpenProject}
+        sortKey={layout.sortKey}
+        pinned={layout.pinned}
+        onSort={setProjectSort}
+        onPin={toggleProjectPin}
       />
     )
   }

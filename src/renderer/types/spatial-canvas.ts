@@ -1,6 +1,8 @@
 import type { CanvasFrame, CanvasMember } from './terminal-canvas'
 
 export type SpatialAction = 'terminal' | 'agent' | 'file' | 'browser' | 'git'
+/** Order applied to project containers when the canvas arranges projects. */
+export type SpatialSortKey = 'manual' | 'name' | 'recent' | 'count'
 export type SpatialPoint = Pick<CanvasFrame, 'x' | 'y'>
 export interface SpatialProject {
   id: string
@@ -34,4 +36,8 @@ export interface ProjectFramesProps {
   onArrange: (projectId?: string) => void
   onFocus: (projectId: string) => void
   onOpenProject: () => void
+  sortKey?: SpatialSortKey
+  pinned?: string[]
+  onSort?: (key: SpatialSortKey) => void
+  onPin?: (projectId: string) => void
 }

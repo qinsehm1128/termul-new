@@ -1,5 +1,6 @@
 import {
   Bot,
+  Check,
   Ellipsis,
   FileText,
   FolderOpen,
@@ -7,6 +8,8 @@ import {
   Globe,
   Grid2X2,
   LocateFixed,
+  Pin,
+  PinOff,
   Plus,
   SquareTerminal
 } from 'lucide-react'
@@ -35,6 +38,12 @@ const actions = [
   ['file', 'canvas.projectFile', FileText],
   ['browser', 'canvas.projectBrowser', Globe],
   ['git', 'canvas.projectGit', GitBranch]
+] as const
+const sortOptions = [
+  ['manual', 'canvas.sortManual'],
+  ['name', 'canvas.sortName'],
+  ['recent', 'canvas.sortRecent'],
+  ['count', 'canvas.sortCount']
 ] as const
 
 interface ContextTarget {
@@ -216,6 +225,28 @@ function ProjectActions({
         <Grid2X2 />
         {t('canvas.projectArrange')}
       </DropdownMenuItem>
+      <DropdownMenuSeparator />
+      <DropdownMenuItem onSelect={() => props.onPin?.(id)}>
+        {props.pinned?.includes(id) ? <PinOff /> : <Pin />}
+        {t(props.pinned?.includes(id) ? 'canvas.unpinProject' : 'canvas.pinProject')}
+      </DropdownMenuItem>
+      <SortItems props={props} />
+    </>
+  )
+}
+
+function SortItems({ props }: { props: ProjectFramesProps }) {
+  const { t } = useTranslation('terminal')
+  return (
+    <>
+      <DropdownMenuSeparator />
+      <DropdownMenuLabel>{t('canvas.sortProjects')}</DropdownMenuLabel>
+      {sortOptions.map(([key, label]) => (
+        <DropdownMenuItem key={key} onSelect={() => props.onSort?.(key)}>
+          {props.sortKey === key ? <Check /> : <span className="size-4" />}
+          {t(label)}
+        </DropdownMenuItem>
+      ))}
     </>
   )
 }
@@ -388,6 +419,7 @@ export function ProjectFrames(props: ProjectFramesProps) {
                   <Grid2X2 />
                   {t('canvas.arrangeProjects')}
                 </DropdownMenuItem>
+                <SortItems props={props} />
                 <DropdownMenuSeparator />
                 <DropdownMenuLabel>{t('canvas.locateProject')}</DropdownMenuLabel>
                 {visibleProjects.map(({ id, name }) => (

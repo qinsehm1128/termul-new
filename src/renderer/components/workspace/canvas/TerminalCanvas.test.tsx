@@ -10,6 +10,7 @@ import type { SpatialMember } from '@/types/spatial-canvas'
 import type { LeafNode } from '@/types/workspace.types'
 import { PaneRenderer } from '../PaneRenderer'
 import { SpatialContext } from './SpatialContext'
+import type { SpatialHostConfig } from './spatial-host'
 import { TerminalCanvas, TerminalLayoutSwitch, withPaneSeeds } from './TerminalCanvas'
 
 const probe = vi.hoisted(() => ({
@@ -154,6 +155,57 @@ describe('SpatialContext', () => {
       'data-spatial-context',
       'false'
     )
+  })
+})
+
+describe('spatial focus', () => {
+  function SpatialHost({ config }: { config: SpatialHostConfig }) {
+    const root = useWorkspaceStore((s) => s.root)
+    return (
+      <MemoryRouter>
+        <TerminalCanvas scope="p1" root={root} onAdd={probe.add} spatial={config}>
+          <PaneRenderer node={root} onCloseTerminal={probe.close} />
+        </TerminalCanvas>
+      </MemoryRouter>
+    )
+  }
+
+  it('centers the camera on a card that opens while the global canvas is enabled', () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 1000, 800)
+    )
+    const config: SpatialHostConfig = {
+      projects: [],
+      onActivate: vi.fn(),
+      onCreate: vi.fn(),
+      onOpenProject: vi.fn(),
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      renderProjects: () => null,
+      onArrange: vi.fn()
+    }
+    render(<SpatialHost config={config} />)
+    act(() => {
+      useTerminalCanvasStore.setState({
+        scope: 'p1',
+        mode: 'canvas',
+        camera: { x: 0, y: 0, zoom: 0.5 },
+        frames: { a: { x: 100, y: 100, width: 400, height: 300, z: 1 } }
+      })
+    })
+    expect(state().camera).toEqual({ x: 0, y: 0, zoom: 0.5 })
+    // The file card exists before its tab is opened; opening the tab focuses it.
+    act(() =>
+      useTerminalCanvasStore.setState({
+        frames: {
+          ...state().frames,
+          'widget:edit-/x.md': { x: 2000, y: 2000, width: 600, height: 400, z: 2 }
+        }
+      })
+    )
+    expect(state().camera).toEqual({ x: 0, y: 0, zoom: 0.5 })
+    act(() => workspace().addEditorTab('/x.md'))
+    expect(state().camera).toEqual({ x: -650, y: -728, zoom: 0.5 })
   })
 })
 
