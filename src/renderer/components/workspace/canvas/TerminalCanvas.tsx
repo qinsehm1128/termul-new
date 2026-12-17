@@ -21,7 +21,7 @@ import type { SpatialMember } from '@/types/spatial-canvas'
 import { type CanvasMember, MIN_FRAME_HEIGHT, MIN_FRAME_WIDTH } from '@/types/terminal-canvas'
 import type { PaneNode } from '@/types/workspace.types'
 import { CanvasViewport } from './CanvasViewport'
-import { SpatialProjectActivationContext } from './SpatialContext'
+import { SpatialContext, SpatialProjectActivationContext } from './SpatialContext'
 import {
   isSpatialTerminal,
   type SpatialHostConfig,
@@ -468,28 +468,30 @@ export function TerminalCanvas({ scope, root, onAdd, spatial, children }: Termin
       aria-busy={restoring || undefined}
     >
       <CanvasEnabled.Provider value={enabled}>
-        <SpatialProjectActivationContext.Provider value={spatial?.onActivate ?? null}>
-          <CanvasViewport
-            {...tools}
-            enabled={enabled}
-            activeId={activeId}
-            onActivate={activateCard}
-            onAdd={() =>
-              spatial && scope ? spatial.onCreate(scope, 'terminal') : onAdd(activePaneId)
-            }
-          >
-            {enabled && spatial?.renderProjects()}
-            {children}
-            {enabled &&
-              spatial &&
-              members.map(
-                ({ id }) =>
-                  !slots.has(id) && (
-                    <ProjectPreview key={id} id={id} onClose={spatial.onCloseTerminal} />
-                  )
-              )}
-          </CanvasViewport>
-        </SpatialProjectActivationContext.Provider>
+        <SpatialContext.Provider value={global}>
+          <SpatialProjectActivationContext.Provider value={spatial?.onActivate ?? null}>
+            <CanvasViewport
+              {...tools}
+              enabled={enabled}
+              activeId={activeId}
+              onActivate={activateCard}
+              onAdd={() =>
+                spatial && scope ? spatial.onCreate(scope, 'terminal') : onAdd(activePaneId)
+              }
+            >
+              {enabled && spatial?.renderProjects()}
+              {children}
+              {enabled &&
+                spatial &&
+                members.map(
+                  ({ id }) =>
+                    !slots.has(id) && (
+                      <ProjectPreview key={id} id={id} onClose={spatial.onCloseTerminal} />
+                    )
+                )}
+            </CanvasViewport>
+          </SpatialProjectActivationContext.Provider>
+        </SpatialContext.Provider>
       </CanvasEnabled.Provider>
     </div>
   )

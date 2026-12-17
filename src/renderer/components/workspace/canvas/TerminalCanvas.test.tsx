@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { useEffect } from 'react'
+import { useContext, useEffect } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resetTerminalCanvasStore, useTerminalCanvasStore } from '@/stores/terminal-canvas-store'
@@ -9,6 +9,7 @@ import type { Terminal } from '@/types/project'
 import type { SpatialMember } from '@/types/spatial-canvas'
 import type { LeafNode } from '@/types/workspace.types'
 import { PaneRenderer } from '../PaneRenderer'
+import { SpatialContext } from './SpatialContext'
 import { TerminalCanvas, TerminalLayoutSwitch, withPaneSeeds } from './TerminalCanvas'
 
 const probe = vi.hoisted(() => ({
@@ -112,6 +113,48 @@ beforeEach(() => {
 })
 afterEach(() => {
   vi.restoreAllMocks()
+})
+
+describe('SpatialContext', () => {
+  it('is true inside the global spatial host and false outside it', () => {
+    function Probe() {
+      return <div data-spatial-context={String(useContext(SpatialContext))} />
+    }
+    const config = {
+      projects: [],
+      onActivate: vi.fn(),
+      onCreate: vi.fn(),
+      onOpenProject: vi.fn(),
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      renderProjects: () => null,
+      onArrange: vi.fn()
+    }
+    const root = useWorkspaceStore.getState().root
+    const spatial = render(
+      <MemoryRouter>
+        <TerminalCanvas scope="p1" root={root} onAdd={probe.add} spatial={config}>
+          <Probe />
+        </TerminalCanvas>
+      </MemoryRouter>
+    )
+    expect(spatial.container.querySelector('[data-spatial-context]')).toHaveAttribute(
+      'data-spatial-context',
+      'true'
+    )
+    spatial.unmount()
+    const split = render(
+      <MemoryRouter>
+        <TerminalCanvas scope="p1" root={root} onAdd={probe.add}>
+          <Probe />
+        </TerminalCanvas>
+      </MemoryRouter>
+    )
+    expect(split.container.querySelector('[data-spatial-context]')).toHaveAttribute(
+      'data-spatial-context',
+      'false'
+    )
+  })
 })
 
 describe('withPaneSeeds', () => {
