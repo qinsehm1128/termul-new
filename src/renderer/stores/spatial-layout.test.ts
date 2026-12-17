@@ -178,47 +178,36 @@ describe('spatial-layout', () => {
     expect(record.frames).toEqual({})
   })
 
-  it('auto-expands containers in every direction and pushes colliding containers with their children', async () => {
+  it('keeps containers and neighbouring projects fixed when a card is moved or resized', async () => {
     await connectAndSettle(
       'p1',
       [project('p1'), project('p2')],
       [member('a', 'p1', 'card-a'), member('b', 'p2', 'card-b')]
     )
+    const p1Before = { ...spatial().projects.p1 }
     const p2Before = { ...spatial().projects.p2 }
-    const bBefore = frame(640, 60)
+    const bBefore = { ...canvas().frames.b }
 
-    canvas().updateFrames({ a: { x: -100, y: -50 } })
-    let p1 = spatial().projects.p1
-    let a = canvas().frames.a
-    expect(p1.x).toBe(-116)
-    expect(p1.y).toBe(-110)
-    containsWithChrome(p1, a)
+    // Dragging a card, inside its container or far outside it, never resizes the
+    // container and never pushes another project or its card.
+    for (const [x, y] of [
+      [-100, -50],
+      [200, 120],
+      [1500, 900]
+    ] as const) {
+      canvas().updateFrames({ a: { x, y } })
+      expect(canvas().frames.a).toMatchObject({ x, y })
+      expect(spatial().projects.p1).toEqual(p1Before)
+      expect(spatial().projects.p2).toEqual(p2Before)
+      expect(canvas().frames.b).toEqual(bBefore)
+    }
 
-    // Growing the card resizes the container as well.
+    // Growing a card is the same: the card may overflow, the container stays.
     canvas().updateFrames({ a: { width: 900, height: 500 } })
-    p1 = spatial().projects.p1
-    a = canvas().frames.a
-    containsWithChrome(p1, a)
-
-    // Moving far right/bottom forces p1 to expand into p2: p2 and its card translate together.
-    canvas().updateFrames({ a: { x: 1500, y: 900 } })
-    p1 = spatial().projects.p1
-    a = canvas().frames.a
-    containsWithChrome(p1, a)
-    const p2After = spatial().projects.p2
-    expect(rectsOverlap(p1, p2After)).toBe(false)
-    const delta = { x: p2After.x - p2Before.x, y: p2After.y - p2Before.y }
-    expect(Math.abs(delta.x) + Math.abs(delta.y)).toBeGreaterThan(0)
-
-    connectSpatial(
-      'p2',
-      [project('p1'), project('p2')],
-      [member('a', 'p1', 'card-a'), member('b', 'p2', 'card-b')]
-    )
-    expect(canvas().frames.b).toMatchObject({
-      x: bBefore.x + delta.x,
-      y: bBefore.y + delta.y
-    })
+    expect(canvas().frames.a).toMatchObject({ width: 900, height: 500 })
+    expect(spatial().projects.p1).toEqual(p1Before)
+    expect(spatial().projects.p2).toEqual(p2Before)
+    expect(canvas().frames.b).toEqual(bBefore)
   })
 
   it('moves containers with their owned children only, never cross-project or across bad deltas', async () => {
@@ -260,7 +249,7 @@ describe('spatial-layout', () => {
     await connectAndSettle('p1', [project('p1')], [member('a', 'p1', 'card-a')])
     canvas().updateFrames({ a: { x: 200, y: 120 } })
     const p1Frame = { ...spatial().projects.p1 }
-    expect(p1Frame).toMatchObject({ x: 0, y: 0, width: 696, height: 456 })
+    expect(p1Frame).toMatchObject({ x: 0, y: 0, width: 600, height: 396 })
 
     await connectAndSettle(
       'p1',
@@ -417,7 +406,8 @@ describe('spatial-layout', () => {
     expect(canvas().frames['renderer-new']).toEqual(frame(101, 202, { z: 3, groupId: 'g1' }))
     expect(spatial().owners).toEqual({ 'card-a': 'p1' })
     const container = spatial().projects.p1
-    expect(container).toEqual({ x: 0, y: 0, width: 600, height: 538 })
+    // The imported container is tightened around its card on load.
+    expect(container).toEqual({ x: 85, y: 142, width: 600, height: 396 })
     containsWithChrome(container, canvas().frames['renderer-new'])
     expect(data.get(SPATIAL_STORAGE_KEY)).toBeDefined()
     expect(({} as Record<string, unknown>).polluted).toBeUndefined()
@@ -441,7 +431,7 @@ describe('spatial-layout', () => {
       mode: 'canvas',
       camera: { x: 1, y: 2, zoom: 99 },
       projects: {
-        p1: { x: 0, y: 0, width: 600, height: 380 },
+        p1: { x: 0, y: 0, width: 600, height: 396 },
         bad: { x: 0, y: 0, width: -1, height: 380 }
       },
       owners: {
@@ -626,8 +616,7 @@ describe('spatial-layout', () => {
     persistence.write.mockClear()
     canvas().updateFrames({ a: { x: 900 } })
     expect(canvas().frames.a.x).toBe(900)
-    const p1 = spatial().projects.p1
-    expect(p1.x + p1.width).toBeGreaterThanOrEqual(900 + 480 + 16)
+    expect(spatial().projects).toEqual(projectsBefore)
     await vi.advanceTimersByTimeAsync(500)
     expect(persistence.write).toHaveBeenCalledTimes(1)
     for (const [key] of persistence.write.mock.calls) expect(key).toBe(SPATIAL_STORAGE_KEY)
@@ -652,5 +641,68 @@ describe('spatial-layout', () => {
     expect(spatial().owners).toEqual({ 'card-shared': 'p1' })
     expect(record.frames['card-shared'].x).toBe(16)
     expect(spatial().projects.p1.x).toBe(0)
+  })
+
+  it('gives a new window the measured pane size when its member carries a seed', async () => {
+    await connectAndSettle(
+      'p1',
+      [project('p1')],
+      [member('a', 'p1', 'card-a', { seed: { x: 0, y: 0, width: 1280, height: 760, z: 0 } })]
+    )
+    expect(canvas().frames.a).toMatchObject({ x: 16, y: 60, width: 1280, height: 760 })
+    const p1 = spatial().projects.p1
+    containsWithChrome(p1, canvas().frames.a)
+    expect(p1).toEqual({
+      x: 0,
+      y: 0,
+      width: 1280 + PROJECT_PADDING * 2,
+      height: PROJECT_HEADER_HEIGHT + PROJECT_PADDING * 2 + 760
+    })
+  })
+
+  it('tightens a restored container and re-seeds a legacy default card on load', async () => {
+    memoryPersistence({
+      [SPATIAL_STORAGE_KEY]: {
+        version: 1,
+        mode: 'canvas',
+        camera: { x: 0, y: 0, zoom: 0.2 },
+        projects: { p1: { x: 0, y: 0, width: 3400, height: 1600 } },
+        owners: { 'card-a': 'p1' },
+        frames: { 'card-a': frame(2400, 900) }
+      }
+    })
+    connectSpatial(
+      'p1',
+      [project('p1')],
+      [member('a', 'p1', 'card-a', { seed: { x: 0, y: 0, width: 1280, height: 760, z: 0 } })]
+    )
+    await flushSpatialLayout()
+    const a = canvas().frames.a
+    expect(a).toMatchObject({ x: 2400, y: 900, width: 1280, height: 760 })
+    const p1 = spatial().projects.p1
+    expect(p1).toEqual({
+      x: a.x - PROJECT_PADDING,
+      y: a.y - PROJECT_HEADER_HEIGHT - PROJECT_PADDING,
+      width: a.width + PROJECT_PADDING * 2,
+      height: a.height + PROJECT_HEADER_HEIGHT + PROJECT_PADDING * 2
+    })
+    containsWithChrome(p1, a)
+  })
+
+  it('leaves a restored container alone while one of its cards sits outside it', async () => {
+    memoryPersistence({
+      [SPATIAL_STORAGE_KEY]: {
+        version: 1,
+        mode: 'canvas',
+        camera: { x: 0, y: 0, zoom: 1 },
+        projects: { p1: { x: 0, y: 0, width: 600, height: 396 } },
+        owners: { 'card-a': 'p1' },
+        frames: { 'card-a': frame(900, 60) }
+      }
+    })
+    connectSpatial('p1', [project('p1')], [member('a', 'p1', 'card-a')])
+    await flushSpatialLayout()
+    expect(spatial().projects.p1).toEqual({ x: 0, y: 0, width: 600, height: 396 })
+    expect(canvas().frames.a).toMatchObject({ x: 900, y: 60, width: 480, height: 320 })
   })
 })

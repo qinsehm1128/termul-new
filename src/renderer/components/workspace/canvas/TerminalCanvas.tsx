@@ -34,6 +34,49 @@ import './TerminalCanvas.css'
 
 const canvas = useTerminalCanvasStore.getState
 const CanvasEnabled = createContext(false)
+const MAX_SEED_SIZE = 4096
+
+/**
+ * Pane-sized card frames for the global canvas. A member whose pane is mounted
+ * keeps the size it has in the split layout; any other member falls back to the
+ * canvas viewport, so a fresh or restored card is never a fraction of the
+ * terminal it hosts. Existing frames are never rewritten from a seed.
+ */
+export function withPaneSeeds(
+  element: HTMLElement | null,
+  global: boolean,
+  slots: Map<string, string>,
+  members: SpatialMember[]
+): SpatialMember[] {
+  if (!global || !element || !members.length) return members
+  const origin = element.getBoundingClientRect()
+  const measured = new Map<string, { width: number; height: number }>()
+  for (const pane of element.querySelectorAll<HTMLElement>('[data-pane-id]')) {
+    const rect = pane.getBoundingClientRect()
+    if (!rect.width || !rect.height) continue
+    measured.set(pane.dataset.paneId!, {
+      width: Math.max(MIN_FRAME_WIDTH, Math.round(rect.width)),
+      height: Math.max(
+        MIN_FRAME_HEIGHT,
+        Math.round(Math.min(rect.height, origin.bottom - rect.top - 56))
+      )
+    })
+  }
+  const size = viewportSize(element)
+  const fallback =
+    size.width && size.height
+      ? {
+          width: Math.min(MAX_SEED_SIZE, Math.max(MIN_FRAME_WIDTH, Math.round(size.width))),
+          height: Math.min(MAX_SEED_SIZE, Math.max(MIN_FRAME_HEIGHT, Math.round(size.height)))
+        }
+      : undefined
+  return members.map((member) => {
+    if (member.seed) return member
+    const seed = measured.get(slots.get(member.id) ?? '') ?? fallback
+    if (!seed) return member
+    return { ...member, seed: { x: 0, y: 0, width: seed.width, height: seed.height, z: 0 } }
+  })
+}
 
 const ConnectedTerminal = lazy(() =>
   import('@/components/terminal/ConnectedTerminal').then((m) => ({ default: m.ConnectedTerminal }))
@@ -235,8 +278,12 @@ export function TerminalCanvas({ scope, root, onAdd, spatial, children }: Termin
     )
       return
     lastConnection.current = snapshot
-    connection.current?.connect(scope, snapshot.projects, snapshot.members)
-  }, [scope, snapshot])
+    connection.current?.connect(
+      scope,
+      snapshot.projects,
+      withPaneSeeds(host.current, global, slots, snapshot.members)
+    )
+  }, [scope, snapshot, global, slots])
   // Neither an explicit switch nor a late restore may hide the active editor.
   // A genuinely empty workspace, however, can create its first card here.
   const blocked = suspended || (tab !== undefined && tab.type !== 'terminal')

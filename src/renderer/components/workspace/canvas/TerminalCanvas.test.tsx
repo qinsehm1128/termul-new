@@ -6,9 +6,10 @@ import { resetTerminalCanvasStore, useTerminalCanvasStore } from '@/stores/termi
 import { useTerminalStore } from '@/stores/terminal-store'
 import { useWorkspaceStore } from '@/stores/workspace-store'
 import type { Terminal } from '@/types/project'
+import type { SpatialMember } from '@/types/spatial-canvas'
 import type { LeafNode } from '@/types/workspace.types'
 import { PaneRenderer } from '../PaneRenderer'
-import { TerminalCanvas, TerminalLayoutSwitch } from './TerminalCanvas'
+import { TerminalCanvas, TerminalLayoutSwitch, withPaneSeeds } from './TerminalCanvas'
 
 const probe = vi.hoisted(() => ({
   mount: vi.fn(),
@@ -111,6 +112,30 @@ beforeEach(() => {
 })
 afterEach(() => {
   vi.restoreAllMocks()
+})
+
+describe('withPaneSeeds', () => {
+  it('uses the measured pane size, keeps an explicit seed, and falls back to the viewport', () => {
+    const element = document.createElement('div')
+    const pane = document.createElement('div')
+    pane.dataset.paneId = 'left'
+    element.append(pane)
+    vi.spyOn(element, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 1000, 700))
+    vi.spyOn(pane, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 640, 600))
+    const slots = new Map([['a', 'left']])
+    const explicit = { x: 0, y: 0, width: 500, height: 300, z: 0 }
+    const members = [
+      { id: 'a', projectId: 'p1', canvasId: 'card-a', kind: 'terminal' },
+      { id: 'b', projectId: 'p1', canvasId: 'card-b', kind: 'terminal', seed: explicit },
+      { id: 'c', projectId: 'p2', canvasId: 'card-c', kind: 'terminal' }
+    ] as SpatialMember[]
+
+    const seeded = withPaneSeeds(element, true, slots, members)
+    expect(seeded[0].seed).toEqual({ x: 0, y: 0, width: 640, height: 600, z: 0 })
+    expect(seeded[1].seed).toBe(explicit)
+    expect(seeded[2].seed).toEqual({ x: 0, y: 0, width: 1000, height: 644, z: 0 })
+    expect(withPaneSeeds(element, false, slots, members)).toBe(members)
+  })
 })
 
 describe('TerminalCanvas with real split panels', () => {

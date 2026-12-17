@@ -692,6 +692,72 @@ function expandProjectToFitOwned(work: LayoutWork, projectId: string): boolean {
   return true
 }
 
+/**
+ * Shrink a container to the chrome its own cards need. Only cards that sit
+ * fully inside the container count: a card dragged outside it is the user's
+ * arrangement, not bloat. The default minimum size is kept.
+ */
+function tightenProjectToOwned(work: LayoutWork, projectId: string): boolean {
+  const project = work.projects[projectId]
+  if (!project) return false
+  const owned: CanvasFrame[] = []
+  for (const [cardId, owner] of Object.entries(work.owners)) {
+    if (owner !== projectId) continue
+    const frame = work.frames.get(cardId)
+    if (frame) owned.push(frame)
+  }
+  if (!owned.length) return false
+  let left = project.x
+  let top = project.y
+  let right = project.x + project.width
+  let bottom = project.y + project.height
+  for (const frame of owned) {
+    if (
+      frame.x - PROJECT_PADDING < project.x ||
+      frame.y - PROJECT_HEADER_HEIGHT - PROJECT_PADDING < project.y ||
+      frame.x + frame.width + PROJECT_PADDING > project.x + project.width ||
+      frame.y + frame.height + PROJECT_PADDING > project.y + project.height
+    ) {
+      return false
+    }
+    left = Math.max(left, frame.x - PROJECT_PADDING)
+    top = Math.max(top, frame.y - PROJECT_HEADER_HEIGHT - PROJECT_PADDING)
+    right = Math.min(right, frame.x + frame.width + PROJECT_PADDING)
+    bottom = Math.min(bottom, frame.y + frame.height + PROJECT_PADDING)
+  }
+  const fitted: ProjectFrame = {
+    x: left,
+    y: top,
+    width: Math.max(PROJECT_DEFAULT_WIDTH, right - left),
+    height: Math.max(PROJECT_DEFAULT_HEIGHT, bottom - top)
+  }
+  if (!validProjectFrame(fitted) || sameProjectFrame(project, fitted)) return false
+  work.projects[projectId] = fitted
+  return true
+}
+
+/**
+ * The first global-canvas build could only write the unseeded default size for
+ * cards that were never resized. A restored card that still has that exact
+ * size inherits its member's measured pane size instead.
+ */
+function reseedLegacyCards(work: LayoutWork, projectId: string): boolean {
+  let changed = false
+  for (const [cardId, owner] of Object.entries(work.owners)) {
+    if (owner !== projectId) continue
+    const frame = work.frames.get(cardId)
+    if (!frame) continue
+    if (frame.width !== DEFAULT_FRAME_WIDTH || frame.height !== DEFAULT_FRAME_HEIGHT) continue
+    const seed = memberSeeds.get(cardId)
+    if (!seed || (seed.width === frame.width && seed.height === frame.height)) continue
+    const next: CanvasFrame = { ...frame, width: seed.width, height: seed.height }
+    if (!readFrame(next)) continue
+    work.frames.set(cardId, next)
+    changed = true
+  }
+  return changed
+}
+
 function placeNewProjectFrame(work: LayoutWork, projectId: string): ProjectFrame {
   const occupied = Object.values(work.projects)
   const width = PROJECT_DEFAULT_WIDTH
@@ -783,6 +849,12 @@ function normalizeProjectIds(projects: SpatialProject[], activeId: string): stri
   return ids
 }
 
+/**
+ * Measured pane size of each live card's member seed. A restored card that
+ * still stores the legacy unseeded size is re-seeded from this.
+ */
+let memberSeeds = new Map<string, { width: number; height: number }>()
+
 function normalizeMembers(
   members: SpatialMember[],
   projectIds: ReadonlySet<string>
@@ -852,6 +924,7 @@ function reconcileMembership(work: LayoutWork, processed: NormalizedMember[]): b
         }
         if (work.frames.delete(cardId)) changed = true
         if (!hydrated) locallyRemovedCards.add(cardId)
+        memberSeeds.delete(cardId)
       }
       liveCards = new Map()
       membersByRenderer = new Map()
@@ -868,10 +941,16 @@ function reconcileMembership(work: LayoutWork, processed: NormalizedMember[]): b
     }
     if (work.frames.delete(cardId)) changed = true
     if (!hydrated) locallyRemovedCards.add(cardId)
+    memberSeeds.delete(cardId)
   }
 
   const touchedProjects = new Set<string>()
   for (const member of processed) {
+    if (member.seed) {
+      memberSeeds.set(member.cardId, { width: member.seed.width, height: member.seed.height })
+    } else {
+      memberSeeds.delete(member.cardId)
+    }
     if (!Object.hasOwn(work.projects, member.projectId)) continue
     if (work.owners[member.cardId] !== member.projectId) {
       work.owners[member.cardId] = member.projectId
@@ -1098,14 +1177,25 @@ async function hydrateSpatial(token: number, pending: LoadingState): Promise<voi
   if (record) changed = mergeRecord(work, record) || changed
   else if (legacy) changed = mergeLegacy(work, legacy) || changed
 
-  const expanded = new Set<string>()
+  const fitted = new Set<string>()
   for (const projectId of projectIds) {
-    if (expandProjectToFitOwned(work, projectId)) {
-      expanded.add(projectId)
+    if (localTouchedProjects.has(projectId)) continue
+    // Legacy per-project frames have no container of their own yet: grow the
+    // container to hold them once, then tighten it around the imported cards.
+    if (legacy && expandProjectToFitOwned(work, projectId)) {
+      fitted.add(projectId)
+      changed = true
+    }
+    if (reseedLegacyCards(work, projectId)) {
+      changed = true
+      if (expandProjectToFitOwned(work, projectId)) fitted.add(projectId)
+    }
+    if (tightenProjectToOwned(work, projectId)) {
+      fitted.add(projectId)
       changed = true
     }
   }
-  if (expanded.size && resolveOverlaps(work, expanded)) changed = true
+  if (fitted.size && resolveOverlaps(work, fitted)) changed = true
 
   const canvas = useTerminalCanvasStore.getState()
   let nextMode = canvas.mode
@@ -1200,22 +1290,19 @@ function processActiveFrames(
     if (work.frames.delete(binding.cardId)) removed = true
     if (!hydrated) locallyRemovedCards.add(binding.cardId)
     liveCards.delete(binding.cardId)
+    memberSeeds.delete(binding.cardId)
     membersByRenderer.delete(rendererId)
     localTouchedFrames.delete(binding.cardId)
     changedCards.delete(binding.cardId)
   }
 
-  const expanded = new Set<string>()
-  for (const cardId of changedCards) {
-    const projectId = work.owners[cardId]
-    if (!validId(projectId) || !Object.hasOwn(work.projects, projectId)) continue
-    if (expandProjectToFitOwned(work, projectId)) expanded.add(projectId)
-  }
-  if (expanded.size) resolveOverlaps(work, expanded)
+  // Moving or resizing a card is the layout the user chose. Containers grow
+  // only when content is launched (reconcileMembership) or arranged, so a drag
+  // never resizes its container and never pushes neighbouring projects.
   markLocalDiff(before, work)
 
   const committed = commitWork(work, { write: false })
-  return committed || removed || changedCards.size > 0 || expanded.size > 0
+  return committed || removed || changedCards.size > 0
 }
 
 function handleCanvasStoreChange(state: TerminalCanvasState, prev: TerminalCanvasState): void {
@@ -1268,6 +1355,7 @@ export function connectSpatial(
     activeProjectId = activeId
     projectOrder = []
     memberFrames = new Map()
+    memberSeeds = new Map()
     liveCards = new Map()
     membersByRenderer = new Map()
     localModeIntent = undefined
