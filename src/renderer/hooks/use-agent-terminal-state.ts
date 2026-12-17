@@ -20,9 +20,10 @@ import { activeHookState, resolveHookFallback } from '@/lib/agents/agent-hook-st
 import { readTerminalScreenTail } from '@/lib/agents/agent-screen-source'
 import {
   type AgentStateEvidence,
-  type AgentTerminalState,
+  type AgentStateResult,
   deriveAgentTerminalState,
-  isStateAwareAgent
+  isStateAwareAgent,
+  settlePendingIdle
 } from '@/lib/agents/agent-terminal-state'
 import { terminalApi } from '@/lib/api'
 import { useTerminalStore } from '@/stores/terminal-store'
@@ -86,10 +87,6 @@ function priorityHookState(terminal: Terminal | undefined) {
   return activeHookState(terminal?.agentSession, terminal?.lastActivityTimestamp)
 }
 
-function resolvedScreenState(terminal: Terminal | undefined, derived: AgentTerminalState) {
-  return resolveHookFallback(terminal?.agentSession, terminal?.lastActivityTimestamp, derived)
-}
-
 export function useAgentTerminalState(): void {
   const setTerminalOscTitle = useTerminalStore((state) => state.setTerminalOscTitle)
   const setTerminalAgentState = useTerminalStore((state) => state.setTerminalAgentState)
@@ -105,7 +102,27 @@ export function useAgentTerminalState(): void {
   useEffect(() => {
     const memories = new Map<string, ScanMemory>()
     const inFlight = new Set<string>()
+    /** First moment an implied idle was seen while the agent was working. */
+    const pendingIdle = new Map<string, number>()
     let disposed = false
+
+    const applyScreenState = (terminalId: string, derived: AgentStateResult): void => {
+      const current = useTerminalStore.getState().terminals.find((t) => t.id === terminalId)
+      const now = Date.now()
+      const resolved = resolveHookFallback(
+        current?.agentSession,
+        current?.lastActivityTimestamp,
+        derived.state,
+        now
+      )
+      const settled =
+        resolved === derived.state
+          ? settlePendingIdle(current?.agentState, derived, pendingIdle.get(terminalId), now)
+          : { state: resolved, since: undefined }
+      if (settled.since === undefined) pendingIdle.delete(terminalId)
+      else pendingIdle.set(terminalId, settled.since)
+      setTerminalAgentState(terminalId, settled.state)
+    }
 
     const tick = (): void => {
       const terminals = useTerminalStore.getState().terminals
@@ -116,14 +133,18 @@ export function useAgentTerminalState(): void {
         if (hookState !== null) {
           setTerminalAgentState(terminal.id, hookState)
           memories.delete(terminal.id)
+          pendingIdle.delete(terminal.id)
           continue
         }
         if (!isAgentStateCandidate(terminal)) continue
         live.add(terminal.id)
 
         const { scan, next } = planTerminalScan(terminal, memories.get(terminal.id))
-        memories.set(terminal.id, next)
-        if (!scan) continue
+        // A pending idle still needs scans to confirm: output has stopped, so the
+        // activity-gated plan would otherwise never look again.
+        const awaitingIdle = pendingIdle.has(terminal.id)
+        memories.set(terminal.id, awaitingIdle ? { ...next, settleRemaining: 1 } : next)
+        if (!scan && !awaitingIdle) continue
 
         const host = terminal.ptyId
           ? useScreenObservationStore.getState().byPtyId[terminal.ptyId]
@@ -133,7 +154,7 @@ export function useAgentTerminalState(): void {
           const ptyId = terminal.ptyId
           const claim = terminal.claim
           if (!claim || host.status?.state === 'degraded' || host.status?.state === 'unsupported') {
-            setTerminalAgentState(terminal.id, resolvedScreenState(terminal, 'unknown'))
+            applyScreenState(terminal.id, { state: 'unknown', matchedRule: null })
             continue
           }
           if (inFlight.has(terminal.id)) continue
@@ -149,7 +170,7 @@ export function useAgentTerminalState(): void {
               )
                 return
               if (!result.success) {
-                current.setTerminalAgentState(terminal.id, resolvedScreenState(terminal, 'unknown'))
+                applyScreenState(terminal.id, { state: 'unknown', matchedRule: null })
                 void logFrontendError({
                   level: 'warn',
                   source: 'host-screen-evidence',
@@ -171,19 +192,16 @@ export function useAgentTerminalState(): void {
               const accepted = useScreenObservationStore.getState().byPtyId[ptyId]?.status
               const text =
                 accepted === result.data.status ? usableHostScreenText(result.data) : null
-              current.setTerminalAgentState(
+              applyScreenState(
                 terminal.id,
-                resolvedScreenState(
-                  current.terminals.find((t) => t.id === terminal.id),
-                  text === null
-                    ? 'unknown'
-                    : deriveAgentTerminalState({
-                        agentId: terminal.agentId as string,
-                        oscTitle:
-                          current.terminals.find((t) => t.id === terminal.id)?.oscTitle ?? null,
-                        screenTail: text
-                      }).state
-                )
+                text === null
+                  ? { state: 'unknown', matchedRule: null }
+                  : deriveAgentTerminalState({
+                      agentId: terminal.agentId as string,
+                      oscTitle:
+                        current.terminals.find((t) => t.id === terminal.id)?.oscTitle ?? null,
+                      screenTail: text
+                    })
               )
             })
             .catch(() => {
@@ -197,9 +215,7 @@ export function useAgentTerminalState(): void {
                 useTerminalStore.getState().terminals.find((t) => t.id === terminal.id)?.claim ===
                   claim
               ) {
-                useTerminalStore
-                  .getState()
-                  .setTerminalAgentState(terminal.id, resolvedScreenState(terminal, 'unknown'))
+                applyScreenState(terminal.id, { state: 'unknown', matchedRule: null })
                 void logFrontendError({
                   level: 'warn',
                   source: 'host-screen-evidence',
@@ -218,16 +234,16 @@ export function useAgentTerminalState(): void {
           oscTitle: terminal.oscTitle ?? null,
           screenTail: readTerminalScreenTail(terminal.id, terminal.ptyId)
         }
-        setTerminalAgentState(
-          terminal.id,
-          resolvedScreenState(terminal, deriveAgentTerminalState(evidence).state)
-        )
+        applyScreenState(terminal.id, deriveAgentTerminalState(evidence))
       }
 
       // Closed terminals must not keep their scan memory: an id can come back
       // on restore, and a stale activity timestamp would suppress its first scan.
       for (const id of memories.keys()) {
         if (!live.has(id)) memories.delete(id)
+      }
+      for (const id of pendingIdle.keys()) {
+        if (!live.has(id)) pendingIdle.delete(id)
       }
     }
 

@@ -81,7 +81,11 @@ import {
 import { isRejectedMove, useFileExplorerStore } from '@/stores/file-explorer-store'
 import { useProjectActions, useProjectStore } from '@/stores/project-store'
 import { useSSHPanelVisible } from '@/stores/ssh-panel-store'
-import { useProjectsWithActivity, useProjectsWithErrors } from '@/stores/terminal-store'
+import {
+  useProjectsWithActivity,
+  useProjectsWithBlockedAgents,
+  useProjectsWithErrors
+} from '@/stores/terminal-store'
 import type { Project, ProjectColor } from '@/types/project'
 import { ColorPickerPopover } from './ColorPickerPopover'
 import { ConfirmDialog } from './ConfirmDialog'
@@ -286,6 +290,7 @@ export function ProjectSidebar({
   // Optimized subscription: only re-render sidebar if which projects have activity changes.
   // This prevents re-renders when terminal text output changes.
   const [projectActivityIds, projectErrorIds] = [useProjectsWithActivity(), useProjectsWithErrors()]
+  const projectBlockedIds = useProjectsWithBlockedAgents()
   const agentChatActivityIds = useProjectsWithActiveAgentChat()
   const { attentionItems, mutedScopeIds } = useAttentionStore(
     useShallow((state) => ({
@@ -300,7 +305,7 @@ export function ProjectSidebar({
   )
   const signalByProjectId = useMemo(() => {
     const activitySet = new Set([...projectActivityIds, ...agentChatActivityIds])
-    const needsYouSet = new Set<string>(projectErrorIds)
+    const needsYouSet = new Set<string>([...projectErrorIds, ...projectBlockedIds])
     const doneUnreadSet = new Set<string>()
     for (const item of Object.values(attentionItems)) {
       if (item.read) continue
@@ -329,6 +334,7 @@ export function ProjectSidebar({
     projectActivityIds,
     agentChatActivityIds,
     projectErrorIds,
+    projectBlockedIds,
     projects
   ])
 

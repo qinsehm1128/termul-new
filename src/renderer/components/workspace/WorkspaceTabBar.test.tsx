@@ -90,6 +90,7 @@ vi.mock('@/stores/terminal-store', () => ({
     })
   ),
   useProjectsWithActivity: () => [],
+  useProjectsWithBlockedAgents: () => new Set(),
   useProjectsWithErrors: () => new Set()
 }))
 

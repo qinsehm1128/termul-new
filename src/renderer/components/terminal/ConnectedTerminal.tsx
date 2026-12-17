@@ -88,6 +88,7 @@ import {
   scheduleDoubleRafTerminalFocus
 } from '@/lib/terminal-focus-guard'
 import { resyncRendererInputModes } from '@/lib/terminal-input-resync'
+import { noteTerminalOutput } from '@/lib/terminal-output-clock'
 import { buildTerminalUrlLinks, isSupportedTerminalUrl } from '@/lib/terminal-url-links'
 import { applyThemeToTerminal, getActiveTerminalTheme } from '@/lib/themes'
 import {
@@ -2395,6 +2396,7 @@ function ConnectedTerminalComponent({
         if (cachedTerminalId) {
           const now = Date.now()
           lastOutputAtRef.current = now
+          noteTerminalOutput(id, now)
           const timeSinceLastUpdate = now - lastActivityUpdateRef.current
 
           // If enough time has passed since last update, update immediately

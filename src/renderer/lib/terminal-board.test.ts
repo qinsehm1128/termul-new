@@ -220,6 +220,15 @@ describe('terminalRowState', () => {
     expect(terminalRowState({ ...running, healthStatus: 'exited' }, now, now)).toBe('exited')
     expect(terminalRowState({ ...running, healthStatus: 'crashed' }, now, now)).toBe('disconnected')
   })
+
+  it('trusts a working agent between output bursts and an idle agent after output', () => {
+    expect(terminalRowState({ ...running, agentState: 'working' }, undefined, now)).toBe('working')
+    expect(terminalRowState({ ...running, agentState: 'working' }, now - 60_000, now)).toBe(
+      'working'
+    )
+    expect(terminalRowState({ ...running, agentState: 'idle' }, now, now)).toBe('idle')
+    expect(terminalRowState({ ...running, agentState: 'unknown' }, now, now)).toBe('working')
+  })
 })
 
 describe('boardStatusBucket', () => {

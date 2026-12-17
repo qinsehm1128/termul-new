@@ -2191,14 +2191,34 @@ export function useProjectsWithActivity(): string[] {
     useShallow((state) => {
       const activeProjectIds = new Set<string>()
       for (const t of state.terminals) {
-        // Indikator menyala jika:
-        // 1. Ada aktivitas output (hasActivity)
-        // 2. Sedang proses awal loading/spawn (status running tapi PTY belum siap)
-        if (t.projectId && (t.hasActivity || (t.healthStatus === 'running' && !t.ptyId))) {
-          activeProjectIds.add(t.projectId)
-        }
+        if (!t.projectId) continue
+        // An agent that reports its state (hook or screen evidence) decides for
+        // itself; output activity is only the fallback for terminals we cannot
+        // read, such as a plain shell or an agent with no evidence yet.
+        const knownAgentState = t.agentState !== undefined && t.agentState !== 'unknown'
+        const working = knownAgentState
+          ? t.agentState === 'working'
+          : t.hasActivity || (t.healthStatus === 'running' && !t.ptyId)
+        if (working) activeProjectIds.add(t.projectId)
       }
       return Array.from(activeProjectIds).sort()
+    })
+  )
+}
+
+/**
+ * Returns project IDs with an agent waiting on the user. Screen evidence can
+ * report a blocking prompt without an attention item, so the sidebar reads it
+ * here alongside hook-sourced attention.
+ */
+export function useProjectsWithBlockedAgents(): Set<string> {
+  return useTerminalStore(
+    useShallow((state) => {
+      const blocked = new Set<string>()
+      for (const t of state.terminals) {
+        if (t.projectId && t.agentState === 'blocked') blocked.add(t.projectId)
+      }
+      return blocked
     })
   )
 }

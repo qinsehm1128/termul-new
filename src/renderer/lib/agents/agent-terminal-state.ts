@@ -304,3 +304,33 @@ export function deriveAgentTerminalState(evidence: AgentStateEvidence): AgentSta
     matchedRule: null
   }
 }
+
+/** How long an implied idle must hold before a working agent is reported idle. */
+export const PENDING_IDLE_MS = 1200
+
+export interface PendingIdleDecision {
+  state: AgentTerminalState
+  /** First moment the implied idle was seen, or `undefined` once settled. */
+  since: number | undefined
+}
+
+/**
+ * Holds a screen-implied idle briefly when the agent was working.
+ *
+ * A gap in output is not proof a turn ended: an agent that paused to think or
+ * wait on a tool leaves no working hint on screen for a moment. Borrowed from
+ * herdr's pending-idle confirmation — only an idle no rule claimed (with a
+ * screen in hand) is held; an explicit idle rule or hook evidence settles it.
+ */
+export function settlePendingIdle(
+  previous: AgentTerminalState | undefined,
+  derived: AgentStateResult,
+  since: number | undefined,
+  now: number
+): PendingIdleDecision {
+  if (derived.state === 'idle' && derived.matchedRule === null && previous === 'working') {
+    if (since === undefined) return { state: 'working', since: now }
+    if (now - since < PENDING_IDLE_MS) return { state: 'working', since }
+  }
+  return { state: derived.state, since: undefined }
+}

@@ -85,7 +85,7 @@ export function TabAgentMark({ state }: { state?: AgentTerminalState }): React.J
       className={cn(
         'mr-1 shrink-0 text-3xs leading-none',
         state === 'blocked' && 'text-warning',
-        state === 'working' && 'text-primary',
+        state === 'working' && 'text-primary motion-safe:animate-pulse',
         state === 'idle' && 'text-muted-foreground/60'
       )}
     >

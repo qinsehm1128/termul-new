@@ -271,6 +271,10 @@ export function terminalRowState(
   const status = terminalBoardStatus(terminal)
   if (status === 'attention' || terminal.agentState === 'blocked') return 'attention'
   if (status === 'exited' || status === 'disconnected') return status
+  // An agent that reports its state stays busy between output bursts and stays
+  // idle after one; the output window only answers for terminals with no state.
+  if (terminal.agentState === 'working') return 'working'
+  if (terminal.agentState === 'idle') return 'idle'
   if (lastOutputAt !== undefined && now - lastOutputAt < BOARD_WORKING_WINDOW_MS) return 'working'
   return 'idle'
 }

@@ -89,6 +89,7 @@ vi.mock('@/stores/terminal-store', () => ({
     clearTerminalPtyId: vi.fn()
   }),
   useProjectsWithActivity: () => [],
+  useProjectsWithBlockedAgents: () => new Set<string>(),
   useProjectsWithErrors: () => new Set<string>(),
   cleanupProjectTerminals: vi.fn()
 }))

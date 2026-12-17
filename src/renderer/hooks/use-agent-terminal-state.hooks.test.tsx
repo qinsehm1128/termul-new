@@ -128,3 +128,21 @@ describe('stale hook activity precedence', () => {
     hook.unmount()
   })
 })
+
+describe('pending idle confirmation', () => {
+  it('holds working through a brief implied idle before settling to idle', async () => {
+    useAgentHookStateStore.getState().reset()
+    mocks.xterm.mockReturnValue('esc to interrupt')
+    const hook = renderHook(() => useAgentTerminalState())
+    expect(useTerminalStore.getState().terminals[0].agentState).toBe('working')
+    // The working hint disappears without any rule claiming idle: implied idle.
+    mocks.xterm.mockReturnValue('settled text without a rule')
+    await act(async () => vi.advanceTimersByTimeAsync(600))
+    expect(useTerminalStore.getState().terminals[0].agentState).toBe('working')
+    await act(async () => vi.advanceTimersByTimeAsync(600))
+    expect(useTerminalStore.getState().terminals[0].agentState).toBe('working')
+    await act(async () => vi.advanceTimersByTimeAsync(600))
+    expect(useTerminalStore.getState().terminals[0].agentState).toBe('idle')
+    hook.unmount()
+  })
+})

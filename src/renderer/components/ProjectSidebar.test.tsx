@@ -69,6 +69,7 @@ vi.mock('@/stores/terminal-store', async () => {
   return {
     ...actual,
     useProjectsWithActivity: () => mockUseProjectsWithActivity(),
+    useProjectsWithBlockedAgents: () => new Set<string>(),
     useProjectsWithErrors: () => mockUseProjectsWithErrors()
   }
 })
