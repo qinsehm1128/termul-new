@@ -29,9 +29,9 @@
 //! * **Never join on the UI thread.** Editing the path set joins the stream's
 //!   thread, so root changes run on the blocking pool.
 
-use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, EventKind, PathOp, RecommendedWatcher, Watcher};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
@@ -479,8 +479,8 @@ impl FsWatcherService {
     /// Point the watcher at exactly `roots` (recursively), replacing whatever it
     /// watched before.
     ///
-    /// Only the difference is applied, through one `paths_mut` batch: removed
-    /// roots go, new ones are added, and the stream restarts once. A root that
+    /// Only the difference is applied, through one `update_paths` batch:
+    /// removed roots go, new ones are added, and the stream is rebuilt once. A root that
     /// failed last time is not in `roots`, so an identical request retries it.
     ///
     /// Blocks while the stream's thread is joined; call it off the UI thread.
@@ -533,37 +533,61 @@ impl FsWatcherService {
             }
         };
 
-        // Stops the stream; `commit` starts one stream for the whole new set.
-        let mut paths = active.paths_mut();
+        // One batch: notify 9 rebuilds the FSEvents stream once for the whole
+        // set, and never purges the device history the way notify 8 did on
+        // every stream stop.
+        let mut batch: Vec<PathOp> = Vec::new();
         for root in watched_roots.iter() {
             if !desired.contains(root) {
                 // Already gone from the set means nothing to undo.
-                let _ = paths.remove(root);
+                batch.push(PathOp::unwatch(root.clone()));
             }
         }
+        for root in &desired {
+            if !watched_roots.contains(root) {
+                batch.push(PathOp::watch_recursive(root.clone()));
+            }
+        }
+
+        // Published before the batch so no event is judged against the wrong
+        // set; the exact watched list replaces it right after.
+        write_roots(filter_roots, resolve_filter_roots(&desired));
 
         // A root that cannot be watched must not take the others down with it:
         // one stale path in a group of twenty projects used to leave nothing
-        // watched at all.
+        // watched at all. `update_paths` stops at the first failed operation and
+        // hands back what is left, so report that one and keep going.
         let mut failures: Vec<String> = Vec::new();
-        let mut watched: Vec<PathBuf> = Vec::new();
-        for root in &desired {
-            if watched_roots.contains(root) {
-                watched.push(root.clone());
-                continue;
+        let mut rejected: HashSet<PathBuf> = HashSet::new();
+        loop {
+            if batch.is_empty() {
+                break;
             }
-            match paths.add(root, RecursiveMode::Recursive) {
-                Ok(()) => watched.push(root.clone()),
-                Err(err) => failures.push(format!("{}: {err}", root.display())),
+            match active.update_paths(batch) {
+                Ok(()) => break,
+                Err(err) => match err.origin {
+                    Some(PathOp::Watch(path, _)) => {
+                        failures.push(format!("{}: {}", path.display(), err.source));
+                        rejected.insert(path);
+                        batch = err.remaining;
+                    }
+                    Some(_) => {
+                        batch = err.remaining;
+                    }
+                    None => {
+                        failures.push(format!("restart: {}", err.source));
+                        break;
+                    }
+                },
             }
         }
 
-        // Updated while the stream is stopped, so no event is judged against
-        // the wrong set.
+        let watched: Vec<PathBuf> = desired
+            .iter()
+            .filter(|root| !rejected.contains(*root))
+            .cloned()
+            .collect();
         write_roots(filter_roots, resolve_filter_roots(&watched));
-        if let Err(err) = paths.commit() {
-            failures.push(format!("restart: {err}"));
-        }
 
         // What is actually watched, not what was asked for. Caching the request
         // would let the `inner.roots == desired` short-circuit above turn a root

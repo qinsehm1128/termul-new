@@ -98,15 +98,16 @@ se-plugin-host = { path = "crates/se-plugin-host" }
 se-plugin-protocol = { path = "crates/se-plugin-protocol" }
 # QUIC wire/transport primitives shared with `se-relay` and the iOS client.
 se-transport = { path = "crates/se-transport" }
-# Recursive fs watching for `fs_watcher`. Pinned to the same major the fs plugin
-# already resolves, so this adds no new resolution to the lockfile.
-notify = "8"
+# Recursive fs watching for `fs_watcher`. notify 9 no longer purges the whole
+# FSEvents device history on stream stop (fsevent-sys 4 / notify 8 did, which
+# pinned fseventsd at 100% CPU); the fs plugin is pinned to the matching major.
+notify = "9"
 # unstable is required for child/multi-webview support used by BrowserTabManager;
 # macos-private-api enables transparent always-on-top plugin floating windows.
 tauri = { version = "2.0", features = ["unstable", "devtools", "tray-icon", "protocol-asset", "macos-private-api"] }
 tauri-plugin-os = "2"
 tauri-plugin-store = "2"
-tauri-plugin-fs = { version = "2", features = ["watch"] }
+tauri-plugin-fs = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-updater = "2"

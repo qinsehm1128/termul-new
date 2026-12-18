@@ -1,4 +1,4 @@
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, PathOp, RecommendedWatcher, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
@@ -46,13 +46,16 @@ impl SkillsWatcher {
             receiver,
             backpressure,
         };
-        for root in roots {
-            if root.is_dir() {
-                result
-                    .watcher
-                    .watch(root, RecursiveMode::Recursive)
-                    .map_err(|error| format!("watch {}: {error}", root.display()))?;
-            }
+        let batch: Vec<PathOp> = roots
+            .iter()
+            .filter(|root| root.is_dir())
+            .map(|root| PathOp::watch_recursive(root.clone()))
+            .collect();
+        if !batch.is_empty() {
+            result
+                .watcher
+                .update_paths(batch)
+                .map_err(|error| format!("watch skills roots: {}", error.source))?;
         }
         Ok(result)
     }

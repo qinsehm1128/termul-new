@@ -32,7 +32,6 @@
     "fs:allow-rename",
     "fs:allow-stat",
     "fs:allow-exists",
-    "fs:allow-watch",
     {
       "identifier": "fs:scope",
       "allow": [
