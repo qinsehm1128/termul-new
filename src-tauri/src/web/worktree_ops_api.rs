@@ -860,55 +860,57 @@ pub async fn memory_global_search(
         include_stale: req.include_stale,
     };
 
-    // Local in-process MemoryIndexService path
-    if let Some(service) = state.memory_index.clone() {
-        let limit = req.limit.unwrap_or(20);
-        let query_str = req.query.clone();
-        let body = match spawn_blocking(move || {
-            let mut all_hits: Vec<GlobalMemorySearchHit> = Vec::new();
-            let mut all_compactions: Vec<CompactionRecord> = Vec::new();
-            let mut stale_omitted: u32 = 0;
-            let projects_searched = roots.len();
+    // Local in-process / read-only MemoryIndexService path (used when Core is not running)
+    if state.acp.acp_service().core_client().is_none() {
+        if let Some(service) = state.memory_index.clone() {
+            let limit = req.limit.unwrap_or(20);
+            let query_str = req.query.clone();
+            let body = match spawn_blocking(move || {
+                let mut all_hits: Vec<GlobalMemorySearchHit> = Vec::new();
+                let mut all_compactions: Vec<CompactionRecord> = Vec::new();
+                let mut stale_omitted: u32 = 0;
+                let projects_searched = roots.len();
 
-            for root in roots {
-                let root_str = root.to_string_lossy().to_string();
-                if let Ok(resp) = service.search(&root, &search_req) {
-                    stale_omitted = stale_omitted.saturating_add(resp.stale_hits_omitted);
-                    all_compactions.extend(resp.compactions);
-                    for hit in resp.hits {
-                        all_hits.push(GlobalMemorySearchHit {
-                            project_root: root_str.clone(),
-                            project_key: resp.project_key.clone(),
-                            hit,
-                        });
+                for root in roots {
+                    let root_str = root.to_string_lossy().to_string();
+                    if let Ok(resp) = service.search(&root, &search_req) {
+                        stale_omitted = stale_omitted.saturating_add(resp.stale_hits_omitted);
+                        all_compactions.extend(resp.compactions);
+                        for hit in resp.hits {
+                            all_hits.push(GlobalMemorySearchHit {
+                                project_root: root_str.clone(),
+                                project_key: resp.project_key.clone(),
+                                hit,
+                            });
+                        }
                     }
                 }
-            }
 
-            if all_hits.len() > limit {
-                all_hits.truncate(limit);
-            }
-            if all_compactions.len() > limit {
-                all_compactions.truncate(limit);
-            }
+                if all_hits.len() > limit {
+                    all_hits.truncate(limit);
+                }
+                if all_compactions.len() > limit {
+                    all_compactions.truncate(limit);
+                }
 
-            GlobalMemorySearchResponse {
-                query: query_str,
-                projects_searched,
-                compactions: all_compactions,
-                hits: all_hits,
-                stale_hits_omitted: stale_omitted,
-            }
-        })
-        .await
-        {
-            Ok(resp) => IpcBody::ok(resp),
-            Err(e) => IpcBody::<GlobalMemorySearchResponse>::err(
-                e.to_string(),
-                "MEMORY_INDEX_SEARCH_FAILED",
-            ),
-        };
-        return (StatusCode::OK, Json(body));
+                GlobalMemorySearchResponse {
+                    query: query_str,
+                    projects_searched,
+                    compactions: all_compactions,
+                    hits: all_hits,
+                    stale_hits_omitted: stale_omitted,
+                }
+            })
+            .await
+            {
+                Ok(resp) => IpcBody::ok(resp),
+                Err(e) => IpcBody::<GlobalMemorySearchResponse>::err(
+                    e.to_string(),
+                    "MEMORY_INDEX_SEARCH_FAILED",
+                ),
+            };
+            return (StatusCode::OK, Json(body));
+        }
     }
 
     // Core-backed RPC proxy fallback (mirrors `memory_index_api.rs`)

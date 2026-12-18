@@ -23,7 +23,10 @@ use crate::contracts::{
     CONVERSATION_SCHEMA_VERSION,
 };
 use crate::durable_fs::{DurableFileSystem, DurableFsError};
-use crate::event_log::{scan_event_log, ConversationFrontier, EventLogRepairWarning, EventLogScan};
+use crate::event_log::{
+    scan_event_log, scan_event_log_read_only, ConversationFrontier, EventLogRepairWarning,
+    EventLogScan,
+};
 use crate::locator::{
     bounded_scan, ConversationLocator, LocatorError, MAX_CONVERSATIONS_PER_SCAN,
     MAX_DIRECTORY_ENTRIES_PER_LEVEL,
@@ -623,6 +626,22 @@ pub fn rebuild_catalog(
     locator: &ConversationLocator,
     durable_fs: &DurableFileSystem,
 ) -> Result<CatalogRebuildResult> {
+    rebuild_catalog_with_mode(locator, durable_fs, false)
+}
+
+/// Read-only catalog rebuild: never repairs, truncates, or writes anything.
+pub fn rebuild_catalog_read_only(
+    locator: &ConversationLocator,
+    durable_fs: &DurableFileSystem,
+) -> Result<CatalogRebuildResult> {
+    rebuild_catalog_with_mode(locator, durable_fs, true)
+}
+
+fn rebuild_catalog_with_mode(
+    locator: &ConversationLocator,
+    durable_fs: &DurableFileSystem,
+    read_only: bool,
+) -> Result<CatalogRebuildResult> {
     #[cfg(any(test, feature = "test-support"))]
     CATALOG_SCAN_COUNT.set(CATALOG_SCAN_COUNT.get() + 1);
     let scan = bounded_scan(locator)?;
@@ -640,7 +659,11 @@ pub fn rebuild_catalog(
         // cached or caller-constructed path.
         let directory =
             locator.private_dir(located.conversation_id, &located.creation_partition)?;
-        let scan = match scan_event_log(&directory, located.conversation_id, durable_fs) {
+        let scan = match if read_only {
+            scan_event_log_read_only(&directory, located.conversation_id, durable_fs)
+        } else {
+            scan_event_log(&directory, located.conversation_id, durable_fs)
+        } {
             Ok(scan) => scan,
             Err(error) => {
                 log::error!(

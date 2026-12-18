@@ -128,6 +128,18 @@ fn parse_host_error(error: String) -> (String, String) {
     }
 }
 
+fn prefer_core_for_read(state: &AppState) -> bool {
+    let acp = state.acp.acp_service();
+    acp.core_client().is_some() || (state.conversation.is_none() && state.acp.is_core_backed())
+}
+
+fn prefer_core_for_write(state: &AppState) -> bool {
+    let acp = state.acp.acp_service();
+    acp.core_client().is_some()
+        || acp.is_lazy_core()
+        || (state.conversation.is_none() && state.acp.is_core_backed())
+}
+
 pub async fn get(
     State(state): State<AppState>,
     Extension(authority): Extension<Arc<RemoteAccessAuthority>>,
@@ -151,30 +163,31 @@ pub async fn get(
             )
         }
     };
-    let loaded = match service(&state) {
-        Ok(service) => service
-            .get_workspace(conversation_id)
-            .await
-            .map_err(|error| (error.code, error.detail)),
-        Err(_) if state.acp.is_core_backed() => {
-            match state
-                .acp
-                .conversation_request(
-                    crate::core::acp::METHOD_CONVERSATION_GET_WORKSPACE,
-                    serde_json::json!({ "conversationId": conversation_id }),
-                )
-                .await
-            {
-                Ok(value) => serde_json::from_value(value)
-                    .map_err(|error| ("ACP_CORE".to_string(), error.to_string())),
-                Err(error) => Err(parse_host_error(error)),
-            }
-        }
-        Err((code, detail)) => {
-            return (
-                status_for_code(code),
-                Json(IpcBody::<SessionWorkspaceLoadWire>::err(detail, code)),
+    let loaded = if prefer_core_for_read(&state) {
+        match state
+            .acp
+            .conversation_request(
+                crate::core::acp::METHOD_CONVERSATION_GET_WORKSPACE,
+                serde_json::json!({ "conversationId": conversation_id }),
             )
+            .await
+        {
+            Ok(value) => serde_json::from_value(value)
+                .map_err(|error| ("ACP_CORE".to_string(), error.to_string())),
+            Err(error) => Err(parse_host_error(error)),
+        }
+    } else {
+        match service(&state) {
+            Ok(service) => service
+                .get_workspace(conversation_id)
+                .await
+                .map_err(|error| (error.code, error.detail)),
+            Err((code, detail)) => {
+                return (
+                    status_for_code(code),
+                    Json(IpcBody::<SessionWorkspaceLoadWire>::err(detail, code)),
+                )
+            }
         }
     };
     match loaded {
@@ -243,34 +256,35 @@ pub async fn write(
             )
         }
     };
-    let written = match service(&state) {
-        Ok(service) => service
-            .write_workspace(conversation_id, request.based_revision, request.workspace)
-            .await
-            .map_err(|error| (error.code, error.detail)),
-        Err(_) if state.acp.is_core_backed() => {
-            match state
-                .acp
-                .conversation_request(
-                    crate::core::acp::METHOD_CONVERSATION_WRITE_WORKSPACE,
-                    serde_json::json!({
-                        "conversationId": conversation_id,
-                        "basedRevision": request.based_revision,
-                        "workspace": request.workspace,
-                    }),
-                )
-                .await
-            {
-                Ok(value) => serde_json::from_value(value)
-                    .map_err(|error| ("ACP_CORE".to_string(), error.to_string())),
-                Err(error) => Err(parse_host_error(error)),
-            }
-        }
-        Err((code, detail)) => {
-            return (
-                status_for_code(code),
-                Json(IpcBody::<SessionWorkspaceWriteWire>::err(detail, code)),
+    let written = if prefer_core_for_write(&state) {
+        match state
+            .acp
+            .conversation_request(
+                crate::core::acp::METHOD_CONVERSATION_WRITE_WORKSPACE,
+                serde_json::json!({
+                    "conversationId": conversation_id,
+                    "basedRevision": request.based_revision,
+                    "workspace": request.workspace,
+                }),
             )
+            .await
+        {
+            Ok(value) => serde_json::from_value(value)
+                .map_err(|error| ("ACP_CORE".to_string(), error.to_string())),
+            Err(error) => Err(parse_host_error(error)),
+        }
+    } else {
+        match service(&state) {
+            Ok(service) => service
+                .write_workspace(conversation_id, request.based_revision, request.workspace)
+                .await
+                .map_err(|error| (error.code, error.detail)),
+            Err((code, detail)) => {
+                return (
+                    status_for_code(code),
+                    Json(IpcBody::<SessionWorkspaceWriteWire>::err(detail, code)),
+                )
+            }
         }
     };
     match written {

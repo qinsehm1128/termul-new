@@ -18,6 +18,9 @@ const {
   oskRef,
   mobileShellRef,
   transportReconnectingRef,
+  agentsRef,
+  agentOptionsCacheRef,
+  configToLiveAgentRef,
   discoveredContextRef
 } = vi.hoisted(() => ({
   mockOpen: vi.fn(),
@@ -29,7 +32,7 @@ const {
   // the value with a `satisfies AcpSession` check.
   sessionRef: { current: null as object | null },
   messagesRef: { current: [] as Array<Record<string, unknown>> },
-  indexRef: { current: [] as Array<{ id: string }> },
+  indexRef: { current: [] as Array<{ id: string; agentConfigId?: string; conversationId?: string }> },
   openingRef: { current: {} as Record<string, true> },
   backfillRef: {
     current: {} as Record<
@@ -50,6 +53,19 @@ const {
   oskRef: { current: { isOskOpen: false, keyboardHeight: 0, height: 0, offsetTop: 0 } },
   mobileShellRef: { current: true },
   transportReconnectingRef: { current: false },
+  agentsRef: {
+    current: {} as Record<
+      string,
+      { capabilities?: { promptCapabilities?: { image?: boolean; embeddedContext?: boolean } } }
+    >
+  },
+  agentOptionsCacheRef: {
+    current: {} as Record<
+      string,
+      { promptCapabilities?: { image?: boolean; embeddedContext?: boolean } }
+    >
+  },
+  configToLiveAgentRef: { current: {} as Record<string, string> },
   discoveredContextRef: {
     current: {} as Record<string, { agentId: string; cwd: string; projectId: string }>
   }
@@ -57,14 +73,15 @@ const {
 
 vi.mock('@/features/agent-session/stores/acp-store', () => {
   const state = () => ({
-    agents: {},
+    agents: agentsRef.current,
+    agentOptionsCache: agentOptionsCacheRef.current,
     commands: {},
     toolCalls: {},
     plans: {},
     pendingPermissions: {},
     pendingQuestions: {},
     sessions: {},
-    configToLiveAgent: {},
+    configToLiveAgent: configToLiveAgentRef.current,
     sessionIndex: indexRef.current,
     openingHistoryIds: openingRef.current,
     historyBackfill: backfillRef.current,
@@ -111,8 +128,21 @@ vi.mock('@/features/agent-session/agents/AgentLauncher', () => ({
 }))
 vi.mock('./ChatErrorNotice', () => ({ ChatErrorNotice: () => null }))
 vi.mock('./ChatInputBar', () => ({
-  ChatInputBar: ({ disabled }: { disabled?: boolean }) => (
-    <div data-testid="chat-input-bar" data-disabled={disabled ? 'true' : 'false'} />
+  ChatInputBar: ({
+    disabled,
+    imageCapable,
+    embedCapable
+  }: {
+    disabled?: boolean
+    imageCapable?: boolean
+    embedCapable?: boolean
+  }) => (
+    <div
+      data-testid="chat-input-bar"
+      data-disabled={disabled ? 'true' : 'false'}
+      data-image-capable={imageCapable ? 'true' : 'false'}
+      data-embed-capable={embedCapable ? 'true' : 'false'}
+    />
   )
 }))
 vi.mock('./ChatMessageList', () => ({
@@ -175,6 +205,7 @@ describe('AgentChatPanel restored-tab rehydration', () => {
     expect(screen.getByRole('img', { name: 'Se' })).toBeInTheDocument()
     expect(mockOpen).toHaveBeenCalledTimes(1)
     expect(mockOpen).toHaveBeenCalledWith('s1')
+    expect(mockOpen.mock.calls[0]).toEqual(['s1'])
   })
 
   it('keeps the branded preload visible while a placeholder session exists', () => {
@@ -257,10 +288,8 @@ describe('AgentChatPanel restored-tab rehydration', () => {
     expect(mockOpenDiscovered).toHaveBeenCalledWith('agent-native', 's1', '/native', 'p-native')
   })
 
-  it('offers a Reconnect action for a closed session with history (no dead end)', () => {
-    // A failed background reconnect leaves the session registered but closed;
-    // the pane must offer a working way to re-attempt the reopen.
-    seedLiveSession('s1')
+  it('offers a Reconnect action only when a closed session with history has an error', () => {
+    seedLiveSession('s1', 'reconnect failed')
     indexRef.current = [{ id: 's1' }]
     render(<AgentChatPanel sessionId="s1" isVisible />)
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
@@ -304,7 +333,7 @@ describe('AgentChatPanel restored-tab rehydration', () => {
   })
 
   it('shows one accessible incomplete-history alert and retries history without agent reconnect', () => {
-    seedLiveSession('s1')
+    seedLiveSession('s1', 'reconnect failed')
     indexRef.current = [{ id: 's1' }]
     messagesRef.current = [
       {
@@ -360,21 +389,37 @@ describe('AgentChatPanel restored-tab rehydration', () => {
     expect(screen.getByTestId('message-list')).toHaveAttribute('data-message-count', '1')
   })
 
-  it('surfaces a read-only banner when a closed session has history and no reopen context (CAP-4)', () => {
-    // Remap failed or strategy was 'local' → session lands closed with a
-    // history entry and no discovered reopen context → explicit read-only hint.
+  it('hides the read-only disconnect banner for a healthy dormant history session', () => {
+    // A healthy dormant history session wakes on first message, so no
+    // contradictory read-only warning banner should appear when there is no error.
     seedLiveSession('s1')
     indexRef.current = [{ id: 's1' }]
     render(<AgentChatPanel sessionId="s1" isVisible />)
-    expect(screen.getByText(/read-only/)).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Reconnect' })).toBeInTheDocument()
+    expect(screen.queryByText(/read-only/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).not.toBeInTheDocument()
   })
 
-  it('keeps the existing composer instead of the new-chat launcher when a closed conversation is open', () => {
+  it('derives imageCapable and embedCapable from cached config capabilities when dormant', () => {
+    seedLiveSession('s1')
+    indexRef.current = [{ id: 's1', agentConfigId: 'cfg-1' }]
+    agentsRef.current = {}
+    configToLiveAgentRef.current = {}
+    agentOptionsCacheRef.current = {
+      'cfg-1': {
+        promptCapabilities: { image: true, embeddedContext: true }
+      }
+    }
+    render(<AgentChatPanel sessionId="s1" isVisible />)
+    expect(screen.getByTestId('chat-input-bar')).toHaveAttribute('data-image-capable', 'true')
+    expect(screen.getByTestId('chat-input-bar')).toHaveAttribute('data-embed-capable', 'true')
+    agentOptionsCacheRef.current = {}
+  })
+
+  it('keeps the existing composer enabled for a dormant history session so sending can wake it', () => {
     seedLiveSession('s1')
     indexRef.current = [{ id: 's1' }]
     render(<AgentChatPanel sessionId="s1" paneId="pane-1" isVisible />)
-    expect(screen.getByTestId('chat-input-bar')).toHaveAttribute('data-disabled', 'true')
+    expect(screen.getByTestId('chat-input-bar')).toHaveAttribute('data-disabled', 'false')
     expect(screen.queryByTestId('agent-launcher')).not.toBeInTheDocument()
   })
 })

@@ -208,6 +208,12 @@ impl AcpServiceHandle {
         self.core.is_some() && self.in_process.is_none()
     }
 
+    /// True when this handle targets a separate ACP Core process (running or
+    /// still lazy/not started), as opposed to the in-process manager fallback.
+    pub fn uses_separate_core(&self) -> bool {
+        self.owns_core_process()
+    }
+
     pub fn runtime(&self) -> Arc<dyn AcpRuntimeHandle> {
         Arc::clone(&self.runtime)
     }
@@ -315,4 +321,15 @@ mod lazy_core_tests {
         assert!(handle.ensure_core_client().await.is_err());
         assert!(handle.core_client().is_none());
     }
+    #[test]
+    fn lazy_core_uses_separate_core_until_started() {
+        let lazy = AcpServiceHandle::lazy_core();
+        assert!(lazy.uses_separate_core());
+        assert!(lazy.is_lazy_core());
+        let acp = Arc::new(AcpManager::new(vec![]));
+        let in_process = AcpServiceHandle::in_process(acp);
+        assert!(!in_process.uses_separate_core());
+        assert!(!in_process.is_lazy_core());
+    }
+
 }

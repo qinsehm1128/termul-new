@@ -22,7 +22,8 @@ use tokio::time::Instant as TokioInstant;
 use uuid::Uuid;
 
 use crate::catalog::{
-    rebuild_catalog, AcceptedCanonicalConversation, CatalogRecoveryIssue, CatalogReplaceAck,
+    rebuild_catalog, rebuild_catalog_read_only, AcceptedCanonicalConversation,
+    CatalogRecoveryIssue, CatalogReplaceAck,
     CatalogReplaceFence, ConversationCatalog, ConversationCatalogSnapshot,
     ConversationProvenanceFileV1, CATALOG_FILE, CONVERSATION_METADATA_FILE, PROVENANCE_FILE,
 };
@@ -1048,6 +1049,9 @@ pub type Result<T> = std::result::Result<T, RepositoryError>;
 enum RepositoryMode {
     Runtime,
     MigrationStaging,
+    /// Pure read-only open: no root creation, no repair/truncation, no catalog
+    /// rewrite, and no canonical mutation is admitted.
+    ReadOnly,
 }
 
 pub struct ConversationRepository {
@@ -1083,22 +1087,32 @@ impl ConversationRepository {
         Self::open_with_mode(private_root, RepositoryMode::MigrationStaging)
     }
 
+    /// Open the canonical root read-only for on-demand reads while the owning
+    /// ACP Core process has not started yet. Never creates the root, never
+    /// repairs or truncates event logs, and never rewrites the catalog.
+    pub fn open_read_only(private_root: PathBuf) -> Result<(Arc<Self>, RepositoryOpenReport)> {
+        Self::open_with_mode(private_root, RepositoryMode::ReadOnly)
+    }
+
     fn open_with_mode(
         private_root: PathBuf,
         mode: RepositoryMode,
     ) -> Result<(Arc<Self>, RepositoryOpenReport)> {
+        let read_only = matches!(mode, RepositoryMode::ReadOnly);
         let started_at = Instant::now();
         let durable_fs = DurableFileSystem::new();
-        durable_fs
-            .create_dir_durable(&private_root, DirectoryPermissions::PrivateOwnerOnly)
-            .map_err(|error| {
-                repository_error(
-                    ConversationErrorCode::ConversationDurabilityFailed,
-                    "open",
-                    None,
-                    error.to_string(),
-                )
-            })?;
+        if !read_only {
+            durable_fs
+                .create_dir_durable(&private_root, DirectoryPermissions::PrivateOwnerOnly)
+                .map_err(|error| {
+                    repository_error(
+                        ConversationErrorCode::ConversationDurabilityFailed,
+                        "open",
+                        None,
+                        error.to_string(),
+                    )
+                })?;
+        }
         let locator = ConversationLocator::new(private_root.clone()).map_err(|error| {
             repository_error(
                 ConversationErrorCode::ConversationPathEscape,
@@ -1110,7 +1124,12 @@ impl ConversationRepository {
         let catalog_path = private_root.join(CATALOG_FILE);
         let previous_catalog = fs::read(&catalog_path).ok();
 
-        let mut rebuilt = rebuild_catalog(&locator, &durable_fs).map_err(|error| {
+        let mut rebuilt = if read_only {
+            rebuild_catalog_read_only(&locator, &durable_fs)
+        } else {
+            rebuild_catalog(&locator, &durable_fs)
+        }
+        .map_err(|error| {
             repository_error(
                 ConversationErrorCode::ConversationRecoveryRequired,
                 "open",
@@ -1127,6 +1146,11 @@ impl ConversationRepository {
         rebuilt.accepted.retain(|accepted| {
             if accepted.record.lifecycle_state != ConversationLifecycleState::Deleted {
                 return true;
+            }
+            if read_only {
+                // Read-only open hides tombstones in memory; the owning writer
+                // reclaims their directory on its next open.
+                return false;
             }
             purged_deleted = true;
             if let Err(error) = remove_conversation_directory(
@@ -1146,28 +1170,30 @@ impl ConversationRepository {
             }
             false
         });
-        for accepted in &mut rebuilt.accepted {
-            let mut changed = reconcile_metadata(accepted)?;
-            if accepted.record.lifecycle_state == ConversationLifecycleState::InitializingAgent {
-                accepted.record.lifecycle_state = ConversationLifecycleState::AgentFailed;
-                changed = true;
-                recovered_incomplete = true;
-                log::warn!(
-                    "[conversation-repository] incomplete creation recovered conversation_id={}",
-                    accepted.record.conversation_id
-                );
-                recovery_items.push(RepositoryRecoveryItem {
-                    code: ConversationErrorCode::ConversationCreateFailed,
-                    kind: RepositoryRecoveryKind::IncompleteCreationRecovered,
-                    conversation_id: Some(accepted.record.conversation_id),
-                    relative_path: accepted.record.creation_partition.path.clone(),
-                    detail: "stale initializing_agent state was closed to agent_failed".to_string(),
-                    repaired: true,
-                    requires_action: false,
-                });
-            }
-            if changed {
-                persist_metadata_at(&durable_fs, &accepted.directory, &accepted.record)?;
+        if !read_only {
+            for accepted in &mut rebuilt.accepted {
+                let mut changed = reconcile_metadata(accepted)?;
+                if accepted.record.lifecycle_state == ConversationLifecycleState::InitializingAgent {
+                    accepted.record.lifecycle_state = ConversationLifecycleState::AgentFailed;
+                    changed = true;
+                    recovered_incomplete = true;
+                    log::warn!(
+                        "[conversation-repository] incomplete creation recovered conversation_id={}",
+                        accepted.record.conversation_id
+                    );
+                    recovery_items.push(RepositoryRecoveryItem {
+                        code: ConversationErrorCode::ConversationCreateFailed,
+                        kind: RepositoryRecoveryKind::IncompleteCreationRecovered,
+                        conversation_id: Some(accepted.record.conversation_id),
+                        relative_path: accepted.record.creation_partition.path.clone(),
+                        detail: "stale initializing_agent state was closed to agent_failed".to_string(),
+                        repaired: true,
+                        requires_action: false,
+                    });
+                }
+                if changed {
+                    persist_metadata_at(&durable_fs, &accepted.directory, &accepted.record)?;
+                }
             }
         }
 
@@ -1198,19 +1224,21 @@ impl ConversationRepository {
                 requires_action: false,
             });
         }
-        if let Err(_error) = durable_fs.replace_bytes(&catalog_path, &catalog_bytes) {
-            log::warn!(
-                "[conversation-repository] cache rewrite failure code=CONVERSATION_DURABILITY_FAILED"
-            );
-            recovery_items.push(RepositoryRecoveryItem {
-                code: ConversationErrorCode::ConversationDurabilityFailed,
-                kind: RepositoryRecoveryKind::CatalogRewriteFailed,
-                conversation_id: None,
-                relative_path: CATALOG_FILE.to_string(),
-                detail: "canonical data opened but catalog cache rewrite failed".to_string(),
-                repaired: false,
-                requires_action: false,
-            });
+        if !read_only {
+            if let Err(_error) = durable_fs.replace_bytes(&catalog_path, &catalog_bytes) {
+                log::warn!(
+                    "[conversation-repository] cache rewrite failure code=CONVERSATION_DURABILITY_FAILED"
+                );
+                recovery_items.push(RepositoryRecoveryItem {
+                    code: ConversationErrorCode::ConversationDurabilityFailed,
+                    kind: RepositoryRecoveryKind::CatalogRewriteFailed,
+                    conversation_id: None,
+                    relative_path: CATALOG_FILE.to_string(),
+                    detail: "canonical data opened but catalog cache rewrite failed".to_string(),
+                    repaired: false,
+                    requires_action: false,
+                });
+            }
         }
 
         let catalog = ConversationCatalog::from_file(rebuilt.catalog.clone());
@@ -1299,6 +1327,11 @@ impl ConversationRepository {
     #[must_use]
     pub const fn is_staging(&self) -> bool {
         matches!(self.mode, RepositoryMode::MigrationStaging)
+    }
+
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        matches!(self.mode, RepositoryMode::ReadOnly)
     }
 
     pub fn workspace_path(&self, conversation_id: ConversationId) -> Result<PathBuf> {
@@ -2946,6 +2979,20 @@ impl ConversationRepository {
         conversation_id: ConversationId,
         operation: &'static str,
     ) -> Result<()> {
+        if self.is_read_only() {
+            log::warn!(
+                "[conversation-repository] read-only repository rejected mutation operation={} conversation_id={} mutation={}",
+                operation,
+                conversation_id,
+                permit.mutation().as_str()
+            );
+            return Err(repository_error(
+                ConversationErrorCode::LegacyCompatibilityReadOnly,
+                operation,
+                Some(conversation_id),
+                "repository was opened read-only; mutation is not admitted".to_string(),
+            ));
+        }
         if permit.admits(self.instance_id, conversation_id, self.is_staging()) {
             return Ok(());
         }

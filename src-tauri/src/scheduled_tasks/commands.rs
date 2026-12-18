@@ -46,6 +46,17 @@ fn unavailable<T>() -> IpcResult<T> {
     IpcResult::error("scheduled task service unavailable", "SCHEDULED_TASK_ERROR")
 }
 
+/// Scheduled tasks are owned by the ACP Core process; a user action on any
+/// scheduled-task command lazily starts the lazy Core handle.
+async fn ensure_lazy_core(acp: &crate::core::AcpServiceHandle) -> Result<(), String> {
+    if acp.is_lazy_core() {
+        acp.ensure_core_client()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn scheduled_task_preview(
     acp: State<'_, crate::core::AcpServiceHandle>,
@@ -53,6 +64,7 @@ pub async fn scheduled_task_preview(
     schedule: ScheduleSpecV1,
     count: Option<usize>,
 ) -> Result<IpcResult<SchedulePreviewV1>, String> {
+    ensure_lazy_core(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(via_core(
             client.as_ref(),
@@ -73,6 +85,7 @@ pub async fn scheduled_task_list(
     host: State<'_, HostScheduledTasks>,
     project_id: Option<String>,
 ) -> Result<IpcResult<Vec<ScheduledTaskV1>>, String> {
+    ensure_lazy_core(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(via_core(
             client.as_ref(),
@@ -93,6 +106,7 @@ pub async fn scheduled_task_get(
     host: State<'_, HostScheduledTasks>,
     task_id: String,
 ) -> Result<IpcResult<ScheduledTaskV1>, String> {
+    ensure_lazy_core(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(via_core(
             client.as_ref(),
@@ -113,6 +127,7 @@ pub async fn scheduled_task_draft_create(
     host: State<'_, HostScheduledTasks>,
     input: ScheduledTaskDraftInputV1,
 ) -> Result<IpcResult<ScheduledTaskV1>, String> {
+    ensure_lazy_core(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(via_core(
             client.as_ref(),
@@ -134,6 +149,7 @@ pub async fn scheduled_task_draft_update(
     task_id: String,
     request: UpdateDraftRequestV1,
 ) -> Result<IpcResult<ScheduledTaskV1>, String> {
+    ensure_lazy_core(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(via_core(
             client.as_ref(),
@@ -160,6 +176,7 @@ pub async fn scheduled_task_activate(
     task_id: String,
     request: ActivateTaskRequestV1,
 ) -> Result<IpcResult<ScheduledTaskV1>, String> {
+    ensure_lazy_core(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(via_core(
             client.as_ref(),
@@ -186,6 +203,7 @@ pub async fn scheduled_task_pause(
     task_id: String,
     request: RevisionRequestV1,
 ) -> Result<IpcResult<ScheduledTaskV1>, String> {
+    ensure_lazy_core(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(via_core(
             client.as_ref(),
@@ -211,6 +229,7 @@ pub async fn scheduled_task_resume(
     task_id: String,
     request: RevisionRequestV1,
 ) -> Result<IpcResult<ScheduledTaskV1>, String> {
+    ensure_lazy_core(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(via_core(
             client.as_ref(),
@@ -236,6 +255,7 @@ pub async fn scheduled_task_delete(
     task_id: String,
     request: RevisionRequestV1,
 ) -> Result<IpcResult<()>, String> {
+    ensure_lazy_core(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(via_core(
             client.as_ref(),
@@ -260,6 +280,7 @@ pub async fn scheduled_task_run_now(
     host: State<'_, HostScheduledTasks>,
     task_id: String,
 ) -> Result<IpcResult<ScheduledTaskRunV1>, String> {
+    ensure_lazy_core(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(via_core(
             client.as_ref(),
@@ -281,6 +302,7 @@ pub async fn scheduled_task_retry_run(
     task_id: String,
     run_id: String,
 ) -> Result<IpcResult<ScheduledTaskRunV1>, String> {
+    ensure_lazy_core(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(via_core(
             client.as_ref(),
@@ -301,6 +323,7 @@ pub async fn scheduled_task_list_runs(
     host: State<'_, HostScheduledTasks>,
     task_id: String,
 ) -> Result<IpcResult<Vec<ScheduledTaskRunV1>>, String> {
+    ensure_lazy_core(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(via_core(
             client.as_ref(),
@@ -321,6 +344,7 @@ pub async fn scheduled_task_list_audit(
     host: State<'_, HostScheduledTasks>,
     task_id: String,
 ) -> Result<IpcResult<Vec<ScheduledTaskAuditEventV1>>, String> {
+    ensure_lazy_core(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(via_core(
             client.as_ref(),

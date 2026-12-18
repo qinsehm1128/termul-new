@@ -289,7 +289,7 @@ impl ConversationWriter {
 
     #[must_use]
     pub fn is_writable(&self, conversation_id: ConversationId) -> bool {
-        self.authority.allows_runtime_mutation(conversation_id)
+        !self.repository.is_read_only() && self.authority.allows_runtime_mutation(conversation_id)
     }
 
     pub fn authorize(
@@ -297,6 +297,19 @@ impl ConversationWriter {
         conversation_id: ConversationId,
         mutation: ConversationMutation,
     ) -> Result<RepositoryWritePermit> {
+        if self.repository.is_read_only() {
+            log::warn!(
+                "[conversation-write-authority] mutation={} conversation_id={} policy=read_only result=READ_ONLY",
+                mutation.as_str(),
+                conversation_id
+            );
+            return Err(RepositoryError {
+                code: ConversationErrorCode::LegacyCompatibilityReadOnly,
+                operation: mutation.as_str(),
+                conversation_id: Some(conversation_id),
+                detail: "repository was opened read-only; mutation is not admitted".to_string(),
+            });
+        }
         if mutation.is_migration_staging() {
             log::error!(
                 "[conversation-write-authority] runtime writer rejected migration-only mutation={} conversation_id={} code=CONVERSATION_RECOVERY_REQUIRED",

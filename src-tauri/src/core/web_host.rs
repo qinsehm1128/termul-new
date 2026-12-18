@@ -234,7 +234,38 @@ impl AcpWebHostHandle {
 
     pub fn core(client: Arc<AcpCoreClient>, relay: Arc<WsRelaySink>) -> Self {
         Self {
-            inner: Arc::new(CoreAcpWebHost { client, relay }),
+            inner: Arc::new(CoreAcpWebHost {
+                client: CoreClientSource::Ready(client),
+                relay,
+                read_only_history: None,
+                read_only_memory: None,
+            }),
+        }
+    }
+
+    /// Core-mode host backed by a handle whose ACP Core process has not started
+    /// yet. Read-only probes return empty results without spawning; mutating
+    /// user actions lazily start the Core through `ensure_core_client`.
+    pub fn lazy_core(handle: AcpServiceHandle, relay: Arc<WsRelaySink>) -> Self {
+        Self::lazy_core_with_read_only(handle, relay, None, None)
+    }
+
+    /// Core-mode lazy host wired with desktop read-only history and memory
+    /// adapters so shared-live browser reads never start `--acp-core` while
+    /// transparently switching to Core RPC as soon as Core is running.
+    pub fn lazy_core_with_read_only(
+        handle: AcpServiceHandle,
+        relay: Arc<WsRelaySink>,
+        read_only_history: Option<Arc<crate::conversation::ConversationPersistenceAdapter>>,
+        read_only_memory: Option<Arc<crate::memory_index::service::MemoryIndexService>>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(CoreAcpWebHost {
+                client: CoreClientSource::Lazy(handle),
+                relay,
+                read_only_history,
+                read_only_memory,
+            }),
         }
     }
 
@@ -258,9 +289,75 @@ pub struct InProcessAcpWebHost {
 
 /// Core-IPC host. Durable writes stay in the Core; `relay` is the GUI-side
 /// live fan-out populated by [`CoreRelayHost`].
+#[derive(Clone)]
+pub enum CoreClientSource {
+    /// A connected core client (core already running).
+    Ready(Arc<AcpCoreClient>),
+    /// Lazy core handle: the process starts only on a real user action.
+    Lazy(AcpServiceHandle),
+}
+
+impl CoreClientSource {
+    /// Current connected client, if any, without starting the Core.
+    fn ready(&self) -> Option<Arc<AcpCoreClient>> {
+        match self {
+            Self::Ready(client) => Some(Arc::clone(client)),
+            Self::Lazy(handle) => handle.core_client(),
+        }
+    }
+
+    /// Client for a user action: starts a lazy Core process on demand.
+    async fn action(&self) -> Result<Arc<AcpCoreClient>, String> {
+        match self {
+            Self::Ready(client) => Ok(Arc::clone(client)),
+            Self::Lazy(handle) => match handle.core_client() {
+                Some(client) => Ok(client),
+                None => handle
+                    .ensure_core_client()
+                    .await
+                    .map_err(|error| error.command_message()),
+            },
+        }
+    }
+
+    fn handle(&self) -> AcpServiceHandle {
+        match self {
+            Self::Ready(client) => AcpServiceHandle::from_core_client_arc(Arc::clone(client)),
+            Self::Lazy(handle) => handle.clone(),
+        }
+    }
+
+    async fn action_core(&self) -> Result<Arc<AcpCoreClient>, CoreError> {
+        match self {
+            Self::Ready(client) => Ok(Arc::clone(client)),
+            Self::Lazy(handle) => match handle.core_client() {
+                Some(client) => Ok(client),
+                None => handle.ensure_core_client().await,
+            },
+        }
+    }
+
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, CoreError> {
+        let client = self.action_core().await?;
+        client.request(method, params).await
+    }
+
+    pub async fn list_agents(&self) -> Result<Vec<AgentId>, CoreError> {
+        let client = self.action_core().await?;
+        client.list_agents().await
+    }
+
+    pub async fn kill_agent(&self, agent_id: &AgentId) -> Result<(), CoreError> {
+        let client = self.action_core().await?;
+        client.kill_agent(agent_id).await
+    }
+}
+
 pub struct CoreAcpWebHost {
-    pub client: Arc<AcpCoreClient>,
+    pub client: CoreClientSource,
     pub relay: Arc<WsRelaySink>,
+    pub read_only_history: Option<Arc<crate::conversation::ConversationPersistenceAdapter>>,
+    pub read_only_memory: Option<Arc<crate::memory_index::service::MemoryIndexService>>,
 }
 
 /// Subscribes to ACP Core events and admits them into a GUI-side live-only
@@ -855,7 +952,7 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     fn acp_service(&self) -> AcpServiceHandle {
-        AcpServiceHandle::from_core_client_arc(Arc::clone(&self.client))
+        self.client.handle()
     }
 
     fn has_persisted_history(&self) -> bool {
@@ -881,12 +978,17 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn list_agents(&self) -> Vec<AgentId> {
-        self.client.list_agents().await.unwrap_or_default()
+        match self.client.ready() {
+            Some(client) => client.list_agents().await.unwrap_or_default(),
+            None => Vec::new(),
+        }
     }
 
     async fn list_running_namespaces(&self) -> Vec<(String, Option<String>)> {
-        match self
-            .client
+        let Some(client) = self.client.ready() else {
+            return Vec::new();
+        };
+        match client
             .request(METHOD_LIST_RUNNING_NAMESPACES, Value::Null)
             .await
         {
@@ -900,7 +1002,10 @@ impl AcpWebHost for CoreAcpWebHost {
         agent_id: &AgentId,
         policy: PermissionPolicy,
     ) -> Result<(), String> {
-        self.client
+        let Some(client) = self.client.ready() else {
+            return Ok(());
+        };
+        client
             .request(
                 METHOD_SET_PERMISSION_POLICY,
                 json!({ "agentId": agent_id, "policy": policy }),
@@ -911,8 +1016,10 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn stable_agent_namespace(&self, agent_id: &AgentId) -> Result<Option<String>, String> {
-        let value = self
-            .client
+        let Some(client) = self.client.ready() else {
+            return Ok(None);
+        };
+        let value = client
             .request(
                 METHOD_STABLE_AGENT_NAMESPACE,
                 json!({ "agentId": agent_id }),
@@ -929,8 +1036,8 @@ impl AcpWebHost for CoreAcpWebHost {
         &self,
         session_id: &str,
     ) -> Option<ConversationId> {
-        let value = self
-            .client
+        let client = self.client.ready()?;
+        let value = client
             .request(
                 METHOD_CONVERSATION_ID_FOR_SESSION,
                 json!({ "sessionId": session_id }),
@@ -948,8 +1055,10 @@ impl AcpWebHost for CoreAcpWebHost {
         session_id: &str,
         conversation_id: ConversationId,
     ) {
-        let _ = self
-            .client
+        let Ok(client) = self.client.action().await else {
+            return;
+        };
+        let _ = client
             .request(
                 METHOD_REGISTER_CONVERSATION_BINDING,
                 json!({
@@ -961,8 +1070,8 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn spawn(&self, config: AgentConfig) -> Result<SpawnOutcome, String> {
-        let value = self
-            .client
+        let client = self.client.action().await?;
+        let value = client
             .request(
                 METHOD_SPAWN_AGENT,
                 serde_json::to_value(&config).map_err(|error| error.to_string())?,
@@ -973,11 +1082,15 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn kill(&self, agent_id: &AgentId) -> Result<(), String> {
-        self.client.kill_agent(agent_id).await.map_err(core_err)
+        let Some(client) = self.client.ready() else {
+            return Ok(());
+        };
+        client.kill_agent(agent_id).await.map_err(core_err)
     }
 
     async fn authenticate(&self, agent_id: &AgentId, method_id: String) -> Result<(), String> {
-        self.client
+        let client = self.client.action().await?;
+        client
             .request(
                 METHOD_AUTHENTICATE,
                 json!({ "agentId": agent_id, "methodId": method_id }),
@@ -1063,7 +1176,10 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn close_session(&self, agent_id: &AgentId, session_id: SessionId) -> Result<(), String> {
-        self.client
+        let Some(client) = self.client.ready() else {
+            return Ok(());
+        };
+        client
             .request(
                 METHOD_CLOSE_SESSION,
                 json!({ "agentId": agent_id, "sessionId": session_id }),
@@ -1078,7 +1194,10 @@ impl AcpWebHost for CoreAcpWebHost {
         agent_id: &AgentId,
         session_id: SessionId,
     ) -> Result<(), String> {
-        self.client
+        let Some(client) = self.client.ready() else {
+            return Ok(());
+        };
+        client
             .request(
                 METHOD_DISPOSE_EPHEMERAL_SESSION,
                 json!({ "agentId": agent_id, "sessionId": session_id }),
@@ -1093,8 +1212,10 @@ impl AcpWebHost for CoreAcpWebHost {
         agent_id: &AgentId,
         session_id: SessionId,
     ) -> Result<bool, String> {
-        let value = self
-            .client
+        let Some(client) = self.client.ready() else {
+            return Ok(false);
+        };
+        let value = client
             .request(
                 METHOD_IS_EPHEMERAL_SESSION,
                 json!({ "agentId": agent_id, "sessionId": session_id }),
@@ -1110,8 +1231,10 @@ impl AcpWebHost for CoreAcpWebHost {
         cwd: Option<String>,
         cursor: Option<String>,
     ) -> Result<ListSessionsResponse, String> {
-        let value = self
-            .client
+        let Some(client) = self.client.ready() else {
+            return Ok(ListSessionsResponse::new(Vec::new()));
+        };
+        let value = client
             .request(
                 METHOD_LIST_SESSIONS,
                 json!({ "agentId": agent_id, "cwd": cwd, "cursor": cursor }),
@@ -1126,8 +1249,10 @@ impl AcpWebHost for CoreAcpWebHost {
         agent_id: &AgentId,
         session_id: SessionId,
     ) -> Result<SessionReopenOutcome, String> {
-        let value = self
-            .client
+        let Some(client) = self.client.ready() else {
+            return Err("session is not live".into());
+        };
+        let value = client
             .request(
                 METHOD_COMPOSER_CONTROLS,
                 json!({ "agentId": agent_id, "sessionId": session_id }),
@@ -1138,7 +1263,10 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn cancel_prompt(&self, agent_id: &AgentId, session_id: SessionId) -> Result<(), String> {
-        self.client
+        let Some(client) = self.client.ready() else {
+            return Ok(());
+        };
+        client
             .request(
                 METHOD_CANCEL_PROMPT,
                 json!({ "agentId": agent_id, "sessionId": session_id }),
@@ -1223,7 +1351,7 @@ impl AcpWebHost for CoreAcpWebHost {
         content: Vec<ContentBlock>,
         turn_id: Option<String>,
     ) -> Result<HostStartedPrompt, String> {
-        let client = Arc::clone(&self.client);
+        let client = self.client.action().await?;
         let agent_id = agent_id.clone();
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
@@ -1266,11 +1394,13 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn retire_session(&self, sid: &str) -> Result<(), String> {
-        self.client
-            .request(METHOD_RETIRE_SESSION, json!({ "sessionId": sid }))
-            .await
-            .map(|_| ())
-            .map_err(core_err)?;
+        if let Some(client) = self.client.ready() {
+            client
+                .request(METHOD_RETIRE_SESSION, json!({ "sessionId": sid }))
+                .await
+                .map(|_| ())
+                .map_err(core_err)?;
+        }
         let _ = self.relay.retire_session(sid).await;
         Ok(())
     }
@@ -1316,8 +1446,10 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn permission_info(&self, request_id: &str) -> Result<PermissionRequestInfo, String> {
-        let value = self
-            .client
+        let Some(client) = self.client.ready() else {
+            return Err(format!("unknown permission request: {request_id}"));
+        };
+        let value = client
             .request(METHOD_PERMISSION_INFO, json!({ "requestId": request_id }))
             .await
             .map_err(core_err)?;
@@ -1325,8 +1457,10 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn question_info(&self, question_id: &str) -> Result<PermissionRequestInfo, String> {
-        let value = self
-            .client
+        let Some(client) = self.client.ready() else {
+            return Err(format!("unknown question request: {question_id}"));
+        };
+        let value = client
             .request(METHOD_QUESTION_INFO, json!({ "questionId": question_id }))
             .await
             .map_err(core_err)?;
@@ -1359,17 +1493,47 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn history_list(&self) -> Result<Value, String> {
-        self.client
-            .request(METHOD_HISTORY_LIST, Value::Null)
-            .await
-            .map_err(core_err)
+        if let Some(client) = self.client.ready() {
+            return client
+                .request(METHOD_HISTORY_LIST, Value::Null)
+                .await
+                .map_err(core_err);
+        }
+        if let Some(persistence) = &self.read_only_history {
+            return serde_json::to_value(persistence.list_sessions())
+                .map_err(|error| error.to_string());
+        }
+        Ok(json!([]))
     }
 
     async fn history_get(&self, session_id: &str) -> Result<Value, String> {
-        self.client
-            .request(METHOD_HISTORY_GET, json!({ "sessionId": session_id }))
-            .await
-            .map_err(core_err)
+        if let Some(client) = self.client.ready() {
+            return client
+                .request(METHOD_HISTORY_GET, json!({ "sessionId": session_id }))
+                .await
+                .map_err(core_err);
+        }
+        let Some(persistence) = self.read_only_history.clone() else {
+            return Ok(Value::Null);
+        };
+        let session_id = session_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            match crate::commands::materialize_acp_history_with_ceiling(&persistence, &session_id) {
+                Ok((metadata, records)) => {
+                    let payload = crate::acp::session_payload::materialize_session_payload(
+                        &metadata, &records,
+                    );
+                    serde_json::to_value(&payload).map_err(|error| error.to_string())
+                }
+                Err(error) if error.code == "CONVERSATION_NOT_FOUND" => Ok(Value::Null),
+                Err(error) => Err(format!(
+                    "failed to read Conversation history: {}:{}",
+                    error.code, error.detail
+                )),
+            }
+        })
+        .await
+        .map_err(|error| format!("history_get join failed: {error}"))?
     }
 
     async fn history_get_page(
@@ -1379,32 +1543,70 @@ impl AcpWebHost for CoreAcpWebHost {
         limit: usize,
         target_last_seq: Option<u64>,
     ) -> Result<Value, String> {
-        self.client
-            .request(
-                METHOD_HISTORY_GET_PAGE,
-                json!({
-                    "sessionId": session_id,
-                    "afterSeq": after_seq,
-                    "limit": limit,
-                    "targetLastSeq": target_last_seq,
-                }),
-            )
+        if let Some(client) = self.client.ready() {
+            return client
+                .request(
+                    METHOD_HISTORY_GET_PAGE,
+                    json!({
+                        "sessionId": session_id,
+                        "afterSeq": after_seq,
+                        "limit": limit,
+                        "targetLastSeq": target_last_seq,
+                    }),
+                )
+                .await
+                .map_err(core_err);
+        }
+        let Some(persistence) = self.read_only_history.clone() else {
+            return Err("CONVERSATION_NOT_FOUND:session payload not found".into());
+        };
+        let page = persistence
+            .history_page_blocking(session_id.to_string(), after_seq, limit, target_last_seq)
             .await
-            .map_err(core_err)
+            .map_err(|error| {
+                format!(
+                    "failed to read Conversation history page: {}:{}",
+                    error.code, error.detail
+                )
+            })?;
+        serde_json::to_value(&page).map_err(|error| error.to_string())
     }
 
     async fn history_cursor(&self, session_id: &str) -> Result<Value, String> {
-        self.client
-            .request(METHOD_HISTORY_CURSOR, json!({ "sessionId": session_id }))
-            .await
-            .map_err(core_err)
+        if let Some(client) = self.client.ready() {
+            return client
+                .request(METHOD_HISTORY_CURSOR, json!({ "sessionId": session_id }))
+                .await
+                .map_err(core_err);
+        }
+        let watermark = self
+            .read_only_history
+            .as_ref()
+            .map(|persistence| persistence.last_seq(session_id).unwrap_or(0))
+            .unwrap_or(0);
+        Ok(json!({ "sessionId": session_id, "watermark": watermark }))
     }
 
     async fn history_open(&self, session_id: &str) -> Result<Value, String> {
-        self.client
-            .request(METHOD_HISTORY_OPEN, json!({ "sessionId": session_id }))
-            .await
-            .map_err(core_err)
+        if let Some(client) = self.client.ready() {
+            return client
+                .request(METHOD_HISTORY_OPEN, json!({ "sessionId": session_id }))
+                .await
+                .map_err(core_err);
+        }
+        let Some(persistence) = &self.read_only_history else {
+            return Err("session payload not found".into());
+        };
+        match persistence.last_seq(session_id) {
+            Ok(_) => Ok(json!({ "sessionId": session_id })),
+            Err(error) if error.code == "CONVERSATION_NOT_FOUND" => {
+                Err("session payload not found".into())
+            }
+            Err(error) => Err(format!(
+                "failed to open persisted session: {}: {}",
+                error.code, error.detail
+            )),
+        }
     }
 
     async fn conversation_request(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -1416,6 +1618,98 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn memory_request(&self, method: &str, params: Value) -> Result<Value, String> {
+        use super::acp::{
+            METHOD_MEMORY_BUILD, METHOD_MEMORY_CANCEL, METHOD_MEMORY_SEARCH, METHOD_MEMORY_SESSION,
+            METHOD_MEMORY_SESSIONS, METHOD_MEMORY_STATUS,
+        };
+        use crate::memory_index::commands::{
+            MemoryIndexListArgs, MemoryIndexScopeArgs, MemoryIndexSearchArgs,
+            MemoryIndexSessionArgs,
+        };
+        use std::path::PathBuf;
+
+        if method == METHOD_MEMORY_BUILD {
+            return self.client.request(method, params).await.map_err(core_err);
+        }
+        if let Some(client) = self.client.ready() {
+            return client.request(method, params).await.map_err(core_err);
+        }
+        if method == METHOD_MEMORY_CANCEL {
+            return Ok(Value::Bool(false));
+        }
+        if matches!(
+            method,
+            METHOD_MEMORY_STATUS
+                | METHOD_MEMORY_SEARCH
+                | METHOD_MEMORY_SESSIONS
+                | METHOD_MEMORY_SESSION
+        ) {
+            let Some(service) = self.read_only_memory.clone() else {
+                return Err("MEMORY_INDEX_UNAVAILABLE:memory index service unavailable".into());
+            };
+            return match method {
+                METHOD_MEMORY_STATUS => {
+                    let args: MemoryIndexScopeArgs =
+                        serde_json::from_value(params).map_err(|error| error.to_string())?;
+                    let status = tokio::task::spawn_blocking(move || {
+                        service
+                            .status(&PathBuf::from(args.project_root))
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .map_err(|error| format!("memory index status join failed: {error}"))??;
+                    serde_json::to_value(status).map_err(|error| error.to_string())
+                }
+                METHOD_MEMORY_SEARCH => {
+                    let args: MemoryIndexSearchArgs =
+                        serde_json::from_value(params).map_err(|error| error.to_string())?;
+                    let response = tokio::task::spawn_blocking(move || {
+                        service
+                            .search(&PathBuf::from(args.project_root), &args.request)
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .map_err(|error| format!("memory index search join failed: {error}"))??;
+                    serde_json::to_value(response).map_err(|error| error.to_string())
+                }
+                METHOD_MEMORY_SESSIONS => {
+                    let args: MemoryIndexListArgs =
+                        serde_json::from_value(params).map_err(|error| error.to_string())?;
+                    let sessions = tokio::task::spawn_blocking(move || {
+                        service
+                            .list_sessions(
+                                &PathBuf::from(args.project_root),
+                                args.limit,
+                                args.include_unscoped,
+                                &args.agents,
+                            )
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .map_err(|error| format!("memory index sessions join failed: {error}"))??;
+                    serde_json::to_value(sessions).map_err(|error| error.to_string())
+                }
+                METHOD_MEMORY_SESSION => {
+                    let args: MemoryIndexSessionArgs =
+                        serde_json::from_value(params).map_err(|error| error.to_string())?;
+                    let session = tokio::task::spawn_blocking(move || {
+                        service
+                            .get_session(
+                                &PathBuf::from(args.project_root),
+                                &args.session_key,
+                                args.limit,
+                                args.include_stale,
+                                args.include_unscoped,
+                            )
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .map_err(|error| format!("memory index session join failed: {error}"))??;
+                    serde_json::to_value(session).map_err(|error| error.to_string())
+                }
+                _ => unreachable!(),
+            };
+        }
         self.client.request(method, params).await.map_err(core_err)
     }
 
@@ -1424,8 +1718,10 @@ impl AcpWebHost for CoreAcpWebHost {
         agent_id: &AgentId,
         session_id: SessionId,
     ) -> Result<bool, String> {
-        let value = self
-            .client
+        let Some(client) = self.client.ready() else {
+            return Ok(false);
+        };
+        let value = client
             .request(
                 METHOD_OWNS_SESSION,
                 json!({ "agentId": agent_id, "sessionId": session_id }),
@@ -1440,8 +1736,10 @@ impl AcpWebHost for CoreAcpWebHost {
         agent_id: &AgentId,
         session_id: SessionId,
     ) -> Result<bool, String> {
-        let value = self
-            .client
+        let Some(client) = self.client.ready() else {
+            return Ok(false);
+        };
+        let value = client
             .request(
                 METHOD_IS_TURN_ACTIVE,
                 json!({ "agentId": agent_id, "sessionId": session_id }),
@@ -1456,7 +1754,10 @@ impl AcpWebHost for CoreAcpWebHost {
         agent_id: &AgentId,
         session_id: SessionId,
     ) -> Result<(), String> {
-        self.client
+        let Some(client) = self.client.ready() else {
+            return Ok(());
+        };
+        client
             .request(
                 METHOD_WAIT_TURN_IDLE,
                 json!({ "agentId": agent_id, "sessionId": session_id }),
@@ -1477,6 +1778,18 @@ pub fn resolve_acp_web_host(
     acp: &AcpServiceHandle,
     relay: Option<Arc<WsRelaySink>>,
 ) -> Result<AcpWebHostHandle, String> {
+    resolve_acp_web_host_with_read_only(acp, relay, None, None)
+}
+
+/// Build a shared-live ACP host from the desktop service handle, wiring
+/// optional read-only history and memory adapters for lazy Core mode so
+/// read-only shared-live queries never start `--acp-core`.
+pub fn resolve_acp_web_host_with_read_only(
+    acp: &AcpServiceHandle,
+    relay: Option<Arc<WsRelaySink>>,
+    read_only_history: Option<Arc<crate::conversation::ConversationPersistenceAdapter>>,
+    read_only_memory: Option<Arc<crate::memory_index::service::MemoryIndexService>>,
+) -> Result<AcpWebHostHandle, String> {
     if let Some(client) = acp.core_client() {
         let relay = match relay {
             Some(relay) => relay,
@@ -1488,6 +1801,18 @@ pub fn resolve_acp_web_host(
         };
         return Ok(AcpWebHostHandle::core(client, relay));
     }
+    if acp.is_lazy_core() {
+        // Lazy desktop Core: resolve a host without starting `--acp-core`.
+        // Read probes use local read-only adapters (or stay empty) until a real
+        // user action starts the Core, then transparently switch to Core RPC.
+        let relay = relay.unwrap_or_default();
+        return Ok(AcpWebHostHandle::lazy_core_with_read_only(
+            acp.clone(),
+            relay,
+            read_only_history,
+            read_only_memory,
+        ));
+    }
     let manager = acp.in_process_manager().ok_or_else(|| {
         format!("{SHARED_LIVE_UNAVAILABLE}: neither ACP Core nor in-process manager is available")
     })?;
@@ -1495,4 +1820,101 @@ pub fn resolve_acp_web_host(
         format!("{SHARED_LIVE_UNAVAILABLE}: in-process shared-live requires a WS relay")
     })?;
     Ok(AcpWebHostHandle::in_process(manager, relay))
+}
+
+#[cfg(test)]
+mod lazy_web_host_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_lazy_core_host_does_not_start_core_and_read_probes_stay_empty() {
+        let handle = AcpServiceHandle::lazy_core();
+        let host = resolve_acp_web_host(&handle, None)
+            .expect("lazy core handle must resolve without SHARED_LIVE_UNAVAILABLE");
+        assert!(host.is_core_backed());
+        assert!(host.list_agents().await.is_empty());
+        assert!(host.list_running_namespaces().await.is_empty());
+        assert!(handle.core_client().is_none(), "resolving the web host must not start the lazy core");
+    }
+
+    #[tokio::test]
+    async fn lazy_core_web_host_idempotent_cleanup_and_reads_never_start_core() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launches_clone = Arc::clone(&launches);
+        let handle = AcpServiceHandle::lazy_core();
+        handle.set_core_launcher(Arc::new(move || {
+            launches_clone.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(CoreError::InvalidRequest(
+                    "lazy core must not be started by read or idempotent cleanup".into(),
+                ))
+            })
+        }));
+
+        let host = resolve_acp_web_host(&handle, None).expect("lazy core web host");
+        let agent = AgentId::new();
+        let session = SessionId::new("session-1");
+
+        host.kill(&agent).await.expect("kill must be idempotent");
+        host.close_session(&agent, session.clone())
+            .await
+            .expect("close_session must be idempotent");
+        host.dispose_ephemeral_session(&agent, session.clone())
+            .await
+            .expect("dispose_ephemeral_session must be idempotent");
+        host.cancel_prompt(&agent, session.clone())
+            .await
+            .expect("cancel_prompt must be idempotent");
+        assert!(host
+            .list_sessions(&agent, None, None)
+            .await
+            .expect("list_sessions must stay empty")
+            .sessions
+            .is_empty());
+        assert!(!host
+            .owns_session(&agent, session.clone())
+            .await
+            .expect("owns_session must be false"));
+        assert!(!host
+            .is_turn_active(&agent, session.clone())
+            .await
+            .expect("is_turn_active must be false"));
+        host.wait_turn_idle(&agent, session.clone())
+            .await
+            .expect("wait_turn_idle must be idempotent");
+        assert!(!host
+            .is_ephemeral_session(&agent, session.clone())
+            .await
+            .expect("is_ephemeral_session must be false"));
+        assert_eq!(
+            host.history_list().await.expect("history_list"),
+            json!([])
+        );
+        assert_eq!(
+            host.history_get("missing").await.expect("history_get"),
+            Value::Null
+        );
+        assert_eq!(
+            host.history_cursor("missing").await.expect("history_cursor"),
+            json!({ "sessionId": "missing", "watermark": 0 })
+        );
+        assert_eq!(
+            host.memory_request(
+                crate::core::acp::METHOD_MEMORY_CANCEL,
+                json!({ "projectRoot": "/tmp" })
+            )
+            .await
+            .expect("memoryCancel must be idempotent"),
+            Value::Bool(false)
+        );
+
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            0,
+            "reads and idempotent cleanup must never start lazy --acp-core"
+        );
+        assert!(handle.core_client().is_none());
+    }
 }

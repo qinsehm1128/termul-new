@@ -175,6 +175,7 @@ export interface AgentOptionsCacheEntry {
   models: SessionModelState | null
   modes: SessionModeState | null
   configOptions: SessionConfigOption[]
+  promptCapabilities?: AgentCapabilities['promptCapabilities']
   updatedAt: number
 }
 
@@ -579,6 +580,13 @@ interface AcpState {
 
   // Actions — chat history (P5)
   loadSessionIndex: () => Promise<void>
+  /**
+   * Load a persisted history session for read-only browsing by default (zero
+   * spawn/resume/load/new RPCs). Pass `{ requireLive: true }` to start the
+   * configured agent and attach the live session on demand — used when the
+   * user sends the first message in a dormant history session or explicitly
+   * reconnects.
+   */
   openHistorySession: (
     id: string,
     opts?: { requireLive?: boolean; skipRestorePreload?: boolean }
@@ -2048,6 +2056,7 @@ function writeAgentOptionsCache(
     models?: SessionModelState | null
     modes?: SessionModeState | null
     configOptions?: SessionConfigOption[]
+    promptCapabilities?: AgentCapabilities['promptCapabilities']
   }
 ): void {
   set((s) => {
@@ -2057,13 +2066,16 @@ function writeAgentOptionsCache(
       modes: patch.modes !== undefined ? patch.modes : (prev?.modes ?? null),
       configOptions:
         patch.configOptions !== undefined ? patch.configOptions : (prev?.configOptions ?? []),
+      promptCapabilities:
+        patch.promptCapabilities !== undefined ? patch.promptCapabilities : prev?.promptCapabilities,
       updatedAt: Date.now()
     }
     // Avoid writing empty shells that would look like a real cache hit.
     const hasContent =
       next.models != null ||
       next.modes != null ||
-      (next.configOptions != null && next.configOptions.length > 0)
+      (next.configOptions != null && next.configOptions.length > 0) ||
+      next.promptCapabilities != null
     if (!hasContent) {
       if (!prev) return s
       const agentOptionsCache = { ...s.agentOptionsCache }
@@ -2089,12 +2101,20 @@ function cacheOptionsFromSession(set: AcpSet, get: AcpGet, sessionId: SessionId)
   const state = get()
   const session = state.sessions[sessionId]
   if (!session) return
-  const configId = configIdForAgentId(state, session.agentId)
+  const configId =
+    configIdForAgentId(state, session.agentId) ??
+    resolvePersistedAgentConfigId(
+      state,
+      session,
+      state.sessionIndex.find((entry) => entry.id === sessionId)
+    )
   if (!configId) return
+  const promptCapabilities = state.agents[session.agentId]?.capabilities?.promptCapabilities
   writeAgentOptionsCache(set, configId, {
     models: session.models ?? null,
     modes: session.modes ?? null,
-    configOptions: session.configOptions ?? []
+    configOptions: session.configOptions ?? [],
+    ...(promptCapabilities ? { promptCapabilities } : {})
   })
 }
 
@@ -2337,11 +2357,45 @@ export function _addEphemeralSessionIdForTesting(sessionId: SessionId): void {
 type InFlightHistoryOpen = {
   generation: number
   promise: Promise<void>
+  requireLive: boolean
 }
 
 const inFlightHistoryOpens = new Map<SessionId, InFlightHistoryOpen>()
 /** History-only retries are deduped independently from agent reconnect/open operations. */
 const inFlightHistoryBackfillRetries = new Map<SessionId, Promise<void>>()
+
+/**
+ * Composer choices made on a dormant (`status === 'closed'`) history session
+ * before the user sends a message. Stored locally with zero backend RPCs, then
+ * synced onto the live session once `openHistorySession(id, { requireLive: true })`
+ * wakes it.
+ */
+type PendingDormantSessionOptions = {
+  modelId?: string
+  modeId?: string
+  configValues: Record<string, string>
+}
+
+const pendingDormantSessionOptions = new Map<SessionId, PendingDormantSessionOptions>()
+
+function recordPendingDormantOption(
+  sessionId: SessionId,
+  patch: {
+    modeId?: string
+    modelId?: string
+    configValues?: Record<string, string>
+  }
+): void {
+  const prev = pendingDormantSessionOptions.get(sessionId) ?? { configValues: {} }
+  pendingDormantSessionOptions.set(sessionId, {
+    modeId: patch.modeId !== undefined ? patch.modeId : prev.modeId,
+    modelId: patch.modelId !== undefined ? patch.modelId : prev.modelId,
+    configValues: {
+      ...prev.configValues,
+      ...(patch.configValues ?? {})
+    }
+  })
+}
 
 type InFlightDiscoveredOpen = {
   generation: number
@@ -2443,6 +2497,7 @@ export function _resetInFlightHistoryOpensForTesting(): void {
   inFlightHistoryOpens.clear()
   inFlightHistoryBackfillRetries.clear()
   inFlightDiscoveredOpens.clear()
+  pendingDormantSessionOptions.clear()
   for (const tracker of restorePreloadTrackers.values()) {
     if (tracker.timer) clearTimeout(tracker.timer)
   }
@@ -2510,6 +2565,10 @@ function ensureLiveAgent(
       })
       if (get().agentConfigs.some((c) => c.id === configId)) {
         set((s) => ({ configToLiveAgent: { ...s.configToLiveAgent, [reuseKey]: agentId } }))
+        const promptCapabilities = get().agents[agentId]?.capabilities?.promptCapabilities
+        if (promptCapabilities) {
+          writeAgentOptionsCache(set, configId, { promptCapabilities })
+        }
         return agentId
       }
       try {
@@ -2691,12 +2750,9 @@ function cancelPreparedChatEntry(
  * Promote an ephemeral pooled session to a real (persisted) chat now that it is
  * actually consumed by `startChat`. Persisting here (not at prepare time) is
  * what keeps an unconsumed warm session from leaving an orphan "Untitled Chat"
- * on disk. Also clears the warm-slot lookup and refills one warm session for the
- * pool's target agent (default MCP only), so the next chat is instant too.
- *
- * Refill is gated by `selectedAgentConfigId` so callers that don't opt into the
- * warm pool (and the GH-288 reuse assertion of a single `acp_new_session` invoke)
- * never fire an extra session/new.
+ * on disk. Also clears the warm-slot lookup; it deliberately does NOT refill a
+ * replacement warm session (agents must only start on demand, never from
+ * background replenishment).
  */
 function promotePreparedSession(
   key: string,
@@ -2717,25 +2773,15 @@ function promotePreparedSession(
   })
   persistSession(get(), sessionId, (entries) => set(() => ({ sessionIndex: entries })))
   cancelPreparedChatEntry(key, set)
-  const state = get()
-  const [kConfig, kCwd, kMcp] = key.split('\0')
-  if (kConfig === state.selectedAgentConfigId && !kMcp) {
-    void state.prepareChat(kConfig, kCwd, undefined, projectId, { silent: true })
-  }
 }
 
 /**
  * Body of `openHistorySession` (deduped by the store action via
- * `inFlightHistoryOpens`): load the persisted payload, remap to the current
- * live agent for the chat's config+cwd, decide the reopen strategy, register
- * the session with its local transcript, and run load/resume when the
- * capability allows.
- *
- * Closed Conversation-backed rows still follow `decideResume` (resume > load >
- * local) after the durable transcript is installed. Skipping that step left the
- * session closed, so a later Start Chat / prepared-session promotion minted a
- * new host session instead of showing history. A follow-up prompt may continue
- * live only after load/resume activates the same session.
+ * `inFlightHistoryOpens`): load the persisted payload and install the local
+ * transcript. By default the session stays read-only (`closed`) with zero
+ * agent RPCs. Only `{ requireLive: true }` resolves the live agent for the
+ * chat's config+cwd, decides the reopen strategy (resume > load > local), and
+ * runs load/resume to activate the same session.
  *
  * 'load' semantics: the locally persisted transcript stays visible while
  * `session/load` is in flight; the session is marked `replaying: 'pending'`
@@ -3029,6 +3075,15 @@ async function openHistorySessionInner(
   // Legacy fences are a fallback only when canonical history contains no PlanUpdate at all.
   rehydratePlanFromHistoryIfNeeded(get, set, id, payload)
 
+  // Browsing history is read-only by default: install the local transcript and
+  // stop here without spawning, resuming, or loading any agent session. The
+  // live agent is started only on demand — when the user sends a message, or
+  // when a caller explicitly passes `{ requireLive: true }`.
+  if (!options.requireLive) {
+    await hydrateSessionComposer(get, set, id)
+    return
+  }
+
   // Resolve the CURRENT live agent for this chat's config+cwd. Without this
   // remap the `agentStatus`/`agents` lookups miss (stale UUID after restart)
   // and `decideResume` falls to 'local', leaving `sendPrompt` rejected.
@@ -3064,7 +3119,7 @@ async function openHistorySessionInner(
       silentSpawnFailure: !options.requireLive
     })
     if (ensured) liveAgentId = ensured
-  } else if (options.requireLive) {
+  } else if (options.requireLive && get().agentStatus[meta.agentId] !== 'connected') {
     throw Object.assign(new Error('reconnect requires agent config and workspace'), {
       code: 'ACP_RECONNECT_MISSING_CONTEXT'
     })
@@ -3223,11 +3278,24 @@ async function openHistorySessionInner(
           }
         })
         await runLoadFallback()
-        return
+      } else {
+        clearReplayIfPresent()
+        set((s) => ({ sessions: withSessionResumeError(s.sessions, id, err) }))
+        throw err
       }
-      clearReplayIfPresent()
-      set((s) => ({ sessions: withSessionResumeError(s.sessions, id, err) }))
-      throw err
+    }
+  }
+  const pendingDormant = pendingDormantSessionOptions.get(id)
+  if (pendingDormant && get().sessions[id]?.status === 'active') {
+    pendingDormantSessionOptions.delete(id)
+    try {
+      await get().applyPendingLauncherOptions(id, pendingDormant)
+    } catch (error) {
+      void logFrontendError({
+        level: 'warn',
+        source: 'acp.openHistorySession.applyPendingDormantOptions',
+        message: `sessionId=${id} ${error instanceof Error ? error.message : String(error)}`
+      })
     }
   }
   // Closed / local reopen: restore this Conversation's last agent parameters
@@ -3337,10 +3405,19 @@ async function runPromptTurn(
   queuedOrigin?: QueuedPrompt,
   options?: { skipUserAppend?: boolean; displayBlocks?: ContentBlock[] }
 ): Promise<void> {
+  const initialSession = get().sessions[sessionId]
+  if (!initialSession) throw new Error(`unknown session ${sessionId}`)
+  if (userBlocks.length === 0) throw new Error('prompt content must not be empty')
+
+  // Dormant history sessions open read-only (status 'closed'). The first user
+  // message lazily wakes the live agent on demand — spawn `--acp-core` + the
+  // configured agent and attach via load/resume — then continues seamlessly.
+  if (initialSession.status === 'closed') {
+    await get().openHistorySession(sessionId, { requireLive: true })
+  }
   const session = get().sessions[sessionId]
   if (!session) throw new Error(`unknown session ${sessionId}`)
   if (session.status === 'closed') throw new Error('session is closed')
-  if (userBlocks.length === 0) throw new Error('prompt content must not be empty')
 
   // The optimistic user message stores the display blocks (token text) so the
   // timeline renders inline chips; the agent receives the wire blocks via
@@ -4227,6 +4304,7 @@ export const useAcpStore = create<AcpState>((set, get) => ({
     }
     const permissionPolicy = config.permissionPolicy ?? 'ask'
     for (const agentId of liveAgentIds) {
+      if (get().agentStatus[agentId] !== 'connected') continue
       try {
         await acpApi.setPermissionPolicy(agentId, permissionPolicy)
       } catch (error) {
@@ -4489,7 +4567,7 @@ export const useAcpStore = create<AcpState>((set, get) => ({
           return existing
         }
         if (!opts.skipHistoryReopen && (!live || live.status === 'closed')) {
-          await get().openHistorySession(existing)
+          await get().openHistorySession(existing, { requireLive: true })
         }
         const afterOpen = get().sessions[existing]
         if (afterOpen && afterOpen.status !== 'closed') {
@@ -4511,7 +4589,7 @@ export const useAcpStore = create<AcpState>((set, get) => ({
         if (hostBound.sessionId !== existing) {
           if (!opts.skipHistoryReopen) {
             try {
-              await get().openHistorySession(hostBound.sessionId)
+              await get().openHistorySession(hostBound.sessionId, { requireLive: true })
             } catch {
               // History may already be in the local cache.
             }
@@ -5136,7 +5214,15 @@ export const useAcpStore = create<AcpState>((set, get) => ({
     // A requireLive reconnect must not join a silent history-only reopen.
     const currentGeneration = sessionReopenGenerations.get(id) ?? 0
     const inFlight = inFlightHistoryOpens.get(id)
-    if (!opts?.requireLive && inFlight?.generation === currentGeneration) return inFlight.promise
+    // Coalesce identical opens; a live reconnect escalates over a read-only
+    // open instead of joining it, while concurrent live reconnects share one.
+    const canJoin =
+      inFlight?.generation === currentGeneration &&
+      Boolean(inFlight.requireLive) === Boolean(opts?.requireLive)
+    if (!canJoin && !opts?.requireLive && inFlight?.generation === currentGeneration) {
+      return inFlight.promise
+    }
+    if (canJoin) return inFlight.promise
 
     const restoreToken = opts?.skipRestorePreload ? null : beginRestorePreload(set, id)
     const reopenGeneration = beginSessionReopen(id)
@@ -5170,7 +5256,11 @@ export const useAcpStore = create<AcpState>((set, get) => ({
         }
       }
     })()
-    inFlightHistoryOpens.set(id, { generation: reopenGeneration, promise: task })
+    inFlightHistoryOpens.set(id, {
+      generation: reopenGeneration,
+      promise: task,
+      requireLive: Boolean(opts?.requireLive)
+    })
     set((s) => ({ openingHistoryIds: { ...s.openingHistoryIds, [id]: true } }))
     return task
   },
@@ -5380,7 +5470,7 @@ export const useAcpStore = create<AcpState>((set, get) => ({
           }
         }
       })
-      await get().openHistorySession(sessionId)
+      await get().openHistorySession(sessionId, { requireLive: true })
       // Reopen failed (still closed / no live agent): leave the recovered
       // transcript + let the resume error show — do not blank.
       const reopened = get().sessions[sessionId]
@@ -5415,6 +5505,7 @@ export const useAcpStore = create<AcpState>((set, get) => ({
 
   deleteHistorySession: async (id) => {
     invalidateSessionReopen(id)
+    pendingDormantSessionOptions.delete(id)
     const state = get()
     const entry = state.sessionIndex.find((candidate) => candidate.id === id)
     const conversationId = state.sessions[id]?.conversationId ?? entry?.conversationId
@@ -5831,6 +5922,47 @@ export const useAcpStore = create<AcpState>((set, get) => ({
     const option = session.configOptions.find((entry) => entry.id === configId)
     const resolvedValueId =
       option?.category === 'model' ? canonicalizeClaudeModelId(valueId) : valueId
+    if (session.status === 'closed') {
+      const updated = session.configOptions.some((entry) => entry.id === configId)
+        ? session.configOptions.map((entry) =>
+            entry.id === configId ? { ...entry, currentValue: resolvedValueId } : entry
+          )
+        : [
+            ...session.configOptions,
+            {
+              id: configId,
+              name: configId,
+              type: 'select',
+              currentValue: resolvedValueId,
+              options: [{ value: resolvedValueId, name: resolvedValueId }]
+            }
+          ]
+      set((s) => {
+        const current = s.sessions[sessionId]
+        if (!current) return {}
+        return {
+          sessions: { ...s.sessions, [sessionId]: { ...current, configOptions: updated } }
+        }
+      })
+      recordPendingDormantOption(sessionId, { configValues: { [configId]: resolvedValueId } })
+      const agentConfigId =
+        configIdForAgentId(get(), session.agentId) ??
+        resolvePersistedAgentConfigId(
+          get(),
+          session,
+          get().sessionIndex.find((entry) => entry.id === sessionId)
+        )
+      if (agentConfigId) {
+        writeAgentOptionsCache(set, agentConfigId, { configOptions: updated })
+        persistComposerOptions(
+          agentConfigId,
+          { configValues: { [configId]: resolvedValueId } },
+          sessionId
+        )
+      }
+      persistConversationComposerFromState(get(), sessionId)
+      return
+    }
     const updated = await acpApi.setConfigOption(
       session.agentId,
       sessionId,
@@ -5855,6 +5987,44 @@ export const useAcpStore = create<AcpState>((set, get) => ({
   setMode: async (sessionId, modeId) => {
     const session = get().sessions[sessionId]
     if (!session) throw new Error(`unknown session ${sessionId}`)
+    if (session.status === 'closed') {
+      set((s) => {
+        const current = s.sessions[sessionId]
+        if (!current) return {}
+        const modes = current.modes
+          ? {
+              ...current.modes,
+              currentModeId: modeId,
+              availableModes: current.modes.availableModes.some((m) => m.id === modeId)
+                ? current.modes.availableModes
+                : [...current.modes.availableModes, { id: modeId, name: modeId }]
+            }
+          : { currentModeId: modeId, availableModes: [{ id: modeId, name: modeId }] }
+        return {
+          sessions: {
+            ...s.sessions,
+            [sessionId]: {
+              ...current,
+              modes
+            }
+          }
+        }
+      })
+      recordPendingDormantOption(sessionId, { modeId })
+      cacheOptionsFromSession(set, get, sessionId)
+      const configId =
+        configIdForAgentId(get(), session.agentId) ??
+        resolvePersistedAgentConfigId(
+          get(),
+          session,
+          get().sessionIndex.find((entry) => entry.id === sessionId)
+        )
+      if (configId) {
+        persistComposerOptions(configId, { modeId }, sessionId)
+      }
+      persistConversationComposerFromState(get(), sessionId)
+      return
+    }
     await acpApi.setMode(session.agentId, sessionId, modeId)
     set((s) => {
       const current = s.sessions[sessionId]
@@ -5881,6 +6051,52 @@ export const useAcpStore = create<AcpState>((set, get) => ({
     const session = get().sessions[sessionId]
     if (!session) throw new Error(`unknown session ${sessionId}`)
     const resolvedModelId = canonicalizeClaudeModelId(modelId)
+    if (session.status === 'closed') {
+      set((s) => {
+        const current = s.sessions[sessionId]
+        if (!current) return {}
+        const models = current.models
+          ? {
+              ...current.models,
+              currentModelId: resolvedModelId,
+              availableModels: current.models.availableModels.some(
+                (m) => m.modelId === resolvedModelId
+              )
+                ? current.models.availableModels
+                : [
+                    ...current.models.availableModels,
+                    { modelId: resolvedModelId, name: resolvedModelId }
+                  ]
+            }
+          : {
+              currentModelId: resolvedModelId,
+              availableModels: [{ modelId: resolvedModelId, name: resolvedModelId }]
+            }
+        return {
+          sessions: {
+            ...s.sessions,
+            [sessionId]: {
+              ...current,
+              models
+            }
+          }
+        }
+      })
+      recordPendingDormantOption(sessionId, { modelId: resolvedModelId })
+      cacheOptionsFromSession(set, get, sessionId)
+      const configId =
+        configIdForAgentId(get(), session.agentId) ??
+        resolvePersistedAgentConfigId(
+          get(),
+          session,
+          get().sessionIndex.find((entry) => entry.id === sessionId)
+        )
+      if (configId) {
+        persistComposerOptions(configId, { modelId: resolvedModelId }, sessionId)
+      }
+      persistConversationComposerFromState(get(), sessionId)
+      return
+    }
     await acpApi.setModel(session.agentId, sessionId, resolvedModelId)
     set((s) => {
       const current = s.sessions[sessionId]

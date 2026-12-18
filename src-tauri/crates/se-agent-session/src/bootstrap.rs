@@ -504,6 +504,211 @@ impl ConversationBootstrap {
             workspace_base: roots.workspace_base,
         })
     }
+
+    /// Pure read-only bootstrap for a host that has not started the owning
+    /// ACP Core process yet.
+    ///
+    /// Never acquires [`HostMigrationLock`], never creates or repairs any
+    /// directory, never truncates torn event logs, and never rewrites the
+    /// catalog or layout descriptor. All published services reject mutations;
+    /// once the core starts, commands transparently proxy to `acp.core_client()`.
+    pub fn open_read_only(
+        roots: HostConversationRoots,
+        host_mode: MigrationHostMode,
+    ) -> Result<BootstrapOutcome, BootstrapError> {
+        let bootstrap_run_id = uuid::Uuid::new_v4().to_string();
+        log::info!(
+            "[conversation-bootstrap] start read_only host_mode={host_mode:?} bootstrap_run_id={bootstrap_run_id}"
+        );
+        if !roots.state_root.is_absolute() {
+            return Err(error(
+                "CONVERSATION_ROOT_INVALID",
+                "validate_state_root",
+                "root must be absolute",
+            ));
+        }
+        if !roots.workspace_base.is_absolute() {
+            return Err(error(
+                "CONVERSATION_ROOT_INVALID",
+                "validate_workspace_base",
+                "root must be absolute",
+            ));
+        }
+        let legacy_configuration = LegacyRootConfiguration {
+            host_state_root: roots.state_root.clone(),
+            standalone_session_roots: roots.legacy_session_roots.clone(),
+            standalone_workspace_manifest_roots: roots.legacy_workspace_manifest_roots.clone(),
+        };
+        let operation_key = migration_operation_key(&legacy_configuration);
+        let adoptable_operation_keys =
+            superseded_operation_keys(&legacy_configuration, &roots.carried_from_state_roots);
+        let migration_state = if roots.state_root.exists() {
+            let service = ConversationMigrationService::new(&roots.state_root).map_err(|source| {
+                bootstrap_error(source.code.as_str(), "create_read_only_migration", source)
+            })?;
+            service
+                .read_only_state(&operation_key, &adoptable_operation_keys)
+                .map_err(|source| {
+                    bootstrap_error(source.code.as_str(), "read_only_migration_state", source)
+                })?
+        } else {
+            crate::migration::MigrationReadOnlyState {
+                operation_id: uuid::Uuid::nil(),
+                phase: MigrationPhase::Detected,
+                target_generation: uuid::Uuid::nil(),
+                reader_precedence: ReaderPrecedence::LegacyOnly,
+                layout_generation: uuid::Uuid::nil(),
+            }
+        };
+        let repository_root = roots.private_conversation_root();
+        let (repository, open_report) = ConversationRepository::open_read_only(repository_root.clone())
+            .map_err(|source| {
+                bootstrap_error(
+                    "CONVERSATION_REPOSITORY_OPEN_FAILED",
+                    "open_repository_read_only",
+                    source,
+                )
+            })?;
+        let catalog_flush = repository.catalog_flush_coordinator();
+        let operation_dir = roots
+            .state_root
+            .join("conversation-migrations")
+            .join(migration_state.operation_id.to_string());
+        let migration_map = load_migration_map(&operation_dir)
+            .map_err(|source| {
+                bootstrap_error(
+                    "LEGACY_COMPATIBILITY_OPEN_FAILED",
+                    "load_migration_map",
+                    source,
+                )
+            })?
+            .unwrap_or_else(|| crate::migration::MigrationMapV1 {
+                schema_version: crate::migration::MIGRATION_MAP_SCHEMA_VERSION,
+                operation_id: migration_state.operation_id,
+                entries: Vec::new(),
+            });
+        let legacy_roots = legacy_configuration
+            .known_roots()
+            .into_iter()
+            .filter_map(|spec| spec.path.canonicalize().ok())
+            .collect::<Vec<_>>();
+        let legacy = LegacyConversationReader::open_read_only(&migration_map, &legacy_roots)
+            .map_err(|source| {
+                bootstrap_error(
+                    "LEGACY_COMPATIBILITY_OPEN_FAILED",
+                    "open_legacy_reader",
+                    source,
+                )
+            })?;
+        let authority = Arc::new(ConversationWriteAuthority::new(
+            repository.as_ref(),
+            migration_state.reader_precedence,
+            migration_map
+                .entries
+                .iter()
+                .map(|entry| entry.conversation_id),
+        ));
+        let writer = Arc::new(
+            ConversationWriter::new(Arc::clone(&repository), Arc::clone(&authority)).map_err(
+                |source| {
+                    bootstrap_error(
+                        "CONVERSATION_WRITE_AUTHORITY_FAILED",
+                        "create_writer_read_only",
+                        source,
+                    )
+                },
+            )?,
+        );
+        let reader = Arc::new(ConversationReader::new(
+            Arc::clone(&repository),
+            legacy,
+            migration_state.reader_precedence,
+        ));
+        let private_locator =
+            ConversationLocator::new(repository_root.clone()).map_err(|source| {
+                bootstrap_error("CONVERSATION_LOCATOR_FAILED", "private_locator", source)
+            })?;
+        let workspace_locator = SessionWorkspaceLocator::new(roots.workspace_base.clone())
+            .map_err(|source| {
+                bootstrap_error("CONVERSATION_LOCATOR_FAILED", "workspace_locator", source)
+            })?;
+        let creation = Arc::new(
+            ConversationCreationService::new(
+                Arc::clone(&writer),
+                private_locator,
+                workspace_locator,
+            )
+            .map(|service| service.with_legacy_workspace_roots(&roots.legacy_workspace_bases))
+            .map_err(|source| {
+                bootstrap_error(
+                    "CONVERSATION_CREATION_OPEN_FAILED",
+                    "creation_service_read_only",
+                    source,
+                )
+            })?,
+        );
+        let persistence_adapter = Arc::new(ConversationPersistenceAdapter::new(
+            Arc::clone(&writer),
+            Arc::clone(&reader),
+        ));
+        let ordered_persistence = Arc::new(OrderedConversationPersistence::new(Arc::clone(
+            &persistence_adapter,
+        )));
+        let workspace = Arc::new(SessionWorkspaceService::new(Arc::clone(&writer)));
+        let application = Arc::new(ConversationApplicationService::new(
+            Arc::clone(&reader),
+            Arc::clone(&writer),
+            Arc::clone(&workspace),
+            &migration_map,
+            host_mode,
+            migration_state.phase,
+            migration_state.reader_precedence,
+        ));
+        let recovery_item_count = workspace
+            .list_recovery_items()
+            .map_err(|source| {
+                bootstrap_error(
+                    "CONVERSATION_RECOVERY_FAILED",
+                    "load_actionable_recovery_read_only",
+                    source,
+                )
+            })?
+            .into_iter()
+            .filter(|item| item.status == crate::migration::RecoveryStatus::Unresolved)
+            .count();
+        log::info!(
+            "[conversation-bootstrap] complete read_only host_mode={host_mode:?} phase={:?} precedence={:?} recovery_count={} scanned_event_count={} sparse_index_entry_count={} retained_payload_bytes={} repository_open_duration_ms={}",
+            migration_state.phase,
+            migration_state.reader_precedence,
+            recovery_item_count,
+            open_report.scanned_event_count,
+            open_report.sparse_index_entry_count,
+            open_report.retained_payload_bytes,
+            open_report.duration_ms
+        );
+        Ok(BootstrapOutcome {
+            repository,
+            catalog_flush,
+            authority,
+            writer,
+            reader,
+            creation,
+            persistence_adapter,
+            ordered_persistence,
+            workspace,
+            application,
+            layout_generation: migration_state.layout_generation,
+            reader_precedence: migration_state.reader_precedence,
+            migration_phase: migration_state.phase,
+            recovery_item_count,
+            repository_scanned_event_count: open_report.scanned_event_count,
+            repository_sparse_index_entry_count: open_report.sparse_index_entry_count,
+            repository_retained_payload_bytes: open_report.retained_payload_bytes,
+            repository_open_duration_ms: open_report.duration_ms,
+            repository_root,
+            workspace_base: roots.workspace_base,
+        })
+    }
 }
 
 fn create_absolute_directory(
@@ -1196,5 +1401,98 @@ mod tests {
         .unwrap();
         assert_eq!(error.code, "CONVERSATION_BOOTSTRAP_ADMISSION_OPEN");
         assert!(!temp.path().join("state").exists());
+    }
+
+    #[test]
+    fn open_read_only_creates_nothing_and_never_acquires_migration_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let visible = temp.path().join("visible");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&visible).unwrap();
+        let outcome = ConversationBootstrap::open_read_only(
+            HostConversationRoots::new(state.clone(), visible),
+            MigrationHostMode::Desktop,
+        )
+        .unwrap();
+        assert!(outcome.repository.is_read_only());
+        assert_eq!(outcome.application.list_conversations().len(), 0);
+        assert!(
+            !state.join("conversation-migrations").exists(),
+            "read-only bootstrap must not create migration dirs or acquire the host lock"
+        );
+        assert!(
+            !state.join("conversations").exists(),
+            "read-only bootstrap must not create the canonical repository root"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_read_only_preserves_catalog_and_torn_tail_and_rejects_mutations() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let visible = temp.path().join("visible");
+        let writable = ConversationBootstrap::run(
+            HostConversationRoots::new(state.clone(), visible.clone()),
+            MigrationHostMode::Desktop,
+        )
+        .unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let created_at = Utc::now();
+        let conversation_id = crate::ConversationId::parse("018f7a1c-1b4d-7c8a-9f01-0123456789ab").unwrap();
+        let creation_partition = crate::CreationPartition::from_created_at(created_at);
+        let record = crate::ConversationRecordV2 {
+            schema_version: crate::CONVERSATION_SCHEMA_VERSION,
+            conversation_id,
+            created_at_utc: created_at,
+            creation_partition: creation_partition.clone(),
+            workspace_cwd: workspace.to_string_lossy().into_owned(),
+            execution_target: crate::ExecutionTarget::Workspace,
+            project_attachment: None,
+            lifecycle_state: crate::ConversationLifecycleState::Ready,
+            backend: crate::ConversationBackend::Agent,
+            last_seq: 0,
+            created_by: crate::ConversationCreator::Legacy,
+            title: None,
+            title_source: None,
+        };
+        writable
+            .writer
+            .create_conversation(record, crate::ConversationMutation::CreateConversation)
+            .await
+            .unwrap();
+        let private_root = writable.repository.root().to_path_buf();
+        let locator = crate::locator::ConversationLocator::new(private_root.clone()).unwrap();
+        let messages = locator
+            .private_dir(conversation_id, &creation_partition)
+            .unwrap()
+            .join("messages.jsonl");
+        let catalog = private_root.join("catalog.json");
+        let catalog_before = fs::read(&catalog).ok();
+        fs::write(&messages, b"{\"incomplete\":").unwrap();
+        let torn_before = fs::read(&messages).unwrap();
+        let drop_lock = state.join("conversation-migrations").join(crate::migration::MIGRATION_LOCK_FILE);
+        assert!(drop_lock.exists(), "writable bootstrap created lock file");
+        fs::remove_file(&drop_lock).unwrap();
+
+        let outcome = ConversationBootstrap::open_read_only(
+            HostConversationRoots::new(state.clone(), visible),
+            MigrationHostMode::Desktop,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&messages).unwrap(), torn_before, "torn tail must not be repaired or truncated");
+        assert_eq!(fs::read(&catalog).ok(), catalog_before, "catalog must not be rewritten");
+        assert!(!drop_lock.exists(), "read-only open must not create the host migration lock");
+        assert_eq!(outcome.application.list_conversations().len(), 1);
+        assert!(outcome.application.get_conversation(conversation_id).is_ok());
+        assert!(!outcome.writer.is_writable(conversation_id));
+        assert!(
+            outcome
+                .writer
+                .authorize(conversation_id, crate::ConversationMutation::MetadataUpdate)
+                .is_err(),
+            "read-only bootstrap must reject mutations"
+        );
     }
 }

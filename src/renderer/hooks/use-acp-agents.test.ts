@@ -1,4 +1,4 @@
-import { act, renderHook, waitFor } from '@testing-library/react'
+import { renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StoredAgentConfig } from '@/lib/acp-agents-persistence'
 import {
@@ -26,9 +26,6 @@ const {
   mockSetSelectedAgentConfigId: vi.fn(),
   mockRetargetWarmPool: vi.fn(),
   mockPersistRead: vi.fn(),
-  // Counts the host catalog round-trip so tests can tell "memoised the expensive
-  // lookup" apart from "memoised the user's choice" — the second is what made a
-  // project switch republish a stale agent.
   mockResolveSupported: vi.fn(),
   mockDisposePreviousLoad: vi.fn(),
   stateRef: { current: { agentConfigs: [] as StoredAgentConfig[] } },
@@ -61,10 +58,6 @@ vi.mock('@/lib/agents/supported-acp-agents', async () => {
   )
   return {
     ...actual,
-    // CAP-6 / Story 8: `useAcpAgents` resolves supported agents from the host
-    // catalog via `resolveSupportedAcpAgents`. Component tests delegate to the
-    // synchronous offline-first derivation so the prewarm selection assertions
-    // match the previous `buildSupportedAcpAgents(...)` behavior exactly.
     resolveSupportedAcpAgents: async (configs: readonly StoredAgentConfig[]) => {
       mockResolveSupported(configs)
       return actual.buildSupportedAcpAgents(configs, 'windows-x86_64', undefined, {
@@ -129,31 +122,42 @@ describe('useAcpAgents', () => {
     await waitFor(() => expect(mockLoadAgentConfigs).toHaveBeenCalledTimes(1))
   })
 
-  it('starts no agent and no warm session while prewarm is off', async () => {
-    settingsRef.current.acpPrewarm = false
+  it('never prewarms or retargets a warm pool on startup, even with acpPrewarm enabled', async () => {
+    settingsRef.current.acpPrewarm = true
     const cfg = pickDefaultSupportedAgent(buildSupportedAcpAgents([], 'windows-x86_64'))?.config
     expect(cfg).toBeDefined()
 
     renderHook(() => useAcpAgents())
     await waitFor(() => expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith(cfg?.id))
-    // Past the coalescing delay a prewarm would have used.
     await new Promise((resolve) => setTimeout(resolve, 600))
 
     expect(mockPrewarmAgent).not.toHaveBeenCalled()
     expect(mockRetargetWarmPool).not.toHaveBeenCalled()
   })
 
-  it('disposes the warm sessions a previous load left, even with prewarm off', async () => {
-    settingsRef.current.acpPrewarm = false
+  it('never prewarms or retargets on project switch, even with acpPrewarm enabled', async () => {
+    mockLoadAgentConfigs.mockImplementation(async () => {
+      stateRef.current.agentConfigs = [config('acp-registry:claude-acp')]
+    })
+    const { rerender } = renderHook(() => useAcpAgents())
+    await waitFor(() => expect(mockSetSelectedAgentConfigId).toHaveBeenCalled())
 
+    projectRef.current.activeProjectId = 'proj-2'
+    rerender()
+    await waitFor(() => expect(mockResolveSupported).toHaveBeenCalled())
+    await new Promise((resolve) => setTimeout(resolve, 600))
+
+    expect(mockPrewarmAgent).not.toHaveBeenCalled()
+    expect(mockRetargetWarmPool).not.toHaveBeenCalled()
+  })
+
+  it('disposes the ephemeral sessions a previous load left', async () => {
     renderHook(() => useAcpAgents())
 
     await waitFor(() => expect(mockDisposePreviousLoad).toHaveBeenCalled())
   })
 
-  it('prewarms only the selected ready agent after configs load', async () => {
-    // The store mutates its own state during loadAgentConfigs; simulate that by
-    // populating agentConfigs as the load resolves.
+  it('publishes only the selected ready agent after configs load', async () => {
     mockLoadAgentConfigs.mockImplementation(async () => {
       stateRef.current.agentConfigs = [
         config('acp-registry:claude-acp'),
@@ -168,18 +172,14 @@ describe('useAcpAgents', () => {
     renderHook(() => useAcpAgents())
 
     await waitFor(() => {
-      expect(mockPrewarmAgent).toHaveBeenCalledWith('acp-registry:gemini', '/work/proj-1')
+      expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith('acp-registry:gemini')
     })
-    expect(mockPrewarmAgent).toHaveBeenCalledTimes(1)
-    expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith('acp-registry:gemini')
-    expect(mockRetargetWarmPool).toHaveBeenCalledWith(
-      'acp-registry:gemini',
-      '/work/proj-1',
-      'proj-1'
-    )
+    expect(mockSetSelectedAgentConfigId).toHaveBeenCalledTimes(1)
+    expect(mockPrewarmAgent).not.toHaveBeenCalled()
+    expect(mockRetargetWarmPool).not.toHaveBeenCalled()
   })
 
-  it('prewarms the default supported agent when no selection is persisted', async () => {
+  it('publishes the default supported agent when no selection is persisted', async () => {
     const defaultAgent = pickDefaultSupportedAgent(
       buildSupportedAcpAgents([], 'windows-x86_64', undefined, {
         npx: true,
@@ -191,7 +191,7 @@ describe('useAcpAgents', () => {
     renderHook(() => useAcpAgents())
 
     await waitFor(() => {
-      expect(mockPrewarmAgent).toHaveBeenCalledWith(defaultAgent?.configId, '/work/proj-1')
+      expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith(defaultAgent?.configId)
     })
     expect(mockSaveAgentConfig).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -199,10 +199,10 @@ describe('useAcpAgents', () => {
         templateId: defaultAgent?.id
       })
     )
-    expect(mockPrewarmAgent).toHaveBeenCalledTimes(1)
+    expect(mockPrewarmAgent).not.toHaveBeenCalled()
   })
 
-  it('prewarms nothing when no active project cwd is available', async () => {
+  it('clears the selection when no active project cwd is available', async () => {
     projectRef.current.activeProjectId = ''
     mockLoadAgentConfigs.mockImplementation(async () => {
       stateRef.current.agentConfigs = [config('a')]
@@ -211,64 +211,48 @@ describe('useAcpAgents', () => {
     renderHook(() => useAcpAgents())
 
     await waitFor(() => expect(mockLoadAgentConfigs).toHaveBeenCalled())
+    expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith(null)
     expect(mockPrewarmAgent).not.toHaveBeenCalled()
   })
 
-  it('re-warms when activeProjectId changes after mount', async () => {
-    projectRef.current.activeProjectId = 'proj-1'
+  it('follows a new agent selection on project switch without spawning anything', async () => {
     mockLoadAgentConfigs.mockImplementation(async () => {
-      stateRef.current.agentConfigs = [config('acp-registry:claude-acp')]
+      stateRef.current.agentConfigs = [
+        config('acp-registry:claude-acp'),
+        config('acp-registry:gemini')
+      ]
     })
-    mockPersistRead.mockResolvedValue({ success: true, data: undefined })
+    mockPersistRead.mockResolvedValue({
+      success: true,
+      data: { agentId: 'acp-registry:gemini', mode: 'acp' }
+    })
 
     const { rerender } = renderHook(() => useAcpAgents())
-
     await waitFor(() => {
-      expect(mockPrewarmAgent).toHaveBeenCalledWith(expect.any(String), '/work/proj-1')
+      expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith('acp-registry:gemini')
     })
 
-    const firstCallCount = mockPrewarmAgent.mock.calls.length
-
-    // Simulate project switch
+    mockPersistRead.mockResolvedValue({
+      success: true,
+      data: { agentId: 'acp-registry:claude-acp', mode: 'acp' }
+    })
     projectRef.current.activeProjectId = 'proj-2'
     rerender()
 
     await waitFor(() => {
-      expect(mockPrewarmAgent).toHaveBeenCalledWith(expect.any(String), '/work/proj-2')
+      expect(mockSetSelectedAgentConfigId).toHaveBeenLastCalledWith('acp-registry:claude-acp')
     })
-    expect(mockPrewarmAgent.mock.calls.length).toBeGreaterThan(firstCallCount)
-  })
-
-  it('does not prewarm on mount when activeProjectId is empty, then prewarms after it resolves', async () => {
-    projectRef.current.activeProjectId = ''
-    mockLoadAgentConfigs.mockImplementation(async () => {
-      stateRef.current.agentConfigs = [config('acp-registry:claude-acp')]
-    })
-    mockPersistRead.mockResolvedValue({ success: true, data: undefined })
-
-    const { rerender } = renderHook(() => useAcpAgents())
-
-    await waitFor(() => expect(mockLoadAgentConfigs).toHaveBeenCalled())
     expect(mockPrewarmAgent).not.toHaveBeenCalled()
-
-    // Project resolves after mount
-    projectRef.current.activeProjectId = 'proj-late'
-    rerender()
-
-    await waitFor(() => {
-      expect(mockPrewarmAgent).toHaveBeenCalledWith(expect.any(String), '/work/proj-late')
-    })
+    expect(mockRetargetWarmPool).not.toHaveBeenCalled()
+    // Re-reading the user's choice must not cost another catalog round-trip.
+    expect(mockResolveSupported).toHaveBeenCalledTimes(1)
   })
 
-  it('cancels the stale prewarm run when the active project switches mid-flight', async () => {
+  it('does not publish a stale selection after the project switches mid-resolution', async () => {
     projectRef.current.activeProjectId = 'proj-1'
     mockLoadAgentConfigs.mockImplementation(async () => {
       stateRef.current.agentConfigs = [config('acp-registry:claude-acp')]
     })
-    // Block the FIRST agent resolution at persistenceApi.read so a project switch
-    // can land while it is still in flight. Each generation runs its own
-    // resolution — the user's choice has to be re-read, or changing agents would
-    // be undone by the next switch — so only generation 1 is held here.
     let resolvePersistRead!: () => void
     let reads = 0
     mockPersistRead.mockImplementation(() => {
@@ -282,123 +266,18 @@ describe('useAcpAgents', () => {
     })
 
     const { rerender } = renderHook(() => useAcpAgents())
-
-    // The resolution is in flight, blocked on persistRead; cwd = '/work/proj-1'.
     await waitFor(() => expect(mockPersistRead).toHaveBeenCalledTimes(1))
 
-    // Switch project + re-render: cleanup cancels the proj-1 generation.
     projectRef.current.activeProjectId = 'proj-2'
     rerender()
-
-    // Resume the held generation. Only the live (proj-2) one may warm.
-    resolvePersistRead()
-
     await waitFor(() => {
-      expect(mockPrewarmAgent).toHaveBeenCalledWith(expect.any(String), '/work/proj-2')
+      expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith(expect.any(String))
     })
-    expect(mockPrewarmAgent).not.toHaveBeenCalledWith(expect.any(String), '/work/proj-1')
-    // The expensive half — the host catalog round-trip — is still resolved once.
-    expect(mockResolveSupported).toHaveBeenCalledTimes(1)
-  })
-
-  // Caching the whole resolution for the app's lifetime made this switch
-  // republish the agent chosen at startup and warm a process for it, silently
-  // undoing the user's pick.
-  it('follows a new agent selection instead of republishing the startup one', async () => {
-    mockLoadAgentConfigs.mockImplementation(async () => {
-      stateRef.current.agentConfigs = [
-        config('acp-registry:claude-acp'),
-        config('acp-registry:gemini')
-      ]
-    })
-    mockPersistRead.mockResolvedValue({
-      success: true,
-      data: { agentId: 'acp-registry:gemini', mode: 'acp' }
-    })
-
-    const { rerender } = renderHook(() => useAcpAgents())
-    await waitFor(() => {
-      expect(mockPrewarmAgent).toHaveBeenCalledWith('acp-registry:gemini', '/work/proj-1')
-    })
-
-    // The launcher persists the new choice, then the user switches project.
-    mockPersistRead.mockResolvedValue({
-      success: true,
-      data: { agentId: 'acp-registry:claude-acp', mode: 'acp' }
-    })
-    projectRef.current.activeProjectId = 'proj-2'
-    rerender()
-
-    await waitFor(() => {
-      expect(mockPrewarmAgent).toHaveBeenCalledWith('acp-registry:claude-acp', '/work/proj-2')
-    })
-    expect(mockSetSelectedAgentConfigId).toHaveBeenLastCalledWith('acp-registry:claude-acp')
-    expect(mockPrewarmAgent).not.toHaveBeenCalledWith('acp-registry:gemini', '/work/proj-2')
-    // Re-reading the choice must not cost another catalog round-trip.
-    expect(mockResolveSupported).toHaveBeenCalledTimes(1)
-  })
-
-  // Every switch used to spawn or retarget an agent process for the project it
-  // passed through, so clicking across tabs paid for each one on the way.
-  it('warms only the project a burst of switches lands on', async () => {
-    projectRef.current.activeProjectId = 'proj-1'
-    mockLoadAgentConfigs.mockImplementation(async () => {
-      stateRef.current.agentConfigs = [config('acp-registry:claude-acp')]
-    })
-
-    const { rerender } = renderHook(() => useAcpAgents())
-    await waitFor(() => {
-      expect(mockPrewarmAgent).toHaveBeenCalledWith(expect.any(String), '/work/proj-1')
-    })
-    mockPrewarmAgent.mockClear()
-    mockRetargetWarmPool.mockClear()
-
-    // Click through an intermediate project faster than the coalesce window.
-    // The two clicks must land in separate tasks the way real ones do: within
-    // one synchronous block the cancelled flag alone would hold proj-2 back,
-    // which would let this pass even with the coalescing removed.
-    projectRef.current.activeProjectId = 'proj-2'
-    rerender()
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    })
-    projectRef.current.activeProjectId = 'proj-3'
-    rerender()
-
-    await waitFor(() => {
-      expect(mockPrewarmAgent).toHaveBeenCalledWith(expect.any(String), '/work/proj-3')
-    })
-    expect(mockPrewarmAgent).toHaveBeenCalledTimes(1)
-    expect(mockPrewarmAgent).not.toHaveBeenCalledWith(expect.any(String), '/work/proj-2')
-    expect(mockRetargetWarmPool).toHaveBeenCalledTimes(1)
-  })
-
-  it('cancels the in-flight prewarm when the component unmounts before persistRead resolves', async () => {
-    projectRef.current.activeProjectId = 'proj-1'
-    mockLoadAgentConfigs.mockImplementation(async () => {
-      stateRef.current.agentConfigs = [config('acp-registry:claude-acp')]
-    })
-    // Block the run at persistenceApi.read (which runs AFTER the cwd snapshot)
-    // so unmount can happen while the prewarm sequence is still in flight.
-    let resolvePersistRead!: () => void
-    mockPersistRead.mockImplementation(
-      () =>
-        new Promise<{ success: boolean; data: unknown }>((resolve) => {
-          resolvePersistRead = () => resolve({ success: true, data: undefined })
-        })
-    )
-
-    const { unmount } = renderHook(() => useAcpAgents())
-
-    // The run is in flight, blocked on persistRead; cwd = '/work/proj-1'.
-    await waitFor(() => expect(mockPersistRead).toHaveBeenCalledTimes(1))
-
-    // Unmount fires the effect cleanup -> cancelled = true.
-    unmount()
-
-    // Resume the in-flight continuation; it must no-op and never prewarm.
+    const countAfterLiveRun = mockSetSelectedAgentConfigId.mock.calls.length
     resolvePersistRead()
     await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(mockSetSelectedAgentConfigId.mock.calls.length).toBe(countAfterLiveRun)
     expect(mockPrewarmAgent).not.toHaveBeenCalled()
+    expect(mockRetargetWarmPool).not.toHaveBeenCalled()
   })
 })

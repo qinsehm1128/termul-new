@@ -2186,6 +2186,9 @@ async fn core_runtime_status(app: tauri::AppHandle) -> Result<CoreRuntimeStatus,
         .app_data_dir()
         .map_err(|error| format!("failed to resolve app data directory: {error}"))?;
     let acp = app.try_state::<crate::core::AcpServiceHandle>();
+    let acp_separate = acp
+        .as_ref()
+        .is_some_and(|handle| handle.uses_separate_core());
     let acp_client = acp.as_ref().and_then(|handle| handle.core_client());
     let terminal_client = app
         .try_state::<crate::core::TerminalServiceHandle>()
@@ -2198,10 +2201,15 @@ async fn core_runtime_status(app: tauri::AppHandle) -> Result<CoreRuntimeStatus,
     };
     let agents = match &acp_client {
         Some(client) => client.list_agents().await.ok(),
-        None => acp
-            .as_ref()
-            .and_then(|handle| handle.require_in_process().ok())
-            .map(|manager| manager.list_agents()),
+        None => match acp.as_ref() {
+            // Honest empty list: a lazy separate Core has not started and owns no agents.
+            Some(handle) if handle.is_lazy_core() => Some(Vec::new()),
+            Some(handle) => handle
+                .require_in_process()
+                .ok()
+                .map(|manager| manager.list_agents()),
+            None => None,
+        },
     };
     Ok(CoreRuntimeStatus {
         gui: GuiProcessStatus {
@@ -2213,7 +2221,7 @@ async fn core_runtime_status(app: tauri::AppHandle) -> Result<CoreRuntimeStatus,
         acp_core: core_process_status(
             &profile_root,
             crate::core::CoreRole::AcpCore,
-            acp_client.is_some(),
+            acp_separate,
         )
         .await,
         terminal_core: core_process_status(
@@ -2552,9 +2560,17 @@ async fn finalize_pending_core_update_plan_async(
                 .unwrap_or("");
             let endpoint = crate::core::CoreEndpoint::for_profile(profile_root, role);
             let Ok(ack) = crate::core::launcher::probe_endpoint(&endpoint, role).await else {
-                assessments.push(
-                    crate::core::launcher::RequiredCoreIdentityAssessment::PendingReplacement,
-                );
+                let lazy_unstarted_acp = role == crate::core::CoreRole::AcpCore
+                    && app_handle
+                        .try_state::<crate::core::AcpServiceHandle>()
+                        .is_some_and(|handle| handle.is_lazy_core());
+                assessments.push(if lazy_unstarted_acp {
+                    // A lazy AcpCore with no listener is not a live mismatched
+                    // process; the next user action will spawn the current binary.
+                    crate::core::launcher::RequiredCoreIdentityAssessment::Satisfied
+                } else {
+                    crate::core::launcher::RequiredCoreIdentityAssessment::PendingReplacement
+                });
                 continue;
             };
             record_pending_component_identity(app_handle, name, ack.component_build_id.as_deref());
@@ -2876,14 +2892,11 @@ fn bridge_plugin_events(app_handle: tauri::AppHandle, service: crate::core::Plug
 /// (no core client in app state). GUI exit tears the task down with the runtime.
 #[cfg(any(unix, windows))]
 fn supervise_desktop_cores(app_handle: tauri::AppHandle, profile_root: std::path::PathBuf) {
-    let supervise_acp = app_handle
-        .try_state::<crate::core::AcpServiceHandle>()
-        .is_some_and(|handle| handle.core_client().is_some());
     let supervise_terminal = app_handle
         .try_state::<crate::core::TerminalServiceHandle>()
         .is_some_and(|handle| handle.core_client().is_some());
     tauri::async_runtime::spawn(async move {
-        let mut acp_ready = supervise_acp;
+        let mut acp_ready = false;
         let mut terminal_ready = supervise_terminal;
         let mut acp_misses = 0u32;
         let mut terminal_misses = 0u32;
@@ -2903,6 +2916,11 @@ fn supervise_desktop_cores(app_handle: tauri::AppHandle, profile_root: std::path
             if CLEANUP_IN_PROGRESS.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
+            // Dynamic: a lazy AcpCore is not probed or spawned until the first
+            // user action starts it; once started it is supervised from then on.
+            let supervise_acp = app_handle
+                .try_state::<crate::core::AcpServiceHandle>()
+                .is_some_and(|handle| handle.core_client().is_some());
             supervise_one_core(
                 &app_handle,
                 &profile_root,
@@ -3222,7 +3240,7 @@ async fn restart_core_on_request(
     let runs_separately = match role {
         crate::core::CoreRole::AcpCore => app_handle
             .try_state::<crate::core::AcpServiceHandle>()
-            .is_some_and(|handle| handle.core_client().is_some()),
+            .is_some_and(|handle| handle.uses_separate_core()),
         crate::core::CoreRole::TerminalCore => app_handle
             .try_state::<crate::core::TerminalServiceHandle>()
             .is_some_and(|handle| handle.core_client().is_some()),
@@ -3377,10 +3395,13 @@ async fn reconnect_supervised_core(
 ) -> bool {
     match role {
         crate::core::CoreRole::AcpCore => {
-            let Some(client) = app_handle
-                .try_state::<crate::core::AcpServiceHandle>()
-                .and_then(|handle| handle.core_client())
-            else {
+            let Some(handle) = app_handle.try_state::<crate::core::AcpServiceHandle>() else {
+                return false;
+            };
+            if handle.uses_separate_core() && handle.core_client().is_none() {
+                return handle.ensure_core_client().await.is_ok();
+            }
+            let Some(client) = handle.core_client() else {
                 return false;
             };
             client.reconnect(endpoint).await.is_ok()
@@ -3687,10 +3708,39 @@ pub fn run() {
                 app.manage(conversation_migration_control);
                 Some(conversation_bootstrap)
             } else {
-                None
+                // Separate ACP Core is lazy (not started until the first user
+                // action). Open the canonical Conversation store read-only so
+                // history/conversation queries work before the Core exists;
+                // mutating commands lazily start the Core and proxy to it.
+                let bootstrap = crate::conversation::ConversationBootstrap::open_read_only(
+                    crate::conversation_roots::desktop(
+                        app_data_dir.clone(),
+                        conversation_workspace_base.clone(),
+                    ),
+                    crate::conversation::MigrationHostMode::Desktop,
+                )
+                .map_err(|error| error.to_string())?;
+                log::info!(
+                    "[conversation-bootstrap] desktop repository ready read_only=true phase={:?} precedence={:?} recovery_count={}",
+                    bootstrap.migration_phase,
+                    bootstrap.reader_precedence,
+                    bootstrap.recovery_item_count
+                );
+                app.manage(Arc::clone(&bootstrap.repository));
+                app.manage(Arc::clone(&bootstrap.reader));
+                app.manage(Arc::clone(&bootstrap.persistence_adapter));
+                app.manage(Arc::clone(&bootstrap.workspace));
+                app.manage(Arc::clone(&bootstrap.application));
+                Some(bootstrap)
             };
 
-            let identity_gc_repository = conversation_bootstrap.as_ref().map(|bootstrap| Arc::clone(&bootstrap.repository));
+            let identity_gc_repository = if acp_core_handle.is_none() {
+                conversation_bootstrap
+                    .as_ref()
+                    .map(|bootstrap| Arc::clone(&bootstrap.repository))
+            } else {
+                None
+            };
 
             // Window chrome is configured before show(). macOS overlay settings
             // live in tauri.conf.json — avoid set_decorations(true) there because
@@ -4080,11 +4130,20 @@ pub fn run() {
                 )));
             } else if let Some(acp_core_handle) = acp_core_handle {
                 app.manage(acp_core_handle.clone());
-                app.manage(Option::<Arc<crate::conversation::SessionWorkspaceService>>::None);
-                app.manage(commands::HostConversationStore(None));
+                app.manage(Option::<Arc<crate::conversation::SessionWorkspaceService>>::Some(
+                    Arc::clone(&conversation_bootstrap.as_ref().expect("read-only bootstrap").workspace),
+                ));
+                app.manage(commands::HostConversationStore(Some(Arc::clone(
+                    &conversation_bootstrap.as_ref().expect("read-only bootstrap").application,
+                ))));
                 app.manage(commands::HostConversationCreation(None));
                 app.manage(crate::scheduled_tasks::commands::HostScheduledTasks(None));
-                app.manage(crate::memory_index::commands::HostMemoryIndex(None));
+                let memory_index = Arc::new(
+                    crate::memory_index::service::MemoryIndexService::new(app_data_dir.clone()),
+                );
+                app.manage(crate::memory_index::commands::HostMemoryIndex(Some(
+                    memory_index,
+                )));
                 // One shared live-only relay per GUI process, fed from the ACP
                 // Core event stream. Every GUI consumer (project broadcast,
                 // history refresh, shared-live subscribers) sees the same fan-out
@@ -5589,16 +5648,21 @@ mod tests {
             source.contains("operation=desktop_acp_core stable_code=READY"),
             "desktop ACP Core ready log must stay in source"
         );
+        let acp_fn = source
+            .find("fn desktop_acp_service(")
+            .expect("desktop_acp_service");
+        let acp_end = source[acp_fn..]
+            .find("fn launch_desktop_acp_core(")
+            .map(|offset| acp_fn + offset)
+            .expect("launch_desktop_acp_core follows desktop_acp_service");
+        let acp = &source[acp_fn..acp_end];
         assert!(
-            source.contains(
-                "operation=desktop_acp_core stable_code={} detail=falling_back_in_process"
-            ),
-            "desktop ACP Core fallback log must stay in source"
+            acp.contains("AcpServiceHandle::lazy_core()"),
+            "desktop setup must return a lazy ACP Core handle (zero default spawn)"
         );
         assert!(
-            source
-                .contains("stable_code=LIVE_CORE_UNREACHABLE detail=refusing_in_process_fallback"),
-            "a live Core must not fall back to a GUI Conversation writer"
+            !acp.contains("launch_desktop_acp_core("),
+            "app setup must never launch the ACP Core process eagerly"
         );
         assert!(
             source.contains("stable_code=ACTIVATION_DEFERRED detail=in_process_fallback"),
@@ -5615,7 +5679,7 @@ mod tests {
     }
 
     #[test]
-    fn live_core_does_not_bootstrap_gui_conversation_writer() {
+    fn live_core_uses_read_only_conversation_store_until_lazy_core_starts() {
         let source = include_str!("lib.rs");
         let acp_fn = source
             .find("fn desktop_acp_service(")
@@ -5625,20 +5689,32 @@ mod tests {
             .map(|offset| acp_fn + offset)
             .expect("launch_desktop_acp_core follows desktop_acp_service");
         let acp = &source[acp_fn..acp_end];
-        let refuse = acp
-            .find("refuse_in_process_fallback(\"desktop_acp_core\"")
-            .expect("live ACP Core must refuse in-process fallback");
-        let fallback = acp
-            .find("detail=falling_back_in_process")
-            .expect("absent-core fallback remains");
         assert!(
-            refuse < fallback,
-            "in-process Conversation fallback must run only after a live-peer check"
+            acp.contains("AcpServiceHandle::lazy_core()"),
+            "ACP Core is lazy: started only by first user action"
         );
-        assert!(acp.contains("core_allows_in_process_fallback"));
         assert!(
             source.contains("let conversation_bootstrap = if acp_core_handle.is_none()"),
-            "GUI ConversationBootstrap is only admitted when no ACP Core handle exists"
+            "GUI ConversationBootstrap stays split between in-process fallback and read-only lazy mode"
+        );
+        let read_only_start = source
+            .find("// Separate ACP Core is lazy")
+            .expect("read-only bootstrap for lazy ACP Core");
+        let read_only = &source[read_only_start..read_only_start + 2200];
+        assert!(read_only.contains("ConversationBootstrap::open_read_only("));
+        let branch_start = source
+            .find("} else if let Some(acp_core_handle) = acp_core_handle {")
+            .expect("separate core branch");
+        let branch = &source[branch_start..branch_start + 1200];
+        assert!(branch.contains("HostConversationStore(Some("));
+        assert!(branch.contains("HostConversationCreation(None)"));
+        assert!(
+            branch.contains("HostMemoryIndex(Some("),
+            "lazy Core desktop branch must register read-only HostMemoryIndex(Some(...))"
+        );
+        assert!(
+            source.contains("HostHistoryStore::conversation("),
+            "history store must back read-only reads before the Core starts"
         );
     }
 
@@ -5704,24 +5780,6 @@ mod tests {
         assert!(
             unsupported < fallback,
             "unsupported Terminal Core updates must not fall back in process"
-        );
-        let acp_fn = source
-            .find("fn desktop_acp_service(")
-            .expect("desktop_acp_service");
-        let acp_end = source[acp_fn..]
-            .find("fn launch_desktop_acp_core(")
-            .map(|offset| acp_fn + offset)
-            .expect("ACP launch boundary");
-        let acp = &source[acp_fn..acp_end];
-        let acp_unsupported = acp
-            .find("failure_code == \"UNSUPPORTED_COMPONENT\"")
-            .expect("unsupported ACP Core update must fail closed");
-        assert!(
-            acp_unsupported
-                < acp
-                    .find("detail=falling_back_in_process")
-                    .expect("absent ACP Core fallback"),
-            "unsupported ACP Core updates must not fall back in process"
         );
         assert!(source.contains("CORE_OWNED_SKIP"));
         assert!(source.contains("owns_core_process"));

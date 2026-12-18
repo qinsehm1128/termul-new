@@ -863,13 +863,10 @@ export function AgentLauncher({
           await saveAgentConfig(selectedConfig)
           if (cancelled) return
         }
-        // Retarget the app-level warm pool to this agent+cwd: drains stale
-        // pooled sessions for other agents (same cwd) and seeds a warm session
-        // for this one. The pool owns the session lifecycle, so — unlike the
-        // old launcher-scoped prepareChat — we do NOT cancel on close (a warm
-        // session stays ready for the next chat / a project switch-back).
+        // Pure UI selection only. Agents start on demand when the user
+        // submits a message (finalizeChatLaunch), never on launcher open or
+        // agent selection.
         useAcpStore.getState().setSelectedAgentConfigId(activeConfigId)
-        useAcpStore.getState().retargetWarmPool(activeConfigId, targetCwd, selectedProjectId ?? '')
       } catch (err) {
         console.warn('[acp] failed to retarget warm pool for', activeConfigId, err)
       }
@@ -992,11 +989,9 @@ export function AgentLauncher({
   )
 
   const handleRetryPrepare = useCallback(() => {
-    if (!activeConfigId || !targetCwd || !preparedKey) return
-    const store = useAcpStore.getState()
-    store.cancelPreparedChat(preparedKey)
-    store.prepareChat(activeConfigId, targetCwd, undefined, selectedProjectId ?? '')
-  }, [activeConfigId, preparedKey, targetCwd, selectedProjectId])
+    if (!preparedKey) return
+    useAcpStore.getState().cancelPreparedChat(preparedKey)
+  }, [preparedKey])
 
   // Run the agent-advertised authenticate for a chosen method, then re-prepare
   // so the session is created now that the provider login is complete. The
@@ -1427,7 +1422,7 @@ export function AgentLauncher({
             return
           }
           if (!live || live.status === 'closed') {
-            await liveStore.openHistorySession(existingSessionId)
+            await liveStore.openHistorySession(existingSessionId, { requireLive: true })
           }
           const afterOpen = useAcpStore.getState().sessions[existingSessionId]
           if (afterOpen && afterOpen.status !== 'closed') {
@@ -1744,21 +1739,11 @@ export function AgentLauncher({
                   onToggle={(id, enabled) => {
                     void setMcpServerEnabled(id, enabled)
                       .then(() => {
-                        // The launcher pre-warms a `session/new` keyed without
-                        // MCP servers; createSession resolved the MCP set from
-                        // the registry AT pre-warm time. A toggle changes that
-                        // registry, so the warm session now holds a stale MCP
-                        // selection. Cancel + re-prepare so the next launch
-                        // resolves MCP from the updated registry.
-                        if (!preparedKey || !activeConfigId || !targetCwd) return
-                        const store = useAcpStore.getState()
-                        store.cancelPreparedChat(preparedKey)
-                        store.prepareChat(
-                          activeConfigId,
-                          targetCwd,
-                          undefined,
-                          selectedProjectId ?? ''
-                        )
+                        // Never pre-warm/spawn `--acp-core` or a child agent when
+                        // toggling MCP servers. Only clear any stale prepared slot
+                        // so the next user message starts with the updated MCP set.
+                        if (!preparedKey) return
+                        useAcpStore.getState().cancelPreparedChat(preparedKey)
                       })
                       .catch(() => {
                         toast.error(

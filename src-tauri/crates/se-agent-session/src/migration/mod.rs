@@ -359,6 +359,18 @@ pub struct MigrationReport {
     pub reused_step_count: usize,
 }
 
+/// Read-only projection of the durable migration/layout state. Used by a host
+/// that has not started the owning core yet: it never creates directories,
+/// acquires the host lock, or writes journals/descriptors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationReadOnlyState {
+    pub operation_id: Uuid,
+    pub phase: MigrationPhase,
+    pub target_generation: Uuid,
+    pub reader_precedence: ReaderPrecedence,
+    pub layout_generation: Uuid,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationCrashPoint {
     AfterJournalWrite,
@@ -422,6 +434,74 @@ impl ConversationMigrationService {
             migration_dir,
             durable_fs: DurableFileSystem::new(),
             crash_injector,
+        })
+    }
+
+    /// Read-only projection of the durable migration/layout state.
+    ///
+    /// Never creates directories, acquires the host lock, or rewrites the
+    /// journal or layout descriptor (including relocation rebinds, which stay
+    /// in-memory). Missing state reports an unstarted legacy layout.
+    pub fn read_only_state(
+        &self,
+        operation_key: &str,
+        adoptable_operation_keys: &[String],
+    ) -> Result<MigrationReadOnlyState> {
+        journal::validate_sha256(operation_key)?;
+        let (operation_id, phase, target_generation) = if self.journal_path.exists() {
+            let journal = self.load_journal()?;
+            if journal.operation_key != operation_key
+                && !adoptable_operation_keys
+                    .iter()
+                    .any(|candidate| candidate == &journal.operation_key)
+            {
+                return Err(MigrationError::new(
+                    MigrationErrorCode::MigrationIdempotencyConflict,
+                    "load_journal",
+                    "operation key does not match the durable migration operation",
+                ));
+            }
+            (
+                journal.operation_id,
+                journal.phase,
+                journal.target_generation,
+            )
+        } else {
+            let journal = MigrationJournalV1::new(operation_key.to_string(), Utc::now());
+            (
+                journal.operation_id,
+                journal.phase,
+                journal.target_generation,
+            )
+        };
+        let descriptor = if self.layout_path.exists() {
+            let bytes = fs::read(&self.layout_path).map_err(|error| {
+                MigrationError::new(
+                    MigrationErrorCode::MigrationLayoutCorrupt,
+                    "read_layout",
+                    error.to_string(),
+                )
+            })?;
+            let mut descriptor: ConversationLayoutDescriptorV1 = serde_json::from_slice(&bytes)
+                .map_err(|error| {
+                    MigrationError::new(
+                        MigrationErrorCode::MigrationLayoutCorrupt,
+                        "read_layout",
+                        error.to_string(),
+                    )
+                })?;
+            descriptor.rebind_to_host(&self.canonical_host_root);
+            descriptor.validate_for_host(&self.canonical_host_root)?;
+            descriptor
+        } else {
+            ConversationLayoutDescriptorV1::legacy(&self.canonical_host_root, Utc::now())
+        };
+        Ok(MigrationReadOnlyState {
+            operation_id,
+            phase,
+            target_generation,
+            reader_precedence: descriptor.reader_precedence,
+            layout_generation: descriptor.generation,
         })
     }
 

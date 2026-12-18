@@ -36,6 +36,19 @@ async fn proxy_core<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value).map_err(|error| error.to_string())
 }
 
+/// Start the lazy ACP Core process on the first user action that needs it.
+/// Concurrent callers are serialized inside `ensure_core_client`.
+async fn ensure_lazy_core_started(
+    acp: &crate::core::AcpServiceHandle,
+) -> Result<(), String> {
+    if acp.is_lazy_core() {
+        acp.ensure_core_client()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 async fn proxy_core_into<T, U>(
     client: &crate::core::AcpCoreClient,
     method: &str,
@@ -198,11 +211,7 @@ pub async fn acp_spawn_agent(
     config: AgentConfig,
 ) -> Result<SpawnOutcome, String> {
     // Zero default spawn: the ACP Core process starts only on a real user action.
-    if acp.is_lazy_core() {
-        acp.ensure_core_client()
-            .await
-            .map_err(|error| error.to_string())?;
-    }
+    ensure_lazy_core_started(&acp).await?;
 
     // OQ1: reject an AgentConfig without a non-empty `configId` so the spawn
     // path derives a stable `config:{config_id}` namespace (no fallback hash).
@@ -228,6 +237,10 @@ pub async fn acp_kill_agent(
     acp: State<'_, crate::core::AcpServiceHandle>,
     agent_id: AgentId,
 ) -> Result<(), String> {
+    // Idempotent cleanup: nothing to kill when the lazy Core never started.
+    if acp.is_lazy_core() {
+        return Ok(());
+    }
     if let Some(client) = acp.core_client() {
         return proxy_core(client.as_ref(), "killAgent", json!({ "agentId": agent_id })).await;
     }
@@ -242,6 +255,10 @@ pub async fn acp_kill_agent(
 pub async fn acp_list_agents(
     acp: State<'_, crate::core::AcpServiceHandle>,
 ) -> Result<Vec<AgentId>, String> {
+    // Read-only probe: an unstarted lazy Core has no live agents.
+    if acp.is_lazy_core() {
+        return Ok(Vec::new());
+    }
     if let Some(client) = acp.core_client() {
         return proxy_core(client.as_ref(), "listAgents", serde_json::Value::Null).await;
     }
@@ -257,6 +274,7 @@ pub async fn acp_set_permission_policy(
     agent_id: AgentId,
     policy: PermissionPolicy,
 ) -> Result<(), String> {
+    ensure_lazy_core_started(&acp).await?;
     if let Some(client) = acp.core_client() {
         return proxy_core(
             client.as_ref(),
@@ -294,11 +312,7 @@ pub async fn acp_new_session(
     execution_target: Option<crate::conversation::ExecutionTarget>,
 ) -> Result<NewSessionOutcome, String> {
     // Zero default spawn: the ACP Core process starts only on a real user action.
-    if acp.is_lazy_core() {
-        acp.ensure_core_client()
-            .await
-            .map_err(|error| error.to_string())?;
-    }
+    ensure_lazy_core_started(&acp).await?;
 
     if let Some(client) = acp.core_client() {
         return proxy_core_into::<NewSessionOutcomeWire, NewSessionOutcome>(
@@ -369,6 +383,7 @@ pub async fn acp_load_session(
     conversation_id: Option<String>,
     mcp_servers: Option<Vec<McpServer>>,
 ) -> Result<SessionReopenOutcome, String> {
+    ensure_lazy_core_started(&acp).await?;
     if let Some(client) = acp.core_client() {
         return proxy_core_into::<SessionReopenOutcomeWire, SessionReopenOutcome>(
             client.as_ref(),
@@ -423,11 +438,7 @@ pub async fn acp_resume_session(
     mcp_servers: Option<Vec<McpServer>>,
 ) -> Result<SessionReopenOutcome, String> {
     // Zero default spawn: the ACP Core process starts only on a real user action.
-    if acp.is_lazy_core() {
-        acp.ensure_core_client()
-            .await
-            .map_err(|error| error.to_string())?;
-    }
+    ensure_lazy_core_started(&acp).await?;
 
     if let Some(client) = acp.core_client() {
         return proxy_core_into::<SessionReopenOutcomeWire, SessionReopenOutcome>(
@@ -480,6 +491,10 @@ pub async fn acp_close_session(
     agent_id: AgentId,
     session_id: SessionId,
 ) -> Result<(), String> {
+    // Idempotent cleanup: an unstarted lazy Core owns no live sessions.
+    if acp.is_lazy_core() {
+        return Ok(());
+    }
     if let Some(client) = acp.core_client() {
         return proxy_core(
             client.as_ref(),
@@ -528,6 +543,10 @@ pub async fn acp_dispose_ephemeral_session(
     agent_id: AgentId,
     session_id: SessionId,
 ) -> Result<(), String> {
+    // Idempotent cleanup: an unstarted lazy Core owns no ephemeral sessions.
+    if acp.is_lazy_core() {
+        return Ok(());
+    }
     if let Some(client) = acp.core_client() {
         return proxy_core(
             client.as_ref(),
@@ -571,6 +590,10 @@ pub async fn acp_list_sessions(
     cwd: Option<String>,
     cursor: Option<String>,
 ) -> Result<ListSessionsResponse, String> {
+    // Read-only probe: an unstarted lazy Core has no live sessions.
+    if acp.is_lazy_core() {
+        return Ok(ListSessionsResponse::new(Vec::new()));
+    }
     if let Some(client) = acp.core_client() {
         return proxy_core(
             client.as_ref(),
@@ -599,6 +622,7 @@ pub async fn acp_register_discovered_session(
     if session_id.trim().is_empty() || cwd.trim().is_empty() {
         return Err("session id and cwd are required".to_string());
     }
+    ensure_lazy_core_started(&acp).await?;
     if let Some(client) = acp.core_client() {
         let metadata: SessionMetadata = proxy_core(
             client.as_ref(),
@@ -667,11 +691,7 @@ pub async fn acp_send_prompt(
     text: Option<String>,
 ) -> Result<StopReason, String> {
     // Zero default spawn: the ACP Core process starts only on a real user action.
-    if acp.is_lazy_core() {
-        acp.ensure_core_client()
-            .await
-            .map_err(|error| error.to_string())?;
-    }
+    ensure_lazy_core_started(&acp).await?;
 
     if let Some(client) = acp.core_client() {
         return proxy_core(
@@ -797,6 +817,10 @@ pub async fn acp_cancel_prompt(
     agent_id: AgentId,
     session_id: SessionId,
 ) -> Result<(), String> {
+    // Idempotent cleanup: nothing is in flight when the lazy Core never started.
+    if acp.is_lazy_core() {
+        return Ok(());
+    }
     if let Some(client) = acp.core_client() {
         return proxy_core(
             client.as_ref(),
@@ -820,6 +844,7 @@ pub async fn acp_set_config_option(
     config_id: String,
     value_id: String,
 ) -> Result<Vec<SessionConfigOption>, String> {
+    ensure_lazy_core_started(&acp).await?;
     if let Some(client) = acp.core_client() {
         return proxy_core(
             client.as_ref(),
@@ -849,6 +874,7 @@ pub async fn acp_set_mode(
     session_id: SessionId,
     mode_id: String,
 ) -> Result<(), String> {
+    ensure_lazy_core_started(&acp).await?;
     if let Some(client) = acp.core_client() {
         return proxy_core(
             client.as_ref(),
@@ -875,6 +901,7 @@ pub async fn acp_set_model(
     session_id: SessionId,
     model_id: String,
 ) -> Result<(), String> {
+    ensure_lazy_core_started(&acp).await?;
     if let Some(client) = acp.core_client() {
         return proxy_core(
             client.as_ref(),
@@ -901,6 +928,7 @@ pub async fn acp_authenticate(
     agent_id: AgentId,
     method_id: String,
 ) -> Result<(), String> {
+    ensure_lazy_core_started(&acp).await?;
     if let Some(client) = acp.core_client() {
         return proxy_core(
             client.as_ref(),
@@ -935,6 +963,7 @@ pub async fn acp_respond_permission(
     request_id: String,
     option_id: Option<String>,
 ) -> Result<(), String> {
+    ensure_lazy_core_started(&acp).await?;
     if let Some(client) = acp.core_client() {
         return match proxy_core(
             client.as_ref(),
@@ -983,6 +1012,7 @@ pub async fn acp_answer_question(
     question_id: String,
     values: Option<Vec<String>>,
 ) -> Result<(), String> {
+    ensure_lazy_core_started(&acp).await?;
     if let Some(client) = acp.core_client() {
         return match proxy_core(
             client.as_ref(),
@@ -1062,6 +1092,9 @@ pub async fn acp_list_catalog(
                         .unwrap_or_default(),
                     Err(_) => Vec::new(),
                 }
+            } else if acp.is_lazy_core() {
+                // Never start the lazy Core for a read-only catalog probe.
+                Vec::new()
             } else {
                 acp.require_in_process()
                     .map(|manager| manager.list_running_namespaces())
@@ -1414,4 +1447,14 @@ mod tests {
             .unwrap();
         assert!(!relay.turn_watermark().is_seen("tauri-ephemeral", "turn-1"));
     }
+    #[tokio::test]
+    async fn lazy_core_commands_never_start_without_launcher() {
+        let handle = crate::core::AcpServiceHandle::lazy_core();
+        assert!(ensure_lazy_core_started(&handle).await.is_err());
+        assert!(handle.core_client().is_none());
+        let acp = Arc::new(crate::acp::AcpManager::new(vec![]));
+        let in_process = crate::core::AcpServiceHandle::in_process(acp);
+        assert!(ensure_lazy_core_started(&in_process).await.is_ok());
+    }
+
 }

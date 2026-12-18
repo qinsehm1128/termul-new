@@ -36,22 +36,35 @@ use crate::web::ws::AppState;
 /// Error code returned when a caller names a project root it may not name.
 pub const ERR_ROOT_NOT_REGISTERED: &str = "MEMORY_INDEX_ROOT_NOT_REGISTERED";
 
-/// Local service, else Core RPC, else the same unavailable body.
-macro_rules! service_or_host {
-    ($state:expr, $body:ty, $method:expr, $params:expr) => {
+/// Proxy a memory-index RPC over `AcpWebHost` into the same `IpcBody` wire shape.
+macro_rules! proxy_memory_host {
+    ($state:expr, $body:ty, $method:expr, $params:expr) => {{
+        let body = match $state.acp.memory_request($method, $params).await {
+            Ok(value) => match serde_json::from_value::<$body>(value) {
+                Ok(data) => IpcBody::ok(data),
+                Err(error) => IpcBody::<$body>::err(error.to_string(), "MEMORY_INDEX_UNAVAILABLE"),
+            },
+            Err(error) => IpcBody::<$body>::err(error, "MEMORY_INDEX_UNAVAILABLE"),
+        };
+        return (StatusCode::OK, Json(body));
+    }};
+}
+
+/// Read-only route resolution:
+/// - If `--acp-core` is running (`core_client().is_some()`), proxy to Core.
+/// - Otherwise (including lazy Core before start), use local read-only
+///   `state.memory_index` with zero Core launch.
+/// - Fallback to `state.acp.memory_request` only if `state.memory_index` is
+///   absent in a Core-backed host (which still honors lazy zero-spawn).
+macro_rules! read_service_or_host {
+    ($state:expr, $body:ty, $method:expr, $params:expr) => {{
+        if $state.acp.acp_service().core_client().is_some() {
+            proxy_memory_host!($state, $body, $method, $params);
+        }
         match $state.memory_index.clone() {
             Some(service) => service,
             None if $state.acp.is_core_backed() => {
-                let body = match $state.acp.memory_request($method, $params).await {
-                    Ok(value) => match serde_json::from_value::<$body>(value) {
-                        Ok(data) => IpcBody::ok(data),
-                        Err(error) => {
-                            IpcBody::<$body>::err(error.to_string(), "MEMORY_INDEX_UNAVAILABLE")
-                        }
-                    },
-                    Err(error) => IpcBody::<$body>::err(error, "MEMORY_INDEX_UNAVAILABLE"),
-                };
-                return (StatusCode::OK, Json(body));
+                proxy_memory_host!($state, $body, $method, $params);
             }
             None => {
                 return (
@@ -63,7 +76,7 @@ macro_rules! service_or_host {
                 )
             }
         }
-    };
+    }};
 }
 
 /// Reject a project root the caller has no claim to, before the service sees it.
@@ -148,12 +161,23 @@ pub async fn build_post(
     let project_root = root_or_reject!(state, args.project_root, IngestReport);
     args.project_root = project_root.to_string_lossy().into_owned();
     let params = serde_json::to_value(&args).unwrap_or(serde_json::Value::Null);
-    let service = service_or_host!(
-        state,
-        IngestReport,
-        crate::core::acp::METHOD_MEMORY_BUILD,
-        params
-    );
+    if state.acp.is_core_backed() {
+        proxy_memory_host!(
+            state,
+            IngestReport,
+            crate::core::acp::METHOD_MEMORY_BUILD,
+            params
+        );
+    }
+    let Some(service) = state.memory_index.clone() else {
+        return (
+            StatusCode::OK,
+            Json(IpcBody::<IngestReport>::err(
+                "memory index service unavailable".to_string(),
+                "MEMORY_INDEX_UNAVAILABLE",
+            )),
+        );
+    };
     info!(
         target: "se_manager::web::memory_index_api",
         "operation=memory_index_build full_rebuild={}",
@@ -226,7 +250,14 @@ pub async fn cancel_post(
     let project_root = root_or_reject!(state, args.project_root, bool);
     args.project_root = project_root.to_string_lossy().into_owned();
     let params = serde_json::to_value(&args).unwrap_or(serde_json::Value::Null);
-    let service = service_or_host!(state, bool, crate::core::acp::METHOD_MEMORY_CANCEL, params);
+    let acp = state.acp.acp_service();
+    if acp.core_client().is_some() {
+        proxy_memory_host!(state, bool, crate::core::acp::METHOD_MEMORY_CANCEL, params);
+    }
+    if acp.is_lazy_core() {
+        return (StatusCode::OK, Json(IpcBody::ok(false)));
+    }
+    let service = read_service_or_host!(state, bool, crate::core::acp::METHOD_MEMORY_CANCEL, params);
     let body = match service.cancel_build(&project_root) {
         Ok(cancelled) => IpcBody::ok(cancelled),
         Err(error) => IpcBody::<bool>::err(error.detail, error.code),
@@ -243,7 +274,7 @@ pub async fn status_post(
     let project_root = root_or_reject!(state, args.project_root, MemoryIndexStatus);
     args.project_root = project_root.to_string_lossy().into_owned();
     let params = serde_json::to_value(&args).unwrap_or(serde_json::Value::Null);
-    let service = service_or_host!(
+    let service = read_service_or_host!(
         state,
         MemoryIndexStatus,
         crate::core::acp::METHOD_MEMORY_STATUS,
@@ -268,7 +299,7 @@ pub async fn search_post(
     let project_root = root_or_reject!(state, args.project_root, MemorySearchResponse);
     args.project_root = project_root.to_string_lossy().into_owned();
     let params = serde_json::to_value(&args).unwrap_or(serde_json::Value::Null);
-    let service = service_or_host!(
+    let service = read_service_or_host!(
         state,
         MemorySearchResponse,
         crate::core::acp::METHOD_MEMORY_SEARCH,
@@ -298,7 +329,7 @@ pub async fn sessions_post(
     let project_root = root_or_reject!(state, args.project_root, Vec<IndexedSession>);
     args.project_root = project_root.to_string_lossy().into_owned();
     let params = serde_json::to_value(&args).unwrap_or(serde_json::Value::Null);
-    let service = service_or_host!(
+    let service = read_service_or_host!(
         state,
         Vec<IndexedSession>,
         crate::core::acp::METHOD_MEMORY_SESSIONS,
@@ -332,7 +363,7 @@ pub async fn session_post(
     let project_root = root_or_reject!(state, args.project_root, Option<MemorySessionDetail>);
     args.project_root = project_root.to_string_lossy().into_owned();
     let params = serde_json::to_value(&args).unwrap_or(serde_json::Value::Null);
-    let service = service_or_host!(
+    let service = read_service_or_host!(
         state,
         Option<MemorySessionDetail>,
         crate::core::acp::METHOD_MEMORY_SESSION,
@@ -487,5 +518,140 @@ mod tests {
             serde_json::json!(ERR_ROOT_NOT_REGISTERED),
             "body was {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn lazy_core_memory_web_reads_and_cancel_succeed_without_starting_core() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let project_dir = tempfile::tempdir().unwrap();
+        let project_root = project_dir.path().canonicalize().unwrap();
+        let project_root_str = project_root.to_string_lossy().into_owned();
+
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launches_clone = Arc::clone(&launches);
+        let acp_handle = crate::core::AcpServiceHandle::lazy_core();
+        acp_handle.set_core_launcher(Arc::new(move || {
+            launches_clone.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(crate::core::CoreError::InvalidRequest(
+                    "memory reads/cancel over HTTP must not start lazy --acp-core".into(),
+                ))
+            })
+        }));
+
+        let memory_service = Arc::new(crate::memory_index::service::MemoryIndexService::new(
+            state_dir.path().to_path_buf(),
+        ));
+        let relay = Arc::new(WsRelaySink::new());
+        let pty = test_pty_manager();
+        let state = AppState {
+            acp: crate::core::resolve_acp_web_host_with_read_only(
+                &acp_handle,
+                Some(Arc::clone(&relay)),
+                None,
+                Some(Arc::clone(&memory_service)),
+            )
+            .unwrap(),
+            terminal: crate::core::TerminalServiceHandle::in_process(Arc::clone(&pty)),
+            terminal_events: pty.terminal_events(),
+            cwd_tracker: pty.cwd_tracker(),
+            git_tracker: pty.git_tracker(),
+            exit_code_tracker: pty.exit_code_tracker(),
+            pty,
+            relay,
+            registry: Arc::new(ProjectRegistry::new()),
+            registry_persistence: None,
+            projects_file: None,
+            history_mode: HistoryMode::LiveOnly,
+            conversation: None,
+            conversation_creation: None,
+            project_root: Arc::new(parking_lot::RwLock::new(project_root.clone())),
+            workspace_manifest: None,
+            acp_catalog: None,
+            acp_install: None,
+            memory_index: Some(memory_service),
+            skills_hub: None,
+            store: None,
+        };
+
+        let app = Router::new()
+            .route("/memory-index/status", post(status_post))
+            .route("/memory-index/search", post(search_post))
+            .route("/memory-index/sessions", post(sessions_post))
+            .route("/memory-index/session", post(session_post))
+            .route("/memory-index/cancel", post(cancel_post))
+            .with_state(state);
+
+        let post_json = |app: Router, uri: &'static str, payload: serde_json::Value| async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+
+        let status = post_json(
+            app.clone(),
+            "/memory-index/status",
+            serde_json::json!({ "projectRoot": project_root_str }),
+        )
+        .await;
+        assert_eq!(status["success"], serde_json::json!(true));
+        assert_eq!(status["data"]["exists"], serde_json::json!(false));
+
+        let search = post_json(
+            app.clone(),
+            "/memory-index/search",
+            serde_json::json!({ "projectRoot": project_root_str, "query": "needle" }),
+        )
+        .await;
+        assert_eq!(search["success"], serde_json::json!(true));
+        assert_eq!(search["data"]["hits"], serde_json::json!([]));
+
+        let sessions = post_json(
+            app.clone(),
+            "/memory-index/sessions",
+            serde_json::json!({ "projectRoot": project_root_str }),
+        )
+        .await;
+        assert_eq!(sessions["success"], serde_json::json!(true));
+        assert_eq!(sessions["data"], serde_json::json!([]));
+
+        let session = post_json(
+            app.clone(),
+            "/memory-index/session",
+            serde_json::json!({ "projectRoot": project_root_str, "sessionKey": "missing" }),
+        )
+        .await;
+        assert_eq!(session["success"], serde_json::json!(true));
+        assert_eq!(session["data"], serde_json::json!(null));
+
+        let cancel = post_json(
+            app,
+            "/memory-index/cancel",
+            serde_json::json!({ "projectRoot": project_root_str }),
+        )
+        .await;
+        assert_eq!(cancel["success"], serde_json::json!(true));
+        assert_eq!(cancel["data"], serde_json::json!(false));
+
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            0,
+            "memory web reads/cancel must never launch lazy --acp-core"
+        );
+        assert!(acp_handle.core_client().is_none());
     }
 }

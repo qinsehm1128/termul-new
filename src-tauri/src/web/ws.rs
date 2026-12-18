@@ -3008,8 +3008,29 @@ async fn handle_conversation_application(
     current_conversation: &Arc<parking_lot::Mutex<Option<crate::conversation::ConversationId>>>,
     acp: Option<&crate::core::AcpWebHostHandle>,
 ) -> WsReply {
-    if service.is_none() {
-        if let Some(acp) = acp.filter(|host| host.is_core_backed()) {
+    let core_running = acp.is_some_and(|host| host.acp_service().core_client().is_some());
+    let lazy_core = acp.is_some_and(|host| host.acp_service().is_lazy_core());
+    let core_backed = acp.is_some_and(|host| host.is_core_backed());
+    let is_write = match type_ {
+        "write_session_workspace"
+        | "attach_project"
+        | "detach_project"
+        | "update_execution_target" => true,
+        "resolve_recovery_item" => serde_json::from_value::<
+            crate::conversation::migration::ResolveRecoveryItemRequest,
+        >(payload.clone())
+        .map(|req| {
+            req.action.authorization()
+                == crate::conversation::migration::RecoveryAuthorizationClass::Mutation
+        })
+        .unwrap_or(true),
+        _ => false,
+    };
+    let proxy_to_core = core_running
+        || (is_write && (lazy_core || (service.is_none() && core_backed)))
+        || (service.is_none() && core_backed);
+    if proxy_to_core {
+        if let Some(acp) = acp {
             let Some(method) = conversation_ws_method(type_) else {
                 return WsReply::err_with_code(
                     id,
@@ -3040,14 +3061,13 @@ async fn handle_conversation_application(
                 Err(error) => ws_host_service_err(id, error),
             };
         }
+    }
+    let Some(service) = service else {
         return WsReply::err_with_code(
             id,
             "CONVERSATION_SERVICE_UNAVAILABLE",
             "bootstrap-published Conversation application service is unavailable",
         );
-    }
-    let Some(service) = service else {
-        unreachable!();
     };
     match type_ {
         "conversation_host_status" => match service.host_status() {
@@ -3464,8 +3484,14 @@ async fn handle_conversation_lifecycle_with_service(
                 return WsReply::err_with_code(id, "CONVERSATION_INVALID_ID", error.to_string())
             }
         };
-    if service.is_none() {
-        if let Some(acp) = acp.filter(|host| host.is_core_backed()) {
+    let proxy_to_core = acp.is_some_and(|host| {
+        let svc = host.acp_service();
+        svc.core_client().is_some()
+            || svc.is_lazy_core()
+            || (service.is_none() && host.is_core_backed())
+    });
+    if proxy_to_core {
+        if let Some(acp) = acp {
             return match acp
                 .conversation_request(conversation_lifecycle_method(mutation), payload.clone())
                 .await
@@ -3485,14 +3511,13 @@ async fn handle_conversation_lifecycle_with_service(
                 Err(error) => ws_host_service_err(id, error),
             };
         }
+    }
+    let Some(service) = service else {
         return WsReply::err_with_code(
             id,
             "CONVERSATION_SERVICE_UNAVAILABLE",
             "bootstrap-published Conversation application service is unavailable",
         );
-    }
-    let Some(service) = service else {
-        unreachable!();
     };
     let current_session_id = if matches!(mutation, ConversationWsMutation::Delete) {
         match service.current_session_id_for_delete(conversation_id) {
@@ -10883,5 +10908,190 @@ mod tests {
         )
         .await;
         assert_eq!(missing.err.unwrap().code, operation_policy::NOT_FOUND);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_conversation_application_lazy_core_dual_state_reads_writes_and_core_switch() {
+        use crate::conversation::contracts::{
+            parse_created_at_utc, ConversationCreator, ConversationLifecycleState,
+            ConversationRecordV2, CreationPartition, ExecutionTarget, CONVERSATION_SCHEMA_VERSION,
+        };
+        use crate::conversation::migration::MigrationHostMode;
+        use crate::conversation::{
+            ConversationBootstrap, ConversationId, ConversationMutation, SessionWorkspaceLocator,
+            SessionWorkspaceProjectionState, SessionWorkspaceV1,
+        };
+        use crate::core::acp::{run_acp_core_with_roots, AcpCoreClient};
+        use crate::core::{CoreEndpoint, CoreError, CoreRole};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        const CONV_ID: &str = "018f7a1c-1b4d-7c8a-9f01-0123456789cd";
+        let profile = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let state_root = profile.path().canonicalize().unwrap();
+        let workspace_root = workspace.path().canonicalize().unwrap();
+        let conv_id = ConversationId::parse(CONV_ID).unwrap();
+
+        {
+            let seed = ConversationBootstrap::run(
+                crate::conversation_roots::desktop(state_root.clone(), workspace_root.clone()),
+                MigrationHostMode::Desktop,
+            )
+            .expect("seed bootstrap");
+            let created_at = parse_created_at_utc("2026-08-15T09:45:15.123Z").unwrap();
+            let partition = CreationPartition::from_created_at(created_at);
+            let canonical_ws_dir = SessionWorkspaceLocator::new(workspace_root.clone())
+                .expect("workspace locator")
+                .workspace_dir(conv_id, &partition)
+                .expect("canonical workspace dir");
+            std::fs::create_dir_all(&canonical_ws_dir).unwrap();
+            seed.writer
+                .create_conversation(
+                    ConversationRecordV2 {
+                        schema_version: CONVERSATION_SCHEMA_VERSION,
+                        conversation_id: conv_id,
+                        created_at_utc: created_at,
+                        creation_partition: partition,
+                        workspace_cwd: canonical_ws_dir.to_string_lossy().into_owned(),
+                        execution_target: ExecutionTarget::Workspace,
+                        project_attachment: None,
+                        lifecycle_state: ConversationLifecycleState::Ready,
+                        backend: crate::conversation::ConversationBackend::Agent,
+                        last_seq: 0,
+                        created_by: ConversationCreator::Legacy,
+                        title: Some("WS Disk Title".to_string()),
+                        title_source: None,
+                    },
+                    ConversationMutation::CreateConversation,
+                )
+                .await
+                .unwrap();
+        }
+
+        let read_only = ConversationBootstrap::open_read_only(
+            crate::conversation_roots::desktop(state_root.clone(), workspace_root.clone()),
+            MigrationHostMode::Desktop,
+        )
+        .expect("read-only bootstrap");
+
+        let launches = Arc::new(AtomicUsize::new(0));
+        let server_slot: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+        let acp_handle = crate::core::AcpServiceHandle::lazy_core();
+        {
+            let launches = Arc::clone(&launches);
+            let server_slot = Arc::clone(&server_slot);
+            let state_root = state_root.clone();
+            let workspace_root = workspace_root.clone();
+            acp_handle.set_core_launcher(Arc::new(move || {
+                let launches = Arc::clone(&launches);
+                let server_slot = Arc::clone(&server_slot);
+                let state_root = state_root.clone();
+                let workspace_root = workspace_root.clone();
+                Box::pin(async move {
+                    launches.fetch_add(1, Ordering::SeqCst);
+                    let endpoint = CoreEndpoint::for_profile(&state_root, CoreRole::AcpCore);
+                    let srv_state = state_root.clone();
+                    let srv_ws = workspace_root.clone();
+                    let task = tokio::spawn(async move {
+                        if let Err(error) = run_acp_core_with_roots(srv_state, srv_ws).await {
+                            panic!("test run_acp_core_with_roots failed: {error:?}");
+                        }
+                    });
+                    *server_slot.lock().await = Some(task);
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                    loop {
+                        match AcpCoreClient::connect(&endpoint).await {
+                            Ok(client) => return Ok(Arc::new(client)),
+                            Err(_) if tokio::time::Instant::now() < deadline => {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
+                            Err(error) => {
+                                return Err(CoreError::InvalidRequest(format!(
+                                    "test acp core did not start: {error}"
+                                )))
+                            }
+                        }
+                    }
+                })
+            }));
+        }
+
+        let relay = Arc::new(WsRelaySink::new());
+        let acp_host = crate::core::resolve_acp_web_host_with_read_only(
+            &acp_handle,
+            Some(Arc::clone(&relay)),
+            Some(Arc::clone(&read_only.persistence_adapter)),
+            None,
+        )
+        .expect("lazy core web host");
+        let current_conversation = Arc::new(parking_lot::Mutex::new(None));
+
+        // 1. Before Core starts: WS read succeeds locally with 0 Core launches.
+        let list_reply = handle_conversation_application(
+            "ws-list-1".to_string(),
+            "list_conversations",
+            &json!({}),
+            Some(&read_only.application),
+            &current_conversation,
+            Some(&acp_host),
+        )
+        .await;
+        assert!(list_reply.ok, "{:?}", list_reply.err);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        assert!(acp_handle.core_client().is_none());
+
+        // 2. WS write_session_workspace lazily starts Core and writes revision 1.
+        let ws_doc = SessionWorkspaceV1 {
+            schema_version: 1,
+            conversation_id: conv_id,
+            revision: 0,
+            updated_at_utc: String::new(),
+            update_identity: Some("ws-lazy-test".to_string()),
+            topology: None,
+            active_pane_id: None,
+            resources: Vec::new(),
+            projection_state: SessionWorkspaceProjectionState::Native,
+        };
+        let write_reply = handle_conversation_application(
+            "ws-write-1".to_string(),
+            "write_session_workspace",
+            &json!({
+                "conversationId": CONV_ID,
+                "basedRevision": null,
+                "workspace": ws_doc,
+            }),
+            Some(&read_only.application),
+            &current_conversation,
+            Some(&acp_host),
+        )
+        .await;
+        assert!(write_reply.ok, "WS write must succeed via Core: {:?}", write_reply.err);
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert!(acp_handle.core_client().is_some());
+
+        // 3. After Core starts: WS get_session_workspace transparently switches to Core and sees revision 1.
+        let get_ws_reply = handle_conversation_application(
+            "ws-get-ws-1".to_string(),
+            "get_session_workspace",
+            &json!({ "conversationId": CONV_ID }),
+            Some(&read_only.application),
+            &current_conversation,
+            Some(&acp_host),
+        )
+        .await;
+        assert!(get_ws_reply.ok, "{:?}", get_ws_reply.err);
+        let payload = get_ws_reply.payload.unwrap();
+        assert_eq!(payload["workspace"]["revision"], json!(1));
+
+        if let Some(client) = acp_handle.core_client() {
+            let _ = client.shutdown().await;
+        }
+        let task = server_slot.lock().await.take();
+        if let Some(task) = task {
+            let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+        }
     }
 }
