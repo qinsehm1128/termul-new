@@ -74,8 +74,13 @@ export function SpatialWorkspace({
     const element = host.current
     if (!element) return
     const size = viewportSize(element)
-    const containers = scene().projects
-    const targets = projectId ? [containers[projectId]].filter(Boolean) : Object.values(containers)
+    const { projects: containers, owners } = scene()
+    // Only projects that own cards are visible; a leftover empty frame must
+    // never widen the fit and shrink the cards the user is looking at.
+    const occupied = new Set(Object.values(owners))
+    const targets = (projectId ? [projectId] : Object.keys(containers))
+      .filter((id) => occupied.has(id) && containers[id])
+      .map((id) => containers[id])
     if (!targets.length || !size.width) return
     canvas().setCamera(fitCamera({}, size, targets))
   }

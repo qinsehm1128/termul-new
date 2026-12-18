@@ -107,14 +107,10 @@ afterEach(async () => {
 })
 
 describe('spatial-layout', () => {
-  it('creates 600x380 containers and places new windows in two columns with 44px header and 16px padding', async () => {
+  it('gives containers only to projects with windows and places new windows in two columns', async () => {
     await connectAndSettle('p1', [project('p1')], [])
-    expect(spatial().projects.p1).toEqual({
-      x: 0,
-      y: 0,
-      width: PROJECT_DEFAULT_WIDTH,
-      height: PROJECT_DEFAULT_HEIGHT
-    })
+    // A project without windows is not part of the layout at all.
+    expect(spatial().projects).toEqual({})
     expect(spatial().owners).toEqual({})
     expect(canvas().scope).toBe('p1')
 
@@ -161,23 +157,74 @@ describe('spatial-layout', () => {
     expect(spatial().owners).toMatchObject({ 'card-a': 'p1', 'card-b': 'p2' })
   })
 
-  it('keeps an empty container and stays in canvas mode when the last card closes', async () => {
+  it('drops the container and stays in canvas mode when the last card closes', async () => {
     await connectAndSettle('p1', [project('p1')], [member('a', 'p1', 'card-a')])
     canvas().setMode('canvas')
     expect(canvas().mode).toBe('canvas')
-    const container = { ...spatial().projects.p1 }
+    expect(spatial().projects.p1).toBeDefined()
 
     connectSpatial('p1', [project('p1')], [])
     expect(canvas().mode).toBe('canvas')
-    expect(spatial().projects.p1).toEqual(container)
+    expect(spatial().projects).toEqual({})
     expect(spatial().owners).toEqual({})
     expect(canvas().frames).toEqual({})
     await flushSpatialLayout()
     const [, record] = persistence.write.mock.calls.at(-1) ?? []
     expect(record.mode).toBe('canvas')
-    expect(record.projects.p1).toEqual(container)
+    expect(record.projects).toEqual({})
     expect(record.owners).toEqual({})
     expect(record.frames).toEqual({})
+  })
+
+  it('only lays out projects that own windows and places them next to each other', async () => {
+    await connectAndSettle(
+      'p1',
+      [project('p1'), project('p2'), project('p3'), project('p4')],
+      [member('a', 'p1', 'card-a'), member('b', 'p4', 'card-b')]
+    )
+    expect(Object.keys(spatial().projects).sort()).toEqual(['p1', 'p4'])
+    const p1 = spatial().projects.p1
+    const p4 = spatial().projects.p4
+    expect(rectsOverlap(p1, p4)).toBe(false)
+    // The two projects share one row: the empty projects take no grid slots.
+    expect(p4.y).toBe(p1.y)
+    expect(p4.x - (p1.x + p1.width)).toBeLessThanOrEqual(64)
+
+    arrangeProjects()
+    const arrangedP1 = spatial().projects.p1
+    const arrangedP4 = spatial().projects.p4
+    expect(arrangedP1).toMatchObject({ x: 0, y: 0 })
+    expect(arrangedP4.y).toBe(0)
+    expect(Object.keys(spatial().projects).sort()).toEqual(['p1', 'p4'])
+  })
+
+  it('drops empty project containers that older records still carry on load', async () => {
+    memoryPersistence({
+      [SPATIAL_STORAGE_KEY]: {
+        version: 1,
+        mode: 'canvas',
+        camera: { x: 0, y: 0, zoom: 1 },
+        projects: {
+          p1: { x: 0, y: 0, width: PROJECT_DEFAULT_WIDTH, height: PROJECT_DEFAULT_HEIGHT },
+          p2: { x: 0, y: 3760, width: PROJECT_DEFAULT_WIDTH, height: PROJECT_DEFAULT_HEIGHT },
+          p3: { x: 624, y: 0, width: PROJECT_DEFAULT_WIDTH, height: PROJECT_DEFAULT_HEIGHT }
+        },
+        owners: { 'card-a': 'p1', 'card-b': 'p3' },
+        frames: { 'card-a': frame(16, 60), 'card-b': frame(640, 60) }
+      }
+    })
+    connectSpatial(
+      'p1',
+      [project('p1'), project('p2'), project('p3')],
+      [member('a', 'p1', 'card-a'), member('b', 'p3', 'card-b')]
+    )
+    await flushSpatialLayout()
+    expect(Object.keys(spatial().projects).sort()).toEqual(['p1', 'p3'])
+    expect(canvas().frames.a).toBeDefined()
+    expect(canvas().frames.b).toBeDefined()
+    await flushSpatialLayout()
+    const [, record] = persistence.write.mock.calls.at(-1) ?? []
+    expect(Object.keys(record.projects).sort()).toEqual(['p1', 'p3'])
   })
 
   it('wraps a container around its own card as it moves or resizes and leaves neighbours alone', async () => {

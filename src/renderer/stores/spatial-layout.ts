@@ -947,6 +947,25 @@ function pruneProjects(work: LayoutWork, projectIds: readonly string[]): boolean
   return changed
 }
 
+/** A project takes part in the spatial layout only while it owns a card. */
+function projectHasCards(work: LayoutWork, projectId: string): boolean {
+  for (const [cardId, owner] of Object.entries(work.owners)) {
+    if (owner === projectId && work.frames.has(cardId)) return true
+  }
+  return false
+}
+
+/** Projects without windows are neither stored nor given space on the canvas. */
+function dropEmptyProjects(work: LayoutWork): boolean {
+  let changed = false
+  for (const projectId of Object.keys(work.projects)) {
+    if (projectHasCards(work, projectId)) continue
+    delete work.projects[projectId]
+    changed = true
+  }
+  return changed
+}
+
 function ensureProjectFrames(work: LayoutWork, projectIds: readonly string[]): boolean {
   let changed = false
   for (const projectId of projectIds) {
@@ -1231,6 +1250,9 @@ async function hydrateSpatial(token: number, pending: LoadingState): Promise<voi
     // legacy imports and dragged-out cards are enclosed). Other projects stay put.
     if (hugProjectToOwned(work, projectId)) changed = true
   }
+  // Saved records from before projects were pruned still carry containers for
+  // projects with no windows; they must not take space on the canvas.
+  if (dropEmptyProjects(work)) changed = true
 
   const canvas = useTerminalCanvasStore.getState()
   let nextMode = canvas.mode
@@ -1338,6 +1360,8 @@ function processActiveFrames(
     changedCards.delete(binding.cardId)
   }
 
+  const dropped = dropEmptyProjects(work)
+
   // A container wraps its own cards: moving or resizing one card re-fits only
   // that project's frame, never a neighbouring project.
   for (const cardId of changedCards) {
@@ -1349,7 +1373,7 @@ function processActiveFrames(
   markLocalDiff(before, work)
 
   const committed = commitWork(work, { write: false })
-  return committed || removed || changedCards.size > 0
+  return committed || removed || dropped || changedCards.size > 0
 }
 
 function handleCanvasStoreChange(state: TerminalCanvasState, prev: TerminalCanvasState): void {
@@ -1448,8 +1472,10 @@ export function connectSpatial(
   }
 
   let changed = pruneProjects(work, projectIds)
-  if (ensureProjectFrames(work, projectIds)) changed = true
+  const withMembers = new Set(processed.map((member) => member.projectId))
+  if (ensureProjectFrames(work, [...withMembers])) changed = true
   if (reconcileMembership(work, processed)) changed = true
+  if (dropEmptyProjects(work)) changed = true
 
   const activeFrames = activeFramesFromWork(work)
   if (first) {
@@ -1630,13 +1656,14 @@ function orderedProjectIds(work: LayoutWork, ids: string[]): string[] {
 }
 
 function arrangeAllProjects(work: LayoutWork): boolean {
+  let changed = dropEmptyProjects(work)
   const ids = orderedProjectIds(work, [
     ...projectOrder.filter((id) => Object.hasOwn(work.projects, id)),
     ...Object.keys(work.projects)
       .filter((id) => !projectOrder.includes(id))
       .sort()
   ])
-  if (!ids.length) return false
+  if (!ids.length) return changed
   const arranged: ArrangedProject[] = ids.map((projectId) => {
     const owned: Array<[string, CanvasFrame]> = []
     for (const [cardId, owner] of Object.entries(work.owners)) {
@@ -1688,7 +1715,6 @@ function arrangeAllProjects(work: LayoutWork): boolean {
     }
   })
 
-  let changed = false
   let cursorY = 0
   for (let index = 0; index < arranged.length; index += PROJECT_COLUMNS) {
     const row = arranged.slice(index, index + PROJECT_COLUMNS)
