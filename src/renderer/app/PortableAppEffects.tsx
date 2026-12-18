@@ -8,7 +8,6 @@ import { useAcpAgents } from '@/hooks/use-acp-agents'
 import { useAcpHistory } from '@/hooks/use-acp-history'
 import { useAcpListeners } from '@/hooks/use-acp-listeners'
 import { useAcpMcp } from '@/hooks/use-acp-mcp'
-import { useAcpSessionResume } from '@/hooks/use-acp-session-resume'
 import { useAgentSessionTracker } from '@/hooks/use-agent-session-tracker'
 import { useAgentTerminalState } from '@/hooks/use-agent-terminal-state'
 import { useAppSettingsLoader } from '@/hooks/use-app-settings'
@@ -134,7 +133,6 @@ function FullPortableAppEffects(): React.JSX.Element | null {
   useAcpListeners()
   useAcpAgents()
   useAcpHistory()
-  useAcpSessionResume()
   useAcpMcp()
   usePreventFileDropNavigation()
   // Bubble-phase suppression preserves the Radix global context-menu trigger

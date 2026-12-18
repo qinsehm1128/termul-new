@@ -2726,52 +2726,12 @@ fn desktop_acp_service(
         unsafe {
             std::env::set_var("TERMUL_CORE_WORKSPACE_ROOT", conversation_workspace_base);
         }
-        match launch_desktop_acp_core(app_data_dir) {
-            Ok(client) => {
-                note_component_reconciled(&app_handle, "acpCore");
-                let mut events = client.subscribe_events();
-                // Funnel every core-process ACP event through the same
-                // coalescing emitter the in-process dispatcher uses: text
-                // deltas merge, lossy updates coalesce, and everything targets
-                // the main window only — never broadcast into browser tabs.
-                let emitter = crate::web::sink::CoalescingTauriEmitter::new(app_handle.clone());
-                tauri::async_runtime::spawn(async move {
-                    loop {
-                        match events.recv().await {
-                            Ok(envelope) => {
-                                emitter.emit_event(&envelope.type_, envelope.data.clone());
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                });
-                log::info!(
-                    target: "se_manager::core",
-                    "operation=desktop_acp_core stable_code=READY"
-                );
-                return Ok(Some(crate::core::AcpServiceHandle::from_core_client(
-                    client,
-                )));
-            }
-            Err(error) => {
-                let failure_code = crate::core::launcher::reconciliation_failure_code(&error);
-                mark_pending_update_failed(&app_handle, "acpCore", failure_code);
-                if failure_code == "UNSUPPORTED_COMPONENT" {
-                    return Err(format!(
-                        "desktop_acp_core reconciliation failed ({failure_code})"
-                    ));
-                }
-                if !core_allows_in_process_fallback(app_data_dir, crate::core::CoreRole::AcpCore) {
-                    return Err(refuse_in_process_fallback("desktop_acp_core", &error));
-                }
-                log::warn!(
-                    target: "se_manager::core",
-                    "operation=desktop_acp_core stable_code={} detail=falling_back_in_process",
-                    error.code()
-                );
-            }
-        }
+        // Zero default spawn: the ACP Core process starts lazily on the first
+        // user action (see `AcpServiceHandle::ensure_core_client`). The setup
+        // below installs the launcher, which owns the shared live relay and
+        // terminal handle the started core must be wired to.
+        let _ = (app_data_dir, app_handle);
+        Ok(Some(crate::core::AcpServiceHandle::lazy_core()))
     }
     #[cfg(not(unix))]
     {
@@ -2781,8 +2741,8 @@ fn desktop_acp_service(
             std::env::consts::OS
         );
         let _ = (app_data_dir, conversation_workspace_base, app_handle);
+        Ok(None)
     }
-    Ok(None)
 }
 
 #[cfg(unix)]
@@ -4129,19 +4089,71 @@ pub fn run() {
                 // Core event stream. Every GUI consumer (project broadcast,
                 // history refresh, shared-live subscribers) sees the same fan-out
                 // instead of each caller minting a divergent relay.
-                if let Some(client) = acp_core_handle.core_client() {
-                    quick_terminal_migration::spawn_startup_migration(
-                        handle.clone(),
-                        Arc::new(quick_terminal_migration::AcpCoreConversations(Arc::clone(
-                            &client,
-                        ))),
-                        terminal_handle.clone(),
-                    );
-                    let live_relay = Arc::new(WsRelaySink::new());
-                    crate::core::web_host::CoreRelayHost::start(client, Arc::clone(&live_relay));
-                    app.manage(Option::<Arc<WsRelaySink>>::Some(live_relay));
-                } else {
-                    app.manage(Option::<Arc<WsRelaySink>>::None);
+                let live_relay = Arc::new(WsRelaySink::new());
+                app.manage(Option::<Arc<WsRelaySink>>::Some(Arc::clone(&live_relay)));
+                #[cfg(unix)]
+                {
+                    let start_handle = handle.clone();
+                    let start_terminal = terminal_handle.clone();
+                    let start_data_dir = app_data_dir.clone();
+                    acp_core_handle.set_core_launcher(Arc::new(move || {
+                        let app_handle = start_handle.clone();
+                        let relay = Arc::clone(&live_relay);
+                        let terminal_handle = start_terminal.clone();
+                        let app_data_dir = start_data_dir.clone();
+                        Box::pin(async move {
+                            let client = tokio::task::spawn_blocking(move || {
+                                launch_desktop_acp_core(&app_data_dir)
+                            })
+                            .await
+                            .map_err(|error| {
+                                crate::core::CoreError::InvalidRequest(format!(
+                                    "acp core launcher join failed: {error}"
+                                ))
+                            })??;
+                            let client = Arc::new(client);
+                            note_component_reconciled(&app_handle, "acpCore");
+                            let mut events = client.subscribe_events();
+                            let emitter =
+                                crate::web::sink::CoalescingTauriEmitter::new(app_handle.clone());
+                            tauri::async_runtime::spawn(async move {
+                                loop {
+                                    match events.recv().await {
+                                        Ok(envelope) => {
+                                            emitter
+                                                .emit_event(&envelope.type_, envelope.data.clone());
+                                        }
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(
+                                            _,
+                                        )) => continue,
+                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                            break
+                                        }
+                                    }
+                                }
+                            });
+                            quick_terminal_migration::spawn_startup_migration(
+                                app_handle.clone(),
+                                Arc::new(quick_terminal_migration::AcpCoreConversations(
+                                    Arc::clone(&client),
+                                )),
+                                terminal_handle,
+                            );
+                            crate::core::web_host::CoreRelayHost::start(
+                                Arc::clone(&client),
+                                Arc::clone(&relay),
+                            );
+                            log::info!(
+                                target: "se_manager::core",
+                                "operation=desktop_acp_core stable_code=READY"
+                            );
+                            Ok(client)
+                        })
+                    }));
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = &live_relay;
                 }
                 log::info!(
                     target: "se_manager::core",

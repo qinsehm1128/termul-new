@@ -59,16 +59,54 @@ impl AcpRuntimeHandle for AcpCoreClient {
     }
 }
 
+/// Starts the ACP Core process on demand (first user action that needs it).
+pub type CoreLauncher = Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Arc<AcpCoreClient>, CoreError>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+/// Shared slot so a lazily started core client is visible to every handle clone.
+struct CoreSlot {
+    client: std::sync::RwLock<Option<Arc<AcpCoreClient>>>,
+    launcher: std::sync::Mutex<Option<CoreLauncher>>,
+    starting: tokio::sync::Mutex<()>,
+}
+
+impl CoreSlot {
+    fn current(&self) -> Option<Arc<AcpCoreClient>> {
+        self.client
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+struct LazyCoreRuntime {
+    slot: Arc<CoreSlot>,
+}
+
+#[async_trait]
+impl AcpRuntimeHandle for LazyCoreRuntime {
+    async fn request(&self, request: CoreRequest) -> Result<CoreResponse, CoreError> {
+        let client = self.slot.current().ok_or_else(|| {
+            CoreError::InvalidRequest("ACP core is not running".into())
+        })?;
+        AcpCoreClient::raw_request(&client, request).await
+    }
+}
+
 /// Cloneable composition handle for ACP operations.
 ///
 /// Desktop and shared-live inject this instead of holding only a concrete
-/// `Arc<AcpManager>`. In-process callers keep using [`Self::in_process_manager`]
-/// until ACP Core owns the live agent runtime.
+/// `Arc<AcpManager>`. In core mode the process starts lazily on the first user
+/// action (`ensure_core_client`), never at app setup.
 #[derive(Clone)]
 pub struct AcpServiceHandle {
     runtime: Arc<dyn AcpRuntimeHandle>,
     in_process: Option<Arc<AcpManager>>,
-    core: Option<Arc<AcpCoreClient>>,
+    core: Option<Arc<CoreSlot>>,
 }
 
 impl AcpServiceHandle {
@@ -95,15 +133,75 @@ impl AcpServiceHandle {
     }
 
     pub fn from_core_client_arc(client: Arc<AcpCoreClient>) -> Self {
+        let slot = Arc::new(CoreSlot {
+            client: std::sync::RwLock::new(Some(client)),
+            launcher: std::sync::Mutex::new(None),
+            starting: tokio::sync::Mutex::new(()),
+        });
         Self {
-            runtime: Arc::clone(&client) as Arc<dyn AcpRuntimeHandle>,
+            runtime: Arc::new(LazyCoreRuntime { slot: Arc::clone(&slot) }),
             in_process: None,
-            core: Some(client),
+            core: Some(slot),
+        }
+    }
+
+    /// Core-backed handle whose process is started on first user action.
+    pub fn lazy_core() -> Self {
+        let slot = Arc::new(CoreSlot {
+            client: std::sync::RwLock::new(None),
+            launcher: std::sync::Mutex::new(None),
+            starting: tokio::sync::Mutex::new(()),
+        });
+        Self {
+            runtime: Arc::new(LazyCoreRuntime { slot: Arc::clone(&slot) }),
+            in_process: None,
+            core: Some(slot),
+        }
+    }
+
+    pub fn set_core_launcher(&self, launcher: CoreLauncher) {
+        if let Some(slot) = &self.core {
+            *slot
+                .launcher
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(launcher);
         }
     }
 
     pub fn core_client(&self) -> Option<Arc<AcpCoreClient>> {
-        self.core.clone()
+        self.core.as_ref().and_then(|slot| slot.current())
+    }
+
+    /// Core-backed handle whose process has not been started yet.
+    pub fn is_lazy_core(&self) -> bool {
+        self.core.is_some() && self.in_process.is_none() && self.core_client().is_none()
+    }
+
+    /// Start the ACP Core process if it is not running yet. Only user actions
+    /// (sending a prompt, explicit install/start) may call this.
+    pub async fn ensure_core_client(&self) -> Result<Arc<AcpCoreClient>, CoreError> {
+        let Some(slot) = &self.core else {
+            return Err(CoreError::InvalidRequest("ACP core is unavailable".into()));
+        };
+        if let Some(client) = slot.current() {
+            return Ok(client);
+        }
+        let _guard = slot.starting.lock().await;
+        if let Some(client) = slot.current() {
+            return Ok(client);
+        }
+        let launcher = slot
+            .launcher
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(|| CoreError::InvalidRequest("ACP core launcher is unavailable".into()))?;
+        let client = launcher().await?;
+        *slot
+            .client
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&client));
+        Ok(client)
     }
 
     pub fn owns_core_process(&self) -> bool {
@@ -196,5 +294,25 @@ mod tests {
             .terminal_runtime()
             .expect("runtime remains installed")
             .is_live("missing"));
+    }
+}
+
+#[cfg(test)]
+mod lazy_core_tests {
+    use super::*;
+
+    #[test]
+    fn lazy_core_handle_reports_not_started() {
+        let handle = AcpServiceHandle::lazy_core();
+        assert!(handle.is_lazy_core());
+        assert!(handle.core_client().is_none());
+        assert!(handle.owns_core_process());
+    }
+
+    #[tokio::test]
+    async fn lazy_core_without_launcher_does_not_spawn() {
+        let handle = AcpServiceHandle::lazy_core();
+        assert!(handle.ensure_core_client().await.is_err());
+        assert!(handle.core_client().is_none());
     }
 }

@@ -197,6 +197,13 @@ pub async fn acp_spawn_agent(
     acp: State<'_, crate::core::AcpServiceHandle>,
     config: AgentConfig,
 ) -> Result<SpawnOutcome, String> {
+    // Zero default spawn: the ACP Core process starts only on a real user action.
+    if acp.is_lazy_core() {
+        acp.ensure_core_client()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
     // OQ1: reject an AgentConfig without a non-empty `configId` so the spawn
     // path derives a stable `config:{config_id}` namespace (no fallback hash).
     // Shared with the WS `spawn_agent` handler via `require_config_id`.
@@ -286,6 +293,13 @@ pub async fn acp_new_session(
     project_attachment: Option<crate::conversation::ProjectAttachment>,
     execution_target: Option<crate::conversation::ExecutionTarget>,
 ) -> Result<NewSessionOutcome, String> {
+    // Zero default spawn: the ACP Core process starts only on a real user action.
+    if acp.is_lazy_core() {
+        acp.ensure_core_client()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
     if let Some(client) = acp.core_client() {
         return proxy_core_into::<NewSessionOutcomeWire, NewSessionOutcome>(
             client.as_ref(),
@@ -408,6 +422,13 @@ pub async fn acp_resume_session(
     conversation_id: Option<String>,
     mcp_servers: Option<Vec<McpServer>>,
 ) -> Result<SessionReopenOutcome, String> {
+    // Zero default spawn: the ACP Core process starts only on a real user action.
+    if acp.is_lazy_core() {
+        acp.ensure_core_client()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
     if let Some(client) = acp.core_client() {
         return proxy_core_into::<SessionReopenOutcomeWire, SessionReopenOutcome>(
             client.as_ref(),
@@ -645,6 +666,13 @@ pub async fn acp_send_prompt(
     content: Option<Vec<ContentBlock>>,
     text: Option<String>,
 ) -> Result<StopReason, String> {
+    // Zero default spawn: the ACP Core process starts only on a real user action.
+    if acp.is_lazy_core() {
+        acp.ensure_core_client()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
     if let Some(client) = acp.core_client() {
         return proxy_core(
             client.as_ref(),

@@ -19,7 +19,9 @@ pub use acp::{
     run_acp_core, run_acp_core_with_roots, AcpCoreClient, AcpCoreEvent,
     ACP_CONNECTION_CHANGED_EVENT,
 };
-pub use acp_handles::{AcpRuntimeHandle, AcpServiceHandle, CoreServices, InProcessAcpRuntime};
+pub use acp_handles::{
+    AcpRuntimeHandle, AcpServiceHandle, CoreLauncher, CoreServices, InProcessAcpRuntime,
+};
 pub use handles::{
     DetachedTerminalRuntime, InProcessTerminalRuntime, SwitchableTerminalRuntime,
     TerminalConversationObservation, TerminalConversationTermination, TerminalRuntimeHandle,
