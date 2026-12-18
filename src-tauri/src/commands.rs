@@ -5112,6 +5112,7 @@ pub async fn remote_server_start(
     local_pty: State<'_, Arc<crate::pty::PtyManager>>,
     ws_relay: State<'_, Option<Arc<crate::web::WsRelaySink>>>,
     remote_state: State<'_, Arc<remote::RemoteServerState>>,
+    history_store: State<'_, HostHistoryStore>,
     conversation: State<'_, HostConversationStore>,
     conversation_creation: State<'_, HostConversationCreation>,
     project_registry: State<'_, Arc<crate::web::ProjectRegistry>>,
@@ -5220,8 +5221,12 @@ pub async fn remote_server_start(
             publish_mode.as_str()
         );
     }
-    let acp_host =
-        match crate::core::resolve_acp_web_host(acp_manager.inner(), ws_relay.inner().clone()) {
+    let acp_host = match crate::core::resolve_acp_web_host_with_read_only(
+        acp_manager.inner(),
+        ws_relay.inner().clone(),
+        history_store.inner().conversation.clone(),
+        memory_index.inner().0.clone(),
+    ) {
             Ok(host) => host,
             Err(error) => {
                 return Ok(IpcResult::error(

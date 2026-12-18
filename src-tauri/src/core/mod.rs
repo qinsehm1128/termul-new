@@ -43,6 +43,7 @@ pub use terminal::{
     TerminalStatus,
 };
 pub use web_host::{
-    resolve_acp_web_host, AcpWebHost, AcpWebHostHandle, CoreAcpWebHost, CoreRelayHost,
-    HostStartedPrompt, InProcessAcpWebHost, PermissionRequestInfo, SHARED_LIVE_UNAVAILABLE,
+    resolve_acp_web_host, resolve_acp_web_host_with_read_only, AcpWebHost, AcpWebHostHandle,
+    CoreAcpWebHost, CoreRelayHost, HostStartedPrompt, InProcessAcpWebHost, PermissionRequestInfo,
+    SHARED_LIVE_UNAVAILABLE,
 };

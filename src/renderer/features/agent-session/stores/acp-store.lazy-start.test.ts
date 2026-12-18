@@ -306,4 +306,188 @@ describe('acp-store lazy ACP start', () => {
       )
     ).toBe(true)
   })
+
+  it('switches model, mode, config option, and permission policy on a dormant history session with zero RPCs, then syncs on first-message wakeup', async () => {
+    const sessionId = 's-history-dormant-options'
+    seedHistoryPayload(sessionId)
+    useAcpStore.setState({
+      sessionIndex: [
+        {
+          id: sessionId,
+          agentId: 'stale-agent',
+          agentConfigId: 'cfg-1',
+          title: 'Dormant history',
+          cwd: '/work',
+          projectId: 'p1',
+          createdAt: 1,
+          lastActivityAt: 2,
+          messageCount: 2,
+          status: 'closed'
+        }
+      ],
+      agentOptionsCache: {
+        'cfg-1': {
+          models: {
+            currentModelId: 'model-default',
+            availableModels: [
+              { modelId: 'model-default', name: 'Default' },
+              { modelId: 'model-pro', name: 'Pro' }
+            ]
+          },
+          modes: {
+            currentModeId: 'code',
+            availableModes: [
+              { id: 'code', name: 'Code' },
+              { id: 'plan', name: 'Plan' }
+            ]
+          },
+          configOptions: [
+            {
+              id: 'thought_level',
+              name: 'Thinking',
+              type: 'select',
+              currentValue: 'low',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' }
+              ]
+            }
+          ],
+          updatedAt: 1
+        }
+      }
+    })
+
+    await useAcpStore.getState().openHistorySession(sessionId)
+    // Seed dormant composer controls as hydrated from cache/snapshot.
+    useAcpStore.setState((s) => ({
+      sessions: {
+        ...s.sessions,
+        [sessionId]: {
+          ...s.sessions[sessionId],
+          models: s.agentOptionsCache['cfg-1'].models,
+          modes: s.agentOptionsCache['cfg-1'].modes,
+          configOptions: s.agentOptionsCache['cfg-1'].configOptions
+        }
+      }
+    }))
+
+    expect(invoke).not.toHaveBeenCalled()
+
+    // Switch model, mode, config option, and permission policy while dormant.
+    await useAcpStore.getState().setModel(sessionId, 'model-pro')
+    await useAcpStore.getState().setMode(sessionId, 'plan')
+    await useAcpStore.getState().setConfigOption(sessionId, 'thought_level', 'high')
+    await useAcpStore.getState().saveAgentConfig({
+      id: 'cfg-1',
+      name: 'Agent',
+      command: 'agent',
+      args: [],
+      env: {},
+      permissionPolicy: 'allow_all'
+    })
+
+    // Zero backend RPCs and zero Core/agent spawns while dormant.
+    expect(invoke).not.toHaveBeenCalled()
+    const dormant = useAcpStore.getState().sessions[sessionId]
+    expect(dormant.status).toBe('closed')
+    expect(dormant.models?.currentModelId).toBe('model-pro')
+    expect(dormant.modes?.currentModeId).toBe('plan')
+    expect(dormant.configOptions.find((o) => o.id === 'thought_level')?.currentValue).toBe('high')
+
+    // Sending the first message wakes the live agent, syncs all pre-selected options, then sends.
+    const callOrder: string[] = []
+    vi.mocked(invoke).mockImplementation(async (command: string, args?: unknown) => {
+      callOrder.push(command)
+      if (command === 'acp_spawn_agent') {
+        expect((args as { config?: { permissionPolicy?: string } })?.config?.permissionPolicy).toBe(
+          'allow_all'
+        )
+        return {
+          agentId: 'agent-live-2',
+          capabilities: { loadSession: true },
+          authMethods: [],
+          stableNamespace: 'config:cfg-1'
+        }
+      }
+      if (command === 'acp_load_session') {
+        return {
+          models: {
+            currentModelId: 'model-default',
+            availableModels: [
+              { modelId: 'model-default', name: 'Default' },
+              { modelId: 'model-pro', name: 'Pro' }
+            ]
+          },
+          modes: {
+            currentModeId: 'code',
+            availableModes: [
+              { id: 'code', name: 'Code' },
+              { id: 'plan', name: 'Plan' }
+            ]
+          },
+          configOptions: [
+            {
+              id: 'thought_level',
+              name: 'Thinking',
+              type: 'select',
+              currentValue: 'low',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' }
+              ]
+            }
+          ]
+        }
+      }
+      if (command === 'acp_set_mode') {
+        expect(args).toEqual({ agentId: 'agent-live-2', sessionId, modeId: 'plan' })
+        return undefined
+      }
+      if (command === 'acp_set_model') {
+        expect(args).toEqual({ agentId: 'agent-live-2', sessionId, modelId: 'model-pro' })
+        return undefined
+      }
+      if (command === 'acp_set_config_option') {
+        expect(args).toEqual({
+          agentId: 'agent-live-2',
+          sessionId,
+          configId: 'thought_level',
+          valueId: 'high'
+        })
+        return [
+          {
+            id: 'thought_level',
+            name: 'Thinking',
+            type: 'select',
+            currentValue: 'high',
+            options: [
+              { value: 'low', name: 'Low' },
+              { value: 'high', name: 'High' }
+            ]
+          }
+        ]
+      }
+      if (command === 'acp_send_prompt') {
+        return 'end_turn'
+      }
+      throw new Error(`unexpected invoke command: ${command}`)
+    })
+
+    await useAcpStore.getState().sendPrompt(sessionId, 'wake with options')
+
+    expect(callOrder).toEqual([
+      'acp_spawn_agent',
+      'acp_load_session',
+      'acp_set_mode',
+      'acp_set_model',
+      'acp_set_config_option',
+      'acp_send_prompt'
+    ])
+    const active = useAcpStore.getState().sessions[sessionId]
+    expect(active.status).toBe('active')
+    expect(active.models?.currentModelId).toBe('model-pro')
+    expect(active.modes?.currentModeId).toBe('plan')
+    expect(active.configOptions.find((o) => o.id === 'thought_level')?.currentValue).toBe('high')
+  })
 })

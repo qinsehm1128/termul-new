@@ -925,7 +925,7 @@ describe('AgentLauncher ACP new thread', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
 
     expect(mockCancelPreparedChat).toHaveBeenCalledWith(key)
-    expect(mockPrepareChat).toHaveBeenCalledWith(defaultAgent.configId, '/work', undefined, 'p1')
+    expect(mockPrepareChat).not.toHaveBeenCalled()
   })
 
   it('shows an agent-connection-lost label and retries after a transport failure', async () => {
@@ -945,10 +945,10 @@ describe('AgentLauncher ACP new thread', () => {
     )
     fireEvent.click(screen.getByRole('button', { name: 'Select model: Agent connection lost' }))
     expect(screen.getByText('the stream was destroyed')).toBeInTheDocument()
-    // Retry re-prepares, which (after backend eviction) spawns a fresh process.
+    // Retry clears the stale prepare error/slot without pre-warming an agent.
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     expect(mockCancelPreparedChat).toHaveBeenCalledWith(key)
-    expect(mockPrepareChat).toHaveBeenCalledWith(defaultAgent.configId, '/work', undefined, 'p1')
+    expect(mockPrepareChat).not.toHaveBeenCalled()
   })
 
   it('offers Sign-in from the advertised method metadata on an auth failure', async () => {
@@ -981,9 +981,8 @@ describe('AgentLauncher ACP new thread', () => {
     await waitFor(() =>
       expect(mockAuthenticateAgent).toHaveBeenCalledWith('agent-live', 'cursor_login')
     )
-    await waitFor(() =>
-      expect(mockPrepareChat).toHaveBeenCalledWith(defaultAgent.configId, '/work', undefined, 'p1')
-    )
+    await waitFor(() => expect(mockCancelPreparedChat).toHaveBeenCalledWith(key))
+    expect(mockPrepareChat).not.toHaveBeenCalled()
   })
 
   it('presents per-method sign-in buttons for multi-method auth (Zed-style)', async () => {
@@ -1041,7 +1040,7 @@ describe('AgentLauncher ACP new thread', () => {
     expect(mockCancelPreparedChat).not.toHaveBeenCalled()
   })
 
-  it('invalidates + re-prepares the warm session when an MCP server is toggled', async () => {
+  it('invalidates any stale warm slot without calling prepareChat or spawnAgent when an MCP server is toggled', async () => {
     const defaultAgent = defaultReadyAgent()
     acpStateRef.current.mcpServers = [{ id: 's1', name: 'Files', enabled: true }]
     renderLauncher()
@@ -1055,13 +1054,13 @@ describe('AgentLauncher ACP new thread', () => {
     const filesSwitch = await screen.findByRole('switch', { name: /Disable Files/i })
     fireEvent.click(filesSwitch)
 
-    // The toggle persists to the registry, then cancels + re-prepares so the
-    // next launch resolves MCP from the updated registry instead of the stale
-    // pre-warmed session.
+    // The toggle persists to the registry and cancels any stale slot without
+    // pre-warming/spawning `--acp-core` or a child agent.
     await waitFor(() => expect(mockSetMcpServerEnabled).toHaveBeenCalledWith('s1', false))
     const key = `${defaultAgent.configId}\0${'/work'}\0`
     expect(mockCancelPreparedChat).toHaveBeenCalledWith(key)
-    expect(mockPrepareChat).toHaveBeenCalledWith(defaultAgent.configId, '/work', undefined, 'p1')
+    expect(mockPrepareChat).not.toHaveBeenCalled()
+    expect(mockStartChat).not.toHaveBeenCalled()
   })
 
   it('restores a persisted ACP selection without starting an agent', async () => {

@@ -4138,7 +4138,12 @@ pub fn run() {
                 ))));
                 app.manage(commands::HostConversationCreation(None));
                 app.manage(crate::scheduled_tasks::commands::HostScheduledTasks(None));
-                app.manage(crate::memory_index::commands::HostMemoryIndex(None));
+                let memory_index = Arc::new(
+                    crate::memory_index::service::MemoryIndexService::new(app_data_dir.clone()),
+                );
+                app.manage(crate::memory_index::commands::HostMemoryIndex(Some(
+                    memory_index,
+                )));
                 // One shared live-only relay per GUI process, fed from the ACP
                 // Core event stream. Every GUI consumer (project broadcast,
                 // history refresh, shared-live subscribers) sees the same fan-out
@@ -5700,9 +5705,13 @@ mod tests {
         let branch_start = source
             .find("} else if let Some(acp_core_handle) = acp_core_handle {")
             .expect("separate core branch");
-        let branch = &source[branch_start..branch_start + 900];
+        let branch = &source[branch_start..branch_start + 1200];
         assert!(branch.contains("HostConversationStore(Some("));
         assert!(branch.contains("HostConversationCreation(None)"));
+        assert!(
+            branch.contains("HostMemoryIndex(Some("),
+            "lazy Core desktop branch must register read-only HostMemoryIndex(Some(...))"
+        );
         assert!(
             source.contains("HostHistoryStore::conversation("),
             "history store must back read-only reads before the Core starts"

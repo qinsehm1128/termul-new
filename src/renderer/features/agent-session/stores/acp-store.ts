@@ -175,6 +175,7 @@ export interface AgentOptionsCacheEntry {
   models: SessionModelState | null
   modes: SessionModeState | null
   configOptions: SessionConfigOption[]
+  promptCapabilities?: AgentCapabilities['promptCapabilities']
   updatedAt: number
 }
 
@@ -2055,6 +2056,7 @@ function writeAgentOptionsCache(
     models?: SessionModelState | null
     modes?: SessionModeState | null
     configOptions?: SessionConfigOption[]
+    promptCapabilities?: AgentCapabilities['promptCapabilities']
   }
 ): void {
   set((s) => {
@@ -2064,13 +2066,16 @@ function writeAgentOptionsCache(
       modes: patch.modes !== undefined ? patch.modes : (prev?.modes ?? null),
       configOptions:
         patch.configOptions !== undefined ? patch.configOptions : (prev?.configOptions ?? []),
+      promptCapabilities:
+        patch.promptCapabilities !== undefined ? patch.promptCapabilities : prev?.promptCapabilities,
       updatedAt: Date.now()
     }
     // Avoid writing empty shells that would look like a real cache hit.
     const hasContent =
       next.models != null ||
       next.modes != null ||
-      (next.configOptions != null && next.configOptions.length > 0)
+      (next.configOptions != null && next.configOptions.length > 0) ||
+      next.promptCapabilities != null
     if (!hasContent) {
       if (!prev) return s
       const agentOptionsCache = { ...s.agentOptionsCache }
@@ -2096,12 +2101,20 @@ function cacheOptionsFromSession(set: AcpSet, get: AcpGet, sessionId: SessionId)
   const state = get()
   const session = state.sessions[sessionId]
   if (!session) return
-  const configId = configIdForAgentId(state, session.agentId)
+  const configId =
+    configIdForAgentId(state, session.agentId) ??
+    resolvePersistedAgentConfigId(
+      state,
+      session,
+      state.sessionIndex.find((entry) => entry.id === sessionId)
+    )
   if (!configId) return
+  const promptCapabilities = state.agents[session.agentId]?.capabilities?.promptCapabilities
   writeAgentOptionsCache(set, configId, {
     models: session.models ?? null,
     modes: session.modes ?? null,
-    configOptions: session.configOptions ?? []
+    configOptions: session.configOptions ?? [],
+    ...(promptCapabilities ? { promptCapabilities } : {})
   })
 }
 
@@ -2351,6 +2364,39 @@ const inFlightHistoryOpens = new Map<SessionId, InFlightHistoryOpen>()
 /** History-only retries are deduped independently from agent reconnect/open operations. */
 const inFlightHistoryBackfillRetries = new Map<SessionId, Promise<void>>()
 
+/**
+ * Composer choices made on a dormant (`status === 'closed'`) history session
+ * before the user sends a message. Stored locally with zero backend RPCs, then
+ * synced onto the live session once `openHistorySession(id, { requireLive: true })`
+ * wakes it.
+ */
+type PendingDormantSessionOptions = {
+  modelId?: string
+  modeId?: string
+  configValues: Record<string, string>
+}
+
+const pendingDormantSessionOptions = new Map<SessionId, PendingDormantSessionOptions>()
+
+function recordPendingDormantOption(
+  sessionId: SessionId,
+  patch: {
+    modeId?: string
+    modelId?: string
+    configValues?: Record<string, string>
+  }
+): void {
+  const prev = pendingDormantSessionOptions.get(sessionId) ?? { configValues: {} }
+  pendingDormantSessionOptions.set(sessionId, {
+    modeId: patch.modeId !== undefined ? patch.modeId : prev.modeId,
+    modelId: patch.modelId !== undefined ? patch.modelId : prev.modelId,
+    configValues: {
+      ...prev.configValues,
+      ...(patch.configValues ?? {})
+    }
+  })
+}
+
 type InFlightDiscoveredOpen = {
   generation: number
   promise: Promise<void>
@@ -2451,6 +2497,7 @@ export function _resetInFlightHistoryOpensForTesting(): void {
   inFlightHistoryOpens.clear()
   inFlightHistoryBackfillRetries.clear()
   inFlightDiscoveredOpens.clear()
+  pendingDormantSessionOptions.clear()
   for (const tracker of restorePreloadTrackers.values()) {
     if (tracker.timer) clearTimeout(tracker.timer)
   }
@@ -2518,6 +2565,10 @@ function ensureLiveAgent(
       })
       if (get().agentConfigs.some((c) => c.id === configId)) {
         set((s) => ({ configToLiveAgent: { ...s.configToLiveAgent, [reuseKey]: agentId } }))
+        const promptCapabilities = get().agents[agentId]?.capabilities?.promptCapabilities
+        if (promptCapabilities) {
+          writeAgentOptionsCache(set, configId, { promptCapabilities })
+        }
         return agentId
       }
       try {
@@ -3227,11 +3278,24 @@ async function openHistorySessionInner(
           }
         })
         await runLoadFallback()
-        return
+      } else {
+        clearReplayIfPresent()
+        set((s) => ({ sessions: withSessionResumeError(s.sessions, id, err) }))
+        throw err
       }
-      clearReplayIfPresent()
-      set((s) => ({ sessions: withSessionResumeError(s.sessions, id, err) }))
-      throw err
+    }
+  }
+  const pendingDormant = pendingDormantSessionOptions.get(id)
+  if (pendingDormant && get().sessions[id]?.status === 'active') {
+    pendingDormantSessionOptions.delete(id)
+    try {
+      await get().applyPendingLauncherOptions(id, pendingDormant)
+    } catch (error) {
+      void logFrontendError({
+        level: 'warn',
+        source: 'acp.openHistorySession.applyPendingDormantOptions',
+        message: `sessionId=${id} ${error instanceof Error ? error.message : String(error)}`
+      })
     }
   }
   // Closed / local reopen: restore this Conversation's last agent parameters
@@ -4240,6 +4304,7 @@ export const useAcpStore = create<AcpState>((set, get) => ({
     }
     const permissionPolicy = config.permissionPolicy ?? 'ask'
     for (const agentId of liveAgentIds) {
+      if (get().agentStatus[agentId] !== 'connected') continue
       try {
         await acpApi.setPermissionPolicy(agentId, permissionPolicy)
       } catch (error) {
@@ -5440,6 +5505,7 @@ export const useAcpStore = create<AcpState>((set, get) => ({
 
   deleteHistorySession: async (id) => {
     invalidateSessionReopen(id)
+    pendingDormantSessionOptions.delete(id)
     const state = get()
     const entry = state.sessionIndex.find((candidate) => candidate.id === id)
     const conversationId = state.sessions[id]?.conversationId ?? entry?.conversationId
@@ -5856,6 +5922,47 @@ export const useAcpStore = create<AcpState>((set, get) => ({
     const option = session.configOptions.find((entry) => entry.id === configId)
     const resolvedValueId =
       option?.category === 'model' ? canonicalizeClaudeModelId(valueId) : valueId
+    if (session.status === 'closed') {
+      const updated = session.configOptions.some((entry) => entry.id === configId)
+        ? session.configOptions.map((entry) =>
+            entry.id === configId ? { ...entry, currentValue: resolvedValueId } : entry
+          )
+        : [
+            ...session.configOptions,
+            {
+              id: configId,
+              name: configId,
+              type: 'select',
+              currentValue: resolvedValueId,
+              options: [{ value: resolvedValueId, name: resolvedValueId }]
+            }
+          ]
+      set((s) => {
+        const current = s.sessions[sessionId]
+        if (!current) return {}
+        return {
+          sessions: { ...s.sessions, [sessionId]: { ...current, configOptions: updated } }
+        }
+      })
+      recordPendingDormantOption(sessionId, { configValues: { [configId]: resolvedValueId } })
+      const agentConfigId =
+        configIdForAgentId(get(), session.agentId) ??
+        resolvePersistedAgentConfigId(
+          get(),
+          session,
+          get().sessionIndex.find((entry) => entry.id === sessionId)
+        )
+      if (agentConfigId) {
+        writeAgentOptionsCache(set, agentConfigId, { configOptions: updated })
+        persistComposerOptions(
+          agentConfigId,
+          { configValues: { [configId]: resolvedValueId } },
+          sessionId
+        )
+      }
+      persistConversationComposerFromState(get(), sessionId)
+      return
+    }
     const updated = await acpApi.setConfigOption(
       session.agentId,
       sessionId,
@@ -5880,6 +5987,44 @@ export const useAcpStore = create<AcpState>((set, get) => ({
   setMode: async (sessionId, modeId) => {
     const session = get().sessions[sessionId]
     if (!session) throw new Error(`unknown session ${sessionId}`)
+    if (session.status === 'closed') {
+      set((s) => {
+        const current = s.sessions[sessionId]
+        if (!current) return {}
+        const modes = current.modes
+          ? {
+              ...current.modes,
+              currentModeId: modeId,
+              availableModes: current.modes.availableModes.some((m) => m.id === modeId)
+                ? current.modes.availableModes
+                : [...current.modes.availableModes, { id: modeId, name: modeId }]
+            }
+          : { currentModeId: modeId, availableModes: [{ id: modeId, name: modeId }] }
+        return {
+          sessions: {
+            ...s.sessions,
+            [sessionId]: {
+              ...current,
+              modes
+            }
+          }
+        }
+      })
+      recordPendingDormantOption(sessionId, { modeId })
+      cacheOptionsFromSession(set, get, sessionId)
+      const configId =
+        configIdForAgentId(get(), session.agentId) ??
+        resolvePersistedAgentConfigId(
+          get(),
+          session,
+          get().sessionIndex.find((entry) => entry.id === sessionId)
+        )
+      if (configId) {
+        persistComposerOptions(configId, { modeId }, sessionId)
+      }
+      persistConversationComposerFromState(get(), sessionId)
+      return
+    }
     await acpApi.setMode(session.agentId, sessionId, modeId)
     set((s) => {
       const current = s.sessions[sessionId]
@@ -5906,6 +6051,52 @@ export const useAcpStore = create<AcpState>((set, get) => ({
     const session = get().sessions[sessionId]
     if (!session) throw new Error(`unknown session ${sessionId}`)
     const resolvedModelId = canonicalizeClaudeModelId(modelId)
+    if (session.status === 'closed') {
+      set((s) => {
+        const current = s.sessions[sessionId]
+        if (!current) return {}
+        const models = current.models
+          ? {
+              ...current.models,
+              currentModelId: resolvedModelId,
+              availableModels: current.models.availableModels.some(
+                (m) => m.modelId === resolvedModelId
+              )
+                ? current.models.availableModels
+                : [
+                    ...current.models.availableModels,
+                    { modelId: resolvedModelId, name: resolvedModelId }
+                  ]
+            }
+          : {
+              currentModelId: resolvedModelId,
+              availableModels: [{ modelId: resolvedModelId, name: resolvedModelId }]
+            }
+        return {
+          sessions: {
+            ...s.sessions,
+            [sessionId]: {
+              ...current,
+              models
+            }
+          }
+        }
+      })
+      recordPendingDormantOption(sessionId, { modelId: resolvedModelId })
+      cacheOptionsFromSession(set, get, sessionId)
+      const configId =
+        configIdForAgentId(get(), session.agentId) ??
+        resolvePersistedAgentConfigId(
+          get(),
+          session,
+          get().sessionIndex.find((entry) => entry.id === sessionId)
+        )
+      if (configId) {
+        persistComposerOptions(configId, { modelId: resolvedModelId }, sessionId)
+      }
+      persistConversationComposerFromState(get(), sessionId)
+      return
+    }
     await acpApi.setModel(session.agentId, sessionId, resolvedModelId)
     set((s) => {
       const current = s.sessions[sessionId]

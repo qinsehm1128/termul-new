@@ -52,8 +52,16 @@ async fn host_conversation<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value).map_err(|error| ("ACP_CORE".to_string(), error.to_string()))
 }
 
-fn use_core_conversation(state: &AppState) -> bool {
-    state.conversation.is_none() && state.acp.is_core_backed()
+fn prefer_core_for_read(state: &AppState) -> bool {
+    let acp = state.acp.acp_service();
+    acp.core_client().is_some() || (state.conversation.is_none() && state.acp.is_core_backed())
+}
+
+fn prefer_core_for_write(state: &AppState) -> bool {
+    let acp = state.acp.acp_service();
+    acp.core_client().is_some()
+        || acp.is_lazy_core()
+        || (state.conversation.is_none() && state.acp.is_core_backed())
 }
 
 pub async fn host_status(
@@ -64,14 +72,8 @@ pub async fn host_status(
     if let Err(error) = require(&authority, &principal, RemoteCapability::Read) {
         return respond(Err(error));
     }
-    match service(&state) {
-        Ok(service) => respond(
-            service
-                .host_status()
-                .map(redact_host_status)
-                .map_err(|error| (error.code, error.detail)),
-        ),
-        Err(_) if use_core_conversation(&state) => respond(
+    if prefer_core_for_read(&state) {
+        return respond(
             host_conversation(
                 &state,
                 crate::core::acp::METHOD_CONVERSATION_HOST_STATUS,
@@ -79,6 +81,14 @@ pub async fn host_status(
             )
             .await
             .map(redact_host_status),
+        );
+    }
+    match service(&state) {
+        Ok(service) => respond(
+            service
+                .host_status()
+                .map(redact_host_status)
+                .map_err(|error| (error.code, error.detail)),
         ),
         Err(error) => respond(Err(error)),
     }
@@ -92,16 +102,18 @@ pub async fn list(
     if let Err(error) = require(&authority, &principal, RemoteCapability::Read) {
         return respond(Err(error));
     }
-    match service(&state) {
-        Ok(service) => respond(Ok(service.list_conversations())),
-        Err(_) if use_core_conversation(&state) => respond(
+    if prefer_core_for_read(&state) {
+        return respond(
             host_conversation(
                 &state,
                 crate::core::acp::METHOD_CONVERSATION_LIST,
                 Value::Null,
             )
             .await,
-        ),
+        );
+    }
+    match service(&state) {
+        Ok(service) => respond(Ok(service.list_conversations())),
         Err(error) => respond(Err(error)),
     }
 }
@@ -116,18 +128,18 @@ pub async fn get(
         .and_then(|()| parse_id(&conversation_id))
     {
         Err(error) => Err(error),
+        Ok(conversation_id) if prefer_core_for_read(&state) => {
+            host_conversation(
+                &state,
+                crate::core::acp::METHOD_CONVERSATION_GET,
+                json!({ "conversationId": conversation_id }),
+            )
+            .await
+        }
         Ok(conversation_id) => match service(&state) {
             Ok(service) => service
                 .get_conversation(conversation_id)
                 .map_err(|error| (error.code, error.detail)),
-            Err(_) if use_core_conversation(&state) => {
-                host_conversation(
-                    &state,
-                    crate::core::acp::METHOD_CONVERSATION_GET,
-                    json!({ "conversationId": conversation_id }),
-                )
-                .await
-            }
             Err(error) => Err(error),
         },
     };
@@ -144,18 +156,18 @@ pub async fn current_binding(
         .and_then(|()| parse_id(&conversation_id))
     {
         Err(error) => Err(error),
+        Ok(conversation_id) if prefer_core_for_read(&state) => {
+            host_conversation(
+                &state,
+                crate::core::acp::METHOD_CONVERSATION_GET_BINDING,
+                json!({ "conversationId": conversation_id }),
+            )
+            .await
+        }
         Ok(conversation_id) => match service(&state) {
             Ok(service) => service
                 .current_binding(conversation_id)
                 .map_err(|error| (error.code, error.detail)),
-            Err(_) if use_core_conversation(&state) => {
-                host_conversation(
-                    &state,
-                    crate::core::acp::METHOD_CONVERSATION_GET_BINDING,
-                    json!({ "conversationId": conversation_id }),
-                )
-                .await
-            }
             Err(error) => Err(error),
         },
     };
@@ -171,19 +183,19 @@ pub async fn open(
     let result = match require(&authority, &principal, RemoteCapability::Read)
         .and_then(|()| parse_id(&conversation_id))
     {
+        Ok(conversation_id) if prefer_core_for_read(&state) => {
+            host_conversation(
+                &state,
+                crate::core::acp::METHOD_CONVERSATION_OPEN,
+                json!({ "conversationId": conversation_id }),
+            )
+            .await
+        }
         Ok(conversation_id) => match service(&state) {
             Ok(service) => service
                 .open_conversation(conversation_id)
                 .await
                 .map_err(|error| (error.code, error.detail)),
-            Err(_) if use_core_conversation(&state) => {
-                host_conversation(
-                    &state,
-                    crate::core::acp::METHOD_CONVERSATION_OPEN,
-                    json!({ "conversationId": conversation_id }),
-                )
-                .await
-            }
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
@@ -207,22 +219,22 @@ pub async fn rename(
     let result = match require(&authority, &principal, RemoteCapability::Mutate)
         .and_then(|()| parse_id(&conversation_id))
     {
+        Ok(conversation_id) if prefer_core_for_write(&state) => {
+            host_conversation(
+                &state,
+                crate::core::acp::METHOD_CONVERSATION_RENAME,
+                json!({
+                    "conversationId": conversation_id,
+                    "title": request.title,
+                }),
+            )
+            .await
+        }
         Ok(conversation_id) => match service(&state) {
             Ok(service) => service
                 .rename_conversation(conversation_id, request.title)
                 .await
                 .map_err(|error| (error.code, error.detail)),
-            Err(_) if use_core_conversation(&state) => {
-                host_conversation(
-                    &state,
-                    crate::core::acp::METHOD_CONVERSATION_RENAME,
-                    json!({
-                        "conversationId": conversation_id,
-                        "title": request.title,
-                    }),
-                )
-                .await
-            }
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
@@ -273,28 +285,29 @@ pub async fn attach_project(
             )))
         }
     };
-    let result = match service(&state) {
-        Ok(service) => service
-            .attach_project(
-                conversation_id,
-                request.expected_revision,
-                request.attachment,
-            )
-            .await
-            .map_err(|error| (error.code, error.detail)),
-        Err(_) if use_core_conversation(&state) => {
-            host_conversation(
-                &state,
-                crate::core::acp::METHOD_CONVERSATION_ATTACH_PROJECT,
-                json!({
-                    "conversationId": conversation_id,
-                    "expectedRevision": request.expected_revision,
-                    "attachment": request.attachment,
-                }),
-            )
-            .await
+    let result = if prefer_core_for_write(&state) {
+        host_conversation(
+            &state,
+            crate::core::acp::METHOD_CONVERSATION_ATTACH_PROJECT,
+            json!({
+                "conversationId": conversation_id,
+                "expectedRevision": request.expected_revision,
+                "attachment": request.attachment,
+            }),
+        )
+        .await
+    } else {
+        match service(&state) {
+            Ok(service) => service
+                .attach_project(
+                    conversation_id,
+                    request.expected_revision,
+                    request.attachment,
+                )
+                .await
+                .map_err(|error| (error.code, error.detail)),
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
     };
     respond(result)
 }
@@ -322,23 +335,24 @@ pub async fn detach_project(
             )))
         }
     };
-    let result = match service(&state) {
-        Ok(service) => service
-            .detach_project(conversation_id, request.expected_revision)
-            .await
-            .map_err(|error| (error.code, error.detail)),
-        Err(_) if use_core_conversation(&state) => {
-            host_conversation(
-                &state,
-                crate::core::acp::METHOD_CONVERSATION_DETACH_PROJECT,
-                json!({
-                    "conversationId": conversation_id,
-                    "expectedRevision": request.expected_revision,
-                }),
-            )
-            .await
+    let result = if prefer_core_for_write(&state) {
+        host_conversation(
+            &state,
+            crate::core::acp::METHOD_CONVERSATION_DETACH_PROJECT,
+            json!({
+                "conversationId": conversation_id,
+                "expectedRevision": request.expected_revision,
+            }),
+        )
+        .await
+    } else {
+        match service(&state) {
+            Ok(service) => service
+                .detach_project(conversation_id, request.expected_revision)
+                .await
+                .map_err(|error| (error.code, error.detail)),
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
     };
     respond(result)
 }
@@ -366,28 +380,29 @@ pub async fn update_execution_target(
             )))
         }
     };
-    let result = match service(&state) {
-        Ok(service) => service
-            .update_execution_target(
-                conversation_id,
-                request.expected_revision,
-                request.execution_target,
-            )
-            .await
-            .map_err(|error| (error.code, error.detail)),
-        Err(_) if use_core_conversation(&state) => {
-            host_conversation(
-                &state,
-                crate::core::acp::METHOD_CONVERSATION_UPDATE_EXECUTION_TARGET,
-                json!({
-                    "conversationId": conversation_id,
-                    "expectedRevision": request.expected_revision,
-                    "executionTarget": request.execution_target,
-                }),
-            )
-            .await
+    let result = if prefer_core_for_write(&state) {
+        host_conversation(
+            &state,
+            crate::core::acp::METHOD_CONVERSATION_UPDATE_EXECUTION_TARGET,
+            json!({
+                "conversationId": conversation_id,
+                "expectedRevision": request.expected_revision,
+                "executionTarget": request.execution_target,
+            }),
+        )
+        .await
+    } else {
+        match service(&state) {
+            Ok(service) => service
+                .update_execution_target(
+                    conversation_id,
+                    request.expected_revision,
+                    request.execution_target,
+                )
+                .await
+                .map_err(|error| (error.code, error.detail)),
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
     };
     respond(result)
 }
@@ -410,20 +425,21 @@ pub async fn resolve_legacy(
             )))
         }
     };
-    let result = match service(&state) {
-        Ok(service) => service
-            .resolve_legacy_conversation_id(request)
-            .map_err(|error| (error.code, error.detail)),
-        Err(_) if use_core_conversation(&state) => {
-            let params = serde_json::to_value(&request).unwrap_or(Value::Null);
-            host_conversation(
-                &state,
-                crate::core::acp::METHOD_CONVERSATION_RESOLVE_LEGACY_ID,
-                params,
-            )
-            .await
+    let result = if prefer_core_for_read(&state) {
+        let params = serde_json::to_value(&request).unwrap_or(Value::Null);
+        host_conversation(
+            &state,
+            crate::core::acp::METHOD_CONVERSATION_RESOLVE_LEGACY_ID,
+            params,
+        )
+        .await
+    } else {
+        match service(&state) {
+            Ok(service) => service
+                .resolve_legacy_conversation_id(request)
+                .map_err(|error| (error.code, error.detail)),
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
     };
     respond(result)
 }
@@ -444,7 +460,8 @@ pub async fn resolve_recovery(
                 )))
             }
         };
-    let capability = if request.action.authorization() == RecoveryAuthorizationClass::Mutation {
+    let is_mutation = request.action.authorization() == RecoveryAuthorizationClass::Mutation;
+    let capability = if is_mutation {
         RemoteCapability::Mutate
     } else {
         RemoteCapability::RecoveryInspect
@@ -452,20 +469,26 @@ pub async fn resolve_recovery(
     if let Err(error) = require(&authority, &principal, capability) {
         return respond::<RecoveryActionResult>(Err(error));
     }
-    let result = match service(&state) {
-        Ok(service) => service
-            .resolve_recovery_item(request)
-            .await
-            .map_err(|error| (error.code, error.detail)),
-        Err(_) if use_core_conversation(&state) => {
-            host_conversation(
-                &state,
-                crate::core::acp::METHOD_CONVERSATION_RECOVERY_RESOLVE,
-                json!({ "request": request }),
-            )
-            .await
+    let use_core = if is_mutation {
+        prefer_core_for_write(&state)
+    } else {
+        prefer_core_for_read(&state)
+    };
+    let result = if use_core {
+        host_conversation(
+            &state,
+            crate::core::acp::METHOD_CONVERSATION_RECOVERY_RESOLVE,
+            json!({ "request": request }),
+        )
+        .await
+    } else {
+        match service(&state) {
+            Ok(service) => service
+                .resolve_recovery_item(request)
+                .await
+                .map_err(|error| (error.code, error.detail)),
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
     };
     respond(result)
 }
@@ -998,5 +1021,316 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body: IpcBody<LegacyConversationResolution> = json(response).await;
         assert_eq!(body.code.as_deref(), Some("VALIDATION_ERROR"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web_remote_lazy_core_reads_zero_spawn_writes_lazy_start_and_reads_switch_to_core() {
+        use crate::conversation::{
+            ConversationBootstrap, SessionWorkspaceLocator, SessionWorkspaceProjectionState,
+            SessionWorkspaceV1,
+        };
+        use crate::core::acp::{run_acp_core_with_roots, AcpCoreClient};
+        use crate::core::{CoreEndpoint, CoreError, CoreRole};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let profile = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let state_root = profile.path().canonicalize().unwrap();
+        let workspace_root = workspace.path().canonicalize().unwrap();
+
+        // Seed one canonical conversation on disk before the GUI boots read-only.
+        let seeded_id = ConversationId::parse(ID).unwrap();
+        {
+            let seed_bootstrap = ConversationBootstrap::run(
+                crate::conversation_roots::desktop(state_root.clone(), workspace_root.clone()),
+                MigrationHostMode::Desktop,
+            )
+            .expect("seed bootstrap");
+            let created_at = parse_created_at_utc("2026-08-15T09:45:15.123Z").unwrap();
+            let partition = CreationPartition::from_created_at(created_at);
+            let canonical_ws_dir = SessionWorkspaceLocator::new(workspace_root.clone())
+                .expect("workspace locator")
+                .workspace_dir(seeded_id, &partition)
+                .expect("canonical workspace dir");
+            std::fs::create_dir_all(&canonical_ws_dir).unwrap();
+            seed_bootstrap
+                .writer
+                .create_conversation(
+                    ConversationRecordV2 {
+                        schema_version: CONVERSATION_SCHEMA_VERSION,
+                        conversation_id: seeded_id,
+                        created_at_utc: created_at,
+                        creation_partition: partition,
+                        workspace_cwd: canonical_ws_dir.to_string_lossy().into_owned(),
+                        execution_target: ExecutionTarget::Workspace,
+                        project_attachment: None,
+                        lifecycle_state: ConversationLifecycleState::Ready,
+                        backend: crate::conversation::ConversationBackend::Agent,
+                        last_seq: 0,
+                        created_by: ConversationCreator::Legacy,
+                        title: Some("Initial Disk Title".to_string()),
+                        title_source: None,
+                    },
+                    ConversationMutation::CreateConversation,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Open read-only bootstrap just like desktop lazy-core mode in lib.rs.
+        let read_only = ConversationBootstrap::open_read_only(
+            crate::conversation_roots::desktop(state_root.clone(), workspace_root.clone()),
+            MigrationHostMode::Desktop,
+        )
+        .expect("read-only bootstrap");
+
+        // Configure a lazy AcpServiceHandle whose launcher starts a real in-process ACP Core.
+        let launches = Arc::new(AtomicUsize::new(0));
+        let server_slot: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+        let acp_handle = crate::core::AcpServiceHandle::lazy_core();
+        {
+            let launches = Arc::clone(&launches);
+            let server_slot = Arc::clone(&server_slot);
+            let state_root = state_root.clone();
+            let workspace_root = workspace_root.clone();
+            acp_handle.set_core_launcher(Arc::new(move || {
+                let launches = Arc::clone(&launches);
+                let server_slot = Arc::clone(&server_slot);
+                let state_root = state_root.clone();
+                let workspace_root = workspace_root.clone();
+                Box::pin(async move {
+                    launches.fetch_add(1, Ordering::SeqCst);
+                    let endpoint = CoreEndpoint::for_profile(&state_root, CoreRole::AcpCore);
+                    let srv_state = state_root.clone();
+                    let srv_ws = workspace_root.clone();
+                    let task = tokio::spawn(async move {
+                        if let Err(error) = run_acp_core_with_roots(srv_state, srv_ws).await {
+                            panic!("test run_acp_core_with_roots failed: {error:?}");
+                        }
+                    });
+                    *server_slot.lock().await = Some(task);
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                    loop {
+                        match AcpCoreClient::connect(&endpoint).await {
+                            Ok(client) => return Ok(Arc::new(client)),
+                            Err(_) if tokio::time::Instant::now() < deadline => {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
+                            Err(error) => {
+                                return Err(CoreError::InvalidRequest(format!(
+                                    "test acp core did not start: {error}"
+                                )))
+                            }
+                        }
+                    }
+                })
+            }));
+        }
+
+        let relay = Arc::new(crate::web::sink::WsRelaySink::new());
+        let acp_host = crate::core::resolve_acp_web_host_with_read_only(
+            &acp_handle,
+            Some(Arc::clone(&relay)),
+            Some(Arc::clone(&read_only.persistence_adapter)),
+            Some(Arc::new(
+                crate::memory_index::service::MemoryIndexService::new(state_root.clone()),
+            )),
+        )
+        .expect("lazy core web host");
+        let pty = crate::web::test_pty_manager();
+        let state = AppState {
+            acp: acp_host.clone(),
+            terminal: crate::core::TerminalServiceHandle::in_process(Arc::clone(&pty)),
+            terminal_events: pty.terminal_events(),
+            cwd_tracker: pty.cwd_tracker(),
+            git_tracker: pty.git_tracker(),
+            exit_code_tracker: pty.exit_code_tracker(),
+            pty,
+            relay,
+            registry: Arc::new(crate::web::ProjectRegistry::new()),
+            registry_persistence: None,
+            projects_file: None,
+            history_mode: HistoryMode::Server,
+            conversation: Some(Arc::clone(&read_only.application)),
+            conversation_creation: None,
+            workspace_manifest: None,
+            acp_catalog: None,
+            acp_install: None,
+            memory_index: Some(Arc::new(
+                crate::memory_index::service::MemoryIndexService::new(state_root.clone()),
+            )),
+            skills_hub: None,
+            store: None,
+            project_root: Arc::new(parking_lot::RwLock::new(workspace_root.clone())),
+        };
+
+        let authority = Arc::new(RemoteAccessAuthority::for_tests("lazy-core-web-token"));
+        let principal = authority.verify_bearer("lazy-core-web-token").unwrap();
+        let router = axum::Router::new()
+            .route("/conversations", get(list))
+            .route("/conversations/{conversationId}", get(super::get))
+            .route("/conversations/{conversationId}/rename", post(rename))
+            .route(
+                "/conversations/{conversationId}/workspace",
+                get(crate::web::session_workspace_api::get)
+                    .post(crate::web::session_workspace_api::write),
+            )
+            .with_state(state.clone())
+            .layer(Extension(principal))
+            .layer(Extension(authority));
+
+        // 1. Before Core starts: pure HTTP reads + CoreAcpWebHost history reads succeed with 0 launches.
+        let list_res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/conversations")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_body: IpcBody<Vec<ConversationRecordV2>> = json(list_res).await;
+        assert!(list_body.success);
+        let records = list_body.data.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].title.as_deref(), Some("Initial Disk Title"));
+
+        let ws_get_res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/conversations/{ID}/workspace"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_get_res.status(), StatusCode::OK);
+
+        let history_entries = acp_host
+            .history_list()
+            .await
+            .expect("read-only history_list must succeed before core starts");
+        assert!(history_entries.is_array());
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            0,
+            "pure reads must never start lazy --acp-core"
+        );
+        assert!(acp_handle.core_client().is_none());
+
+        // 2. Write operation (rename) lazily starts Core and succeeds (no LEGACY_COMPATIBILITY_READ_ONLY).
+        let rename_res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/conversations/{ID}/rename"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"Renamed Via Lazy Core"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rename_res.status(), StatusCode::OK);
+        let rename_body: IpcBody<ConversationRecordV2> = json(rename_res).await;
+        assert!(
+            rename_body.success,
+            "rename must succeed via Core instead of LEGACY_COMPATIBILITY_READ_ONLY: {:?}",
+            rename_body.code
+        );
+        assert_eq!(
+            rename_body.data.as_ref().and_then(|r| r.title.as_deref()),
+            Some("Renamed Via Lazy Core")
+        );
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            1,
+            "write must lazily launch ACP Core exactly once"
+        );
+        assert!(acp_handle.core_client().is_some());
+
+        // Write workspace through Core as well.
+        let workspace_doc = SessionWorkspaceV1 {
+            schema_version: 1,
+            conversation_id: seeded_id,
+            revision: 0,
+            updated_at_utc: String::new(),
+            update_identity: Some("web-lazy-test".to_string()),
+            topology: None,
+            active_pane_id: None,
+            resources: Vec::new(),
+            projection_state: SessionWorkspaceProjectionState::Native,
+        };
+        let ws_write_res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/conversations/{ID}/workspace"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "basedRevision": null,
+                            "workspace": workspace_doc,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_write_res.status(), StatusCode::OK);
+        let ws_write_body: Value = json(ws_write_res).await;
+        assert_eq!(ws_write_body["success"], json!(true));
+        assert_eq!(ws_write_body["data"]["status"], json!("updated"));
+        assert_eq!(ws_write_body["data"]["revision"], json!(1));
+
+        // 3. After Core starts, reads transparently switch to Core and see the new title & workspace!
+        let get_after = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/conversations/{ID}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_after.status(), StatusCode::OK);
+        let get_after_body: IpcBody<ConversationRecordV2> = json(get_after).await;
+        assert_eq!(
+            get_after_body.data.as_ref().and_then(|r| r.title.as_deref()),
+            Some("Renamed Via Lazy Core"),
+            "reads after Core starts must transparently switch to core_client() instead of stale read-only snapshot"
+        );
+
+        let ws_get_after = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/conversations/{ID}/workspace"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_get_after.status(), StatusCode::OK);
+        let ws_get_after_body: Value = json(ws_get_after).await;
+        assert_eq!(ws_get_after_body["data"]["status"], json!("loaded"));
+        assert_eq!(ws_get_after_body["data"]["workspace"]["revision"], json!(1));
+
+        // Cleanly shut down the test Core server so zero background tasks remain.
+        if let Some(client) = acp_handle.core_client() {
+            let _ = client.shutdown().await;
+        }
+        let task = server_slot.lock().await.take();
+        if let Some(task) = task {
+            let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+        }
     }
 }

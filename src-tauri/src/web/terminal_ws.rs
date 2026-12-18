@@ -136,6 +136,14 @@ async fn load_conversation_record(
     state: &AppState,
     conversation_id: ConversationId,
 ) -> Result<crate::conversation::ConversationRecordV2, (&'static str, String)> {
+    if state.acp.acp_service().core_client().is_some() {
+        return host_conversation(
+            state,
+            crate::core::acp::METHOD_CONVERSATION_GET,
+            json!({ "conversationId": conversation_id }),
+        )
+        .await;
+    }
     if let Some(service) = state.conversation.as_ref() {
         return service.get_conversation(conversation_id).map_err(|error| {
             (

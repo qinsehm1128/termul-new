@@ -6,6 +6,7 @@ import { useShallow } from 'zustand/shallow'
 import { SeMark } from '@/components/SeMark'
 import { Button } from '@/components/ui/button'
 import {
+  configIdFromReuseKey,
   useAcpMessages,
   useAcpSession,
   useAcpStore,
@@ -113,14 +114,34 @@ export function AgentChatPanel({
     conversationWorkspace ??
     (session ? (getProjectRootPath(session.projectId) ?? session.cwd) : undefined)
   const { skills: availableSkills } = useAgentSkills(skillsRoot)
-  const imageCapable = useAcpStore((s) =>
-    session ? Boolean(s.agents[session.agentId]?.capabilities?.promptCapabilities?.image) : false
-  )
-  const embedCapable = useAcpStore((s) =>
-    session
-      ? Boolean(s.agents[session.agentId]?.capabilities?.promptCapabilities?.embeddedContext)
-      : false
-  )
+  const promptCapabilities = useAcpStore((s) => {
+    if (!session) return undefined
+    const direct = s.agents?.[session.agentId]?.capabilities?.promptCapabilities
+    if (direct) return direct
+    const indexEntry = s.sessionIndex?.find(
+      (entry) =>
+        entry.id === session.id ||
+        (session.conversationId != null && entry.conversationId === session.conversationId)
+    )
+    const sessionConfigId =
+      indexEntry?.agentConfigId ??
+      (() => {
+        for (const [reuseKey, liveId] of Object.entries(s.configToLiveAgent ?? {})) {
+          if (liveId === session.agentId) return configIdFromReuseKey(reuseKey)
+        }
+        return undefined
+      })()
+    if (!sessionConfigId) return undefined
+    for (const [reuseKey, liveId] of Object.entries(s.configToLiveAgent ?? {})) {
+      if (configIdFromReuseKey(reuseKey) === sessionConfigId) {
+        const liveCaps = s.agents?.[liveId]?.capabilities?.promptCapabilities
+        if (liveCaps) return liveCaps
+      }
+    }
+    return s.agentOptionsCache?.[sessionConfigId]?.promptCapabilities
+  })
+  const imageCapable = Boolean(promptCapabilities?.image)
+  const embedCapable = Boolean(promptCapabilities?.embeddedContext)
   const commands = useAcpStore((s) => s.commands[sessionId] ?? EMPTY_COMMANDS)
   const toolCalls = useAcpStore((s) => s.toolCalls[sessionId] ?? EMPTY_TOOL_CALLS)
   const plan = useAcpStore((s) => s.plans[sessionId] ?? EMPTY_PLAN)
@@ -493,9 +514,10 @@ export function AgentChatPanel({
         !isOpeningHistory &&
         !isLaunchingSession &&
         hasHistoryEntry &&
-        !discoveredReopenContext && (
+        !discoveredReopenContext &&
+        Boolean(session.lastError) && (
           <div className="flex items-center justify-between gap-2 border-b border-warning/30 bg-warning/10 px-3 py-1.5 text-xs text-warning">
-            <span>{t('panel.disconnectedReadonly')}</span>
+            <span>{t('panel.restoreAgentFailed')}</span>
             <button
               type="button"
               onClick={() => {

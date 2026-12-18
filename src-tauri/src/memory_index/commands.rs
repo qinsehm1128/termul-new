@@ -185,10 +185,9 @@ pub async fn memory_index_build_cmd(
 }
 
 /// Ask a running build to stop. `false` means nothing was running.
-#[tauri::command]
-pub async fn memory_index_cancel_cmd(
-    acp: State<'_, crate::core::AcpServiceHandle>,
-    host: State<'_, HostMemoryIndex>,
+pub(crate) async fn memory_index_cancel_inner(
+    acp: &crate::core::AcpServiceHandle,
+    host: &HostMemoryIndex,
     args: MemoryIndexScopeArgs,
 ) -> Result<bool, String> {
     if let Some(client) = acp.core_client() {
@@ -199,15 +198,26 @@ pub async fn memory_index_cancel_cmd(
         )
         .await;
     }
-    require_service(host.inner())?
+    if acp.is_lazy_core() {
+        return Ok(false);
+    }
+    require_service(host)?
         .cancel_build(&PathBuf::from(args.project_root))
         .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-pub async fn memory_index_status_cmd(
+pub async fn memory_index_cancel_cmd(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostMemoryIndex>,
+    args: MemoryIndexScopeArgs,
+) -> Result<bool, String> {
+    memory_index_cancel_inner(acp.inner(), host.inner(), args).await
+}
+
+pub(crate) async fn memory_index_status_inner(
+    acp: &crate::core::AcpServiceHandle,
+    host: &HostMemoryIndex,
     args: MemoryIndexScopeArgs,
 ) -> Result<MemoryIndexStatus, String> {
     if let Some(client) = acp.core_client() {
@@ -218,7 +228,7 @@ pub async fn memory_index_status_cmd(
         )
         .await;
     }
-    let service = require_service(host.inner())?;
+    let service = require_service(host)?;
     tokio::task::spawn_blocking(move || {
         service
             .status(&PathBuf::from(args.project_root))
@@ -229,9 +239,17 @@ pub async fn memory_index_status_cmd(
 }
 
 #[tauri::command]
-pub async fn memory_index_search_cmd(
+pub async fn memory_index_status_cmd(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostMemoryIndex>,
+    args: MemoryIndexScopeArgs,
+) -> Result<MemoryIndexStatus, String> {
+    memory_index_status_inner(acp.inner(), host.inner(), args).await
+}
+
+pub(crate) async fn memory_index_search_inner(
+    acp: &crate::core::AcpServiceHandle,
+    host: &HostMemoryIndex,
     args: MemoryIndexSearchArgs,
 ) -> Result<MemorySearchResponse, String> {
     if let Some(client) = acp.core_client() {
@@ -242,7 +260,7 @@ pub async fn memory_index_search_cmd(
         )
         .await;
     }
-    let service = require_service(host.inner())?;
+    let service = require_service(host)?;
     tokio::task::spawn_blocking(move || {
         service
             .search(&PathBuf::from(args.project_root), &args.request)
@@ -253,9 +271,17 @@ pub async fn memory_index_search_cmd(
 }
 
 #[tauri::command]
-pub async fn memory_index_sessions_cmd(
+pub async fn memory_index_search_cmd(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostMemoryIndex>,
+    args: MemoryIndexSearchArgs,
+) -> Result<MemorySearchResponse, String> {
+    memory_index_search_inner(acp.inner(), host.inner(), args).await
+}
+
+pub(crate) async fn memory_index_sessions_inner(
+    acp: &crate::core::AcpServiceHandle,
+    host: &HostMemoryIndex,
     args: MemoryIndexListArgs,
 ) -> Result<Vec<IndexedSession>, String> {
     if let Some(client) = acp.core_client() {
@@ -266,7 +292,7 @@ pub async fn memory_index_sessions_cmd(
         )
         .await;
     }
-    let service = require_service(host.inner())?;
+    let service = require_service(host)?;
     tokio::task::spawn_blocking(move || {
         service
             .list_sessions(
@@ -282,9 +308,17 @@ pub async fn memory_index_sessions_cmd(
 }
 
 #[tauri::command]
-pub async fn memory_index_session_cmd(
+pub async fn memory_index_sessions_cmd(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostMemoryIndex>,
+    args: MemoryIndexListArgs,
+) -> Result<Vec<IndexedSession>, String> {
+    memory_index_sessions_inner(acp.inner(), host.inner(), args).await
+}
+
+pub(crate) async fn memory_index_session_inner(
+    acp: &crate::core::AcpServiceHandle,
+    host: &HostMemoryIndex,
     args: MemoryIndexSessionArgs,
 ) -> Result<Option<MemorySessionDetail>, String> {
     if let Some(client) = acp.core_client() {
@@ -295,7 +329,7 @@ pub async fn memory_index_session_cmd(
         )
         .await;
     }
-    let service = require_service(host.inner())?;
+    let service = require_service(host)?;
     tokio::task::spawn_blocking(move || {
         service
             .get_session(
@@ -309,4 +343,118 @@ pub async fn memory_index_session_cmd(
     })
     .await
     .map_err(|error| format!("memory index session join failed: {error}"))?
+}
+
+#[tauri::command]
+pub async fn memory_index_session_cmd(
+    acp: State<'_, crate::core::AcpServiceHandle>,
+    host: State<'_, HostMemoryIndex>,
+    args: MemoryIndexSessionArgs,
+) -> Result<Option<MemorySessionDetail>, String> {
+    memory_index_session_inner(acp.inner(), host.inner(), args).await
+}
+
+#[cfg(test)]
+mod lazy_core_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn lazy_core_memory_reads_and_cancel_succeed_without_starting_core() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let project_dir = tempfile::tempdir().unwrap();
+        let project_root = project_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launches_clone = Arc::clone(&launches);
+        let acp = crate::core::AcpServiceHandle::lazy_core();
+        acp.set_core_launcher(Arc::new(move || {
+            launches_clone.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(crate::core::CoreError::InvalidRequest(
+                    "memory reads and cancel must not start lazy --acp-core".into(),
+                ))
+            })
+        }));
+
+        let host = HostMemoryIndex(Some(Arc::new(MemoryIndexService::new(
+            state_dir.path().to_path_buf(),
+        ))));
+
+        let status = memory_index_status_inner(
+            &acp,
+            &host,
+            MemoryIndexScopeArgs {
+                project_root: project_root.clone(),
+            },
+        )
+        .await
+        .expect("status must succeed before core starts");
+        assert!(!status.exists);
+        assert_eq!(status.session_count, 0);
+
+        let search = memory_index_search_inner(
+            &acp,
+            &host,
+            MemoryIndexSearchArgs {
+                project_root: project_root.clone(),
+                request: MemorySearchRequest {
+                    query: "hello".to_string(),
+                    limit: Some(10),
+                    agents: Vec::new(),
+                    include_unscoped: false,
+                    include_stale: false,
+                },
+            },
+        )
+        .await
+        .expect("search must succeed before core starts");
+        assert!(search.hits.is_empty());
+
+        let sessions = memory_index_sessions_inner(
+            &acp,
+            &host,
+            MemoryIndexListArgs {
+                project_root: project_root.clone(),
+                limit: Some(10),
+                include_unscoped: false,
+                agents: Vec::new(),
+            },
+        )
+        .await
+        .expect("sessions must succeed before core starts");
+        assert!(sessions.is_empty());
+
+        let detail = memory_index_session_inner(
+            &acp,
+            &host,
+            MemoryIndexSessionArgs {
+                project_root: project_root.clone(),
+                session_key: "missing-session".to_string(),
+                limit: Some(10),
+                include_stale: false,
+                include_unscoped: false,
+            },
+        )
+        .await
+        .expect("session detail must succeed before core starts");
+        assert!(detail.is_none());
+
+        let cancelled = memory_index_cancel_inner(
+            &acp,
+            &host,
+            MemoryIndexScopeArgs { project_root },
+        )
+        .await
+        .expect("cancel must be idempotent before core starts");
+        assert!(!cancelled);
+
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        assert!(acp.core_client().is_none());
+    }
 }

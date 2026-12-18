@@ -989,11 +989,9 @@ export function AgentLauncher({
   )
 
   const handleRetryPrepare = useCallback(() => {
-    if (!activeConfigId || !targetCwd || !preparedKey) return
-    const store = useAcpStore.getState()
-    store.cancelPreparedChat(preparedKey)
-    store.prepareChat(activeConfigId, targetCwd, undefined, selectedProjectId ?? '')
-  }, [activeConfigId, preparedKey, targetCwd, selectedProjectId])
+    if (!preparedKey) return
+    useAcpStore.getState().cancelPreparedChat(preparedKey)
+  }, [preparedKey])
 
   // Run the agent-advertised authenticate for a chosen method, then re-prepare
   // so the session is created now that the provider login is complete. The
@@ -1741,21 +1739,11 @@ export function AgentLauncher({
                   onToggle={(id, enabled) => {
                     void setMcpServerEnabled(id, enabled)
                       .then(() => {
-                        // The launcher pre-warms a `session/new` keyed without
-                        // MCP servers; createSession resolved the MCP set from
-                        // the registry AT pre-warm time. A toggle changes that
-                        // registry, so the warm session now holds a stale MCP
-                        // selection. Cancel + re-prepare so the next launch
-                        // resolves MCP from the updated registry.
-                        if (!preparedKey || !activeConfigId || !targetCwd) return
-                        const store = useAcpStore.getState()
-                        store.cancelPreparedChat(preparedKey)
-                        store.prepareChat(
-                          activeConfigId,
-                          targetCwd,
-                          undefined,
-                          selectedProjectId ?? ''
-                        )
+                        // Never pre-warm/spawn `--acp-core` or a child agent when
+                        // toggling MCP servers. Only clear any stale prepared slot
+                        // so the next user message starts with the updated MCP set.
+                        if (!preparedKey) return
+                        useAcpStore.getState().cancelPreparedChat(preparedKey)
                       })
                       .catch(() => {
                         toast.error(
