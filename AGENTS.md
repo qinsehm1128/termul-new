@@ -51,3 +51,10 @@ Whenever you change plugin manifest/packaging contracts, `window.se` SDK APIs, f
 - Every `unsafe` block must carry a `// SAFETY:` comment, and every `#[allow(...)]` attribute must specify `reason = "..."`.
 - Library crates must not enable `tokio = { features = ["full"] }`; opt in only to required features.
 - Never stack multiple `RUSTC_WRAPPER` tools (e.g. `sccache` together with `kache`/`cargo-steward`); use `cargo gc` to trim `./target` during long development loops.
+
+## Session wrap-up cleanup
+
+Finish every development or test session by leaving no local residue behind:
+
+- Stop debug `se-manager` core processes started for tests or development (`--acp-core`, `--terminal-core`, `--plugin-core`, `--mcp-core`) — never leave them running;
+- Remove temporary worktrees under `.qin-code/worktrees/<name>` once their branch is merged or abandoned.
