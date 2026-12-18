@@ -2006,12 +2006,14 @@ describe('acp-store', () => {
     expect(agentMsg?.blocks[0]).toEqual({ type: 'text', text: 'Hi there' })
   })
 
-  it('rejects sendPrompt on a closed session', async () => {
+  it('rejects sendPrompt on a closed session with no history', async () => {
     seedSession('s1', 'agent-1', false)
     useAcpStore.setState((s) => ({
       sessions: { ...s.sessions, s1: { ...s.sessions['s1'], status: 'closed' } }
     }))
-    await expect(useAcpStore.getState().sendPrompt('s1', 'x')).rejects.toThrow(/closed/)
+    await expect(useAcpStore.getState().sendPrompt('s1', 'x')).rejects.toThrow(
+      /no persisted history/
+    )
   })
 
   it('cancelPrompt is a no-op when no turn is active', async () => {
@@ -3400,9 +3402,6 @@ describe('acp-store', () => {
     )
     expect(firstState.openingHistoryIds[sessionId]).toBe(true)
     expect(firstState.sessions[sessionId].status).toBe('closed')
-    await expect(
-      useAcpStore.getState().sendPrompt(sessionId, 'must stay read-only')
-    ).rejects.toThrow('session is closed')
 
     releasePageTwo()
     await Promise.all([firstOpening, secondOpening])
@@ -3878,7 +3877,7 @@ describe('acp-store', () => {
       ]
     })
     ;(invoke as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined)
-    await useAcpStore.getState().openHistorySession('s-closed')
+    await useAcpStore.getState().openHistorySession('s-closed', { requireLive: true })
     expect(loadSessionPayload).toHaveBeenCalled()
     expect(invoke).toHaveBeenCalledWith('acp_load_session', {
       agentId: 'agent-1',
@@ -3952,7 +3951,7 @@ describe('acp-store', () => {
       }
       return Promise.resolve(undefined)
     })
-    const opening = useAcpStore.getState().openHistorySession('s-conv-closed')
+    const opening = useAcpStore.getState().openHistorySession('s-conv-closed', { requireLive: true })
     await vi.waitFor(() => {
       expect(useAcpStore.getState().messages['s-conv-closed']?.[0]?.id).toBe('m-saved')
     })
@@ -4036,7 +4035,7 @@ describe('acp-store', () => {
       })
       return {}
     })
-    await useAcpStore.getState().openHistorySession('s-conv-resume')
+    await useAcpStore.getState().openHistorySession('s-conv-resume', { requireLive: true })
     const messages = useAcpStore.getState().messages['s-conv-resume']
     expect(messages).toHaveLength(1)
     expect(messages[0].id).toBe('m-saved')
@@ -4093,7 +4092,7 @@ describe('acp-store', () => {
       throw new Error(`unexpected invoke command in resume-fallback test: ${command}`)
     })
 
-    await useAcpStore.getState().openHistorySession('s-resume-fallback')
+    await useAcpStore.getState().openHistorySession('s-resume-fallback', { requireLive: true })
 
     expect(invoke).toHaveBeenNthCalledWith(1, 'acp_resume_session', {
       agentId: 'agent-1',
@@ -4174,7 +4173,7 @@ describe('acp-store', () => {
     })
     vi.mocked(invoke).mockResolvedValueOnce({ configOptions: [] })
 
-    await useAcpStore.getState().openHistorySession('s-preserve')
+    await useAcpStore.getState().openHistorySession('s-preserve', { requireLive: true })
 
     const session = useAcpStore.getState().sessions['s-preserve']
     expect(session.modes).toBe(cachedModes)
@@ -4213,7 +4212,7 @@ describe('acp-store', () => {
     const reopen = deferred<unknown>()
     vi.mocked(invoke).mockReturnValueOnce(reopen.promise)
 
-    const opening = useAcpStore.getState().openHistorySession('s-controls')
+    const opening = useAcpStore.getState().openHistorySession('s-controls', { requireLive: true })
     await vi.waitFor(() =>
       expect(invoke).toHaveBeenCalledWith('acp_load_session', expect.anything())
     )
@@ -4307,7 +4306,7 @@ describe('acp-store', () => {
     })
     const reopen = deferred<unknown>()
     ;(invoke as ReturnType<typeof vi.fn>).mockReturnValueOnce(reopen.promise)
-    const opening = useAcpStore.getState().openHistorySession('s-closed')
+    const opening = useAcpStore.getState().openHistorySession('s-closed', { requireLive: true })
     await vi.waitFor(() =>
       expect(invoke).toHaveBeenCalledWith('acp_resume_session', expect.anything())
     )
@@ -4383,7 +4382,7 @@ describe('acp-store', () => {
     })
     const reopen = deferred<unknown>()
     ;(invoke as ReturnType<typeof vi.fn>).mockReturnValueOnce(reopen.promise)
-    const opening = useAcpStore.getState().openHistorySession('s-resume')
+    const opening = useAcpStore.getState().openHistorySession('s-resume', { requireLive: true })
     await vi.waitFor(() =>
       expect(invoke).toHaveBeenCalledWith('acp_resume_session', expect.anything())
     )
@@ -4440,7 +4439,7 @@ describe('acp-store', () => {
     const previousLanguage = i18n.language
     try {
       await i18n.changeLanguage('zh-CN')
-      await expect(useAcpStore.getState().openHistorySession('s-load')).rejects.toBeDefined()
+      await expect(useAcpStore.getState().openHistorySession('s-load', { requireLive: true })).rejects.toBeDefined()
       // transcript was restored (not the partial replay) and the error surfaced
       const messages = useAcpStore.getState().messages['s-load']
       expect(messages).toHaveLength(1)
@@ -4501,7 +4500,7 @@ describe('acp-store', () => {
       }
       await useAcpStore.getState().deleteHistorySession('s-del-ok')
     })
-    await useAcpStore.getState().openHistorySession('s-del-ok')
+    await useAcpStore.getState().openHistorySession('s-del-ok', { requireLive: true })
     expect(useAcpStore.getState().sessions['s-del-ok']).toBeUndefined()
     expect(useAcpStore.getState().messages['s-del-ok']).toBeUndefined()
     expect(useAcpStore.getState().sessionIndex.some((entry) => entry.id === 's-del-ok')).toBe(false)
@@ -4562,7 +4561,7 @@ describe('acp-store', () => {
       throw new Error('load boom')
     })
     // Must resolve (not reject) so callers do not toast after an intentional delete.
-    await expect(useAcpStore.getState().openHistorySession('s-del-fail')).resolves.toBeUndefined()
+    await expect(useAcpStore.getState().openHistorySession('s-del-fail', { requireLive: true })).resolves.toBeUndefined()
     expect(useAcpStore.getState().sessions['s-del-fail']).toBeUndefined()
     // Delete frees transcript maps; the failure path must not resurrect them
     // or leave a partial mid-load replay resident in the WebView heap.
@@ -4613,7 +4612,7 @@ describe('acp-store', () => {
       ]
     })
     ;(invoke as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined)
-    await useAcpStore.getState().openHistorySession('s-reopen')
+    await useAcpStore.getState().openHistorySession('s-reopen', { requireLive: true })
     // load targets the FRESH live agent (not the stale persisted UUID) and the
     // session becomes active so the user can continue the conversation.
     expect(invoke).toHaveBeenCalledWith('acp_load_session', {
@@ -4672,7 +4671,7 @@ describe('acp-store', () => {
     })
     vi.mocked(invoke).mockResolvedValueOnce(undefined)
 
-    await useAcpStore.getState().openHistorySession('s-cold-start')
+    await useAcpStore.getState().openHistorySession('s-cold-start', { requireLive: true })
 
     expect(invoke).toHaveBeenCalledWith('acp_load_session', {
       agentId: 'fresh-agent',
@@ -4790,7 +4789,7 @@ describe('acp-store', () => {
         }
       ]
     })
-    const p = useAcpStore.getState().openHistorySession('s-spawn')
+    const p = useAcpStore.getState().openHistorySession('s-spawn', { requireLive: true })
     await flushTurnEnd()
     // Spawn completed: the new agent is connected AND capabilities are already
     // populated from the spawn response (synchronous, no event needed).
@@ -4996,7 +4995,7 @@ describe('acp-store', () => {
       })
       return undefined
     })
-    await useAcpStore.getState().openHistorySession('s-replay')
+    await useAcpStore.getState().openHistorySession('s-replay', { requireLive: true })
     const messages = useAcpStore.getState().messages['s-replay']
     expect(messages).toHaveLength(2)
     expect(messages[0].blocks).toEqual([{ type: 'text', text: 'replayed question' }])
@@ -5074,7 +5073,7 @@ describe('acp-store', () => {
       })
       return undefined
     })
-    await useAcpStore.getState().openHistorySession('s-replay-title')
+    await useAcpStore.getState().openHistorySession('s-replay-title', { requireLive: true })
     // Title is set on the session during replay.
     expect(useAcpStore.getState().sessions['s-replay-title'].title).toBe('Agent Title')
     // Index still shows Untitled (persistSession skipped during replay).
@@ -5427,7 +5426,7 @@ describe('acp-store', () => {
       })
       return undefined
     })
-    await useAcpStore.getState().openHistorySession('s-straggle')
+    await useAcpStore.getState().openHistorySession('s-straggle', { requireLive: true })
     useAcpStore.getState()._onMessageChunk({
       agentId: 'agent-1',
       sessionId: 's-straggle',
@@ -5479,7 +5478,7 @@ describe('acp-store', () => {
       ]
     })
     ;(invoke as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined)
-    await useAcpStore.getState().openHistorySession('s-noreplay')
+    await useAcpStore.getState().openHistorySession('s-noreplay', { requireLive: true })
     expect(useAcpStore.getState().sessions['s-noreplay'].replaying).toBeNull()
     // A live chunk after the empty replay must not wipe the mirror.
     useAcpStore.getState()._onMessageChunk({
@@ -5527,7 +5526,7 @@ describe('acp-store', () => {
       })
       return undefined
     })
-    await useAcpStore.getState().openHistorySession('s-tools')
+    await useAcpStore.getState().openHistorySession('s-tools', { requireLive: true })
     // The replay replaced the transcript; the stale tool calls went with it.
     expect(useAcpStore.getState().toolCalls['s-tools']).toEqual([])
     vi.mocked(invoke).mockReset()
@@ -5566,7 +5565,7 @@ describe('acp-store', () => {
       if (cmd === 'acp_send_prompt') return 'end_turn'
       throw new Error(`unexpected invoke command in follow-up test: ${cmd}`)
     })
-    await useAcpStore.getState().openHistorySession('s-followup')
+    await useAcpStore.getState().openHistorySession('s-followup', { requireLive: true })
     await flushTurnEnd()
     await useAcpStore.getState().sendPrompt('s-followup', 'continue please')
     await flushTurnEnd()
@@ -5636,7 +5635,7 @@ describe('acp-store', () => {
       })
       return undefined
     })
-    await useAcpStore.getState().openHistorySession('s-midpersist')
+    await useAcpStore.getState().openHistorySession('s-midpersist', { requireLive: true })
     expect(queueSessionPayloadSave).not.toHaveBeenCalled()
     vi.mocked(invoke).mockReset()
   })
@@ -5666,8 +5665,8 @@ describe('acp-store', () => {
     ;(invoke as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined)
     // Sidebar click + restored-tab rehydrate race at startup.
     await Promise.all([
-      useAcpStore.getState().openHistorySession('s-race'),
-      useAcpStore.getState().openHistorySession('s-race')
+      useAcpStore.getState().openHistorySession('s-race', { requireLive: true }),
+      useAcpStore.getState().openHistorySession('s-race', { requireLive: true })
     ])
     const loadCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'acp_load_session')
     expect(loadCalls).toHaveLength(1)

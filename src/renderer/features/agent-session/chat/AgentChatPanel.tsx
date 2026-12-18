@@ -79,8 +79,8 @@ interface AgentChatPanelProps {
   paneId?: string
   /**
    * Whether this panel's tab is the pane's active tab. Gates the restored-tab
-   * rehydrate so only visible chats trigger `openHistorySession` (a hidden
-   * restored tab must not cold-spawn an agent in the background).
+   * rehydrate so only visible chats trigger the read-only `openHistorySession`
+   * (a hidden restored tab must not do background transcript/agent work).
    */
   isVisible?: boolean
 }
@@ -585,7 +585,9 @@ export function AgentChatPanel({
           session={session}
           projectRoot={skillsRoot}
           busy={session.activeTurn}
-          disabled={isClosed}
+          // Dormant history sessions are read-only until the first message:
+          // keep the composer enabled so sending lazily wakes the live agent.
+          disabled={false}
           imageCapable={imageCapable}
           embedCapable={embedCapable}
           onSend={handleSend}

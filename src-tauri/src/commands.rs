@@ -160,6 +160,20 @@ async fn acp_core_ipc<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// Mutating conversation/scheduled/memory commands are real user actions: if
+/// the desktop uses a lazy ACP Core handle, start it before proxying so the
+/// owning writer is the single authority.
+async fn ensure_acp_core_for_write(
+    acp: &crate::core::AcpServiceHandle,
+) -> Result<(), String> {
+    if acp.is_lazy_core() {
+        acp.ensure_core_client()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn ipc_from_core<T>(result: Result<T, crate::core::CoreError>) -> IpcResult<T> {
     match result {
         Ok(value) => IpcResult::success(value),
@@ -8381,6 +8395,7 @@ pub async fn conversation_rename(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostConversationStore>,
 ) -> Result<IpcResult<crate::conversation::ConversationRecordV2>, String> {
+    ensure_acp_core_for_write(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(acp_core_ipc(
             client.as_ref(),
@@ -8511,6 +8526,7 @@ pub async fn session_workspace_write(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostConversationStore>,
 ) -> Result<IpcResult<crate::conversation::SessionWorkspaceWriteOutcome>, String> {
+    ensure_acp_core_for_write(&acp).await?;
     if let Some(client) = acp.core_client() {
         return Ok(acp_core_ipc(
             client.as_ref(),
@@ -8579,6 +8595,7 @@ pub async fn conversation_recovery_resolve(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostConversationStore>,
 ) -> Result<IpcResult<crate::conversation::migration::RecoveryActionResult>, String> {
+    ensure_acp_core_for_write(&acp).await?;
     let outcome = if let Some(client) = acp.core_client() {
         acp_core_ipc(
             client.as_ref(),
@@ -8637,6 +8654,7 @@ pub async fn conversation_attach_project(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostConversationStore>,
 ) -> Result<IpcResult<crate::conversation::ConversationAggregateMutationOutcome>, String> {
+    ensure_acp_core_for_write(&acp).await?;
     let outcome = if let Some(client) = acp.core_client() {
         acp_core_ipc(
             client.as_ref(),
@@ -8692,6 +8710,7 @@ pub async fn conversation_detach_project(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostConversationStore>,
 ) -> Result<IpcResult<crate::conversation::ConversationAggregateMutationOutcome>, String> {
+    ensure_acp_core_for_write(&acp).await?;
     let outcome = if let Some(client) = acp.core_client() {
         acp_core_ipc(
             client.as_ref(),
@@ -8757,6 +8776,7 @@ pub async fn conversation_update_execution_target(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostConversationStore>,
 ) -> Result<IpcResult<crate::conversation::ConversationAggregateMutationOutcome>, String> {
+    ensure_acp_core_for_write(&acp).await?;
     let outcome = if let Some(client) = acp.core_client() {
         acp_core_ipc(
             client.as_ref(),
@@ -8809,6 +8829,7 @@ pub async fn conversation_detach_binding(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostConversationStore>,
 ) -> Result<IpcResult<crate::conversation::ConversationLifecycleOutcome>, String> {
+    ensure_acp_core_for_write(&acp).await?;
     if let Some(client) = acp.core_client() {
         let outcome = acp_core_ipc(
             client.as_ref(),
@@ -8845,6 +8866,7 @@ pub async fn conversation_rebind_detached_binding(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostConversationStore>,
 ) -> Result<IpcResult<crate::conversation::ConversationLifecycleOutcome>, String> {
+    ensure_acp_core_for_write(&acp).await?;
     if let Some(client) = acp.core_client() {
         let outcome = acp_core_ipc(
             client.as_ref(),
@@ -8881,6 +8903,7 @@ pub async fn conversation_suspend_binding(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostConversationStore>,
 ) -> Result<IpcResult<crate::conversation::ConversationLifecycleOutcome>, String> {
+    ensure_acp_core_for_write(&acp).await?;
     if let Some(client) = acp.core_client() {
         let outcome = acp_core_ipc(
             client.as_ref(),
@@ -8920,6 +8943,7 @@ pub async fn conversation_replace_binding(
     acp: State<'_, crate::core::AcpServiceHandle>,
     host: State<'_, HostConversationStore>,
 ) -> Result<IpcResult<crate::conversation::ConversationLifecycleOutcome>, String> {
+    ensure_acp_core_for_write(&acp).await?;
     if let Some(client) = acp.core_client() {
         let outcome = acp_core_ipc(
             client.as_ref(),
@@ -9027,6 +9051,7 @@ pub async fn conversation_delete(
     host: State<'_, HostConversationStore>,
     relay: State<'_, Option<Arc<crate::web::WsRelaySink>>>,
 ) -> Result<IpcResult<crate::conversation::ConversationLifecycleOutcome>, String> {
+    ensure_acp_core_for_write(&acp).await?;
     if let Some(client) = acp.core_client() {
         let outcome = acp_core_ipc(
             client.as_ref(),

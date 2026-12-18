@@ -175,6 +175,7 @@ describe('AgentChatPanel restored-tab rehydration', () => {
     expect(screen.getByRole('img', { name: 'Se' })).toBeInTheDocument()
     expect(mockOpen).toHaveBeenCalledTimes(1)
     expect(mockOpen).toHaveBeenCalledWith('s1')
+    expect(mockOpen.mock.calls[0]).toEqual(['s1'])
   })
 
   it('keeps the branded preload visible while a placeholder session exists', () => {
@@ -370,11 +371,11 @@ describe('AgentChatPanel restored-tab rehydration', () => {
     expect(screen.getByRole('button', { name: 'Reconnect' })).toBeInTheDocument()
   })
 
-  it('keeps the existing composer instead of the new-chat launcher when a closed conversation is open', () => {
+  it('keeps the existing composer enabled for a dormant history session so sending can wake it', () => {
     seedLiveSession('s1')
     indexRef.current = [{ id: 's1' }]
     render(<AgentChatPanel sessionId="s1" paneId="pane-1" isVisible />)
-    expect(screen.getByTestId('chat-input-bar')).toHaveAttribute('data-disabled', 'true')
+    expect(screen.getByTestId('chat-input-bar')).toHaveAttribute('data-disabled', 'false')
     expect(screen.queryByTestId('agent-launcher')).not.toBeInTheDocument()
   })
 })

@@ -1,6 +1,8 @@
 import { cleanup, render } from '@testing-library/react'
 import { StrictMode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useAcpAgents } from '@/hooks/use-acp-agents'
+import { acpApi } from '@/lib/acp-api'
 import { useProjectStore } from '@/stores/project-store'
 import { PortableAppEffects } from './PortableAppEffects'
 
@@ -69,6 +71,15 @@ vi.mock('@/hooks/use-updater', () => ({ useUpdateCheck: vi.fn() }))
 vi.mock('@/hooks/use-visibility-state', () => ({ useVisibilityState: vi.fn() }))
 vi.mock('@/hooks/useTerminalAutoSave', () => ({ useTerminalAutoSave: vi.fn() }))
 vi.mock('@/lib/tauri-notification-api', () => ({ initNotificationPermissions: vi.fn() }))
+vi.mock('@/lib/acp-api', () => ({
+  acpApi: {
+    spawnAgent: vi.fn(),
+    resumeSession: vi.fn(),
+    loadSession: vi.fn(),
+    newSession: vi.fn(),
+    sendPrompt: vi.fn()
+  }
+}))
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -113,6 +124,15 @@ describe('PortableAppEffects plugin subscription lifetime', () => {
     second.unmount()
     expect(firstDispose).toHaveBeenCalledTimes(1)
     expect(secondDispose).toHaveBeenCalledTimes(1)
+  })
+
+  it('mounts the agent catalog loader without spawning or resuming any ACP agent', () => {
+    render(<PortableAppEffects />)
+    expect(useAcpAgents).toHaveBeenCalled()
+    expect(acpApi.spawnAgent).not.toHaveBeenCalled()
+    expect(acpApi.resumeSession).not.toHaveBeenCalled()
+    expect(acpApi.loadSession).not.toHaveBeenCalled()
+    expect(acpApi.newSession).not.toHaveBeenCalled()
   })
 
   it('balances setup and disposal during StrictMode effect replay', () => {

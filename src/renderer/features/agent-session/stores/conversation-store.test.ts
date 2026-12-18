@@ -319,6 +319,10 @@ describe('ConversationStore canonical authority', () => {
     ).resolves.toBe(true)
     expect(loadSessionIndexMock).toHaveBeenCalled()
     expect(openHistorySessionMock).toHaveBeenCalledWith('opaque/history')
+    // Opening a history Conversation is read-only: no explicit requireLive
+    // reconnect and no new live session is started before the user sends.
+    expect(openHistorySessionMock.mock.calls[0]).toEqual(['opaque/history'])
+    expect(startChatMock).not.toHaveBeenCalled()
     expect(useAcpStore.getState().activeSessionId).toBe('opaque/history')
     expect(addAgentChatTabMock).toHaveBeenCalledWith(projectlessId, undefined, false)
   })

@@ -884,14 +884,18 @@ describe('AgentLauncher ACP new thread', () => {
     )
   })
 
-  it('prepares the selected ACP session in the background', async () => {
+  it('selects the agent in the UI without starting a warm pool or agent on open', async () => {
     const defaultAgent = defaultReadyAgent()
     renderLauncher()
 
     await waitFor(() =>
-      expect(mockRetargetWarmPool).toHaveBeenCalledWith(defaultAgent.configId, '/work', 'p1')
+      expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith(defaultAgent.configId)
     )
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(mockRetargetWarmPool).not.toHaveBeenCalled()
+    expect(mockPrepareChat).not.toHaveBeenCalled()
     expect(mockStartChat).not.toHaveBeenCalled()
+    expect(mockFinalizeChatLaunch).not.toHaveBeenCalled()
   })
 
   it('surfaces a timeout prepare error with a distinct label and retries preparation', async () => {
@@ -907,7 +911,7 @@ describe('AgentLauncher ACP new thread', () => {
     renderLauncher()
 
     await waitFor(() =>
-      expect(mockRetargetWarmPool).toHaveBeenCalledWith(defaultAgent.configId, '/work', 'p1')
+      expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith(defaultAgent.configId)
     )
     mockPrepareChat.mockClear()
     // A timeout reads as "Session setup timed out", never a misleading "Model unavailable".
@@ -937,9 +941,8 @@ describe('AgentLauncher ACP new thread', () => {
     renderLauncher()
 
     await waitFor(() =>
-      expect(mockRetargetWarmPool).toHaveBeenCalledWith(defaultAgent.configId, '/work', 'p1')
+      expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith(defaultAgent.configId)
     )
-    mockRetargetWarmPool.mockClear()
     fireEvent.click(screen.getByRole('button', { name: 'Select model: Agent connection lost' }))
     expect(screen.getByText('the stream was destroyed')).toBeInTheDocument()
     // Retry re-prepares, which (after backend eviction) spawns a fresh process.
@@ -970,9 +973,8 @@ describe('AgentLauncher ACP new thread', () => {
     renderLauncher()
 
     await waitFor(() =>
-      expect(mockRetargetWarmPool).toHaveBeenCalledWith(defaultAgent.configId, '/work', 'p1')
+      expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith(defaultAgent.configId)
     )
-    mockRetargetWarmPool.mockClear()
     // Zed-style banner is visible without opening the model picker popover.
     expect(screen.getByText('Run `cursor login` to continue')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Cursor' }))
@@ -1009,7 +1011,7 @@ describe('AgentLauncher ACP new thread', () => {
     renderLauncher()
 
     await waitFor(() =>
-      expect(mockRetargetWarmPool).toHaveBeenCalledWith(defaultAgent.configId, '/work', 'p1')
+      expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith(defaultAgent.configId)
     )
     expect(
       screen.getByText('Choose one of the following authentication options:')
@@ -1029,7 +1031,7 @@ describe('AgentLauncher ACP new thread', () => {
     )
 
     await waitFor(() =>
-      expect(mockRetargetWarmPool).toHaveBeenCalledWith(defaultAgent.configId, '/work', 'p1')
+      expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith(defaultAgent.configId)
     )
     unmount()
 
@@ -1044,9 +1046,8 @@ describe('AgentLauncher ACP new thread', () => {
     acpStateRef.current.mcpServers = [{ id: 's1', name: 'Files', enabled: true }]
     renderLauncher()
 
-    // Wait for the warm pool to retarget (prepares the session).
     await waitFor(() =>
-      expect(mockRetargetWarmPool).toHaveBeenCalledWith(defaultAgent.configId, '/work', 'p1')
+      expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith(defaultAgent.configId)
     )
 
     // Open the MCP servers popover and toggle the "Files" server off.
@@ -1063,7 +1064,7 @@ describe('AgentLauncher ACP new thread', () => {
     expect(mockPrepareChat).toHaveBeenCalledWith(defaultAgent.configId, '/work', undefined, 'p1')
   })
 
-  it('restores a persisted ACP selection', async () => {
+  it('restores a persisted ACP selection without starting an agent', async () => {
     acpStateRef.current.agentConfigs = [ACP_CONFIG, OTHER_ACP_CONFIG]
     mockPersistRead.mockResolvedValue({
       success: true,
@@ -1072,8 +1073,12 @@ describe('AgentLauncher ACP new thread', () => {
     renderLauncher()
 
     await waitFor(() =>
-      expect(mockRetargetWarmPool).toHaveBeenCalledWith('acp-registry:opencode', '/work', 'p1')
+      expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith('acp-registry:opencode')
     )
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(mockRetargetWarmPool).not.toHaveBeenCalled()
+    expect(mockPrepareChat).not.toHaveBeenCalled()
+    expect(mockStartChat).not.toHaveBeenCalled()
   })
 
   it('uses model config and native Agent/mode picker actions without duplicate Agent chips', async () => {
@@ -1284,6 +1289,12 @@ describe('AgentLauncher ACP new thread', () => {
       agentId: 'acp-registry:opencode',
       mode: 'acp'
     })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith('acp-registry:opencode')
+    expect(mockRetargetWarmPool).not.toHaveBeenCalled()
+    expect(mockPrepareChat).not.toHaveBeenCalled()
+    expect(mockStartChat).not.toHaveBeenCalled()
+    expect(mockFinalizeChatLaunch).not.toHaveBeenCalled()
   }, 10000)
 
   it('installs OpenCode only after the user chooses it and clicks Install', async () => {
@@ -1481,16 +1492,17 @@ describe('AgentLauncher ACP new thread', () => {
     ).toBeInTheDocument()
   })
 
-  it('retargets the warm pool when the launcher opens', async () => {
+  it('keeps opening the launcher pure UI selection (no warm pool, no spawn)', async () => {
     const defaultAgent = defaultReadyAgent()
     renderLauncher()
 
     await waitFor(() =>
       expect(mockSetSelectedAgentConfigId).toHaveBeenCalledWith(defaultAgent.configId)
     )
-    await waitFor(() =>
-      expect(mockRetargetWarmPool).toHaveBeenCalledWith(defaultAgent.configId, '/work', 'p1')
-    )
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(mockRetargetWarmPool).not.toHaveBeenCalled()
+    expect(mockPrepareChat).not.toHaveBeenCalled()
+    expect(mockStartChat).not.toHaveBeenCalled()
   })
 
   it('opens chat instantly while finalizeChatLaunch runs in the background (send-while-cold)', async () => {

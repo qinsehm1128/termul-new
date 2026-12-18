@@ -835,9 +835,9 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       const live = acp.sessions[sessionId]
       if (!live || live.status === 'closed') {
         // Durable history belongs to Se and is rendered independently from
-        // the agent process. Reconnect in the background so a slow ACP
-        // session/resume (or load fallback) cannot keep the Conversation route
-        // behind its full-screen opening state.
+        // the agent process. Load the local transcript read-only in the
+        // background (zero spawn/resume); the live agent starts on demand when
+        // the user sends a message.
         void acp.openHistorySession(sessionId).catch((error) => {
           void logFrontendError({
             level: 'warn',

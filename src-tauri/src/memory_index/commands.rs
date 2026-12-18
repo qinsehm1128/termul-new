@@ -144,6 +144,11 @@ pub async fn memory_index_build_cmd(
     host: State<'_, HostMemoryIndex>,
     args: MemoryIndexBuildArgs,
 ) -> Result<IngestReport, String> {
+    if acp.is_lazy_core() {
+        acp.ensure_core_client()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     if let Some(client) = acp.core_client() {
         return via_core(
             client.as_ref(),

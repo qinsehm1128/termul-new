@@ -123,6 +123,7 @@ describe('ConversationRoute canonical open', () => {
       expect(conversationApi.openConversation).toHaveBeenCalledWith(conversationId)
       expect(mockLoadSessionWorkspace).toHaveBeenCalledWith(conversationId, expect.any(Function))
       expect(mockOpenHistorySession).toHaveBeenCalledWith('opaque-agent-session')
+      expect(mockOpenHistorySession.mock.calls[0]).toEqual(['opaque-agent-session'])
       expect(mockAddAgentChatTab).toHaveBeenCalledWith(conversationId, undefined, false)
     })
     expect(useConversationStore.getState().activeConversationId).toBe(conversationId)

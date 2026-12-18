@@ -10,18 +10,7 @@ import {
 } from '@/lib/agents/supported-acp-agents'
 import { persistenceApi } from '@/lib/api'
 import { getDefaultCwdForProject } from '@/lib/worktree-context'
-import { useAcpPrewarm } from '@/stores/app-settings-store'
 import { useProjectStore } from '@/stores/project-store'
-
-/**
- * How long a project switch waits before warming an agent for the new cwd.
- *
- * `prewarmAgent` spawns — or retargets — a real agent process, and
- * `retargetWarmPool` moves the warm-session pool with it. Clicking through a
- * few tabs to reach the one you want would otherwise start that work once per
- * project passed through on the way.
- */
-const PREWARM_COALESCE_MS = 400
 
 /**
  * The supported-agent catalog, memoised against the configs it was built from.
@@ -80,22 +69,18 @@ async function resolveAgentConfigIdToWarm(
 /**
  * Load persisted ACP agent configs once at app mount, then resolve the
  * last-selected ready supported ACP agent (falling back to the default ready
- * entry) and publish it as the warm-pool target. With the `acpPrewarm` setting
- * on, the hook prewarms that agent's process and seeds its warm-session pool for
- * the active project cwd; re-runs on project switch. Agent Chat derives
- * supported configs automatically, so prewarm must not fan out across every
- * supported agent or depend on per-agent Preferences toggles.
+ * entry) and publish it as the selected agent. This hook only loads config and
+ * catalog metadata — it never spawns or prewarms an agent on startup or project
+ * switch; agents start strictly on demand when the user sends a message.
  *
- * It also disposes the warm sessions a previous load of the renderer left in
- * the ACP Core, whether or not this load prewarms.
+ * It also disposes the ephemeral sessions a previous load of the renderer left
+ * in the ACP Core.
  */
 export function useAcpAgents(): void {
   const loadAgentConfigs = useAcpStore((s) => s.loadAgentConfigs)
   const saveAgentConfig = useAcpStore((s) => s.saveAgentConfig)
   const setSelectedAgentConfigId = useAcpStore((s) => s.setSelectedAgentConfigId)
-  const retargetWarmPool = useAcpStore((s) => s.retargetWarmPool)
   const activeProjectId = useProjectStore((s) => s.activeProjectId)
-  const prewarm = useAcpPrewarm()
   const configsLoadedRef = useRef<Promise<void> | null>(null)
   const catalogRef = useRef<AgentCatalogCache | null>(null)
 
@@ -115,12 +100,10 @@ export function useAcpAgents(): void {
     }
 
     let cancelled = false
-    let prewarmTimer: ReturnType<typeof setTimeout> | null = null
 
     // Resolved lazily rather than at mount so a run with no active project
-    // still never touches the catalog, exactly as before the split. The
-    // expensive half is memoised inside `catalogRef`; the user's current choice
-    // is re-read here every run.
+    // still never touches the catalog. The expensive half is memoised inside
+    // `catalogRef`; the user's current choice is re-read here every run.
     void resolveAgentConfigIdToWarm(configsLoaded, saveAgentConfig, catalogRef)
       .catch(() => null)
       .then((configId) => {
@@ -132,31 +115,12 @@ export function useAcpAgents(): void {
           return
         }
         if (cancelled) return
-        // Publishing the selection is cheap and drives UI, so it stays prompt;
-        // only the process work below waits out the burst.
+        // Selection is pure UI state; no agent process is started here.
         setSelectedAgentConfigId(configId)
-        // Off: the Agent launcher warms the agent when it opens.
-        if (!prewarm) return
-        prewarmTimer = setTimeout(() => {
-          prewarmTimer = null
-          void useAcpStore.getState().prewarmAgent(configId, cwd)
-          retargetWarmPool(configId, cwd, activeProjectId)
-        }, PREWARM_COALESCE_MS)
       })
 
     return () => {
       cancelled = true
-      if (prewarmTimer) {
-        clearTimeout(prewarmTimer)
-        prewarmTimer = null
-      }
     }
-  }, [
-    loadAgentConfigs,
-    saveAgentConfig,
-    setSelectedAgentConfigId,
-    retargetWarmPool,
-    activeProjectId,
-    prewarm
-  ])
+  }, [loadAgentConfigs, saveAgentConfig, setSelectedAgentConfigId, activeProjectId])
 }

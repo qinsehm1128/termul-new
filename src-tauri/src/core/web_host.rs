@@ -234,7 +234,22 @@ impl AcpWebHostHandle {
 
     pub fn core(client: Arc<AcpCoreClient>, relay: Arc<WsRelaySink>) -> Self {
         Self {
-            inner: Arc::new(CoreAcpWebHost { client, relay }),
+            inner: Arc::new(CoreAcpWebHost {
+                client: CoreClientSource::Ready(client),
+                relay,
+            }),
+        }
+    }
+
+    /// Core-mode host backed by a handle whose ACP Core process has not started
+    /// yet. Read-only probes return empty results without spawning; mutating
+    /// user actions lazily start the Core through `ensure_core_client`.
+    pub fn lazy_core(handle: AcpServiceHandle, relay: Arc<WsRelaySink>) -> Self {
+        Self {
+            inner: Arc::new(CoreAcpWebHost {
+                client: CoreClientSource::Lazy(handle),
+                relay,
+            }),
         }
     }
 
@@ -258,8 +273,72 @@ pub struct InProcessAcpWebHost {
 
 /// Core-IPC host. Durable writes stay in the Core; `relay` is the GUI-side
 /// live fan-out populated by [`CoreRelayHost`].
+#[derive(Clone)]
+pub enum CoreClientSource {
+    /// A connected core client (core already running).
+    Ready(Arc<AcpCoreClient>),
+    /// Lazy core handle: the process starts only on a real user action.
+    Lazy(AcpServiceHandle),
+}
+
+impl CoreClientSource {
+    /// Current connected client, if any, without starting the Core.
+    fn ready(&self) -> Option<Arc<AcpCoreClient>> {
+        match self {
+            Self::Ready(client) => Some(Arc::clone(client)),
+            Self::Lazy(handle) => handle.core_client(),
+        }
+    }
+
+    /// Client for a user action: starts a lazy Core process on demand.
+    async fn action(&self) -> Result<Arc<AcpCoreClient>, String> {
+        match self {
+            Self::Ready(client) => Ok(Arc::clone(client)),
+            Self::Lazy(handle) => match handle.core_client() {
+                Some(client) => Ok(client),
+                None => handle
+                    .ensure_core_client()
+                    .await
+                    .map_err(|error| error.command_message()),
+            },
+        }
+    }
+
+    fn handle(&self) -> AcpServiceHandle {
+        match self {
+            Self::Ready(client) => AcpServiceHandle::from_core_client_arc(Arc::clone(client)),
+            Self::Lazy(handle) => handle.clone(),
+        }
+    }
+
+    async fn action_core(&self) -> Result<Arc<AcpCoreClient>, CoreError> {
+        match self {
+            Self::Ready(client) => Ok(Arc::clone(client)),
+            Self::Lazy(handle) => match handle.core_client() {
+                Some(client) => Ok(client),
+                None => handle.ensure_core_client().await,
+            },
+        }
+    }
+
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, CoreError> {
+        let client = self.action_core().await?;
+        client.request(method, params).await
+    }
+
+    pub async fn list_agents(&self) -> Result<Vec<AgentId>, CoreError> {
+        let client = self.action_core().await?;
+        client.list_agents().await
+    }
+
+    pub async fn kill_agent(&self, agent_id: &AgentId) -> Result<(), CoreError> {
+        let client = self.action_core().await?;
+        client.kill_agent(agent_id).await
+    }
+}
+
 pub struct CoreAcpWebHost {
-    pub client: Arc<AcpCoreClient>,
+    pub client: CoreClientSource,
     pub relay: Arc<WsRelaySink>,
 }
 
@@ -855,7 +934,7 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     fn acp_service(&self) -> AcpServiceHandle {
-        AcpServiceHandle::from_core_client_arc(Arc::clone(&self.client))
+        self.client.handle()
     }
 
     fn has_persisted_history(&self) -> bool {
@@ -881,12 +960,17 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn list_agents(&self) -> Vec<AgentId> {
-        self.client.list_agents().await.unwrap_or_default()
+        match self.client.ready() {
+            Some(client) => client.list_agents().await.unwrap_or_default(),
+            None => Vec::new(),
+        }
     }
 
     async fn list_running_namespaces(&self) -> Vec<(String, Option<String>)> {
-        match self
-            .client
+        let Some(client) = self.client.ready() else {
+            return Vec::new();
+        };
+        match client
             .request(METHOD_LIST_RUNNING_NAMESPACES, Value::Null)
             .await
         {
@@ -900,7 +984,8 @@ impl AcpWebHost for CoreAcpWebHost {
         agent_id: &AgentId,
         policy: PermissionPolicy,
     ) -> Result<(), String> {
-        self.client
+        let client = self.client.action().await?;
+        client
             .request(
                 METHOD_SET_PERMISSION_POLICY,
                 json!({ "agentId": agent_id, "policy": policy }),
@@ -911,8 +996,8 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn stable_agent_namespace(&self, agent_id: &AgentId) -> Result<Option<String>, String> {
-        let value = self
-            .client
+        let client = self.client.action().await?;
+        let value = client
             .request(
                 METHOD_STABLE_AGENT_NAMESPACE,
                 json!({ "agentId": agent_id }),
@@ -929,8 +1014,8 @@ impl AcpWebHost for CoreAcpWebHost {
         &self,
         session_id: &str,
     ) -> Option<ConversationId> {
-        let value = self
-            .client
+        let client = self.client.ready()?;
+        let value = client
             .request(
                 METHOD_CONVERSATION_ID_FOR_SESSION,
                 json!({ "sessionId": session_id }),
@@ -948,8 +1033,10 @@ impl AcpWebHost for CoreAcpWebHost {
         session_id: &str,
         conversation_id: ConversationId,
     ) {
-        let _ = self
-            .client
+        let Ok(client) = self.client.action().await else {
+            return;
+        };
+        let _ = client
             .request(
                 METHOD_REGISTER_CONVERSATION_BINDING,
                 json!({
@@ -961,8 +1048,8 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn spawn(&self, config: AgentConfig) -> Result<SpawnOutcome, String> {
-        let value = self
-            .client
+        let client = self.client.action().await?;
+        let value = client
             .request(
                 METHOD_SPAWN_AGENT,
                 serde_json::to_value(&config).map_err(|error| error.to_string())?,
@@ -973,11 +1060,13 @@ impl AcpWebHost for CoreAcpWebHost {
     }
 
     async fn kill(&self, agent_id: &AgentId) -> Result<(), String> {
-        self.client.kill_agent(agent_id).await.map_err(core_err)
+        let client = self.client.action().await?;
+        client.kill_agent(agent_id).await.map_err(core_err)
     }
 
     async fn authenticate(&self, agent_id: &AgentId, method_id: String) -> Result<(), String> {
-        self.client
+        let client = self.client.action().await?;
+        client
             .request(
                 METHOD_AUTHENTICATE,
                 json!({ "agentId": agent_id, "methodId": method_id }),
@@ -1223,7 +1312,7 @@ impl AcpWebHost for CoreAcpWebHost {
         content: Vec<ContentBlock>,
         turn_id: Option<String>,
     ) -> Result<HostStartedPrompt, String> {
-        let client = Arc::clone(&self.client);
+        let client = self.client.action().await?;
         let agent_id = agent_id.clone();
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
@@ -1488,6 +1577,12 @@ pub fn resolve_acp_web_host(
         };
         return Ok(AcpWebHostHandle::core(client, relay));
     }
+    if acp.is_lazy_core() {
+        // Lazy desktop Core: resolve a host without starting `--acp-core`.
+        // Read probes stay empty until a real user action starts the Core.
+        let relay = relay.unwrap_or_default();
+        return Ok(AcpWebHostHandle::lazy_core(acp.clone(), relay));
+    }
     let manager = acp.in_process_manager().ok_or_else(|| {
         format!("{SHARED_LIVE_UNAVAILABLE}: neither ACP Core nor in-process manager is available")
     })?;
@@ -1495,4 +1590,20 @@ pub fn resolve_acp_web_host(
         format!("{SHARED_LIVE_UNAVAILABLE}: in-process shared-live requires a WS relay")
     })?;
     Ok(AcpWebHostHandle::in_process(manager, relay))
+}
+
+#[cfg(test)]
+mod lazy_web_host_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_lazy_core_host_does_not_start_core_and_read_probes_stay_empty() {
+        let handle = AcpServiceHandle::lazy_core();
+        let host = resolve_acp_web_host(&handle, None)
+            .expect("lazy core handle must resolve without SHARED_LIVE_UNAVAILABLE");
+        assert!(host.is_core_backed());
+        assert!(host.list_agents().await.is_empty());
+        assert!(host.list_running_namespaces().await.is_empty());
+        assert!(handle.core_client().is_none(), "resolving the web host must not start the lazy core");
+    }
 }

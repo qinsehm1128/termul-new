@@ -863,13 +863,10 @@ export function AgentLauncher({
           await saveAgentConfig(selectedConfig)
           if (cancelled) return
         }
-        // Retarget the app-level warm pool to this agent+cwd: drains stale
-        // pooled sessions for other agents (same cwd) and seeds a warm session
-        // for this one. The pool owns the session lifecycle, so — unlike the
-        // old launcher-scoped prepareChat — we do NOT cancel on close (a warm
-        // session stays ready for the next chat / a project switch-back).
+        // Pure UI selection only. Agents start on demand when the user
+        // submits a message (finalizeChatLaunch), never on launcher open or
+        // agent selection.
         useAcpStore.getState().setSelectedAgentConfigId(activeConfigId)
-        useAcpStore.getState().retargetWarmPool(activeConfigId, targetCwd, selectedProjectId ?? '')
       } catch (err) {
         console.warn('[acp] failed to retarget warm pool for', activeConfigId, err)
       }
@@ -1427,7 +1424,7 @@ export function AgentLauncher({
             return
           }
           if (!live || live.status === 'closed') {
-            await liveStore.openHistorySession(existingSessionId)
+            await liveStore.openHistorySession(existingSessionId, { requireLive: true })
           }
           const afterOpen = useAcpStore.getState().sessions[existingSessionId]
           if (afterOpen && afterOpen.status !== 'closed') {

@@ -892,13 +892,37 @@ pub fn scan_event_log(
     conversation_id: ConversationId,
     durable_fs: &DurableFileSystem,
 ) -> Result<EventLogScan> {
+    scan_event_log_with_repair(directory, conversation_id, durable_fs, true)
+}
+
+/// Read-only scan: never repairs or truncates torn tails on disk.
+///
+/// An unterminated final record is ignored (the scan stops at the last
+/// complete record) so a reader that does not own the write authority cannot
+/// mutate the canonical event streams.
+pub fn scan_event_log_read_only(
+    directory: &Path,
+    conversation_id: ConversationId,
+    durable_fs: &DurableFileSystem,
+) -> Result<EventLogScan> {
+    scan_event_log_with_repair(directory, conversation_id, durable_fs, false)
+}
+
+fn scan_event_log_with_repair(
+    directory: &Path,
+    conversation_id: ConversationId,
+    durable_fs: &DurableFileSystem,
+    repair_torn_tail: bool,
+) -> Result<EventLogScan> {
     let mut scanners = event_streams()
         .into_iter()
         .map(|stream| StreamScanner::open(directory, conversation_id, stream))
         .collect::<Result<Vec<_>>>()?;
     let mut pending = scanners
         .iter_mut()
-        .map(|scanner| scanner.next_record(directory, conversation_id, durable_fs))
+        .map(|scanner| {
+            scanner.next_record(directory, conversation_id, durable_fs, repair_torn_tail)
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut frontier = ConversationFrontier::default();
 
@@ -922,8 +946,12 @@ pub fn scan_event_log(
             ));
         }
         apply_event(&mut frontier, &record)?;
-        pending[next_index] =
-            scanners[next_index].next_record(directory, conversation_id, durable_fs)?;
+        pending[next_index] = scanners[next_index].next_record(
+            directory,
+            conversation_id,
+            durable_fs,
+            repair_torn_tail,
+        )?;
     }
 
     let mut repairs = Vec::new();
@@ -1135,6 +1163,7 @@ impl StreamScanner {
         directory: &Path,
         conversation_id: ConversationId,
         durable_fs: &DurableFileSystem,
+        repair_torn_tail: bool,
     ) -> Result<Option<ConversationEventRecordV2>> {
         let line_offset = self.offset;
         let line = match read_bounded_jsonl_line(
@@ -1149,16 +1178,20 @@ impl StreamScanner {
             Ok(BoundedJsonLine::Complete(line)) => line,
             Ok(BoundedJsonLine::Torn(_line)) => {
                 self.reader.take();
-                let warning = repair_torn_tail(
-                    directory,
-                    conversation_id,
-                    self.stream,
-                    &self.path,
-                    line_offset,
-                    durable_fs,
-                )?;
+                if repair_torn_tail {
+                    let warning = repair_torn_tail_on_disk(
+                        directory,
+                        conversation_id,
+                        self.stream,
+                        &self.path,
+                        line_offset,
+                        durable_fs,
+                    )?;
+                    self.repairs.push(warning);
+                }
+                // Read-only scans stop at the last complete record and leave
+                // the torn tail bytes untouched on disk.
                 self.offsets.validated_bytes = line_offset;
-                self.repairs.push(warning);
                 return Ok(None);
             }
             Err(BoundedJsonLineError::Io(source)) => {
@@ -1226,7 +1259,7 @@ impl StreamScanner {
     }
 }
 
-fn repair_torn_tail(
+fn repair_torn_tail_on_disk(
     directory: &Path,
     conversation_id: ConversationId,
     stream: ConversationEventStream,
